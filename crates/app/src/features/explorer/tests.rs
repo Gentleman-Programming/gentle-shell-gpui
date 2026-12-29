@@ -449,14 +449,18 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
             "first crumb still shown at {at}"
         );
         // ...without leaving room empty: the first crumb still showing sits
-        // at the left edge, cut or after its chevron, not further in.
+        // at the left edge (after This PC on Windows), cut or after its
+        // chevron, not further in.
+        let left = cx
+            .debug_bounds("explorer-this-pc")
+            .map_or(crumbs.left(), |this_pc| this_pc.right());
         let first_shown = CRUMB_SELECTORS[..last]
             .iter()
             .map(|selector| bounds(selector, cx))
-            .find(|b| b.right() > crumbs.left())
+            .find(|b| b.right() > left)
             .expect("a crumb before the current one shows");
         assert!(
-            first_shown.left() <= crumbs.left() + px(1.5 * rem),
+            first_shown.left() <= left + px(1.5 * rem),
             "empty room before the crumbs at {at}"
         );
     }
@@ -765,4 +769,325 @@ fn a_pick_waiting_on_its_listing_ends_with_close_or_another_pick(cx: &mut TestAp
     cx.simulate_mouse_up(pick, gpui_kit::MouseButton::Left, none);
     cx.run_until_parked();
     assert_eq!(*picked.borrow(), std::slice::from_ref(&root.0));
+}
+
+/// Each bit of `GetLogicalDrives`' mask, from A, is a drive's root; bits
+/// past Z name none.
+#[test]
+fn a_drive_mask_reads_as_drive_roots() {
+    assert_eq!(
+        super::drives::roots(0b1101),
+        [
+            PathBuf::from(r"A:\"),
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\")
+        ]
+    );
+    assert_eq!(
+        super::drives::roots(1 << 25 | 1 << 26 | 1 << 31),
+        [PathBuf::from(r"Z:\")]
+    );
+    assert!(super::drives::roots(0).is_empty());
+}
+
+/// This computer's drives, as Windows lists them, here folders of a test.
+fn with_drives(view: &Entity<ExplorerView>, drives: Vec<PathBuf>, cx: &mut VisualTestContext) {
+    view.update(cx, |this, cx| {
+        this.drives = Some(Box::new(move || drives.clone()));
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn this_pc(view: &Entity<ExplorerView>, cx: &VisualTestContext) -> bool {
+    view.read_with(cx, |this, _| this.this_pc)
+}
+
+/// A drive's root, as Windows spells it: up from it lists This PC (on
+/// macOS and Linux it names no folder, which the explorer then says).
+const DRIVE: &str = r"C:\";
+
+fn selected_name(view: &Entity<ExplorerView>, cx: &VisualTestContext) -> Option<String> {
+    view.read_with(cx, |this, _| this.selected_entry().map(|e| e.name.clone()))
+}
+
+/// Only `X:\` (or `X:/`), any case, is a drive's root: never a share's
+/// root, the Unix root or a folder in a drive.
+#[test]
+fn only_a_letter_colon_and_separator_is_a_drive_root() {
+    use super::drives::root_letter;
+    assert_eq!(root_letter(r"C:\"), Some('C'));
+    assert_eq!(root_letter(r"d:\"), Some('D'));
+    assert_eq!(root_letter("e:/"), Some('E'));
+    // The verbatim spelling of a drive's root (Rust's `VerbatimDisk`).
+    assert_eq!(root_letter(r"\\?\D:\"), Some('D'));
+    assert_eq!(root_letter("//?/e:/"), Some('E'));
+    for not_root in [
+        r"\\server\share\",
+        r"\\?\UNC\server\share\",
+        r"\\?\D:\Users",
+        "/",
+        r"C:\Users",
+        "C:",
+        "",
+        r"1:\",
+    ] {
+        assert_eq!(root_letter(not_root), None, "{not_root}");
+    }
+}
+
+/// Up from a share's root (`\\server\share\`) stays off This PC: it is
+/// no drive, so none of them would be the one left.
+#[gpui_kit::test]
+fn up_from_a_share_root_does_not_list_the_drives(cx: &mut TestAppContext) {
+    let share = PathBuf::from(r"\\server\share\");
+    let (view, cx) = open(cx, share.clone());
+    with_drives(
+        &view,
+        vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+        cx,
+    );
+    for key in ["backspace", "-"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(!this_pc(&view, cx), "{key} listed the drives");
+    }
+    // On Windows, where it is a root, it stays there.
+    if cfg!(windows) {
+        assert_eq!(dir(&view, cx), share);
+    }
+}
+
+/// A drive reached in another case (`d:\` pasted) is still the one left
+/// selected under This PC; one no longer there leaves the first selected.
+#[gpui_kit::test]
+fn up_from_a_drive_in_another_case_selects_that_drive(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, PathBuf::from(r"d:\"));
+    with_drives(
+        &view,
+        vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+        cx,
+    );
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+    assert_eq!(selected_name(&view, cx).as_deref(), Some(r"D:\"));
+
+    load(&view, PathBuf::from(r"e:\"), cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+    assert_eq!(selected_name(&view, cx).as_deref(), Some(r"C:\"));
+}
+
+/// A path typed on This PC completes from its own folder once listed,
+/// never from the drives shown meanwhile: ↵ can't jump to a drive.
+#[gpui_kit::test]
+fn a_path_typed_on_this_pc_waits_for_its_folder(cx: &mut TestAppContext) {
+    let alpha = temp("pc-typed-alpha");
+    let zeta = temp("pc-typed-zeta");
+    std::fs::create_dir_all(zeta.0.join("apple")).unwrap();
+    let (view, cx) = open(cx, alpha.0.clone());
+    with_drives(&view, vec![alpha.0.clone(), zeta.0.clone()], cx);
+    let crumb = bounds("explorer-this-pc", cx).center();
+    cx.simulate_click(crumb, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+
+    let folder = format!("{}{}", zeta.0.display(), std::path::MAIN_SEPARATOR);
+    view.update_in(cx, |this, window, cx| {
+        for typed in [folder.clone(), format!("{folder}ap")] {
+            this.filter
+                .update(cx, |state, cx| state.set_value(typed, window, cx));
+            this.refilter(None, window, cx);
+        }
+    });
+    // Its folder's listing is on its way: nothing to complete yet.
+    assert!(shown(&view, cx).is_empty());
+    view.read_with(cx, |this, _| assert_eq!(this.target(), None));
+
+    cx.run_until_parked();
+    assert_eq!(shown(&view, cx), ["apple/"]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), zeta.0.join("apple"));
+}
+
+/// A current folder too long for the row truncates beside This PC, inside
+/// the row, This PC whole before it.
+#[gpui_kit::test]
+fn a_long_current_folder_truncates_beside_this_pc(cx: &mut TestAppContext) {
+    let root = temp("pc-long");
+    let name = "a-very-long-folder-name-".repeat(6);
+    let long = root.0.join(&name);
+    std::fs::create_dir_all(&long).unwrap();
+    let last = gentle_core::explorer::local_crumbs(&long).len() - 1;
+    let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
+    let (view, cx) = open(cx, long);
+    with_drives(&view, vec![PathBuf::from(DRIVE)], cx);
+
+    for (rem, width) in [(12.8, 1920.), (16., 1920.), (24., 1920.), (24., 800.)] {
+        zoom(&view, rem, width, cx);
+        let at = format!("{rem} px rem, {width} px window");
+        let crumbs = bounds("explorer-crumbs", cx);
+        let this_pc = bounds("explorer-this-pc", cx);
+        let shown = bounds(current, cx);
+        assert!(inside(this_pc, crumbs), "This PC clipped at {at}");
+        assert!(inside(shown, crumbs), "current folder clipped at {at}");
+        assert!(
+            this_pc.right() <= shown.left(),
+            "This PC over the folder at {at}"
+        );
+        assert!(
+            shown.size.width < crumb_text_width(&name, cx),
+            "current folder not truncated at {at}"
+        );
+    }
+}
+
+/// Up from a drive's root lists the drives under This PC, the one left
+/// selected: no folder there opens, up goes nowhere, typing filters them
+/// and ↵ browses a drive's root.
+#[gpui_kit::test]
+fn up_from_a_drive_root_lists_the_drives_under_this_pc(cx: &mut TestAppContext) {
+    let alpha = temp("pc-alpha");
+    let zeta = temp("pc-zeta");
+    std::fs::create_dir_all(zeta.0.join("project")).unwrap();
+    let root = PathBuf::from(DRIVE);
+    let drives = vec![alpha.0.clone(), root.clone(), zeta.0.clone()];
+    let names: Vec<String> = drives.iter().map(|d| format!("{}/", d.display())).collect();
+    let (view, cx) = open(cx, root.clone());
+    with_drives(&view, drives, cx);
+
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+    let mut sorted = names.clone();
+    sorted.sort_by_key(|name| name.to_lowercase());
+    assert_eq!(shown(&view, cx), sorted);
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.selected_entry().map(|e| PathBuf::from(&e.name)),
+            Some(root.clone())
+        );
+        assert_eq!(this.target(), None);
+    });
+    assert!(opens(&view, cx).is_empty());
+    assert!(!drawn("explorer-open-agent", cx));
+    // The path is This PC alone.
+    assert!(drawn("explorer-this-pc", cx));
+    assert!(!drawn("explorer-crumb-0", cx));
+
+    // Up from This PC goes nowhere.
+    cx.simulate_keystrokes("-");
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+    assert_eq!(shown(&view, cx), sorted);
+
+    cx.simulate_input("zeta");
+    cx.run_until_parked();
+    assert_eq!(shown(&view, cx), [format!("{}/", zeta.0.display())]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!this_pc(&view, cx));
+    assert_eq!(dir(&view, cx), zeta.0);
+    assert_eq!(shown(&view, cx), ["project/"]);
+    assert!(drawn("explorer-open-agent", cx));
+    assert_eq!(opens(&view, cx), [zeta.0.join("project")]);
+}
+
+/// The path starts with This PC: a click on it lists the drives, from any
+/// folder; the up button from a drive's root does too.
+#[gpui_kit::test]
+fn the_this_pc_crumb_and_the_up_button_list_the_drives(cx: &mut TestAppContext) {
+    let alpha = temp("pc-crumb");
+    let other = temp("pc-crumb-other");
+    let root = PathBuf::from(DRIVE);
+    let (view, cx) = open(cx, alpha.0.clone());
+    with_drives(&view, vec![root.clone(), other.0.clone()], cx);
+
+    let crumb = bounds("explorer-this-pc", cx).center();
+    cx.simulate_click(crumb, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+    // The folder left isn't a drive: the first one is selected.
+    view.read_with(cx, |this, _| assert_eq!(this.selected, 0));
+
+    load(&view, root.clone(), cx);
+    cx.run_until_parked();
+    assert!(!this_pc(&view, cx));
+    let up = bounds("explorer-up", cx).center();
+    cx.simulate_click(up, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+}
+
+/// However long the path, This PC stays in view at its start, whole, and
+/// a click on it lists the drives; the current folder still shows whole.
+#[gpui_kit::test]
+fn this_pc_stays_clickable_on_a_deep_path(cx: &mut TestAppContext) {
+    let root = temp("pc-deep");
+    let mut deep = root.0.clone();
+    for i in 0..12 {
+        deep.push(format!("a-rather-long-folder-name-{i}"));
+    }
+    deep.push("the-current-folder");
+    std::fs::create_dir_all(&deep).unwrap();
+    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
+    let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
+    let drive = deep.ancestors().last().unwrap().to_path_buf();
+    let (view, cx) = open(cx, deep);
+    with_drives(&view, vec![drive], cx);
+
+    for (rem, width) in [(12.8, 1920.), (16., 1920.), (24., 1920.), (24., 800.)] {
+        zoom(&view, rem, width, cx);
+        let at = format!("{rem} px rem, {width} px window");
+        let crumbs = bounds("explorer-crumbs", cx);
+        let this_pc = bounds("explorer-this-pc", cx);
+        assert!(inside(this_pc, crumbs), "This PC clipped at {at}");
+        assert!(
+            this_pc.size.width >= crumb_text_width("This PC", cx),
+            "This PC truncated at {at}"
+        );
+        // The path between gives way, under This PC.
+        assert!(
+            !inside(bounds("explorer-crumb-0", cx), crumbs),
+            "the path didn't overflow at {at}"
+        );
+        let shown = bounds(current, cx);
+        assert!(inside(shown, crumbs), "current folder clipped at {at}");
+        assert!(
+            this_pc.right() <= shown.left(),
+            "This PC over the folder at {at}"
+        );
+    }
+
+    zoom(&view, 16., 1920., cx);
+    let crumb = bounds("explorer-this-pc", cx).center();
+    cx.simulate_click(crumb, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(this_pc(&view, cx));
+}
+
+/// Off Windows there is no This PC: up from `/` stays on `/`.
+#[cfg(not(windows))]
+#[gpui_kit::test]
+fn up_from_the_root_stays_there_off_windows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, PathBuf::from("/"));
+    let before = shown(&view, cx);
+    view.read_with(cx, |this, _| assert!(this.drives.is_none()));
+
+    for key in ["backspace", "-", "left"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(!this_pc(&view, cx));
+        assert_eq!(dir(&view, cx), PathBuf::from("/"));
+        assert_eq!(shown(&view, cx), before);
+    }
+    let up = bounds("explorer-up", cx).center();
+    cx.simulate_click(up, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), PathBuf::from("/"));
+    assert!(drawn("explorer-open-agent", cx));
 }
