@@ -237,7 +237,8 @@ fn sharing_links_says_it_needs_phone_access_and_how_it_stands(cx: &mut TestAppCo
     };
     const NEEDS_EN: &str = "It needs Phone access: switch it on first.";
     const NEEDS_ES: &str = "Necesita el acceso desde el teléfono: actívalo primero.";
-    const READY: &str = "This machine is ready to open links from your other devices.";
+    const READY: &str =
+        "Links are on. They open on your other devices once you publish them, as explained below.";
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::shared::language::use_for_test("en", cx);
