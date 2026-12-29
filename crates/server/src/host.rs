@@ -35,7 +35,8 @@
 //! (`make_host`), it keeps the owner's machine list ([`crate::role`]),
 //! keeps those machines connected ([`crate::hub`]) and, switched on
 //! (`--web`, or `web` from this machine), serves the phone on loopback
-//! ([`crate::web`]).
+//! ([`crate::web`]), and beside it the preview gateway, on its own port
+//! ([`crate::gateway`]).
 
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -54,6 +55,7 @@ use serde_json::{Map, Value, json};
 
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
+use crate::gateway;
 use crate::hub::Hub;
 use crate::hub::details::{Told, dialog};
 use crate::hub::letters;
@@ -84,6 +86,9 @@ pub struct Options {
     /// `install` saves it in `web.json` instead of passing it on; `start`
     /// passes it to the server it starts.
     pub proxy: Option<WebProxy>,
+    /// Serve the preview gateway on this loopback port while phone access
+    /// serves.
+    pub web_gateway: Option<u16>,
 }
 
 impl Options {
@@ -135,6 +140,8 @@ impl Options {
                     } else if let Some(given) = other.strip_prefix("--web-host=") {
                         proxy.host = Some(given.to_ascii_lowercase());
                         proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-gateway=") {
+                        options.web_gateway = Some(port(other, given)?);
                     } else {
                         bail!("unknown option {other:?}; see gentle-shell-server help");
                     }
@@ -147,6 +154,14 @@ impl Options {
         if proxied {
             proxy.validate().map_err(|why| anyhow!("{why}"))?;
             options.proxy = Some(proxy);
+        }
+        if let (Some(web), Some(gateway)) = (options.web, options.web_gateway)
+            && web == gateway
+        {
+            bail!(
+                "--web-gateway={gateway}: the preview gateway needs another port than phone \
+                 access (--web={web})"
+            );
         }
         Ok(options)
     }
@@ -182,6 +197,9 @@ impl Options {
             if let Some(host) = &proxy.host {
                 args.push(format!("--web-host={host}"));
             }
+        }
+        if let Some(port) = self.web_gateway {
+            args.push(format!("--web-gateway={port}"));
         }
         args
     }
@@ -418,6 +436,19 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     if let Some(why) = &web_invalid {
         eprintln!("{why}");
     }
+    // The preview gateway's port, as last given.
+    let gateway_file = paths.dir.join("gateway.json");
+    let mut gateway_port = tailnet::Switch::read(&gateway_file, gateway::DEFAULT_PORT).port;
+    if let Some(port) = options.web_gateway {
+        gateway_port = port;
+        let switch = tailnet::Switch {
+            enabled: true,
+            port,
+        };
+        if let Err(error) = switch.write(&gateway_file) {
+            eprintln!("could not save the preview gateway's port: {error:#}");
+        }
+    }
     let listener = local::Listener::bind_checked(paths)?;
     eprintln!(
         "gentle-shell-server {} listening at {}",
@@ -467,6 +498,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             error: None,
             retry: None,
             stopping: false,
+            gateway_port,
+            gateway: None,
+            gateway_error: None,
         }),
     });
     server.restore();
@@ -686,6 +720,12 @@ struct Web {
     /// change from Desktop can't land in `web.json` after `stop` (the
     /// command) returned, over what `install` saved then.
     stopping: bool,
+    /// The preview gateway's port.
+    gateway_port: u16,
+    /// The preview gateway, while it serves with phone access.
+    gateway: Option<gateway::Running>,
+    /// Why the preview gateway doesn't serve although phone access does.
+    gateway_error: Option<String>,
 }
 
 /// The tailnet listener: how it is switched, and while it listens, where.
@@ -2215,6 +2255,11 @@ impl Server {
                 .map(|running| running.prefix.clone())
                 .unwrap_or_default(),
             proxy: web.proxy.clone(),
+            gateway: Some(wire::GatewayStatus {
+                port: web.gateway_port,
+                on: web.gateway.is_some(),
+                error: web.gateway_error.clone(),
+            }),
         }
         .to_json();
         message
@@ -2249,9 +2294,11 @@ impl Server {
     }
 
     /// Serve the phone as `enabled`, `port` and `proxy` set it (saved), or
-    /// as it is set, while this machine is the host. Its hub runs only while
-    /// it serves; failing to (its port taken), it is tried again every
-    /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
+    /// as it is set, while this machine is the host, and the preview gateway
+    /// while it serves. On the gateway's own port, the gateway lets it go
+    /// first and doesn't serve ([`Self::apply_gateway`] says why). Its hub
+    /// runs only while it serves; failing to (its port taken, or the
+    /// gateway's), it is tried again every [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
     /// same prefix unless they let another owner in. A change is applied
     /// only once saved — and, when the owner changes, only once the old
     /// owner's subscriptions are revoked for good: one that can't be leaves
@@ -2265,7 +2312,7 @@ impl Server {
         port: Option<u16>,
         proxy: Option<WebProxy>,
     ) {
-        let stopped = {
+        let (stopped, gateway_stopped) = {
             let mut web = self.web.lock().unwrap();
             if web.stopping {
                 return;
@@ -2322,7 +2369,7 @@ impl Server {
             }
             let (port, local, proxy) = (web.switch.port, web.local, web.proxy.clone());
             let host = self.role.lock().unwrap().list().host;
-            if !(web.switch.enabled && host) {
+            let stopped = if !(web.switch.enabled && host) {
                 self.apply_role(false);
                 web.retry = None;
                 web.error = web.switch.enabled.then(|| NOT_HOST.to_string());
@@ -2346,6 +2393,10 @@ impl Server {
                     stale.stop();
                     eprintln!("phone access: stopped");
                 }
+                if let Some(gateway) = web.gateway.take_if(|gateway| gateway.port == port) {
+                    gateway.stop();
+                    eprintln!("preview gateway: stopped");
+                }
                 // The port first: the hub starts only once it is taken.
                 let started = web::bind(port, &self.paths.dir, &proxy).and_then(|bound| {
                     let hub = self
@@ -2368,15 +2419,87 @@ impl Server {
                         }
                     }
                 }
-                stale
-            }
+                // Moved off the gateway's port, which takes it below.
+                match stale {
+                    Some(stale) if stale.port == web.gateway_port => {
+                        stale.stop();
+                        eprintln!("phone access: stopped");
+                        None
+                    }
+                    stale => stale,
+                }
+            };
+            let gateway_stopped = self.apply_gateway(&mut web);
+            (stopped, gateway_stopped)
         };
         // Out of the lock: how it stands is read meanwhile.
+        if let Some(stopped) = gateway_stopped {
+            stopped.stop();
+            eprintln!("preview gateway: stopped");
+        }
         if let Some(stopped) = stopped {
             stopped.stop();
             eprintln!("phone access: stopped");
         }
         self.tell_local(&self.hosting_message());
+    }
+
+    /// Keep the preview gateway serving exactly while phone access does, as
+    /// `web` now stands: started beside it (its port taken: tried again with
+    /// it, every [`WEB_RETRY`]), on phone access's port changing started
+    /// again. Why it doesn't serve is kept for `hosting`; on phone
+    /// access's own port (each saved by another run, or phone access
+    /// switched there) it is never tried, which would only fail again. The
+    /// gateway to stop, out of the lock.
+    fn apply_gateway(self: &Arc<Self>, web: &mut Web) -> Option<gateway::Running> {
+        let Some(phone) = web.running.as_ref().map(|running| running.port) else {
+            web.gateway_error = None;
+            return web.gateway.take();
+        };
+        if web.gateway_port == phone {
+            let port = web.gateway_port;
+            let why = format!(
+                "port {port} is phone access's too: start the server with --web-gateway=PORT \
+                 to give the preview gateway another"
+            );
+            if web.gateway_error.as_deref() != Some(why.as_str()) {
+                eprintln!("preview gateway: {why}");
+            }
+            web.gateway_error = Some(why);
+            // Phone access serves: nothing to try again.
+            web.retry = None;
+            return web.gateway.take();
+        }
+        if web
+            .gateway
+            .as_ref()
+            .is_some_and(|running| (running.port, running.phone) == (web.gateway_port, phone))
+        {
+            // Both serve: nothing to try again.
+            web.retry = None;
+            return None;
+        }
+        // Stopped first: started again, it takes the same port.
+        if let Some(stale) = web.gateway.take() {
+            stale.stop();
+        }
+        let started = gateway::bind(web.gateway_port, &self.paths.dir)
+            .and_then(|bound| bound.serve(phone, web.local));
+        match started {
+            Ok(running) => {
+                web.gateway = Some(running);
+                web.gateway_error = None;
+                web.retry = None;
+            }
+            Err(error) => {
+                eprintln!("preview gateway: {error:#}");
+                web.gateway_error = Some(format!("{error:#}"));
+                if web.retry.is_none() {
+                    web.retry = self.retry_web();
+                }
+            }
+        }
+        None
     }
 
     /// Try phone access again every [`WEB_RETRY`] until the sender returned
@@ -2481,14 +2604,17 @@ impl Server {
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
         self.intercom.close();
-        let serving = {
+        let (serving, gateway) = {
             let mut web = self.web.lock().unwrap();
             // Before the local endpoint closes, which `stop` (the command)
             // waits for: a change saved before this did so before it returns.
             web.stopping = true;
             web.retry = None;
-            web.running.take()
+            (web.running.take(), web.gateway.take())
         };
+        if let Some(gateway) = gateway {
+            gateway.stop();
+        }
         if let Some(serving) = serving {
             serving.stop();
         }
@@ -6018,6 +6144,9 @@ mod tests {
                 error: None,
                 retry: None,
                 stopping: false,
+                gateway_port: gateway::DEFAULT_PORT,
+                gateway: None,
+                gateway_error: None,
             }),
             paths,
         })
@@ -7577,8 +7706,16 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(Options::parse(&login.args()).unwrap(), login);
+        let previews = Options::parse(&args(&["--web", "--web-gateway=8081"])).unwrap();
+        assert_eq!(previews.web_gateway, Some(8081));
+        assert_eq!(Options::parse(&previews.args()).unwrap(), previews);
         for wrong in [
             &["--web=0"][..],
+            &["--web-gateway=0"],
+            &["--web-gateway=x"],
+            &["--web-gateway"],
+            &["--web=8081", "--web-gateway=8081"],
+            &["--web-gateway=47472", "--web"],
             &["--tailnet=0"],
             &["--tailnet=x"],
             &["--tailnet-allow-identified"],

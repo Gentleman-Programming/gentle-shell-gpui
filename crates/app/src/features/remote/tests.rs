@@ -142,6 +142,7 @@ fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
         error: None,
         prefix: "secret".into(),
         proxy: Default::default(),
+        gateway: None,
     };
     assert_eq!(web_forward_url(&web), "http://127.0.0.1:8123/secret/");
     assert_eq!(web_public_url(&web), None);
@@ -172,6 +173,7 @@ fn tailscale_serve_targets_the_address_phone_access_listens_on() {
         error: None,
         prefix: "secret".into(),
         proxy: Default::default(),
+        gateway: None,
     };
     assert_eq!(web_serve_target(&web), "http://127.0.0.1:47472/secret");
     web.proxy = web_proxy_from_text("192.168.1.10", "10.0.0.0/8", "X-User", "me", "").unwrap();

@@ -36,6 +36,7 @@ fn status(on: bool, error: Option<&str>) -> WebStatus {
         error: error.map(str::to_owned),
         prefix: "fixture-prefix".into(),
         proxy: Default::default(),
+        gateway: None,
     }
 }
 

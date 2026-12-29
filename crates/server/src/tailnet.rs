@@ -145,6 +145,12 @@ impl Tailscale {
         parse_status(&self.json(&["status", "--json", "--peers=false"])?)
     }
 
+    /// What this machine's `tailscale serve` publishes, as its JSON
+    /// configuration (`phone-url` reads where the gateway is).
+    pub fn serve_status(&self) -> Result<Value> {
+        self.json(&["serve", "status", "--json"])
+    }
+
     pub fn whois(&self, caller: SocketAddr) -> Result<Caller> {
         parse_whois(&self.json(&["whois", "--json", &caller.to_string()])?)
     }
