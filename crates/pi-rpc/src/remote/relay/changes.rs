@@ -425,6 +425,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&spelled).unwrap(), "notes");
     }
 
+    /// A path past Windows' usual limit is renamed as any other, and still
+    /// never over another entry.
+    #[test]
+    fn an_entry_deep_in_folders_is_renamed() {
+        let scratch = Scratch::new("deep");
+        let deep = (0..6).fold(scratch.0.clone(), |dir, _| dir.join("d".repeat(50)));
+        fs::create_dir_all(&deep).unwrap();
+        let (from, to) = (deep.join("a"), deep.join("b"));
+        fs::write(&from, "a").unwrap();
+        rename_new(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "a");
+        fs::write(&from, "another").unwrap();
+        let refused = rename_new(&from, &to).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "a");
+    }
+
     #[cfg(unix)]
     fn mode(path: &Path) -> io::Result<u32> {
         use std::os::unix::fs::PermissionsExt as _;
