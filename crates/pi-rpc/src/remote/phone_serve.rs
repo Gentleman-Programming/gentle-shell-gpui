@@ -2,7 +2,7 @@
 //! the rule the server's `phone-url` reads the preview gateway's routes by
 //! ([`gateway_routes`]), with the HTTPS ports to publish them on.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -165,14 +165,26 @@ pub fn gateway_routes(status: &Value, listeners: &[u16], host: &str) -> Vec<Gate
 }
 
 /// The HTTPS ports whose `/` `status` sends to loopback `port`, on any name
-/// and in whatever way, lowest first.
-pub fn https_ports_to(status: &Value, port: u16) -> Vec<u16> {
+/// and in whatever way, lowest first, each with whether it serves nothing
+/// else, so turning it off turns off only that.
+pub fn https_ports_to(status: &Value, port: u16) -> Vec<(u16, bool)> {
     let web = status["Web"].as_object().into_iter().flatten();
-    let ports: BTreeSet<u16> = web
-        .filter(|(_, server)| gateway_root(server, port))
-        .filter_map(|(name, _)| name.rsplit(':').next()?.parse().ok())
-        .collect();
-    ports.into_iter().collect()
+    // Each port's routes, and whether one of them is that.
+    let mut ports: BTreeMap<u16, (usize, bool)> = BTreeMap::new();
+    for (name, server) in web {
+        if let Some(https) = name.rsplit(':').next().and_then(|https| https.parse().ok()) {
+            let (routes, reaches) = ports.entry(https).or_default();
+            *routes += server["Handlers"]
+                .as_object()
+                .map_or(0, |routes| routes.len());
+            *reaches |= gateway_root(server, port);
+        }
+    }
+    ports
+        .into_iter()
+        .filter(|(_, (_, reaches))| *reaches)
+        .map(|(https, (routes, _))| (https, routes == 1))
+        .collect()
 }
 
 /// Where a `tailscale serve` configuration publishes the preview gateway,
@@ -674,14 +686,19 @@ mod tests {
     #[test]
     fn the_https_ports_that_reach_a_port_are_all_found() {
         let mut status = both();
-        assert_eq!(https_ports_to(&status, 47474), [8444]);
-        assert_eq!(https_ports_to(&status, 47475), Vec::<u16>::new());
-        for name in ["studio.example.ts.net:443", "old.example.ts.net:9000"] {
-            status["Web"][name] = json!({"Handlers": {
-                "/": {"Proxy": "http://localhost:47474/"}, "/x": {"Text": "x"}}});
-        }
-        assert_eq!(https_ports_to(&status, 47474), [443, 8444, 9000]);
-        assert_eq!(https_ports_to(&json!([]), 47474), Vec::<u16>::new());
+        assert_eq!(https_ports_to(&status, 47474), [(8444, true)]);
+        assert_eq!(https_ports_to(&status, 47475), []);
+        // One with a route more, and one that another name uses too.
+        let root = json!({"Proxy": "http://localhost:47474/"});
+        status["Web"]["studio.example.ts.net:443"] =
+            json!({"Handlers": {"/": root, "/x": {"Text": "x"}}});
+        status["Web"]["old.example.ts.net:9000"] = json!({"Handlers": {"/": root}});
+        status["Web"]["studio.example.ts.net:9000"] = json!({"Handlers": {"/": {"Text": "x"}}});
+        assert_eq!(
+            https_ports_to(&status, 47474),
+            [(443, false), (8444, true), (9000, false)]
+        );
+        assert_eq!(https_ports_to(&json!([]), 47474), []);
     }
 
     #[test]

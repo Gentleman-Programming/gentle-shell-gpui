@@ -513,11 +513,17 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
             .unwrap_or_default();
             for (port, why) in &gateway.left_out {
                 println!("Not used for links: {why}");
-                for https in https_ports_to(&serve, *port) {
+                for (https, alone) in https_ports_to(&serve, *port) {
+                    let how = if alone {
+                        format!("turn that off with `tailscale serve --https={https} off`")
+                    } else {
+                        "that port serves other things too, so look at `tailscale serve status` \
+                         and turn off only its route to /"
+                            .to_string()
+                    };
                     println!(
                         "  Tailscale Serve still sends it what comes to HTTPS port {https}, the \
-                         cookies that open your pages too: turn that off with `tailscale serve \
-                         --https={https} off`"
+                         cookies that open your pages too: {how}"
                     );
                 }
             }

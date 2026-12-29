@@ -4968,21 +4968,34 @@ fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
         "{printed}"
     );
     // One left out is no address, though it is published: its route, on
-    // whatever port, is to be turned off.
+    // whatever port, is to be turned off; with no command when its port
+    // serves something else, which that would turn off too.
     publish(&scratch, &[gateway, gateway + 1, gateway + 2, gateway + 3]);
+    let file = scratch.0.join("serve.json");
+    let mut served: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    served["Web"]["box.tail1234.ts.net:8447"]["Handlers"]["/phone"] =
+        json!({"Proxy": "http://127.0.0.1:1/phone"});
+    std::fs::write(&file, served.to_string()).unwrap();
     let printed = phone_url();
     let both = open(&format!("{}, {}", address(0), address(1)));
-    let off = |https: u16| {
+    let off = |https: u16, how: &str| {
         format!(
             "  Tailscale Serve still sends it what comes to HTTPS port {https}, the cookies that \
-             open your pages too: turn that off with `tailscale serve --https={https} off`\n"
+             open your pages too: {how}\n"
         )
     };
     let not_used = format!(
         "Not used for links: {}\n{}Not used for links: {own}\n{}",
         why(0),
-        off(8446),
-        off(8447)
+        off(
+            8446,
+            "turn that off with `tailscale serve --https=8446 off`"
+        ),
+        off(
+            8447,
+            "that port serves other things too, so look at `tailscale serve status` and turn off \
+             only its route to /"
+        )
     );
     assert!(printed.ends_with(&format!("{both}{not_used}")), "{printed}");
     let (one, two, three) = (free_port(), free_port(), free_port());
@@ -5045,19 +5058,21 @@ fn a_page_keeps_its_address_until_it_cant_be_known() {
 
     // Not read for now: none has a page, why is logged and the file left as
     // it was, whatever is opened meanwhile; read again, they are back.
+    // A link to itself can't be read by anyone, root neither.
     let saved = std::fs::read_to_string(&file).unwrap();
-    let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
-    mode(0o000).unwrap();
+    let aside = scratch.0.join("pages");
+    std::fs::rename(&file, &aside).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
     let client = restart(client);
     let cookies = cookies_of(&key, gateway, one.port);
     let answer = get_at(gateway, "/", &format!("Cookie: {cookies}\r\n"));
     assert_eq!(text(&answer), no_preview());
     let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
-    let why = "preview gateway: could not read which page each address has: Permission denied";
+    let why = "preview gateway: could not read which page each address has: Too many levels";
     assert!(log.contains(why), "{log}");
     open_link(&client, gateway, two.port, "");
-    mode(0o600).unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    assert_eq!(std::fs::read_link(&file).unwrap(), file);
+    std::fs::rename(&aside, &file).unwrap();
     let client = restart(client);
     both();
 
