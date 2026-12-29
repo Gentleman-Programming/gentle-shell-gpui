@@ -1285,6 +1285,89 @@ fn a_page_with_every_connection_of_its_address_leaves_the_others_theirs() {
     }
 }
 
+/// Started where few files may be open (as macOS's 256), it takes more
+/// connections than those allow and still makes links; its terminals keep the
+/// limit it was started with.
+#[test]
+fn the_server_opens_the_files_its_connections_need() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let scratch = Scratch::new("gwfiles");
+    let gateway = free_port();
+    let started = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -Sn 128 && exec \"$0\" \"$@\"",
+            SERVER,
+            "start",
+        ])
+        .arg(format!("--web={}", free_port()))
+        .arg(format!("--web-gateway={gateway}"))
+        .arg("--web-local")
+        .env("GENTLE_SHELL_SERVER_DIR", scratch.0.join("state"))
+        .env("GENTLE_SHELL_BIN", scratch.0.join("gentle-shell"))
+        .env(
+            "GENTLE_SHELL_TAILSCALE",
+            stand_in_tailscale(&scratch, gateway),
+        )
+        .env("SHELL", "/bin/sh")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(web_of(&client).error, None);
+
+    // Every one is taken and answered, all open at once.
+    let get = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n");
+    let mut held: Vec<TcpStream> = (0..30)
+        .flat_map(|_| [gateway, gateway + 1, gateway + 2])
+        .map(|port| {
+            let mut socket = connect(port);
+            socket.write_all(get.as_bytes()).unwrap();
+            socket
+        })
+        .collect();
+    let page = free_port();
+    assert_eq!(goes_to(&get_at(gateway, &link_to(&client, page), "")), "/");
+
+    client
+        .send(
+            &json!({"type": "terminal_open", "id": "t", "cwd": scratch.0, "rows": 24, "cols": 80}),
+        )
+        .unwrap();
+    let next = |kind: &str| loop {
+        let message = plain::first_message(&client, Duration::from_secs(20)).expect(kind);
+        if message["type"] == kind {
+            return message;
+        }
+    };
+    let terminal = next("terminal_opened")["terminal"].clone();
+    let ask = STANDARD.encode("echo files=$(ulimit -Sn).\n");
+    client
+        .send(&json!({"type": "terminal_input", "id": "i", "terminal": terminal, "data": ask}))
+        .unwrap();
+    let mut said = Vec::new();
+    let files = loop {
+        let data = next("terminal_output");
+        said.extend(STANDARD.decode(data["data"].as_str().unwrap()).unwrap());
+        // Past the echo of what was typed.
+        let said = text(&said);
+        let files = said.split("files=").skip(1).find_map(|rest| {
+            let files = rest.split_once('.')?.0;
+            files.parse::<u64>().ok()
+        });
+        if let Some(files) = files {
+            break files;
+        }
+    };
+    assert_eq!(files, 128);
+
+    for socket in &mut held {
+        socket.write_all(b"\r\n").unwrap();
+        assert!(read_exactly(socket, 12).ends_with(" 200"));
+    }
+}
+
 /// A request the dev server never answers is let go once its client
 /// leaves: the dev server's connection is closed and the gateway's slot
 /// freed, so 128 such requests left behind keep no other out.

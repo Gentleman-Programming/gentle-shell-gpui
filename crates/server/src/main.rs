@@ -194,6 +194,8 @@ fn run(command: &str) -> anyhow::Result<()> {
         "run" => {
             service::drop_forwarded_agent();
             service::use_installed_path();
+            #[cfg(unix)]
+            service::raise_open_files();
             host::serve(&paths, &options()?)
         }
         "start" => service::start(&paths, &options()?).map(|started| {

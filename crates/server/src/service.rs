@@ -90,6 +90,53 @@ pub fn use_installed_path() {
     pi_rpc::set_path_fallback(std::env::var_os(INSTALLED_PATH));
 }
 
+/// The files the server may have open: the links gateway alone takes some 8
+/// for each of the 128 connections of its 4 ports. A program starts with 256
+/// on macOS, 1024 on Linux.
+#[cfg(unix)]
+const OPEN_FILES: libc::rlim_t = 8192;
+
+/// The limit the server started with, once [`raise_open_files`] changed it.
+#[cfg(unix)]
+static OPEN_FILES_BEFORE: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
+
+/// Let this process open [`OPEN_FILES`] files, or as many as its hard limit
+/// allows, never fewer than it could: what `run` does before serving. What it
+/// starts inherits that, but for terminals ([`open_files_before`]). The hard
+/// limit isn't asked for itself: on macOS it may be none at all, more than the
+/// kernel gives a process.
+#[cfg(unix)]
+pub fn raise_open_files() {
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: it only writes the struct it is given.
+    let mut done = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) } == 0;
+    let wanted = OPEN_FILES.min(before.rlim_max);
+    if done && before.rlim_cur < wanted {
+        let raised = libc::rlimit {
+            rlim_cur: wanted,
+            ..before
+        };
+        // SAFETY: it only reads the struct it is given.
+        done = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0;
+        if done {
+            let _ = OPEN_FILES_BEFORE.set(before);
+        }
+    }
+    if !done {
+        let error = std::io::Error::last_os_error();
+        eprintln!("could not raise how many files the server may have open: {error}");
+    }
+}
+
+/// The limit of open files the server started with; none when it still has it.
+#[cfg(unix)]
+pub(crate) fn open_files_before() -> Option<libc::rlimit> {
+    OPEN_FILES_BEFORE.get().copied()
+}
+
 /// Whether the process starting the server runs inside an SSH session.
 fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     ["SSH_CONNECTION", "SSH_CLIENT"]
