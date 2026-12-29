@@ -533,8 +533,8 @@ impl GenUi {
 
     /// How many surfaces the side panel has a tab for.
     pub fn pinned_count(&self) -> usize {
-        let open = |id: &&String| self.surfaces.contains_key(*id);
-        self.pins.iter().filter(open).count()
+        let here = |id: &&String| self.in_side_panel(id) && self.surfaces.contains_key(*id);
+        self.pins.iter().filter(here).count()
     }
 
     /// Where the side panel goes this frame. One that has room again, has
@@ -594,8 +594,14 @@ impl GenUi {
         pinned::toggle(self.pinned_count(), self.pinned_open, &focus, cx)
     }
 
+    /// Whether the pinned surface `id` is in the side panel now: a view is
+    /// drawn in one place, and the expanded one isn't here.
+    fn in_side_panel(&self, id: &str) -> bool {
+        self.expanded.as_deref() != Some(id)
+    }
+
     /// The side panel with the pinned surfaces (tabs when there are
-    /// several); `None` when nothing pinned is open.
+    /// several); `None` when there is none to show in it.
     pub fn render_pinned(
         &self,
         owner: EntityId,
@@ -606,6 +612,7 @@ impl GenUi {
         let pinned: Vec<(String, Surface, String)> = self
             .pins
             .iter()
+            .filter(|id| self.in_side_panel(id))
             .filter_map(|id| {
                 let surface = self.surfaces.get(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
@@ -624,7 +631,6 @@ impl GenUi {
         Some(pinned::panel(
             &pinned,
             &shown,
-            self.expanded.as_deref(),
             pinned::Frame {
                 owner,
                 place,

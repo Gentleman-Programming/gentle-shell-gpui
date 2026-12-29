@@ -266,12 +266,10 @@ pub struct Frame {
     pub rem_size: Pixels,
 }
 
-/// `pinned` as (id, surface, title), `shown` the tab on top; a surface
-/// shown expanded gets a note in its place (a view is drawn in one place).
+/// `pinned` as (id, surface, title), `shown` the tab on top.
 pub fn panel(
     pinned: &[(String, Surface, String)],
     shown: &str,
-    expanded: Option<&str>,
     frame: Frame,
     cx: &App,
 ) -> Stateful<Div> {
@@ -349,20 +347,11 @@ pub fn panel(
     let body = pinned
         .iter()
         .find(|(id, ..)| id == shown)
-        .map(|(id, surface, _)| {
-            if expanded == Some(id.as_str()) {
-                div()
-                    .p_4()
-                    .text_size(rems(12. / 16.))
-                    .text_color(ui::faint())
-                    .child(language::text(cx, "genui.pinned.expanded"))
-                    .into_any_element()
-            } else {
-                surface
-                    .view()
-                    .cached(StyleRefinement::default().size_full())
-                    .into_any_element()
-            }
+        .map(|(_, surface, _)| {
+            surface
+                .view()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
         });
     let panel = v_flex()
         .id("genui-pinned")
