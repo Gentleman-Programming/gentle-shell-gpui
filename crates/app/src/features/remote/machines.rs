@@ -186,8 +186,10 @@ pub struct Machine {
     /// It listed its sessions since it connected: a tab can tell whether
     /// the session it had is still there.
     listed: bool,
-    /// The id of the `open` sent and not answered yet.
-    opening: Option<String>,
+    /// The `open`s sent and not answered yet, by id, each with what its
+    /// session is asked first, once its tab follows it
+    /// ([`open_session_with_prompt`]).
+    opening: HashMap<String, Option<String>>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
     /// What waits for a session's answer without a tab that follows it, by
@@ -232,6 +234,9 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
+    /// The first prompt of each session started with one, by machine key
+    /// and session id, until its tab takes it ([`take_first_prompt`]).
+    first_prompts: HashMap<(String, String), String>,
     /// The machines removed here and not added again since, in this run or
     /// an earlier one ([`REMOVED_FILE`]): what the app kept for them goes
     /// too. One gone from the host's list isn't: it may come back, and what
@@ -284,6 +289,7 @@ impl Machines {
             making: None,
             first_host: None,
             opens: 0,
+            first_prompts: HashMap::new(),
             forgotten: Vec::new(),
             agents: HashMap::new(),
             settling: HashMap::new(),
@@ -914,7 +920,7 @@ impl Machine {
             runner,
             last_seen: None,
             listed: false,
-            opening: None,
+            opening: HashMap::new(),
             browsing: HashMap::new(),
             asked: HashMap::new(),
             starting: HashMap::new(),
@@ -2457,6 +2463,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             return;
         }
     }
+    let id = message["id"].as_str().unwrap_or_default();
     match message["type"].as_str() {
         Some("sessions") => {
             machine.activations = activations(message);
@@ -2464,8 +2471,8 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             cx.refresh_windows();
             return;
         }
-        Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
+        Some("opened") if machine.opening.contains_key(id) => {
+            let prompt = machine.opening.remove(id).flatten();
             let session = message["session"].as_str().unwrap_or_default();
             let title = machine
                 .sessions
@@ -2478,17 +2485,30 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 session: session.to_string(),
                 title,
             };
-            // Where the person asked for it: the window in front.
+            // Where the person asked for it: the window in front. Its tab
+            // sends the prompt once it follows the session; with no window
+            // to open it in, nothing holds it.
             if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-                let _ = window.update(cx, |_, window, cx| {
+                let key = (at.machine.clone(), at.session.clone());
+                if let Some(prompt) = prompt {
+                    let machines = &mut cx.global_mut::<Remote>().machines;
+                    machines.first_prompts.insert(key.clone(), prompt);
+                }
+                let opened = window.update(cx, |_, window, cx| {
                     window.dispatch_action(Box::new(super::OpenSession(at)), cx)
                 });
+                if opened.is_err() {
+                    cx.global_mut::<Remote>()
+                        .machines
+                        .first_prompts
+                        .remove(&key);
+                }
             }
             cx.refresh_windows();
             return;
         }
-        Some("error") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
-            machine.opening = None;
+        Some("error") if machine.opening.contains_key(id) => {
+            machine.opening.remove(id);
             machine.open_error = message["message"].as_str().map(str::to_string);
             // Said where the person asked for it too: it may have been
             // asked from the folder explorer, which is gone by now.
@@ -2984,16 +3004,48 @@ pub(crate) fn retry_first_host(cx: &mut App) {
 /// Why not, when it can't be asked. `folder` is sent as given: spaces are
 /// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
+    open(fingerprint, folder, None, cx)
+}
+
+/// [`open_session`], its tab sending `prompt` once it follows the session.
+pub fn open_session_with_prompt(
+    fingerprint: &str,
+    folder: &str,
+    prompt: String,
+    cx: &mut App,
+) -> Result<(), String> {
+    open(fingerprint, folder, Some(prompt), cx)
+}
+
+/// The first prompt of the session `at` started with one, taken: only its
+/// first tab sends it.
+pub fn take_first_prompt(at: &SessionRef, cx: &mut App) -> Option<String> {
+    if !cx.has_global::<Remote>() {
+        return None;
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines
+        .first_prompts
+        .remove(&(at.machine.clone(), at.session.clone()))
+}
+
+fn open(
+    fingerprint: &str,
+    folder: &str,
+    prompt: Option<String>,
+    cx: &mut App,
+) -> Result<(), String> {
     if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
-        machine.opening = Some(id);
+        machine.opening.insert(id, prompt);
         machine.open_error = None;
         cx.refresh_windows();
     }
     Ok(())
 }
 
-/// The same for who waits for it: the receiver gets the session's id, or why
-/// not, and closes unanswered when the connection drops. It opens no tab.
+/// [`open_session`] for who waits for it: the receiver gets the session's id,
+/// or why not, and closes unanswered when the connection drops. It opens no
+/// tab.
 pub fn start_there(
     fingerprint: &str,
     folder: &str,
@@ -3366,7 +3418,7 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
             .machines
             .list
             .iter()
-            .any(|machine| machine.saved.fingerprint == fingerprint && machine.opening.is_some())
+            .any(|machine| machine.saved.fingerprint == fingerprint && !machine.opening.is_empty())
     })
 }
 
@@ -3374,6 +3426,14 @@ pub fn opening(fingerprint: &str, cx: &App) -> bool {
 fn lost(fingerprint: &str, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE {
         super::this_machine_lost(cx);
+    }
+    // A first prompt waiting for its tab goes with the connection: a tab
+    // built later follows a session that may no longer be the one asked.
+    if cx.has_global::<Remote>() {
+        let machines = &mut cx.global_mut::<Remote>().machines;
+        machines
+            .first_prompts
+            .retain(|(machine, _), _| machine != fingerprint);
     }
     let Some(machine) = machine(fingerprint, cx) else {
         return;
@@ -3407,6 +3467,20 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.starting.clear();
     for follower in machine.followers() {
         follower.lost();
+    }
+    // The prompt of a session that was opening is held nowhere else: said
+    // with its text, and never asked again on its own.
+    let name = machine.saved.name.clone();
+    let unsent: Vec<String> = machine.opening.drain().filter_map(|(_, p)| p).collect();
+    if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        for prompt in unsent {
+            let why = language::text(cx, "docs.remote.prompt_not_sent")
+                .replace("{machine}", &name)
+                .replace("{prompt}", &prompt);
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::warning(why).autohide(false), cx)
+            });
+        }
     }
     cx.refresh_windows();
 }
@@ -3492,7 +3566,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         runner,
         last_seen: None,
         listed: false,
-        opening: None,
+        opening: HashMap::new(),
         browsing: HashMap::new(),
         asked: HashMap::new(),
         starting: HashMap::new(),
@@ -3612,6 +3686,29 @@ pub fn terminal_folder(
     (!cwd.is_empty()).then(|| crate::features::backend::Folder::on(machine.runner.clone(), cwd))
 }
 
+/// Whether the machine `runner` reaches, connected, said in its server's
+/// `hello` that it runs programs for this app; `None` while that isn't
+/// known: it isn't connected (or hasn't said yet), or it was removed.
+pub fn runs_exec_now(runner: &Runner, cx: &App) -> Option<bool> {
+    offers_now(runner, |machine| machine.exec, cx)
+}
+
+/// [`runs_exec_now`], for reading its files.
+pub fn reads_files_now(runner: &Runner, cx: &App) -> Option<bool> {
+    offers_now(runner, |machine| machine.files, cx)
+}
+
+/// What `can` says of the machine `runner` reaches while it is connected:
+/// its flags come with the `hello` its connection is set with.
+fn offers_now(runner: &Runner, can: impl Fn(&Machine) -> bool, cx: &App) -> Option<bool> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.runner.is(runner) && machine.connection.is_some())
+        .map(can)
+}
+
 /// What `can` says of the machine `runner` reaches while it is still in
 /// the list, that same machine; `None` once it was removed.
 fn offers(runner: &Runner, can: impl Fn(&Machine) -> bool, cx: &App) -> Option<bool> {
@@ -3636,6 +3733,15 @@ pub(crate) fn run_over(fingerprint: &str, connection: Connection, cx: &mut App) 
 /// didn't. Its past conversations (`/resume`) are that folder's there.
 pub fn session_cwd(at: &SessionRef, cx: &App) -> Option<std::path::PathBuf> {
     listed_folder(at, |_| true, cx).map(|folder| folder.path().to_path_buf())
+}
+
+/// `at`'s folder on its machine, as that machine listed it, whatever its
+/// server runs there; `None` when it didn't list it.
+pub fn listed_session_folder(
+    at: &SessionRef,
+    cx: &App,
+) -> Option<crate::features::backend::Folder> {
+    listed_folder(at, |_| true, cx)
 }
 
 /// `at`'s folder on its machine, when the machine `can` and listed it.
@@ -4202,6 +4308,9 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines
+                .first_prompts
+                .retain(|(machine, _), _| machine != fingerprint);
             machines.forgotten = forgotten;
         }
         Err(error) => {

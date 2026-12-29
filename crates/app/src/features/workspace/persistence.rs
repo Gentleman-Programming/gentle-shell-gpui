@@ -199,7 +199,7 @@ impl Workspace {
     }
 
     /// The shown tab's agent: its focused pane's, else its first.
-    fn shown_session(&self) -> Option<Entity<SessionView>> {
+    pub(super) fn shown_session(&self) -> Option<Entity<SessionView>> {
         let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
         let tab = self.tab()?;
         tab.focused()

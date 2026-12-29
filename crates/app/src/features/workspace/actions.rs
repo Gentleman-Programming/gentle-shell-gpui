@@ -118,6 +118,9 @@ impl Workspace {
             }
         }
         if self.ask_for_workspace(window, cx) {
+            // No tab follows it now: a later one opened by hand must not
+            // send the prompt it was started with.
+            crate::features::remote::take_first_prompt(&at, cx);
             return;
         }
         let served = here && !attach_only;
