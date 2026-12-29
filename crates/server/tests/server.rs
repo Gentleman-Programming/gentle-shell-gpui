@@ -6338,14 +6338,17 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
     );
     let second = entry("w2", "Worker 2", "gentle-ai-worker 2", "Task w2", "running");
     let explore = entry("f", "Explore", "gentle-ai-explore", "Task f", "failed");
+    let label = format!("{}…", "x".repeat(80));
+    let verify = entry("v", "Verify", "verify", &label, "finished");
     assert_eq!(
         listed["subagents"],
-        json!({"shown": [first, second, explore], "more": 1, "rev": 1})
+        json!({"shown": [explore, verify, second], "more": 1, "rev": 1}),
+        "the last launched first"
     );
     let whole = told.details()["subagents"].clone();
     assert_eq!(whole.as_array().unwrap().len(), 4);
     assert_eq!(whole[2]["name"], "Verify", "as launched");
-    assert_eq!(whole[2]["task"], format!("{}…", "x".repeat(80)));
+    assert_eq!(whole[2]["task"], label);
 
     let about = |told: &Told, id: &str| {
         let path = format!(
@@ -6392,7 +6395,7 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
         subagents_say(tasks("cancelled")),
     ]);
     let listed = told.listed(|session| session["subagents"]["rev"] == 2);
-    assert_eq!(listed["subagents"]["shown"][1]["state"], "stopped");
+    assert_eq!(listed["subagents"]["shown"][2]["state"], "stopped");
     // Another conversation has its own.
     told.does(json!({"type": "new_session"}));
     told.emit(&[json!({"type": "agent_start"})]);
@@ -6433,7 +6436,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         subagents_update(&[("w", "worker", "running"), ("d", "docs", "completed")]),
         subagents_say(both),
     ]);
-    told.listed(|session| states(session) == ["running", "finished"]);
+    told.listed(|session| states(session) == ["finished", "running"]);
     // One the event told first isn't in the widget yet: it works.
     told.emit(&[
         subagents_update(&[
@@ -6445,7 +6448,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         json!({"type": "session_info_changed", "name": "Reloaded"}),
     ]);
     let session = told.listed(|session| session["title"] == "Reloaded");
-    assert_eq!(states(&session), ["stopped", "finished", "running"]);
+    assert_eq!(states(&session), ["running", "finished", "stopped"]);
 }
 
 /// The end one told with the event stays when the widget drops it at work:
@@ -6624,14 +6627,14 @@ fn phone_access_numbers_restored_subagents_and_lists_none_of_a_session_asleep() 
         subagents_update(&[("old", "worker", "completed"), ("new", "worker", "running")]),
         subagents_say(json!([subagent("new", "worker", "running", 5, json!({}))])),
     ]);
-    let listed = told.listed(|session| session["subagents"]["shown"][1]["task"] == "Task new");
+    let listed = told.listed(|session| session["subagents"]["shown"][0]["task"] == "Task new");
     let names: Vec<&Value> = listed["subagents"]["shown"]
         .as_array()
         .unwrap()
         .iter()
         .map(|one| &one["name"])
         .collect();
-    assert_eq!(names, ["Worker 1", "Worker 2"]);
+    assert_eq!(names, ["Worker 2", "Worker 1"]);
     let path = format!(
         "/api/session-details?machine=this&session={}&subagent=old",
         told.session
@@ -9624,6 +9627,42 @@ fn phone_access_has_no_way_to_open_a_terminal() {
         next(&client, "terminals"),
         json!({"type": "terminals", "id": "l1", "terminals": []})
     );
+}
+
+/// No other page may show Phone access inside it, whatever it answers.
+#[test]
+fn phone_access_is_never_shown_inside_another_page() {
+    let scratch = Scratch::new("frames");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    for (path, status) in [("", 200), ("api/themes", 200), ("nothing-here", 404)] {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: me@example.com\r\n\r\n",
+                web.prefix
+            ),
+        );
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(
+            head.contains("\r\nX-Frame-Options: DENY\r\n"),
+            "{path}: {head}"
+        );
+    }
 }
 
 #[test]
