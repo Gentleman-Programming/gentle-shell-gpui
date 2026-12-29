@@ -220,19 +220,14 @@ pub struct Need {
     pub icons: f32,
 }
 
-/// What stays free at the title bar's left for the workspace and its tabs
-/// while the figures show, and while only the icons do (px at 100 %).
-pub const ROOM_WITH_FIGURES: f32 = 300.;
-pub const ROOM_WITH_ICONS: f32 = 160.;
-
-/// What of the meter fits in a title bar `bar` wide whose other buttons take
-/// `others` (px at 100 %): the figures yield first, then the icons, so no
-/// button is ever pushed out by them.
+/// What of the meter fits in a title bar `bar` wide where all the rest needs
+/// `others` (px at 100 %): the figures yield first, then the icons, so
+/// neither takes the room of a button or of the tabs.
 pub fn fit(bar: f32, others: f32, need: Need) -> Fit {
     let room = bar - others;
-    if room >= need.full + ROOM_WITH_FIGURES {
+    if room >= need.full {
         Fit::Full
-    } else if room >= need.icons + ROOM_WITH_ICONS {
+    } else if room >= need.icons {
         Fit::Icons
     } else {
         Fit::Hidden
@@ -389,15 +384,13 @@ mod tests {
     }
 
     #[test]
-    fn the_figures_go_before_the_icons_and_those_before_a_button() {
+    fn the_figures_go_before_the_icons_and_those_before_the_rest() {
         let need = Need {
             full: 160.,
             icons: 60.,
         };
-        let others = 200.;
-        let full = others + need.full + ROOM_WITH_FIGURES;
-        let icons = others + need.icons + ROOM_WITH_ICONS;
-        assert!(icons < full);
+        let others = 600.;
+        let (full, icons) = (others + need.full, others + need.icons);
         assert_eq!(fit(full, others, need), Fit::Full);
         assert_eq!(fit(full - 1., others, need), Fit::Icons);
         assert_eq!(fit(icons, others, need), Fit::Icons);

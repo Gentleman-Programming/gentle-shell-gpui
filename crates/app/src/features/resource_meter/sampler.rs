@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gentle_core::diagnostics::Process;
@@ -15,6 +16,12 @@ use crate::shared::data_dir;
 /// The server's program, and the variable that says where its state is.
 const SERVER: &str = "gentle-shell-server";
 const SERVER_DIR: &str = "GENTLE_SHELL_SERVER_DIR";
+/// Without it the state is under this one's folder.
+const HOME: &str = if cfg!(windows) {
+    "LOCALAPPDATA"
+} else {
+    "HOME"
+};
 /// Linux keeps this much of a process's name.
 const SHORT_NAME: usize = 15;
 
@@ -176,20 +183,28 @@ fn is_server(name: &str) -> bool {
 }
 
 /// Whether process `pid`, of the server's program, is the server this app
-/// joins: it runs as one, not as a bridge to it, and keeps its state where
-/// this app's does.
+/// joins: this user's, it runs as one, not as a bridge to it, and keeps its
+/// state where this app's does.
 fn is_ours(pid: u32) -> bool {
     let ours = if data_dir::overridden() {
         data_dir::app().map(|dir| dir.join("server").into_os_string())
     } else {
         std::env::var_os(SERVER_DIR)
     };
-    processes::launch(pid, SERVER_DIR).is_some_and(|(arguments, dir)| serves(&arguments, dir, ours))
+    let ours = [ours, std::env::var_os(HOME)];
+    processes::launch(pid, [SERVER_DIR, HOME])
+        .is_some_and(|(arguments, its)| serves(&arguments, its, ours))
 }
 
-fn serves(arguments: &[OsString], dir: Option<OsString>, ours: Option<OsString>) -> bool {
-    let said = |dir: Option<OsString>| dir.filter(|dir| !dir.is_empty());
-    arguments.get(1).is_some_and(|action| action == "run") && said(dir) == said(ours)
+/// `its` and `ours` are the state's folder and the home of each.
+fn serves(arguments: &[OsString], its: [Option<OsString>; 2], ours: [Option<OsString>; 2]) -> bool {
+    let said = |dir: Option<OsString>| dir.filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let ([dir, home], [our_dir, our_home]) = (its.map(said), ours.map(said));
+    // A home that can't be read says nothing against it.
+    let same_home = home.is_none() || our_home.is_none() || home == our_home;
+    arguments.get(1).is_some_and(|action| action == "run")
+        && dir == our_dir
+        && (dir.is_some() || same_home)
 }
 
 #[cfg(test)]
@@ -207,26 +222,38 @@ mod tests {
         let run = ["/bin/gentle-shell-server", "run", "--port", "1"].map(OsString::from);
         let bridge = ["/bin/gentle-shell-server", "stdio"].map(OsString::from);
         let dir = |dir: &str| Some(OsString::from(dir));
-        assert!(serves(&run, None, None));
-        assert!(serves(&run, dir(""), None));
-        assert!(serves(&run, dir("/copy/server"), dir("/copy/server")));
-        assert!(!serves(&bridge, None, None));
-        assert!(!serves(&run, dir("/copy/server"), None), "another copy's");
-        assert!(!serves(&run, None, dir("/copy/server")));
-        assert!(!serves(&[], None, None));
+        let (none, copy) = ([None, None], [dir("/copy/server"), None]);
+        assert!(serves(&run, none.clone(), none.clone()));
+        assert!(serves(&run, [dir(""), None], none.clone()));
+        assert!(serves(&run, copy.clone(), copy.clone()));
+        assert!(!serves(&bridge, none.clone(), none.clone()));
+        let its = copy.clone();
+        assert!(!serves(&run, its, none.clone()), "another copy's");
+        assert!(!serves(&run, none.clone(), copy.clone()));
+        assert!(!serves(&[], none.clone(), none.clone()));
+
+        // With no folder said, it is under each one's home.
+        let (me, other) = ([None, dir("/home/me")], [None, dir("/tmp/other")]);
+        assert!(serves(&run, me.clone(), me.clone()));
+        assert!(!serves(&run, other.clone(), me.clone()));
+        assert!(serves(&run, none, me), "one that can't be read");
+        let [_, home] = other;
+        assert!(serves(&run, [copy[0].clone(), home], copy));
     }
 
     /// The real system: this process and a child of it, with what both hold,
     /// and how this one was started.
     #[test]
     fn this_computer_is_measured() {
-        let mut child = pi_rpc::command(if cfg!(windows) { "cmd" } else { "/bin/sh" })
-            .arg(if cfg!(windows) { "/c" } else { "-c" })
-            .arg(if cfg!(windows) {
-                "ping -n 30 127.0.0.1 >nul"
-            } else {
-                "sleep 30; true"
-            })
+        // One process, with none of its own: killed, nothing is left.
+        let (program, arguments): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut child = pi_rpc::command(program)
+            .args(arguments)
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let mut local = Local::default();
@@ -250,8 +277,14 @@ mod tests {
         assert!(all.memory >= app.rss + below.rss);
 
         // Windows doesn't write that name the same everywhere.
-        let (arguments, path) = processes::launch(own, "PATH").unwrap();
+        let (arguments, [path]) = processes::launch(own, ["PATH"]).unwrap();
         assert!(!arguments.is_empty());
         assert!(path.is_some() || cfg!(windows));
+        // Process 1 is the system's: another user's.
+        #[cfg(unix)]
+        // SAFETY: it only says who runs this.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(processes::launch(1, ["PATH"]).is_none());
+        }
     }
 }

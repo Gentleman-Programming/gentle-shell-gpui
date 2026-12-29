@@ -64,22 +64,30 @@ pub fn total_memory() -> u64 {
     system.total_memory()
 }
 
-/// How process `pid` was started: its arguments and the value of its
-/// environment's `variable`. `None` when it is gone.
-pub fn launch(pid: u32, variable: &str) -> Option<(Vec<OsString>, Option<OsString>)> {
-    let pid = Pid::from_u32(pid);
+/// How process `pid` was started: its arguments and the values of its
+/// environment's `variables`. `None` when it is gone or another user's.
+pub fn launch<const N: usize>(
+    pid: u32,
+    variables: [&str; N],
+) -> Option<(Vec<OsString>, [Option<OsString>; N])> {
+    let (pid, own) = (Pid::from_u32(pid), sysinfo::get_current_pid().ok()?);
     let mut system = System::new();
     system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
+        ProcessesToUpdate::Some(&[pid, own]),
         ProcessRefreshKind::new()
+            .with_user(UpdateKind::Always)
             .with_cmd(UpdateKind::Always)
             .with_environ(UpdateKind::Always),
     );
     let process = system.process(pid)?;
-    let value = process.environ().iter().find_map(|entry| {
-        let entry = entry.to_str()?;
-        let (name, value) = entry.split_once('=')?;
-        (name == variable).then(|| OsString::from(value))
+    if process.user_id() != system.process(own)?.user_id() {
+        return None;
+    }
+    let values = variables.map(|variable| {
+        process.environ().iter().find_map(|entry| {
+            let (name, value) = entry.to_str()?.split_once('=')?;
+            (name == variable).then(|| OsString::from(value))
+        })
     });
-    Some((process.cmd().to_vec(), value))
+    Some((process.cmd().to_vec(), values))
 }

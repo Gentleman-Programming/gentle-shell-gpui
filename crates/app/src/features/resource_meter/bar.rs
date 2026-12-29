@@ -19,6 +19,9 @@ const ICON: f32 = 15.;
 const ICON_GAP: f32 = 5.;
 const BETWEEN: f32 = 12.;
 const BAR_GAP: f32 = 4.;
+/// Between the title bar's left and its buttons, and after them (px at
+/// 100 %).
+const AROUND: f32 = 12. + 8.;
 /// The most the layout's rounding can change what is measured (px at 100 %).
 const ROUNDING: f32 = 2.;
 
@@ -38,8 +41,18 @@ pub(crate) enum Part {
 pub(super) struct Room {
     meter: Cell<Pixels>,
     actions: Cell<Pixels>,
+    left: Cell<Left>,
     laid_out: Cell<Option<LaidOut>>,
     drawn: Cell<Fit>,
+}
+
+/// What is at the title bar's left.
+#[derive(Clone, Copy, Default)]
+struct Left {
+    /// The parts that don't shrink, with the gaps after them.
+    fixed: Pixels,
+    /// The least the tabs keep (px at 100 %).
+    tabs: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +60,7 @@ struct LaidOut {
     bar: Pixels,
     /// The buttons that aren't the meter.
     others: Pixels,
+    left: Left,
     /// The window's width and its rem then.
     window: Pixels,
     rem: Pixels,
@@ -65,7 +79,12 @@ impl Room {
             return Fit::Hidden;
         };
         let bar = last.bar + window.viewport_size().width - last.window;
-        let others = f32::from(last.others) / (f32::from(last.rem) / 16.);
+        // Nothing here changes with the meter there or not, so what fits
+        // can't make it come and go.
+        let others = f32::from(last.others + last.left.fixed) / (f32::from(last.rem) / 16.)
+            + last.left.tabs
+            + AROUND
+            + ROUNDING;
         let within = |slack: f32| fit(f32::from(bar) / scale(window) + slack, others, need);
         // The layout rounds to whole pixels, not the same with the meter as
         // without: what is drawn stays while it is right but for that.
@@ -122,6 +141,23 @@ pub(crate) fn title_meter(
     )
 }
 
+/// Measures the title bar's left from its laid out `parts`. The last one is
+/// the tabs when they are there, which shrink down to `tabs` (px at 100 %).
+pub(crate) fn measure_left(parts: &[Bounds<Pixels>], tabs: Option<f32>, cx: &App) {
+    let (Some(meter), [first, .., last]) = (get(cx), parts) else {
+        return;
+    };
+    let end = if tabs.is_some() {
+        last.left()
+    } else {
+        last.right()
+    };
+    meter.read(cx).room.left.set(Left {
+        fixed: end - first.left(),
+        tabs: tabs.unwrap_or_default(),
+    });
+}
+
 /// Measures `part` of the title bar, over which it goes (`relative`); nothing
 /// while the meter is off.
 pub(crate) fn probe(
@@ -155,6 +191,7 @@ pub(crate) fn probe(
                         room.laid_out.set(Some(LaidOut {
                             bar: width,
                             others: room.actions.get() - meter,
+                            left: room.left.get(),
                             window: window.viewport_size().width,
                             rem: window.rem_size(),
                         }));

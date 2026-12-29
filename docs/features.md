@@ -796,7 +796,7 @@ Two figures in the title bar, for the whole of Gentle Shell on this computer: th
 
 <br>
 
-CPU is a share of all the cores together (0 to 100%). Memory is what Activity Monitor calls Memory on macOS, and the resident memory on Windows and Linux, where what several processes share counts in each of them; 1 GB is 1024 MB. Each process counts once. Not counted: agents on another machine or inside WSL, a VM or a container, what a program leaves running on its own after it ends, and on macOS the pages of the in-app browser, which the system runs in processes of its own. It measures every 5 seconds; while it is off, or the window is too narrow to show it, nothing is measured. Where there is little room the figures give way first and the icons stay. Saved in the app's `settings.json` (`resourceMeter`).
+CPU is a share of all the cores together (0 to 100%). Memory is what Activity Monitor calls Memory on macOS, and the resident memory on Windows and Linux, where what several processes share counts in each of them; 1 GB is 1024 MB. Each process counts once. Not counted: agents on another machine or inside WSL, a VM or a container, what a program leaves running on its own after it ends, and on macOS the pages of the in-app browser, which the system runs in processes of its own, and what runs as another user (`sudo`). It measures every 5 seconds; while it is off, or the window is too narrow to show it, nothing is measured. Where there is little room the figures give way first and the icons stay; then they go too, before the tabs or any button lose their place. Saved in the app's `settings.json` (`resourceMeter`).
 
 </details>
 

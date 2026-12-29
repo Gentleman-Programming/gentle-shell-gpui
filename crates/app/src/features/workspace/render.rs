@@ -701,6 +701,10 @@ impl Render for Workspace {
                             .relative()
                             .child(
                                 h_flex()
+                                    .on_children_prepainted(move |parts, _, cx| {
+                                        let tabs = horizontal_tabs.then_some(view::TABS_MIN_WIDTH);
+                                        resource_meter::measure_left(&parts, tabs, cx);
+                                    })
                                     .id("title-bar-chip-strip")
                                     .gap_2()
                                     .flex_1()
@@ -1385,8 +1389,13 @@ pub(super) mod tests {
     /// times the interface size, with more long-named tabs than the title
     /// bar has room for.
     fn title_bar(cx: &mut TestAppContext, width: f32, scale: f32) -> VisualTestContext {
+        drawn_workspace(cx, long_named_space(12), width, scale).1
+    }
+
+    /// A workspace of `tabs` tabs, all of them with a long name.
+    pub(in crate::features::workspace) fn long_named_space(tabs: usize) -> Space {
         let mut space = Space::new("A workspace with a long name".into(), std::env::temp_dir());
-        space.tabs = (1..=12)
+        space.tabs = (1..=tabs)
             .map(|id| Tab {
                 id,
                 pinned: false,
@@ -1405,7 +1414,7 @@ pub(super) mod tests {
                 }),
             })
             .collect();
-        drawn_workspace(cx, space, width, scale).1
+        space
     }
 
     fn draw(cx: &mut VisualTestContext) {

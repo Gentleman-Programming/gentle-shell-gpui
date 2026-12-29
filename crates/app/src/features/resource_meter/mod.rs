@@ -19,7 +19,7 @@ mod sampler;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use bar::{Part, probe, title_meter};
+pub(crate) use bar::{Part, measure_left, probe, title_meter};
 use sampler::{Sample, Sampler, Source};
 
 /// How often it measures.
