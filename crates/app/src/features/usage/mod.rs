@@ -671,7 +671,7 @@ impl UsageView {
     fn refresh_stats_files(&mut self, cx: &mut Context<Self>) {
         self.stats = StatsState::Loading;
         cx.notify();
-        let root = pi_rpc::resolve_homes().agent.join("sessions");
+        let agent_home = pi_rpc::resolve_homes().agent;
         let range = self.range;
         let closed = self.closed.clone();
         self._stats_task = cx.spawn(async move |this, cx| {
@@ -679,7 +679,7 @@ impl UsageView {
                 .background_executor()
                 .spawn(async move {
                     let offset = local_offset_secs();
-                    let data = load_sessions(&root, MAX_SESSION_BYTES);
+                    let data = load_sessions(&agent_home, MAX_SESSION_BYTES);
                     if closed.load(Ordering::SeqCst) {
                         forget_sessions();
                     }
