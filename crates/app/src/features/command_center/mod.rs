@@ -12,6 +12,7 @@ mod attach;
 pub mod indicator;
 mod map;
 mod motion;
+mod notice;
 mod traffic;
 mod view;
 mod voice;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use gentle_core::command_center::{
     ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line, own_words,
 };
+use gentle_core::notices::Seen;
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
@@ -45,6 +47,7 @@ use crate::shared::language;
 use attach::{can_be_saved, image_name, restored};
 use map::Map;
 use motion::{Turn, Unfolding};
+use notice::NoticeText;
 use voice::{Destination, Dictation};
 
 pub use view::{NEW_MENU, PROFILE_MENU, TARGET_MENU, needs_you_text};
@@ -177,6 +180,15 @@ pub struct CommandCenter {
     /// The panel shows every task of a long list.
     all_tasks: bool,
     all_resources: bool,
+    /// And every open session that got nothing of its notice.
+    all_missed: bool,
+    /// The texts of that notice, by whose each one is.
+    notice_texts: HashMap<String, NoticeText>,
+    /// Which one it is.
+    notice_read: Option<Seen>,
+    /// What the user saw of the last notice of each session, by choosing it,
+    /// while the app is open.
+    seen_notices: HashMap<SessionKey, Seen>,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -189,8 +201,8 @@ pub struct CommandCenter {
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
     part_focus: [FocusHandle; 5],
-    /// The rows of the subagents listed, by their id, and of the resources, by
-    /// where they are.
+    /// The rows of the subagents listed, by their id, of the resources, by
+    /// where they are, and what the notice has.
     agent_focus: HashMap<String, FocusHandle>,
     /// What has the keyboard, once it was brought in sight.
     in_sight: Rc<RefCell<Option<FocusHandle>>>,
@@ -210,6 +222,12 @@ pub struct CommandCenter {
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
     traffic: Traffic<SessionKey>,
+    /// Whether what it says was last in the panel, the note of the panel under
+    /// the pointer, and where the first one goes there, px at 100 % from the
+    /// top of what the panel says.
+    noted_beside: bool,
+    noted_on: Option<u64>,
+    noted_at: Rc<Cell<f32>>,
     began: Instant,
     /// Whether the screen shows.
     shows: bool,
@@ -511,6 +529,10 @@ impl CommandCenter {
             all_about: false,
             all_tasks: false,
             all_resources: false,
+            all_missed: false,
+            notice_texts: HashMap::new(),
+            notice_read: None,
+            seen_notices: HashMap::new(),
             all_subagents: false,
             unfolding: None,
             rest_tall: Rc::default(),
@@ -530,6 +552,9 @@ impl CommandCenter {
             size: Rc::default(),
             map: Map::new(window, cx),
             traffic: Traffic::default(),
+            noted_beside: false,
+            noted_on: None,
+            noted_at: Rc::default(),
             began: cx.background_executor().now(),
             shows: false,
             lighting: None,
@@ -1371,6 +1396,8 @@ impl CommandCenter {
         self.all_about = false;
         self.all_tasks = false;
         self.all_resources = false;
+        self.all_missed = false;
+        self.notice_texts.clear();
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
         self.turn(was, cx);

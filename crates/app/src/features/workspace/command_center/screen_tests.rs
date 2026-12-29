@@ -14,6 +14,7 @@ mod loading;
 mod map;
 mod motion;
 mod new_session;
+mod notices;
 mod one_input;
 mod pages;
 mod picked;
