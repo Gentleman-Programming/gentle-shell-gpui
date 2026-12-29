@@ -387,6 +387,32 @@ fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
     }
 }
 
+/// The status under the switch for sharing links: that it needs Phone access
+/// while that is off, why links don't open although they are shared, or that
+/// they do. None from a server without it.
+fn links_status(web: &WebStatus, cx: &App) -> Option<Div> {
+    let links = web.gateway.as_ref()?;
+    if !web.on {
+        return Some(status_line(
+            IconName::Info,
+            ui::muted(),
+            language::text(cx, "settings.remote.web.links.needs_phone"),
+        ));
+    }
+    match &links.error {
+        Some(error) => Some(error_notice(
+            language::text(cx, "settings.remote.web.links.not_serving").replace("{}", error),
+        )),
+        None => links.on.then(|| {
+            status_line(
+                IconName::CircleCheck,
+                ui::success(),
+                language::text(cx, "settings.remote.web.links.serving"),
+            )
+        }),
+    }
+}
+
 pub(super) struct RemoteUi {
     phone_checks: PhoneChecks,
     phone_task: Option<Task<()>>,
@@ -433,15 +459,17 @@ enum ProxyField {
     Header,
     Owner,
     Host,
+    GatewayHost,
 }
 
 impl ProxyField {
-    const ALL: [ProxyField; 5] = [
+    const ALL: [ProxyField; 6] = [
         ProxyField::Bind,
         ProxyField::Trusted,
         ProxyField::Header,
         ProxyField::Owner,
         ProxyField::Host,
+        ProxyField::GatewayHost,
     ];
 
     /// The catalog keys of its label and of its placeholder.
@@ -467,6 +495,10 @@ impl ProxyField {
                 "settings.remote.web.proxy.host",
                 "settings.remote.web.proxy.host_placeholder",
             ),
+            ProxyField::GatewayHost => (
+                "settings.remote.web.proxy.links_host",
+                "settings.remote.web.proxy.links_host_placeholder",
+            ),
         }
     }
 
@@ -483,6 +515,7 @@ impl ProxyField {
             ProxyField::Header => proxy.identity_header.clone().unwrap_or_default(),
             ProxyField::Owner => proxy.owner.clone().unwrap_or_default(),
             ProxyField::Host => proxy.host.clone().unwrap_or_default(),
+            ProxyField::GatewayHost => proxy.gateway_host.clone().unwrap_or_default(),
         }
     }
 }
@@ -708,13 +741,13 @@ impl SettingsView {
     /// Send the proxy settings as typed. What the model refuses is shown
     /// under the fields and sends nothing.
     fn apply_web_proxy(&mut self, cx: &mut Context<Self>) {
-        let [bind, trusted, header, owner, host] = ProxyField::ALL.map(|field| {
+        let [bind, trusted, header, owner, host, links] = ProxyField::ALL.map(|field| {
             self.remote.proxy[field as usize]
                 .read(cx)
                 .value()
                 .to_string()
         });
-        match remote::web_proxy_from_text(&bind, &trusted, &header, &owner, &host) {
+        match remote::web_proxy_from_text(&bind, &trusted, &header, &owner, &host, &links) {
             Ok(proxy) => {
                 self.remote.proxy_refused = None;
                 remote::set_web_proxy(proxy, cx);
@@ -994,7 +1027,8 @@ impl SettingsView {
             language::text(cx, "settings.remote.tailnet.section"),
         );
         let phone = self.remote_phone_rows(cx);
-        let section = section.children(phone);
+        let links = self.remote_links_row(cx);
+        let section = section.children(phone).children(links);
         let Some(state) = remote::get(cx) else {
             return section;
         };
@@ -1247,6 +1281,47 @@ impl SettingsView {
                 ),
             )
             .child(phone_check_step(check, outcome, cx)),
+        )
+    }
+
+    /// Sharing links between the owner's devices, under Phone access, which
+    /// it needs: the switch and how it stands. Only on the host, and with a
+    /// server that has it.
+    fn remote_links_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = remote::get(cx).filter(|state| state.host() == Some(THIS_MACHINE))?;
+        let web = state.web()?;
+        let on = web.gateway.as_ref()?.enabled;
+        let status = links_status(web, cx);
+        let label = language::text(cx, "settings.remote.web.links.switch");
+        let switch = cx.listener(|_, index: &usize, _, cx| {
+            remote::set_share_links(*index == 1, cx);
+            cx.notify();
+        });
+        Some(
+            v_flex()
+                .pb_4()
+                .child(control(
+                    label.clone(),
+                    !web.on,
+                    ui::segmented(
+                        "remote-share-links",
+                        label,
+                        &[
+                            language::text(cx, "settings.toggle.off"),
+                            language::text(cx, "settings.toggle.on"),
+                        ],
+                        Some(usize::from(on)),
+                        switch,
+                    ),
+                ))
+                .children(status)
+                .child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(ui::faint())
+                        .child(language::text(cx, "settings.remote.web.links.switch_hint")),
+                ),
         )
     }
 
@@ -2367,7 +2442,7 @@ mod previews_tests {
             "Web": {
                 "studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}},
                 "studio.example.ts.net:8444":
-                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}
+                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}}
             }
         })
     }
@@ -2382,7 +2457,7 @@ mod previews_tests {
             diagnose_current_https_url(&status, PHONE, NODE),
             Err(ServeError::Unsafe)
         );
-        let phone = without_gateway_routes(&status, 47473);
+        let phone = without_gateway_routes(&status, 47474);
         assert_eq!(
             diagnose_current_https_url(&phone, PHONE, NODE),
             Ok("https://studio.example.ts.net/".into())
@@ -2393,11 +2468,11 @@ mod previews_tests {
             json!({"Proxy": "http://127.0.0.1:1"});
         let extra = extra.to_string();
         assert_eq!(
-            diagnose_current_https_url(&without_gateway_routes(&extra, 47473), PHONE, NODE),
+            diagnose_current_https_url(&without_gateway_routes(&extra, 47474), PHONE, NODE),
             Err(ServeError::Unsafe)
         );
         assert_eq!(
-            diagnose_current_https_url(&without_gateway_routes(&status, 47474), PHONE, NODE),
+            diagnose_current_https_url(&without_gateway_routes(&status, 47475), PHONE, NODE),
             Err(ServeError::Unsafe)
         );
     }

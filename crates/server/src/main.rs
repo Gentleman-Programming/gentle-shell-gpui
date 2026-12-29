@@ -15,7 +15,7 @@
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
 //! `--web`, serves the phone on loopback for `tailscale serve`, or on
 //! one address for the owner's own reverse proxy (`web.rs`), and beside it
-//! the preview gateway for what projects serve on this machine
+//! the gateway that opens links to what projects serve on this machine
 //! (`gateway.rs`). From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
@@ -25,7 +25,7 @@
 //! gentle-shell-server start [OPTIONS]    serve in the background, unless one serves
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
-//! gentle-shell-server phone-url          how the phone reaches this machine and its previews
+//! gentle-shell-server phone-url          how the phone reaches this machine and its pages
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -82,9 +82,10 @@ Commands:
   status     Say whether a server runs, and list its sessions
   phone-url  Print the `tailscale serve` command that puts phone access on
              your tailnet (with its secret path), and the address to open
-             on your phone; then where previews open, or the command that
-             publishes the preview gateway, or why previews aren't
-             available; or why the phone can't reach this machine
+             on your phone; then, while links are shared, where links to
+             this machine's pages open, or what to do to publish them, or
+             why they aren't available; or why the phone can't reach this
+             machine
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -122,26 +123,26 @@ Options (run, start, install):
   --web-owner=LOGIN           The login that header must carry
   --web-host=NAME             The public host name your proxy serves it as
                               (phone-url prints https://NAME/<secret>/)
-  --web-gateway=PORT          The preview gateway's port (47473 by default,
-                              not phone access's): while phone access serves,
-                              it serves on loopback (127.0.0.1 and ::1) what
-                              your projects serve on this machine (a dev
-                              server, its live reload), for the phone;
-                              put it behind `tailscale serve --bg
-                              --https=<port> http://127.0.0.1:<gateway port>`;
-                              only this machine's owner in Tailscale gets in
+  --web-gateway[=PORT]        Share links between your devices: open on them
+                              the pages your agents and projects serve on
+                              this machine (port 47474 by default, not phone
+                              access's); needs phone access, and lets in only
+                              whom it does; phone-url says how to publish it
+  --web-gateway-host=NAME     Behind your own proxy, the public host name
+                              links open at; another than --web-host
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
 same way (Configuration > Remote access > Phone access), in
 <server state>/web.json: install saves the --web, --web-bind,
---web-trusted-proxy, --web-identity-header, --web-owner and --web-host it is
-given there, not in the service's command line, so a later change in Gentle
-Shell Desktop survives a restart; start passes them to the server it starts,
-which saves them, and changes nothing when a server already runs.
-The preview gateway runs exactly while phone access does, on the port last
-given.
+--web-trusted-proxy, --web-identity-header, --web-owner, --web-host,
+--web-gateway and --web-gateway-host it is given there, not in the service's
+command line, so a later change in Gentle Shell Desktop survives a restart;
+start passes them to the server it starts, which saves them, and changes
+nothing when a server already runs.
+Sharing links is kept there too (Configuration > Remote access > Share links
+between my devices), off until switched on.
 
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell

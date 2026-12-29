@@ -491,7 +491,7 @@ fn refusal(status: u16, why: &str) -> String {
 
 /// The gateway's 409: no preview chosen, closing its connection.
 fn no_preview() -> String {
-    let body = "No preview is selected: open one with /__gentle/open.";
+    let body = "No page is chosen here: open its link again.";
     format!(
         "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -773,7 +773,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     assert_eq!(status(&answer), 404, "{}", text(&answer));
     assert_eq!(
         serde_json::from_str::<Value>(&body(&answer)).unwrap(),
-        json!({"error": "there are no previews of \"ssh://me@box\", only of this machine"})
+        json!({"error": "pages of \"ssh://me@box\" can't be opened here, only this machine's"})
     );
     let answer = get(
         "/",
@@ -824,7 +824,7 @@ fn the_gateway_serves_only_while_phone_access_does() {
         let answer = raw(gateway, &format!("GET / HTTP/1.1\r\n{host}{cookie}\r\n"));
         assert_eq!(status(&answer), 409, "{cookie}: {}", text(&answer));
         assert!(
-            body(&answer).contains("No preview is selected"),
+            body(&answer).contains("No page is chosen here"),
             "{}",
             text(&answer)
         );
@@ -839,11 +839,10 @@ fn the_gateway_serves_only_while_phone_access_does() {
     assert_eq!(answer, CLOSED_ANSWER, "{}", text(&answer));
     upstream.next();
     // The port is kept for the next start.
-    let saved: Value = serde_json::from_str(
-        &std::fs::read_to_string(scratch.0.join("state/gateway.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["port"], gateway);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.0.join("state/web.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["gatewayPort"], gateway);
 
     // A WebSocket open while phone access is switched off is cut.
     let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
@@ -1270,6 +1269,7 @@ fn the_gateway_follows_phone_access_to_another_port() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: true,
             error: None
@@ -1331,7 +1331,7 @@ fn the_gateway_and_phone_access_take_different_ports() {
 /// The gateway whose port is taken says why in `hosting` (phone access
 /// still serves), and `phone-url` says previews aren't available; once the
 /// port is free, it serves on the next try, every 30 s with nothing asked.
-/// Off with phone access, with no error.
+/// Off with phone access, saying links need it.
 #[test]
 fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
     let scratch = Scratch::new("gwtaken");
@@ -1356,7 +1356,9 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
     assert!(url.status.success(), "{url:?}");
     let printed = text(&url.stdout);
     assert!(
-        printed.ends_with(&format!("\nPreviews are not available: {why}\n")),
+        printed.ends_with(&format!(
+            "\nLinks to this machine's pages are not available: {why}\n"
+        )),
         "{printed}"
     );
     assert!(!printed.contains("--https="), "{printed}");
@@ -1369,6 +1371,7 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: true,
             error: None
@@ -1384,9 +1387,10 @@ fn the_gateway_says_why_it_does_not_serve_while_its_port_is_taken() {
     assert_eq!(
         web_of(&client).gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: false,
-            error: None
+            error: Some("sharing links needs phone access, which is off: switch it on too".into())
         })
     );
 }
@@ -1422,6 +1426,7 @@ fn the_gateway_does_not_serve_while_its_port_is_taken_on_ipv6() {
     assert_eq!(
         web_of(&client).gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: true,
             error: None
@@ -1470,11 +1475,12 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: false,
             error: Some(format!(
                 "port {gateway} is phone access's too: start the server with \
-                 --web-gateway=PORT to give the preview gateway another"
+                 --web-gateway=PORT to give links another"
             )),
         })
     );
@@ -1491,6 +1497,7 @@ fn a_gateway_port_saved_as_phone_access_s_too_is_reported() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: phone,
             on: true,
             error: None
@@ -1881,7 +1888,7 @@ fn the_gateway_previews_only_what_it_signed() {
         let answer = get(&cookies);
         assert_eq!(status(&answer), 409, "{cookies}: {}", text(&answer));
         assert!(
-            body(&answer).contains("No preview is selected"),
+            body(&answer).contains("No page is chosen here"),
             "{}",
             text(&answer)
         );
@@ -2128,7 +2135,10 @@ fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
         ),
         (
             cookie(&key, &signed_target(&key, "this", phone)),
-            refusal(403, &format!("port {phone} is not a preview")),
+            refusal(
+                403,
+                &format!("port {phone} can't be opened as a page: it is phone access's"),
+            ),
         ),
         (
             request("GET", "/sw.js", "Service-Worker: script\r\n"),
@@ -2831,6 +2841,7 @@ fn the_gateway_takes_up_its_key_changed_in_place() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: true,
             error: None
@@ -3496,6 +3507,7 @@ fn phone_access_moved_off_the_gateway_s_port_lets_previews_serve_at_once() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: true,
             error: None,
@@ -3617,11 +3629,12 @@ fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
     assert_eq!(
         web.gateway,
         Some(relay::GatewayStatus {
+            enabled: true,
             port: gateway,
             on: false,
             error: Some(format!(
                 "port {gateway} is phone access's too: start the server with \
-                 --web-gateway=PORT to give the preview gateway another"
+                 --web-gateway=PORT to give links another"
             )),
         })
     );
@@ -3633,4 +3646,351 @@ fn phone_access_moved_onto_the_gateway_s_port_serves_at_once() {
         ),
     );
     assert_eq!(status(&page), 200, "{}", text(&page));
+}
+
+/// `hosting`'s `web.gateway`, as sent.
+fn links_of(connection: &Connection) -> Value {
+    loop {
+        let message =
+            plain::first_message(connection, Duration::from_secs(10)).expect("a hosting came");
+        if message["type"] == "hosting" {
+            return message["web"]["gateway"].clone();
+        }
+    }
+}
+
+/// Links are shared only once switched on: phone access alone serves no
+/// gateway. The switch is kept in `web.json` beside phone access's, without
+/// touching it, across a restart; off, nothing listens; on while phone
+/// access is off, it says it needs it.
+#[test]
+fn links_are_shared_only_while_switched_on_and_need_phone_access() {
+    let scratch = Scratch::new("gwswitch");
+    let (phone, gateway) = (free_port(), free_port());
+    let start = |args: &[String]| {
+        let started = scratch
+            .command("start")
+            .args(args)
+            .arg("--web-local")
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        (links_of(&client), client)
+    };
+    let saved = || -> Value {
+        let text = std::fs::read_to_string(scratch.0.join("state/web.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let serves = || TcpStream::connect(("127.0.0.1", gateway)).is_ok();
+    let stop = || assert!(scratch.command("stop").output().unwrap().status.success());
+    let says = |enabled: bool, port: u16, on: bool, error: Value| json!({"enabled": enabled, "port": port, "on": on, "error": error});
+
+    // Phone access alone: off, on its default port.
+    let (links, client) = start(&[format!("--web={phone}")]);
+    assert_eq!(links, says(false, 47474, false, json!(null)));
+    assert!(!key_file(&scratch).exists());
+    assert_eq!(saved(), json!({"enabled": true, "port": phone}));
+    drop(client);
+    stop();
+
+    // The option switches it on, on its port, and is kept.
+    let (links, client) = start(&[format!("--web-gateway={gateway}")]);
+    assert_eq!(links, says(true, gateway, true, json!(null)));
+    assert!(serves());
+    let on = json!({"enabled": true, "port": phone, "shareLinks": true, "gatewayPort": gateway});
+    assert_eq!(saved(), on);
+
+    // A `web` message switches it off, and phone access goes on serving.
+    client
+        .send(&json!({"type": "web", "shareLinks": false}))
+        .unwrap();
+    assert_eq!(links_of(&client), says(false, gateway, false, json!(null)));
+    assert!(!serves());
+    assert!(TcpStream::connect(("127.0.0.1", phone)).is_ok());
+    let mut off = on.clone();
+    off["shareLinks"] = json!(false);
+    assert_eq!(saved(), off);
+    // Not a switch: refused, and nothing changes.
+    client
+        .send(&json!({"type": "web", "shareLinks": "yes"}))
+        .unwrap();
+    let refused = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["type"], "error", "{refused}");
+    assert_eq!(saved(), off);
+    drop(client);
+    stop();
+
+    // Off after a restart too; on again, on the port kept.
+    let (links, client) = start(&[]);
+    assert_eq!(links, says(false, gateway, false, json!(null)));
+    assert!(!serves());
+    client
+        .send(&json!({"type": "web", "shareLinks": true}))
+        .unwrap();
+    assert_eq!(links_of(&client), says(true, gateway, true, json!(null)));
+    assert!(serves());
+
+    // Without phone access it doesn't listen, and says what it needs.
+    client.send(&relay::web(Some(false))).unwrap();
+    let needs = "sharing links needs phone access, which is off: switch it on too";
+    assert_eq!(links_of(&client), says(true, gateway, false, json!(needs)));
+    assert!(!serves());
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(links_of(&client), says(true, gateway, true, json!(null)));
+    assert!(serves());
+}
+
+/// Behind the owner's own proxy the gateway lets in exactly whom phone
+/// access does: the owner its header names, on every request, with
+/// Tailscale never asked and its header worth nothing. The proxy's public
+/// host for links is HTTPS whatever the hop to the gateway says, and the
+/// page never sees who signed in. Another owner makes the key, and every
+/// cookie signed with it, stop working.
+#[test]
+fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_owner() {
+    let scratch = Scratch::new("gwproxy");
+    let asked = scratch.0.join("asked");
+    let tailscale = scratch.0.join("tailscale");
+    std::fs::write(
+        &tailscale,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", asked.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let upstream = Upstream::start();
+    let up = upstream.port;
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com",
+            "--web-host=phone.example.com",
+            "--web-gateway-host=Links.Example.com",
+        ],
+        &[("GENTLE_SHELL_TAILSCALE", tailscale.clone())],
+    );
+    // The hub asks this machine's name once, as it starts; nothing after.
+    wait_for("the hub's question", Duration::from_secs(20), || {
+        asked.exists()
+    });
+    std::fs::remove_file(&asked).unwrap();
+    let host = "Host: links.example.com\r\n";
+    let owner = "X-Auth-Email: ME@example.com\r\n";
+    let key = key_of(&scratch);
+    let open = |key: &str, login: &str| {
+        raw(
+            gateway,
+            &format!(
+                "GET /__gentle/open?machine=this&port={up}&key={key} HTTP/1.1\r\n{host}{login}\r\n"
+            ),
+        )
+    };
+    for refused in [
+        "",
+        "Tailscale-User-Login: me@example.com\r\n",
+        "X-Auth-Email: you@example.com\r\n",
+        "X-Auth-Email: me@example.com\r\nX-Auth-Email: me@example.com\r\n",
+    ] {
+        let answer = open(&key, refused);
+        assert_eq!(status(&answer), 403, "{refused}: {}", text(&answer));
+    }
+    let opened = open(&key, owner);
+    assert_eq!(status(&opened), 303, "{}", text(&opened));
+    assert!(
+        text(&opened).contains(&format!(
+            "\r\nSet-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax; Secure\r\n"
+        )),
+        "{}",
+        text(&opened)
+    );
+    let cookie = |key: &str| {
+        format!(
+            "Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+            signed_target(key, "this", up)
+        )
+    };
+    let page = |key: &str, login: &str| {
+        format!(
+            "GET /keepalive HTTP/1.1\r\n{host}{login}{}\
+             X-Forwarded-Proto: http\r\nOrigin: https://links.example.com\r\n\r\n",
+            cookie(key)
+        )
+    };
+    // The page isn't told who signed in; the next request on the connection
+    // is let in on its own.
+    let answer = closed(
+        gateway,
+        format!("{}{}", page(&key, owner), page(&key, "")).as_bytes(),
+    );
+    assert_eq!(
+        text(&answer),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\n\r\nok{}",
+            refusal(403, "phone access answers through your proxy, to its owner")
+        )
+    );
+    assert_eq!(
+        upstream.next(),
+        format!(
+            "GET /keepalive HTTP/1.1\r\nHost: localhost:{up}\r\n\
+             Origin: http://localhost:{up}\r\nConnection: close\r\n\r\n"
+        )
+    );
+    upstream.untouched();
+
+    // phone-url: where the proxy forwards to, and where links open.
+    let url = scratch
+        .command("phone-url")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(url.status.success(), "{url:?}");
+    let printed = text(&url.stdout);
+    assert!(
+        printed.ends_with(&format!(
+            "\nFor links to this machine's pages, forward https://links.example.com/ on your \
+             reverse proxy to http://127.0.0.1:{gateway}/ too. They open at \
+             https://links.example.com/ through your proxy.\n"
+        )),
+        "{printed}"
+    );
+    assert!(!asked.exists(), "Tailscale was asked");
+
+    // Phone access's own public host isn't the links'.
+    let answer = raw(
+        gateway,
+        &format!("GET /__gentle/health HTTP/1.1\r\nHost: phone.example.com\r\n{owner}\r\n"),
+    );
+    assert_eq!(status(&answer), 403, "{}", text(&answer));
+
+    // Another owner: a page still open is cut, and the old key and what it
+    // signed open nothing, not even for the new owner.
+    let mut socket = connect(gateway);
+    socket.write_all(page(&key, owner).as_bytes()).unwrap();
+    assert!(read_some(&mut socket, "ok").ends_with("ok"));
+    upstream.next();
+    let other = json!({"identityHeader": "X-Auth-Email", "owner": "you@example.com",
+        "host": "phone.example.com", "gatewayHost": "links.example.com"});
+    client
+        .send(&json!({"type": "web", "proxy": other}))
+        .unwrap();
+    assert_eq!(links_of(&client)["on"], true);
+    assert!(matches!(socket.read(&mut [0; 16]), Ok(0) | Err(_)));
+    let new = key_of(&scratch);
+    assert_ne!(new, key);
+    let you = "X-Auth-Email: you@example.com\r\n";
+    assert_eq!(status(&open(&key, you)), 404);
+    assert_eq!(status(&open(&new, owner)), 403);
+    assert_eq!(status(&open(&new, you)), 303);
+    assert_eq!(status(&closed(gateway, page(&key, you).as_bytes())), 404);
+    upstream.untouched();
+
+    // Back to the first owner: still not the old key.
+    let mut first = other.clone();
+    first["owner"] = json!("me@example.com");
+    client
+        .send(&json!({"type": "web", "proxy": first}))
+        .unwrap();
+    assert_eq!(links_of(&client)["on"], true);
+    assert_eq!(status(&open(&key, owner)), 404);
+    // The same owner served again keeps it.
+    let kept = key_of(&scratch);
+    client.send(&relay::web(Some(false))).unwrap();
+    client.send(&relay::web(Some(true))).unwrap();
+    links_of(&client);
+    links_of(&client);
+    assert_eq!(key_of(&scratch), kept);
+}
+
+/// What this machine's own services listen on is never opened as a page,
+/// saying which it is: the server's own ports, and the port of the desktop
+/// app's device hub, which asks nobody who they are, as recorded when the
+/// request comes.
+#[test]
+fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
+    let scratch = Scratch::new("gwown");
+    let upstream = Upstream::start();
+    let up = upstream.port;
+    let (tailnet, intercom) = (free_port(), free_port());
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (file, saved) in [
+        ("tailnet.json", json!({"enabled": false, "port": tailnet})),
+        ("intercom.json", json!({"port": intercom, "machines": []})),
+    ] {
+        std::fs::write(state.join(file), saved.to_string()).unwrap();
+    }
+    let desktop = scratch.0.join("desktop");
+    std::fs::create_dir_all(desktop.join("devices")).unwrap();
+    let hub = desktop.join("devices/hub.json");
+    let (phone, gateway) = (free_port(), free_port());
+    let _client = serve(
+        &scratch,
+        phone,
+        gateway,
+        &["--web-local"],
+        &[("GENTLE_SHELL_GPUI_DATA_DIR", desktop.clone())],
+    );
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let open = |port: u16| {
+        raw(
+            gateway,
+            &format!(
+                "GET /__gentle/open?machine=this&port={port}&key={key} HTTP/1.1\r\n{host}\r\n"
+            ),
+        )
+    };
+    let page = |port: u16| {
+        closed(
+            gateway,
+            format!(
+                "GET /keepalive HTTP/1.1\r\n{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n\
+                 Connection: close\r\n\r\n",
+                signed_target(&key, "this", port)
+            )
+            .as_bytes(),
+        )
+    };
+    let refused = |port: u16, what: &str| {
+        let why = json!({"error": format!("port {port} can't be opened as a page: {what}")});
+        for answer in [open(port), page(port)] {
+            assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
+            assert_eq!(serde_json::from_str::<Value>(&body(&answer)).unwrap(), why);
+        }
+    };
+    refused(phone, "it is phone access's");
+    refused(gateway, "it is the one links open through");
+    refused(tailnet, "it is this server's own, for the tailnet");
+    refused(
+        intercom,
+        "it is this server's own, for messages between agents",
+    );
+    assert_eq!(status(&open(up)), 303);
+    assert_eq!(status(&page(up)), 200);
+    upstream.next();
+
+    // The hub started on that port since.
+    std::fs::write(&hub, json!({"port": up, "pid": 1}).to_string()).unwrap();
+    refused(up, "it is the desktop app's device hub's");
+    // A record that can't be read could be any port's.
+    std::fs::write(&hub, "").unwrap();
+    refused(
+        up,
+        &format!(
+            "which port the desktop app's device hub has can't be read in {}",
+            hub.display()
+        ),
+    );
+    upstream.untouched();
+    // Gone, that port is any other.
+    std::fs::remove_file(&hub).unwrap();
+    assert_eq!(status(&page(up)), 200);
+    upstream.next();
 }

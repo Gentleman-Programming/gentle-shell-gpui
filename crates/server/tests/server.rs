@@ -11516,7 +11516,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
          signed in to Tailscale as this machine's owner.\n"
     );
     let suggested = format!(
-        "For previews (the web pages your projects start), run this once \
+        "For links to this machine's pages (what your projects and agents serve), run this once \
          too:\n  \
          tailscale serve --bg --https=8444 http://127.0.0.1:{gateway}\n"
     );
@@ -11533,7 +11533,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     let itself = scratch.0.join("status.json");
     let unknown = |why: &str| {
         format!(
-            "Previews are not available: what Tailscale Serve publishes on this machine can't be \
+            "Links to this machine's pages are not available: what Tailscale Serve publishes on this machine can't be \
              read ({why}), so neither their address nor a free HTTPS port for them is known. \
              Check Tailscale (`tailscale status`, `tailscale serve status`), then run \
              `gentle-shell-server phone-url` again.\n"
@@ -11604,8 +11604,9 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert_eq!(by("tailscale".as_ref()), silent);
     let nowhere = by(&scratch.0.join("nowhere"));
     assert!(
-        nowhere.starts_with(&format!("{nameless_lines}Previews are not available: "))
-            && !nowhere.contains("--https="),
+        nowhere.starts_with(&format!(
+            "{nameless_lines}Links to this machine's pages are not available: "
+        )) && !nowhere.contains("--https="),
         "{nowhere}"
     );
     std::fs::write(&itself, named).unwrap();
@@ -11635,7 +11636,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         String::from_utf8_lossy(&url.stdout),
         format!(
             "{phone_lines}\
-             Previews open at https://box.tail1234.ts.net:9443 through the preview gateway.\n"
+             Links to this machine's pages open at https://box.tail1234.ts.net:9443.\n"
         )
     );
     // Its suggested HTTPS port serving something else: the next one free,
@@ -11656,7 +11657,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         String::from_utf8_lossy(&url.stdout),
         format!(
             "{phone_lines}\
-             For previews (the web pages your projects start), run this once \
+             For links to this machine's pages (what your projects and agents serve), run this once \
              too:\n  \
              tailscale serve --bg --https=8446 http://127.0.0.1:{gateway}\n"
         )
@@ -11673,7 +11674,7 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
         String::from_utf8_lossy(&url.stdout),
         format!(
             "{phone_lines}\
-             Previews are not available: Tailscale Serve reaches the preview gateway by a route \
+             Links to this machine's pages are not available: Tailscale Serve reaches the gateway they open through by a route \
              that isn't its alone over private HTTPS (another path on its port, plain HTTP, \
              Funnel or a foreground `tailscale serve`), or its configuration can't be read. \
              Look for it in `tailscale serve status`, turn it off (`tailscale serve \
@@ -12849,7 +12850,8 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
     client.send(&relay::web(None)).unwrap();
     // Its preview gateway doesn't serve either, on its default port.
     let resting = Some(relay::GatewayStatus {
-        port: 47473,
+        enabled: false,
+        port: 47474,
         on: false,
         error: None,
     });

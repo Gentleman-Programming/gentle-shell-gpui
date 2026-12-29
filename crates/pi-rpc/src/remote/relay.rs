@@ -191,10 +191,11 @@
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
 //!   optional, kept across restarts; `"proxy":{…}` with them, or alone,
 //!   puts it behind the owner's own reverse proxy instead
-//!   ([`super::proxy::WebProxy`]); answered `hosting`, whose `web` is
-//!   [`WebStatus`], with how the preview gateway beside it stands
-//!   (`gateway`: `{"port","on","error"}`, [`GatewayStatus`]; left out by
-//!   servers from before it).
+//!   ([`super::proxy::WebProxy`]); `"shareLinks":bool`, alike, opens the
+//!   pages this machine serves from the owner's other devices, or no longer;
+//!   answered `hosting`, whose `web` is [`WebStatus`], with how the preview
+//!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`,
+//!   [`GatewayStatus`]; left out by servers from before it).
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -712,6 +713,8 @@ pub enum DeviceMessage {
         enabled: Option<bool>,
         port: Option<u16>,
         proxy: Option<super::proxy::WebProxy>,
+        /// Share links between the owner's devices.
+        links: Option<bool>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -1845,12 +1848,13 @@ pub struct WebStatus {
     pub gateway: Option<GatewayStatus>,
 }
 
-/// The preview gateway beside phone access, as `web`'s `gateway` says it:
-/// on which loopback port, whether it serves, and why it doesn't although
-/// phone access serves (its port taken, or the same as phone access's).
-/// It serves only while phone access does: otherwise off, with no error.
+/// The gateway links open through, as `web`'s `gateway` says it: whether
+/// sharing links is switched on (`enabled`), on which port, whether it
+/// serves (`on`), and why it doesn't although it is switched on (phone
+/// access doesn't serve, its port is taken, or is phone access's too).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayStatus {
+    pub enabled: bool,
     pub port: u16,
     pub on: bool,
     pub error: Option<String>,
@@ -1858,12 +1862,18 @@ pub struct GatewayStatus {
 
 impl GatewayStatus {
     pub fn to_json(&self) -> Value {
-        json!({"port": self.port, "on": self.on, "error": self.error})
+        json!({
+            "enabled": self.enabled,
+            "port": self.port,
+            "on": self.on,
+            "error": self.error,
+        })
     }
 
     /// `web`'s `gateway`; `None` when it isn't one.
     fn parse(gateway: &Value) -> Option<Self> {
         Some(Self {
+            enabled: gateway["enabled"].as_bool()?,
             port: gateway["port"]
                 .as_u64()
                 .and_then(|port| u16::try_from(port).ok())
@@ -2360,6 +2370,10 @@ impl DeviceMessage {
                 proxy: match message.get("proxy").filter(|proxy| !proxy.is_null()) {
                     None => None,
                     Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
+                },
+                links: match message.get("shareLinks").filter(|on| !on.is_null()) {
+                    None => None,
+                    Some(on) => Some(on.as_bool().ok_or("shareLinks must be true or false")?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -3096,6 +3110,12 @@ pub fn web(enabled: Option<bool>) -> Value {
 /// `proxy` says (the default: back on `tailscale serve`).
 pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
     json!({"type": "web", "proxy": proxy.to_json()})
+}
+
+/// `web`, to a server: share links between the owner's devices, or no
+/// longer.
+pub fn share_links(on: bool) -> Value {
+    json!({"type": "web", "shareLinks": on})
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3851,7 +3871,8 @@ mod tests {
             Ok(DeviceMessage::Web {
                 enabled: None,
                 port: None,
-                proxy: None
+                proxy: None,
+                links: None
             })
         ));
         assert!(matches!(
@@ -3859,9 +3880,21 @@ mod tests {
             Ok(DeviceMessage::Web {
                 enabled: Some(true),
                 port: Some(8080),
-                proxy: None
+                proxy: None,
+                links: None
             })
         ));
+        for on in [true, false] {
+            assert!(matches!(
+                DeviceMessage::parse(&share_links(on)),
+                Ok(DeviceMessage::Web {
+                    enabled: None,
+                    port: None,
+                    proxy: None,
+                    links: Some(read)
+                }) if read == on
+            ));
+        }
         // Behind the owner's own proxy, checked as it is read.
         let proxy = super::super::proxy::WebProxy {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
@@ -3874,6 +3907,7 @@ mod tests {
                 enabled: None,
                 port: None,
                 proxy: Some(read),
+                links: None,
             }) => assert_eq!(read, proxy),
             other => panic!("{other:?}"),
         }
@@ -3886,6 +3920,7 @@ mod tests {
             json!({"type": "web", "enabled": "yes"}),
             json!({"type": "web", "port": 0}),
             json!({"type": "web", "port": 70000}),
+            json!({"type": "web", "shareLinks": 1}),
         ] {
             assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
         }
@@ -3918,22 +3953,24 @@ mod tests {
             prefix: "ab".repeat(32),
             proxy: Default::default(),
             gateway: Some(GatewayStatus {
-                port: 47473,
+                enabled: true,
+                port: 47474,
                 on: true,
                 error: None,
             }),
         };
         assert_eq!(
             serving.to_json()["gateway"],
-            json!({"port": 47473, "on": true, "error": null})
+            json!({"enabled": true, "port": 47474, "on": true, "error": null})
         );
         let hosting = json!({"type": "hosting", "web": serving.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
         let taken = WebStatus {
             gateway: Some(GatewayStatus {
-                port: 47473,
+                enabled: true,
+                port: 47474,
                 on: false,
-                error: Some("could not listen on 127.0.0.1 port 47473".into()),
+                error: Some("could not listen on 127.0.0.1 port 47474".into()),
             }),
             ..serving.clone()
         };
@@ -3950,11 +3987,12 @@ mod tests {
         // Nor does one whose gateway part isn't one.
         for bad in [
             json!(null),
-            json!("47473"),
-            json!({"on": true}),
-            json!({"port": 0, "on": true}),
-            json!({"port": 70000, "on": true}),
-            json!({"port": 47473, "on": "yes"}),
+            json!("47474"),
+            json!({"enabled": true, "on": true}),
+            json!({"enabled": true, "port": 0, "on": true}),
+            json!({"enabled": true, "port": 70000, "on": true}),
+            json!({"enabled": true, "port": 47474, "on": "yes"}),
+            json!({"port": 47474, "on": true}),
         ] {
             hosting["web"]["gateway"] = bad.clone();
             assert_eq!(WebStatus::parse(&hosting), Some(older.clone()), "{bad}");

@@ -26,7 +26,7 @@ type Theme = gentle_core::theme::Theme<Scene>;
 /// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves it:
 /// `GENTLE_SHELL_GPUI_DATA_DIR` when set (an isolated copy beside the
 /// installed one), else the system's `<data dir>/gentle-shell-gpui`.
-fn app_data_dir() -> Option<PathBuf> {
+pub(crate) fn app_data_dir() -> Option<PathBuf> {
     const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
     match std::env::var_os(OVERRIDE) {
         Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),

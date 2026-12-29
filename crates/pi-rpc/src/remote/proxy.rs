@@ -30,6 +30,10 @@ pub struct WebProxy {
     /// The name the proxy serves it as, let in as `Host` like the machine's
     /// own MagicDNS name; lowercase, without a port.
     pub host: Option<String>,
+    /// The name the proxy serves the links of this machine's pages as, on
+    /// HTTPS (the server's gateway); another than `host`, since those pages
+    /// would share its origin. Lowercase, without a port.
+    pub gateway_host: Option<String>,
 }
 
 /// Whom phone access lets in: the login its header must name, or, without
@@ -240,6 +244,20 @@ impl WebProxy {
         {
             return Err("the public host must be a host name, without scheme or port".into());
         }
+        if let Some(host) = &self.gateway_host {
+            if !is_host_name(host) {
+                return Err(
+                    "the public host for links must be a host name, without scheme or port".into(),
+                );
+            }
+            if self.host.as_ref() == Some(host) {
+                return Err(
+                    "the public host for links must be another than phone access's: the pages \
+                     opened there could act as you on it"
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -250,13 +268,17 @@ impl WebProxy {
 
     /// As `web.json`, the `web` message and `hosting`'s `web` carry it.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut proxy = json!({
             "bind": self.bind.map(|bind| bind.to_string()),
             "trustedProxies": self.trusted.iter().map(Net::to_string).collect::<Vec<_>>(),
             "identityHeader": self.identity_header,
             "owner": self.owner,
             "host": self.host,
-        })
+        });
+        if let Some(host) = &self.gateway_host {
+            proxy["gatewayHost"] = json!(host);
+        }
+        proxy
     }
 
     /// Settings from `value` ([`Self::to_json`]), checked
@@ -298,6 +320,7 @@ impl WebProxy {
             identity_header: text("identityHeader")?,
             owner: text("owner")?,
             host: text("host")?.map(|host| host.to_ascii_lowercase()),
+            gateway_host: text("gatewayHost")?.map(|host| host.to_ascii_lowercase()),
         };
         proxy.validate()?;
         Ok(proxy)
@@ -332,6 +355,7 @@ mod tests {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
             owner: Some("me@example.com".into()),
             host: Some("phone.example.com".into()),
+            gateway_host: None,
         }
     }
 
@@ -458,6 +482,25 @@ mod tests {
                 "{host}"
             );
         }
+        // Links open under a name of their own.
+        let links = |host: &str| {
+            let mut proxy = behind_proxy();
+            proxy.gateway_host = Some(host.into());
+            proxy.validate()
+        };
+        assert_eq!(links("links.example.com"), Ok(()));
+        assert_eq!(
+            links("links.example.com:443"),
+            Err("the public host for links must be a host name, without scheme or port".into())
+        );
+        assert_eq!(
+            links("phone.example.com"),
+            Err(
+                "the public host for links must be another than phone access's: the pages opened \
+                 there could act as you on it"
+                    .into()
+            )
+        );
         // Loopback named explicitly needs no trusted proxy.
         let loopback = WebProxy {
             bind: Some("::1".parse().unwrap()),
@@ -525,7 +568,14 @@ mod tests {
                 "host": "phone.example.com",
             })
         );
-        assert_eq!(WebProxy::from_json(&value), Ok(proxy));
+        assert_eq!(WebProxy::from_json(&value), Ok(proxy.clone()));
+        let mut links = value.clone();
+        links["gatewayHost"] = json!("Links.Example.com");
+        let read = WebProxy::from_json(&links).unwrap();
+        assert_eq!(read.gateway_host.as_deref(), Some("links.example.com"));
+        assert_eq!(WebProxy::from_json(&read.to_json()), Ok(read.clone()));
+        // It names a place, not who gets in.
+        assert_eq!(read.identity(), proxy.identity());
         assert_eq!(
             WebProxy::from_json(&WebProxy::default().to_json()),
             Ok(WebProxy::default())

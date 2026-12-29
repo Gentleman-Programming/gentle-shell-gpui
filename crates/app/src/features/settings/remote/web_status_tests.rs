@@ -3,13 +3,13 @@
 //! listener still serves, the notice says what remains accessible instead
 //! of claiming Phone access is off.
 
-use super::web_status;
+use super::{links_status, web_status};
 use gpui_kit::{
     Context, IntoElement, ParentElement as _, Render, TestAppContext, VisualTestContext, Window,
     div,
 };
 use pi_rpc::remote::proxy::WebProxy;
-use pi_rpc::remote::relay::WebStatus;
+use pi_rpc::remote::relay::{GatewayStatus, WebStatus};
 
 /// The server's report of a phone access change it couldn't save, worded
 /// as the server words it.
@@ -211,4 +211,60 @@ fn serving_behind_the_own_proxy_does_not_say_tailscale(cx: &mut TestAppContext) 
         cx.debug_bounds(serving).is_some(),
         "behind the owner's own proxy the status must not say tailscale serve, in Spanish"
     );
+}
+
+struct LinksRow(WebStatus);
+
+impl Render for LinksRow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().children(links_status(&self.0, cx))
+    }
+}
+
+/// Sharing links says what it needs while Phone access is off, why they
+/// don't open while it is on, and that they do; off, or from a server without
+/// it, nothing.
+#[gpui::test]
+fn sharing_links_says_it_needs_phone_access_and_how_it_stands(cx: &mut TestAppContext) {
+    let links = |phone: bool, enabled: bool, on: bool, error: Option<&str>| WebStatus {
+        gateway: Some(GatewayStatus {
+            enabled,
+            port: 47474,
+            on,
+            error: error.map(str::to_owned),
+        }),
+        ..status(phone, None)
+    };
+    const NEEDS_EN: &str = "It needs Phone access: switch it on first.";
+    const NEEDS_ES: &str = "Necesita el acceso desde el teléfono: actívalo primero.";
+    const READY: &str = "This machine is ready to open links from your other devices.";
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::shared::language::use_for_test("en", cx);
+    });
+    let (row, cx) = cx.add_window_view(|_, _| LinksRow(links(false, false, false, None)));
+    let mut said = |web: WebStatus, language: &str| {
+        cx.update(|_, cx| crate::shared::language::use_for_test(language, cx));
+        row.update(cx, |row, cx| {
+            row.0 = web;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        [NEEDS_EN, NEEDS_ES, READY, "Links don't open: port taken"]
+            .into_iter()
+            .filter(|text| cx.debug_bounds(detail(text)).is_some())
+            .collect::<Vec<_>>()
+    };
+    let needs = "sharing links needs phone access, which is off: switch it on too";
+    assert_eq!(said(links(false, false, false, None), "en"), [NEEDS_EN]);
+    // In the page's language, not as the server words it.
+    let waiting = links(false, true, false, Some(needs));
+    assert_eq!(said(waiting, "es"), [NEEDS_ES]);
+    assert_eq!(said(links(true, true, true, None), "en"), [READY]);
+    assert_eq!(
+        said(links(true, true, false, Some("port taken")), "en"),
+        ["Links don't open: port taken"]
+    );
+    assert!(said(links(true, false, false, None), "en").is_empty());
+    assert!(said(status(true, None), "en").is_empty());
 }

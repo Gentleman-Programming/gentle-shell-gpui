@@ -127,7 +127,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -140,10 +140,14 @@ use ring::hmac;
 use serde_json::json;
 
 use crate::hub::THIS;
-use crate::web::{self, Request, Slot};
+use crate::web::{self, Door, Listener, Request, Slot};
 
 /// The port the gateway listens on unless told another.
-pub const DEFAULT_PORT: u16 = 47473;
+pub const DEFAULT_PORT: u16 = 47474;
+
+/// Why this machine's port isn't opened as a page: a service of its own has
+/// it. None for any other.
+pub type OwnPort = Box<dyn Fn(u16) -> Option<String> + Send + Sync>;
 
 /// The cookie that names the preview: `<machine>:<port>:<signature>`, the
 /// signature the gateway's key's ([`Target::cookie`]).
@@ -250,6 +254,8 @@ pub struct Running {
     pub port: u16,
     /// Phone access's port, which it never forwards to.
     pub phone: u16,
+    /// The proxy settings it lets in by: it is served again when they change.
+    pub proxy: WebProxy,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
     spliced: Arc<Spliced>,
@@ -271,21 +277,52 @@ impl Running {
 pub struct Bound {
     port: u16,
     key: String,
-    listeners: Vec<TcpListener>,
+    listeners: Vec<Listener>,
 }
 
-/// Take loopback `port` for the gateway, on `127.0.0.1` and, when the
-/// machine has it, `::1`, failing when another program holds either. It lets
-/// in with the key kept in `<state>/gateway-key`: 64 hex digits, owner-only,
-/// made on first use and again once that file is deleted.
-pub fn bind(port: u16, state: &Path) -> Result<Bound> {
-    let key = web::secret(&state.join("gateway-key"), "the preview gateway's key")?;
-    let mut listeners = vec![
-        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .with_context(|| format!("could not listen on 127.0.0.1 port {port}"))?,
-    ];
+/// The one address besides loopback the owner's `proxy` reaches this machine
+/// on, where the gateway listens then as phone access does; none on loopback.
+pub fn address(proxy: &WebProxy) -> Option<IpAddr> {
+    proxy
+        .bind
+        .filter(|address| !address.to_canonical().is_loopback())
+}
+
+/// Take `port` for the gateway: on the address `proxy` names ([`address`]),
+/// else on `127.0.0.1` and, when the machine has it, `::1`, failing when
+/// another program holds either. It lets in with the key kept in
+/// `<state>/gateway-key` for whom `proxy` lets in ([`web::secret`]).
+pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
+    let what = "the preview gateway's key";
+    let (key, changed) = web::secret(state, web::GATEWAY_KEY, &proxy.identity(), what)?;
+    if changed {
+        eprintln!("preview gateway: its key changed with who is let in; open links again");
+    }
+    let mut listeners = Vec::new();
+    let own = address(proxy);
+    let first = own.unwrap_or(Ipv4Addr::LOCALHOST.into());
+    listeners
+        .push(Listener(TcpListener::bind((first, port)).with_context(
+            || format!("could not listen on {first} port {port}"),
+        )?));
+    if own.is_none() {
+        listen_on_ipv6(port, &mut listeners)?;
+    }
+    for listener in &listeners {
+        // Polled, so a stop needs no caller to wake it.
+        listener.0.set_nonblocking(true)?;
+    }
+    Ok(Bound {
+        port,
+        key,
+        listeners,
+    })
+}
+
+/// Take `::1`'s `port` too, when the machine has it.
+fn listen_on_ipv6(port: u16, listeners: &mut Vec<Listener>) -> Result<()> {
     match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
-        Ok(listener) => listeners.push(listener),
+        Ok(listener) => listeners.push(Listener(listener)),
         // Another program's: a route to `[::1]` would hand it the key.
         // Windows denies a port held for its program alone.
         Err(error)
@@ -298,28 +335,26 @@ pub fn bind(port: u16, state: &Path) -> Result<Bound> {
         }
         Err(error) => eprintln!("preview gateway: not on [::1]:{port}: {error}"),
     }
-    for listener in &listeners {
-        // Polled, so a stop needs no caller to wake it.
-        listener.set_nonblocking(true)?;
-    }
-    Ok(Bound {
-        port,
-        key,
-        listeners,
-    })
+    Ok(())
 }
 
 impl Bound {
-    /// Serve previews of this machine beside phone access on `phone`;
-    /// `local`: without `Tailscale-User-Login` too (`--web-local`). Failing,
-    /// nothing it started is left listening.
-    pub fn serve(self, phone: u16, local: bool) -> Result<Running> {
+    /// Serve this machine's pages beside phone access on `phone`, letting in
+    /// whom it does with `proxy` and `local` (`--web-local`), and never on a
+    /// port `own` says is this machine's own. Failing, nothing it started is
+    /// left listening.
+    pub fn serve(self, phone: u16, local: bool, proxy: &WebProxy, own: OwnPort) -> Result<Running> {
+        // The owner's proxy serves it under a name of its own.
+        let door = WebProxy {
+            host: proxy.gateway_host.clone(),
+            ..proxy.clone()
+        };
         let gate = Arc::new(Gate {
             port: self.port,
             phone,
-            local,
+            own,
+            door: Door::new(local, door),
             key: self.key,
-            machine: web::Seen::default(),
             answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
             body_idle: limit("BODY", BODY_IDLE),
         });
@@ -328,6 +363,7 @@ impl Bound {
         let mut running = Running {
             port: self.port,
             phone,
+            proxy: proxy.clone(),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
             spliced: Arc::default(),
@@ -352,7 +388,8 @@ impl Bound {
             }
         }
         eprintln!(
-            "preview gateway: listening on 127.0.0.1 port {}",
+            "preview gateway: listening on {} port {}",
+            address(proxy).unwrap_or(Ipv4Addr::LOCALHOST.into()),
             running.port
         );
         Ok(running)
@@ -363,12 +400,11 @@ impl Bound {
 struct Gate {
     port: u16,
     phone: u16,
-    /// `--web-local`.
-    local: bool,
+    own: OwnPort,
+    door: Door,
     /// The secret it lets in with: 64 hex digits, owner-only in
     /// `<state>/gateway-key`.
     key: String,
-    machine: web::Seen,
     /// How long a dev server may take to begin its answer once its request
     /// is all sent: [`ANSWER_DEADLINE`].
     answer_deadline: Duration,
@@ -389,17 +425,41 @@ impl Gate {
 
     /// Whether `target` may be previewed; the status and why not.
     fn previewable(&self, target: &Target) -> Result<(), (u16, String)> {
-        if [0, self.phone, self.port].contains(&target.port) {
-            return Err((403, format!("port {} is not a preview", target.port)));
+        let own = match target.port {
+            0 => Some("no page is on it".to_string()),
+            port if port == self.phone => Some("it is phone access's".into()),
+            port if port == self.port => Some("it is the one links open through".into()),
+            port => (self.own)(port),
+        };
+        if let Some(why) = own {
+            let port = target.port;
+            return Err((403, format!("port {port} can't be opened as a page: {why}")));
         }
         if target.machine != THIS {
             let why = format!(
-                "there are no previews of {:?}, only of this machine",
+                "pages of {:?} can't be opened here, only this machine's",
                 target.machine
             );
             return Err((404, why));
         }
         Ok(())
+    }
+
+    /// The scheme the browser reached the gateway by: HTTPS through the
+    /// owner's proxy, whatever it says of its own hop; else what
+    /// `X-Forwarded-Proto` says (`tailscale serve`'s HTTPS), else `http`.
+    /// Lowercase.
+    fn scheme(&self, request: &Request) -> String {
+        if self.door.is_public(request) {
+            return "https".into();
+        }
+        request
+            .header("x-forwarded-proto")
+            .and_then(|proto| proto.split(',').next())
+            .map_or_else(
+                || "http".to_string(),
+                |proto| proto.trim().to_ascii_lowercase(),
+            )
     }
 
     /// A connection to `target`'s port on this machine's loopback.
@@ -795,7 +855,7 @@ fn refuse(mut client: TcpStream) {
 }
 
 fn accept(
-    listener: &TcpListener,
+    listener: &Listener,
     gate: &Arc<Gate>,
     stop: &Arc<AtomicBool>,
     open: &Arc<AtomicUsize>,
@@ -803,7 +863,7 @@ fn accept(
     spliced: &Arc<Spliced>,
 ) {
     while !stop.load(Ordering::SeqCst) {
-        let Ok((socket, peer)) = listener.accept() else {
+        let Ok((socket, peer)) = listener.0.accept() else {
             std::thread::sleep(web::ACCEPT_PAUSE);
             continue;
         };
@@ -983,15 +1043,7 @@ fn answer(
         persistent,
     } = asked;
     let request = &request;
-    let admitted = web::admit(
-        peer.ip(),
-        request.header("host"),
-        |name| request.header_values(name),
-        gate.local,
-        &WebProxy::default(),
-        || web::this_machine(&gate.machine),
-    );
-    if let Err(why) = admitted {
+    if let Err(why) = gate.door.admit(peer.ip(), request) {
         eprintln!(
             "preview gateway: refused {} {}: {why}",
             request.method, request.path
@@ -1020,7 +1072,7 @@ fn answer(
         }
         Some("open") => match open(request, gate) {
             Ok((target, path)) => {
-                let secure = scheme(request) == "https";
+                let secure = gate.scheme(request) == "https";
                 let _ = see_other(client, &target, &path, &gate.key, secure);
             }
             Err(error) => failed(client, error),
@@ -1114,25 +1166,13 @@ fn see_other(
     stream.flush()
 }
 
-/// The scheme the browser reached the gateway by: what `X-Forwarded-Proto`
-/// says (`tailscale serve`'s HTTPS), else `http`; lowercase.
-fn scheme(request: &Request) -> String {
-    request
-        .header("x-forwarded-proto")
-        .and_then(|proto| proto.split(',').next())
-        .map_or_else(
-            || "http".to_string(),
-            |proto| proto.trim().to_ascii_lowercase(),
-        )
-}
-
 /// Whether `request`, when it names an `Origin`, comes from a page of the
-/// gateway itself as the browser sees it: its [`scheme`] and its `Host`.
-fn same_origin(request: &Request) -> Result<(), String> {
+/// gateway itself as the browser sees it: `scheme` ([`Gate::scheme`]) and
+/// its `Host`.
+fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
     let Some(origin) = request.header("origin") else {
         return Ok(());
     };
-    let scheme = scheme(request);
     let host = request.header("host").unwrap_or_default().trim();
     if !host.is_empty()
         && origin
@@ -1161,7 +1201,7 @@ fn proxy(
     stop: &AtomicBool,
     spliced: &Spliced,
 ) -> Next {
-    if let Err(why) = same_origin(request) {
+    if let Err(why) = same_origin(request, &gate.scheme(request)) {
         failed(client, (403, why));
         return Next::Close(None);
     }
@@ -1174,7 +1214,7 @@ fn proxy(
             client,
             409,
             "text/plain; charset=utf-8",
-            b"No preview is selected: open one with /__gentle/open.",
+            b"No page is chosen here: open its link again.",
             true,
         );
         return Next::Close(None);
@@ -1236,7 +1276,7 @@ fn proxy(
     };
     // Done however this ends.
     let _over = Over(watched.clone());
-    let head = forward_head(request, target.port);
+    let head = forward_head(request, target.port, gate.door.identity_header());
     if writer.write_all(head.as_bytes()).is_err() {
         let why = format!("port {} of this machine closed the connection", target.port);
         failed(client, (502, why));
@@ -1871,11 +1911,11 @@ fn fetches_service_worker(request: &Request) -> bool {
 
 /// `request`'s head as the dev server on `port` gets it: as if made on this
 /// machine, without what only the gateway reads (its cookies, the key's
-/// too), what says it came from elsewhere (its public host would contradict
-/// `Host` and `Origin`), what a `GET` or `HEAD` asks about an answer the
-/// browser stored, perhaps another preview's, nor what its `Connection` names
-/// ([`named_by_connection`]).
-fn forward_head(request: &Request, port: u16) -> String {
+/// too, and `identity`, the header that names who signed in), what says it
+/// came from elsewhere (its public host would contradict `Host` and `Origin`),
+/// what a `GET` or `HEAD` asks about an answer the browser stored, perhaps
+/// another preview's, nor what its `Connection` names ([`named_by_connection`]).
+fn forward_head(request: &Request, port: u16, identity: Option<&str>) -> String {
     let upgrade = upgrades(request);
     let named = named_by_connection(fields(request), upgrade);
     // Of any other method, they say when to write.
@@ -1883,7 +1923,7 @@ fn forward_head(request: &Request, port: u16) -> String {
     let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
     for (name, value) in &request.headers {
         let lower = name.to_ascii_lowercase();
-        if named.contains(&lower) {
+        if named.contains(&lower) || identity.is_some_and(|own| own.eq_ignore_ascii_case(name)) {
             continue;
         }
         let value = match lower.as_str() {
@@ -1982,30 +2022,30 @@ mod tests {
              Accept: text/html\r\nAccept-Encoding: gzip\r\n\r\n",
         );
         assert_eq!(
-            forward_head(&plain, 5173),
+            forward_head(&plain, 5173, None),
             "GET /a%20b?x=%2F HTTP/1.1\r\nhost: localhost:5173\r\n\
              X-Forward: kept\r\nIf-Match: \"b\"\r\n\
              Origin: http://localhost:5173\r\nCookie: a=1\r\nAccept: text/html\r\n\
              Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"
         );
         let upgrade = request(
-            "GET /hmr HTTP/1.1\r\nHost: localhost:47473\r\nConnection: keep-alive, Upgrade\r\n\
+            "GET /hmr HTTP/1.1\r\nHost: localhost:47474\r\nConnection: keep-alive, Upgrade\r\n\
              Upgrade: websocket\r\n\r\n",
         );
         assert!(upgrades(&upgrade));
         assert_eq!(
-            forward_head(&upgrade, 3000),
+            forward_head(&upgrade, 3000, None),
             "GET /hmr HTTP/1.1\r\nHost: localhost:3000\r\n\
              Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n"
         );
         // Several Connection fields say what one would.
         let upgrade = request(
-            "GET /hmr HTTP/1.1\r\nHost: localhost:47473\r\nConnection: keep-alive\r\n\
+            "GET /hmr HTTP/1.1\r\nHost: localhost:47474\r\nConnection: keep-alive\r\n\
              Upgrade: websocket\r\nconnection: UPGRADE\r\n\r\n",
         );
         assert!(upgrades(&upgrade));
         assert_eq!(
-            forward_head(&upgrade, 3000),
+            forward_head(&upgrade, 3000, None),
             "GET /hmr HTTP/1.1\r\nHost: localhost:3000\r\nConnection: keep-alive\r\n\
              Upgrade: websocket\r\nconnection: UPGRADE\r\n\r\n"
         );
@@ -2136,11 +2176,11 @@ mod tests {
 
     fn gate() -> Gate {
         Gate {
-            port: 47473,
+            port: 47474,
             phone: 47472,
-            local: true,
+            own: Box::new(|_| None),
+            door: Door::new(true, WebProxy::default()),
             key: KEY.into(),
-            machine: web::Seen::default(),
             answer_deadline: ANSWER_DEADLINE,
             body_idle: BODY_IDLE,
         }
@@ -2191,7 +2231,7 @@ mod tests {
             ("machine=this&port=5173&path=%2F%0D%0ASet-Cookie:x", 400),
             ("machine=this&port=0", 403),
             ("machine=this&port=47472", 403),
-            ("machine=this&port=47473", 403),
+            ("machine=this&port=47474", 403),
             // Another machine isn't previewed, so its id never gets into the
             // cookie.
             ("machine=box&port=5173", 404),
@@ -2636,12 +2676,46 @@ mod tests {
         assert!(matches!(relayed(b"", "GET", false, false), (Err(Some(_)), s) if s.is_empty()));
     }
 
+    /// Stopped, or never served, its port is free at once, though a child of
+    /// this process still holds a copy of its listeners.
+    #[cfg(unix)]
+    #[test]
+    fn its_port_is_free_at_once_while_a_forked_child_waits_to_exec() {
+        let dir = std::env::temp_dir().join(format!("gsg-forked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = WebProxy::default();
+        // Out of the ports the system hands out, so no one takes it between.
+        let port = (0..1000)
+            .map(|step| 13_000 + ((std::process::id() + step) % 2_000) as u16)
+            .find(|port| bind(*port, &dir, &proxy).is_ok_and(|bound| bound.listeners.len() == 2))
+            .expect("a free port");
+        let again = |free: &mut dyn FnMut()| {
+            web::while_forked(free, || {
+                bind(port, &dir, &proxy)
+                    .map(|bound| bound.listeners.len())
+                    .map_err(|error| format!("{error:#}"))
+            })
+        };
+        let mut bound = Some(bind(port, &dir, &proxy).unwrap());
+        assert_eq!(again(&mut || drop(bound.take())), Ok(2));
+        let mut running = Some(
+            bind(port, &dir, &proxy)
+                .unwrap()
+                .serve(1, true, &proxy, Box::new(|_| None))
+                .unwrap(),
+        );
+        assert_eq!(again(&mut || running.take().unwrap().stop()), Ok(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn only_the_gateways_own_pages_name_their_origin() {
-        let origin =
-            |headers: &str| same_origin(&request(&format!("GET / HTTP/1.1\r\n{headers}\r\n")));
+        let origin = |headers: &str| {
+            let request = request(&format!("GET / HTTP/1.1\r\n{headers}\r\n"));
+            same_origin(&request, &gate().scheme(&request))
+        };
         assert!(origin("Host: box.ts.net\r\n").is_ok());
-        assert!(origin("Host: 127.0.0.1:47473\r\nOrigin: http://127.0.0.1:47473\r\n").is_ok());
+        assert!(origin("Host: 127.0.0.1:47474\r\nOrigin: http://127.0.0.1:47474\r\n").is_ok());
         assert!(
             origin("Host: Box.ts.net:8443\r\nX-Forwarded-Proto: HTTPS\r\nOrigin: https://box.ts.net:8443\r\n")
                 .is_ok()

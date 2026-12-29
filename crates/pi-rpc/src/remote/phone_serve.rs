@@ -422,7 +422,7 @@ mod tests {
             "Web": {
                 "studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}},
                 "studio.example.ts.net:8444":
-                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}
+                    {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}}
             }
         })
     }
@@ -436,11 +436,11 @@ mod tests {
 
     #[test]
     fn the_gateway_route_is_found_on_this_node_by_its_loopback_port() {
-        let route = |status: &Value| gateway_route(status, 47473, HOST);
+        let route = |status: &Value| gateway_route(status, 47474, HOST);
         assert_eq!(route(&both()), published(8444));
         // The node's name in any case.
         assert_eq!(
-            gateway_route(&both(), 47473, "Studio.Example.ts.net"),
+            gateway_route(&both(), 47474, "Studio.Example.ts.net"),
             GatewayRoute::Published {
                 host: "Studio.Example.ts.net".into(),
                 port: 8444
@@ -452,7 +452,7 @@ mod tests {
         let proxy = |to: &str| json!({"Handlers": {"/": {"Proxy": to}}});
         assert_eq!(
             route(&on(
-                json!({"studio.example.ts.net:8446": proxy("http://localhost:47473/")}),
+                json!({"studio.example.ts.net:8446": proxy("http://localhost:47474/")}),
                 json!({"8446": {"HTTPS": true}})
             )),
             published(8446)
@@ -460,8 +460,8 @@ mod tests {
         assert_eq!(
             route(&on(
                 json!({
-                    "studio.example.ts.net:9000": proxy("http://[::1]:47473"),
-                    "studio.example.ts.net:8445": proxy("127.0.0.1:47473"),
+                    "studio.example.ts.net:9000": proxy("http://[::1]:47474"),
+                    "studio.example.ts.net:8445": proxy("127.0.0.1:47474"),
                 }),
                 json!({"9000": {"HTTPS": true}, "8445": {"HTTPS": true}})
             )),
@@ -471,23 +471,23 @@ mod tests {
         // published on it alone, to publish on another; with one on another
         // port too, that one counts.
         let alone = on(
-            json!({"studio.example.ts.net:443": proxy("http://127.0.0.1:47473")}),
+            json!({"studio.example.ts.net:443": proxy("http://127.0.0.1:47474")}),
             json!({"443": {"HTTPS": true}}),
         );
         assert_eq!(route(&alone), GatewayRoute::Missing { https: 8444 });
         assert_eq!(
-            route(&alone).command(47473).as_deref(),
-            Some("tailscale serve --bg --https=8444 http://127.0.0.1:47473")
+            route(&alone).command(47474).as_deref(),
+            Some("tailscale serve --bg --https=8444 http://127.0.0.1:47474")
         );
         let mut besides = alone;
         besides["TCP"]["9443"] = json!({"HTTPS": true});
-        besides["Web"]["studio.example.ts.net:9443"] = proxy("http://127.0.0.1:47473");
+        besides["Web"]["studio.example.ts.net:9443"] = proxy("http://127.0.0.1:47474");
         assert_eq!(route(&besides), published(9443));
     }
 
     #[test]
     fn a_missing_or_unsafe_gateway_route_says_which() {
-        let route = |status: &Value| gateway_route(status, 47473, HOST);
+        let route = |status: &Value| gateway_route(status, 47474, HOST);
         // None at all, only the phone's, another port, a path, the gateway
         // under a path, or another node's name: no route.
         let mut phone_only = both();
@@ -500,12 +500,12 @@ mod tests {
             json!({}),
             json!({"TCP": {}, "Web": {}}),
             phone_only,
-            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}})),
-            at(json!({"Handlers": {"/app": {"Proxy": "http://127.0.0.1:47473"}}})),
-            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473/sub"}}})),
-            at(json!({"Handlers": {"/": {"Proxy": "http://10.0.0.1:47473"}}})),
+            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47475"}}})),
+            at(json!({"Handlers": {"/app": {"Proxy": "http://127.0.0.1:47474"}}})),
+            at(json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474/sub"}}})),
+            at(json!({"Handlers": {"/": {"Proxy": "http://10.0.0.1:47474"}}})),
             json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"old.example.ts.net:8444":
-                {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47473"}}}}}),
+                {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}}}}),
         ] {
             let https = gateway_https_port(&status);
             assert_eq!(route(&status), GatewayRoute::Missing { https }, "{status}");
@@ -559,8 +559,8 @@ mod tests {
         assert_eq!(GatewayRoute::Missing { https: 8444 }.url(), None);
         assert_eq!(GatewayRoute::Unsafe.url(), None);
         assert_eq!(
-            published(9443).command(47473).as_deref(),
-            Some("tailscale serve --bg --https=9443 http://127.0.0.1:47473")
+            published(9443).command(47474).as_deref(),
+            Some("tailscale serve --bg --https=9443 http://127.0.0.1:47474")
         );
         assert_eq!(
             GatewayRoute::Missing { https: 8445 }
@@ -569,7 +569,7 @@ mod tests {
             Some("tailscale serve --bg --https=8445 http://127.0.0.1:5000")
         );
         // Publishing it again would leave there what makes it unsafe.
-        assert_eq!(GatewayRoute::Unsafe.command(47473), None);
+        assert_eq!(GatewayRoute::Unsafe.command(47474), None);
     }
 
     /// 8444, or the next port up nothing uses, so the command replaces no
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn only_routes_that_are_the_gateway_s_alone_are_left_out() {
         let status = both().to_string();
-        let left: Value = serde_json::from_str(&without_gateway_routes(&status, 47473)).unwrap();
+        let left: Value = serde_json::from_str(&without_gateway_routes(&status, 47474)).unwrap();
         assert_eq!(
             left,
             json!({
@@ -628,18 +628,18 @@ mod tests {
         let kept = |status: &str, gateway| {
             serde_json::from_str::<Value>(&without_gateway_routes(status, gateway)).unwrap()
         };
-        assert_eq!(kept(&status, 47474), both());
+        assert_eq!(kept(&status, 47475), both());
         let mut extra = both();
         extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
             json!({"Proxy": "http://127.0.0.1:1"});
-        assert_eq!(kept(&extra.to_string(), 47473), extra);
+        assert_eq!(kept(&extra.to_string(), 47474), extra);
         // A port another route still uses keeps its TCP entry.
         let mut shared = both();
         shared["Web"]["other.example.ts.net:8444"] = json!({"Handlers": {"/": {"Proxy": PHONE}}});
-        assert_eq!(kept(&shared.to_string(), 47473)["TCP"], both()["TCP"]);
+        assert_eq!(kept(&shared.to_string(), 47474)["TCP"], both()["TCP"]);
         // What isn't a configuration passes as it came.
-        assert_eq!(without_gateway_routes("not json", 47473), "not json");
-        assert_eq!(without_gateway_routes("[]", 47473), "[]");
+        assert_eq!(without_gateway_routes("not json", 47474), "not json");
+        assert_eq!(without_gateway_routes("[]", 47474), "[]");
     }
 
     /// The macOS app's binary is GUI and CLI in one, and prints JSON only

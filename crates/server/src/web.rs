@@ -329,7 +329,7 @@ impl Running {
 
 /// A socket listening for the phone. Its port closes with it, even while a
 /// child being started still holds a copy ([`pi_rpc::remote::close_port`]).
-struct Listener(TcpListener);
+pub(crate) struct Listener(pub(crate) TcpListener);
 
 impl Drop for Listener {
     fn drop(&mut self) {
@@ -368,16 +368,50 @@ pub fn read_settings(
     (switch, proxy)
 }
 
+/// Links aren't shared: the gateway doesn't listen.
+pub const NO_LINKS: crate::tailnet::Switch = crate::tailnet::Switch {
+    enabled: false,
+    port: crate::gateway::DEFAULT_PORT,
+};
+
+/// Whether `web.json` in `file` says to share links between the owner's
+/// devices, and the gateway's port: [`NO_LINKS`] without, or when it can't be
+/// read.
+pub fn read_links(file: &Path) -> crate::tailnet::Switch {
+    let saved = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_default();
+    crate::tailnet::Switch {
+        enabled: saved["shareLinks"] == true,
+        port: saved["gatewayPort"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .unwrap_or(NO_LINKS.port),
+    }
+}
+
 /// Whom the settings saved in `state` let in; none when they can't be used.
 pub fn saved_identity(state: &Path) -> Option<Identity> {
     let (_, proxy) = read_settings(&state.join("web.json"), DEFAULT_PORT);
     proxy.ok().map(|proxy| proxy.identity())
 }
 
-/// Keep `switch` and `proxy` in `file`, owner only: `{"enabled","port"}`,
-/// and the proxy's fields when it isn't the default.
-pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebProxy) -> Result<()> {
+/// Keep `switch`, `links` and `proxy` in `file`, owner only:
+/// `{"enabled","port"}`, `shareLinks` and `gatewayPort` when they aren't
+/// [`NO_LINKS`], and the proxy's fields when it isn't the default.
+pub fn write_settings(
+    file: &Path,
+    switch: crate::tailnet::Switch,
+    links: crate::tailnet::Switch,
+    proxy: &WebProxy,
+) -> Result<()> {
     let mut text = json!({"enabled": switch.enabled, "port": switch.port});
+    if links != NO_LINKS {
+        text["shareLinks"] = json!(links.enabled);
+        text["gatewayPort"] = json!(links.port);
+    }
     if *proxy != WebProxy::default()
         && let (Some(text), Value::Object(fields)) = (text.as_object_mut(), proxy.to_json())
     {
@@ -430,10 +464,8 @@ impl Bound {
         // often serving starts again.
         let push = notifications(&hub, &self.state, proxy);
         let auth = Arc::new(Auth {
-            local,
-            proxy: proxy.clone(),
+            door: Door::new(local, proxy.clone()),
             prefix: self.prefix.clone(),
-            machine: Seen::default(),
             push,
         });
         let open = Arc::new(AtomicUsize::new(0));
@@ -516,16 +548,55 @@ fn accept(
     }
 }
 
-/// Who may use phone access.
-struct Auth {
+/// Who gets in, of phone access and of the gateway alike ([`admit`]).
+pub(crate) struct Door {
     /// `--web-local`: requests without the header that names the owner
     /// too, from this machine.
     local: bool,
     /// How it sits behind the owner's own proxy; the default without.
     proxy: WebProxy,
-    prefix: String,
     /// What Tailscale says of this machine, and when it was read.
     machine: Seen,
+}
+
+impl Door {
+    pub(crate) fn new(local: bool, proxy: WebProxy) -> Self {
+        Self {
+            local,
+            proxy,
+            machine: Seen::default(),
+        }
+    }
+
+    /// Whether `request`, from `peer`, is let in; why not.
+    pub(crate) fn admit(&self, peer: IpAddr, request: &Request) -> Result<(), String> {
+        admit(
+            peer,
+            request.header("host"),
+            |name| request.header_values(name),
+            self.local,
+            &self.proxy,
+            || this_machine(&self.machine),
+        )
+    }
+
+    /// The header the owner's proxy names who signed in with, if one does.
+    pub(crate) fn identity_header(&self) -> Option<&str> {
+        self.proxy.identity_header.as_deref()
+    }
+
+    /// Whether `request` names the public host the owner's proxy serves this
+    /// under, which is always HTTPS.
+    pub(crate) fn is_public(&self, request: &Request) -> bool {
+        let named = request.header("host").map(host_name);
+        named.is_some() && named == self.proxy.host
+    }
+}
+
+/// Who may use phone access.
+struct Auth {
+    door: Door,
+    prefix: String,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
 }
@@ -533,7 +604,7 @@ struct Auth {
 /// What Tailscale said of this machine, and when it was read: one read at
 /// a time, which whoever asks meanwhile waits for.
 #[derive(Default)]
-pub(crate) struct Seen {
+struct Seen {
     state: Mutex<Said>,
     /// A read ended.
     read: Condvar,
@@ -560,7 +631,7 @@ impl Drop for Reading<'_> {
 
 /// This machine as Tailscale says it, read again after [`MACHINE_FOR`],
 /// or [`FAILED_FOR`] after a failed read (`seen` keeps the last read).
-pub(crate) fn this_machine(seen: &Seen) -> Result<Machine, String> {
+fn this_machine(seen: &Seen) -> Result<Machine, String> {
     seen_at(seen, Instant::now(), || {
         let status = Tailscale::find()
             .and_then(|tailscale| tailscale.status())
@@ -611,20 +682,16 @@ fn seen_at(
 
 /// This machine as Tailscale says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Machine {
+struct Machine {
     /// Its owner's login; empty for a tagged machine.
     owner: String,
     /// Its MagicDNS name, without the trailing dot.
     name: Option<String>,
 }
 
-impl Auth {
-    fn machine(&self) -> Result<Machine, String> {
-        this_machine(&self.machine)
-    }
-
+#[cfg(test)]
+impl Door {
     /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
-    #[cfg(test)]
     fn machine_at(
         &self,
         now: Instant,
@@ -634,18 +701,44 @@ impl Auth {
     }
 }
 
-/// Whose `<state>/web-prefix` is ([`Identity::to_json`]). Without this file,
-/// as an older server left it, the default identity's: Tailscale's owner;
-/// anything else in it, nobody's.
-const PREFIX_IDENTITY: &str = "web-prefix-identity.json";
+/// Where phone access's prefix and the gateway's key are kept ([`secret`]).
+const PREFIX: &str = "web-prefix";
+pub(crate) const GATEWAY_KEY: &str = "gateway-key";
 
-/// The secret path prefix, 64 hex digits, owner-only in `<state>/web-prefix`;
-/// made on first use, again once that file is deleted, and again when it
-/// was served to another than `identity`: a route left from then (a
-/// `tailscale serve` that sends any header it gets) reaches nothing.
+/// Whose the one kept in `<state>/<name>` is.
+fn whose(state: &Path, name: &str) -> std::path::PathBuf {
+    state.join(format!("{name}-identity.json"))
+}
+
+/// The secret path prefix, kept in `<state>/web-prefix` ([`secret`]): a route
+/// left from another identity (a `tailscale serve` that sends any header it
+/// gets) reaches nothing.
 fn prefix(state: &Path, identity: &Identity) -> Result<String> {
-    let file = state.join("web-prefix");
-    let whose = state.join(PREFIX_IDENTITY);
+    let (prefix, changed) = secret(state, PREFIX, identity, "the phone prefix")?;
+    if changed {
+        eprintln!(
+            "phone access: its address changed with who is let in; \
+             run `gentle-shell-server phone-url` for the new one"
+        );
+    }
+    Ok(prefix)
+}
+
+/// A secret of 64 hex digits (256 random bits), owner-only in
+/// `<state>/<name>`; made on first use, again once that file is deleted, and
+/// again when it was another's than `identity`, as `<name>-identity.json`
+/// says ([`Identity::to_json`]): without that file, as an older server left
+/// it, it is the default identity's (Tailscale's owner); with anything else
+/// in it, nobody's. `what` it is, for the error. The secret, and whether it
+/// replaces another identity's.
+pub(crate) fn secret(
+    state: &Path,
+    name: &str,
+    identity: &Identity,
+    what: &str,
+) -> Result<(String, bool)> {
+    let file = state.join(name);
+    let whose = whose(state, name);
     let same = match std::fs::read_to_string(&whose) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             *identity == Identity::default()
@@ -659,39 +752,19 @@ fn prefix(state: &Path, identity: &Identity) -> Result<String> {
     if same && let Ok(saved) = std::fs::read_to_string(&file) {
         let saved = saved.trim();
         if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(saved.to_string());
+            return Ok((saved.to_string(), false));
         }
     }
     let changed = !same && file.exists();
-    let prefix = crate::local::token()?;
-    // The prefix first: stopped between the two, it is made again.
-    crate::saved::write_private(&file, &prefix).context("could not save the phone prefix")?;
+    let secret = crate::local::token()?;
+    // The secret first: stopped between the two, it is made again.
+    crate::saved::write_private(&file, &secret)
+        .with_context(|| format!("could not save {what}"))?;
     if !same {
         crate::saved::write_private(&whose, &identity.to_json().to_string())
-            .context("could not save whose the phone prefix is")?;
+            .with_context(|| format!("could not save whose {what} is"))?;
     }
-    if changed {
-        eprintln!(
-            "phone access: its address changed with who is let in; \
-             run `gentle-shell-server phone-url` for the new one"
-        );
-    }
-    Ok(prefix)
-}
-
-/// A secret of 64 hex digits (256 random bits), owner-only in `file`: read
-/// from it, else made and saved there, so deleting the file makes another;
-/// `what` it is, for the error.
-pub(crate) fn secret(file: &Path, what: &str) -> Result<String> {
-    if let Ok(saved) = std::fs::read_to_string(file) {
-        let saved = saved.trim();
-        if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(saved.to_string());
-        }
-    }
-    let secret = crate::local::token()?;
-    crate::saved::write_private(file, &secret).with_context(|| format!("could not save {what}"))?;
-    Ok(secret)
+    Ok((secret, changed))
 }
 
 /// Whether `given` is `secret`, compared in constant time.
@@ -710,9 +783,9 @@ fn under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 /// Whether a request from `peer` naming `host`, whose headers `header`
 /// reads (every value of one), is served; why not. A login header sent
 /// twice names nobody. `machine` reads this machine as Tailscale says it,
-/// and is not asked when `proxy` names the owner's login header. The preview
-/// gateway lets in the same way.
-pub(crate) fn admit<'a>(
+/// and is not asked when `proxy` names the owner's login header. The gateway
+/// lets in the same way ([`Door`]).
+fn admit<'a>(
     peer: IpAddr,
     host: Option<&str>,
     header: impl Fn(&str) -> Vec<&'a str>,
@@ -838,7 +911,7 @@ impl Request {
     }
 
     /// Every value of the header `name`, as sent.
-    pub(crate) fn header_values(&self, name: &str) -> Vec<&str> {
+    fn header_values(&self, name: &str) -> Vec<&str> {
         self.headers
             .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -1054,21 +1127,16 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     };
     let path = path.as_str();
     // Let in from the head, before its body is read.
-    let admitted = admit(
-        peer.ip(),
-        request.header("host"),
-        |name| request.header_values(name),
-        auth.local,
-        &auth.proxy,
-        || auth.machine(),
-    )
-    // Only what changes something needs to come from its own pages: a GET
-    // from a link elsewhere (the URL in a chat) opens the app, and another
-    // site can't read what a GET answers without CORS.
-    .and_then(|()| match request.method.as_str() {
-        "GET" => Ok(()),
-        _ => same_site(&request),
-    });
+    let admitted = auth
+        .door
+        .admit(peer.ip(), &request)
+        // Only what changes something needs to come from its own pages: a GET
+        // from a link elsewhere (the URL in a chat) opens the app, and another
+        // site can't read what a GET answers without CORS.
+        .and_then(|()| match request.method.as_str() {
+            "GET" => Ok(()),
+            _ => same_site(&request),
+        });
     if let Err(why) = admitted {
         eprintln!("phone access: refused {} {path}: {why}", request.method);
         return failed(&mut stream, (403, why));
@@ -1390,12 +1458,15 @@ static STARTED: Mutex<Started> = Mutex::new(None);
 /// error says when the clearing could not be persisted: whoever accepts
 /// the change must refuse it then, so a restart can never load the old
 /// owner's subscriptions again. Saved settings that can't be used don't say
-/// who that owner was: the prefix is nobody's then either ([`prefix`]).
+/// who that owner was: the prefix and the gateway's key are nobody's then
+/// either ([`secret`]).
 pub fn clear_subscriptions(state: &Path) -> Result<()> {
-    // First: stopped between the two, the prefix is made again.
+    // First: stopped between the two, they are made again.
     if saved_identity(state).is_none() {
-        crate::saved::write_private(&state.join(PREFIX_IDENTITY), "null")
-            .context("could not save whose the phone prefix is")?;
+        for name in [PREFIX, GATEWAY_KEY] {
+            crate::saved::write_private(&whose(state, name), "null")
+                .with_context(|| format!("could not save whose {name} is"))?;
+        }
     }
     let sender = {
         let started = STARTED.lock().unwrap();
@@ -1498,7 +1569,7 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
         // The owner may have changed since this request was let in.
         let kept = push
             .store
-            .add_from(Some(&auth.proxy.identity()), subscription)
+            .add_from(Some(&auth.door.proxy.identity()), subscription)
             .map_err(|error| (500, format!("{error:#}")))?;
         if !kept {
             return Err((403, "phone access lets another owner in now".into()));
@@ -1835,6 +1906,32 @@ pub(crate) fn send(
     stream.flush()
 }
 
+/// Runs `free`, then `then`, while a child of this process is between its
+/// fork and its exec, holding a copy of every descriptor.
+#[cfg(all(test, unix))]
+pub(crate) fn while_forked<T>(free: &mut dyn FnMut(), then: impl FnOnce() -> T) -> T {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt as _;
+    let (forked, mut forked_seen) = UnixStream::pair().unwrap();
+    let (mut go, go_seen) = UnixStream::pair().unwrap();
+    let mut command = std::process::Command::new("true");
+    // SAFETY: between fork and exec the closure only writes and
+    // reads its own sockets, which allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            (&forked).write_all(b"f")?;
+            (&go_seen).read_exact(&mut [0])
+        });
+    }
+    let child = std::thread::spawn(move || command.status());
+    forked_seen.read_exact(&mut [0]).unwrap();
+    free();
+    let said = then();
+    go.write_all(b"g").unwrap();
+    assert!(child.join().unwrap().unwrap().success());
+    said
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1946,6 +2043,7 @@ mod tests {
             identity_header: Some(HEADER.into()),
             owner: Some("me@example.com".into()),
             host: Some("phone.example.com".into()),
+            gateway_host: None,
         }
     }
 
@@ -2289,12 +2387,12 @@ mod tests {
         assert_eq!((switch.enabled, switch.port), (false, 47472));
         assert_eq!(proxy, Ok(WebProxy::default()));
         // The default proxy adds nothing to the switch's two fields.
-        write_settings(&file, on, &WebProxy::default()).unwrap();
+        write_settings(&file, on, NO_LINKS, &WebProxy::default()).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved, json!({"enabled": true, "port": 8080}));
         assert_eq!(read_settings(&file, 47472), (on, Ok(WebProxy::default())));
         // Another one is kept next to them, owner only.
-        write_settings(&file, on, &behind_proxy()).unwrap();
+        write_settings(&file, on, NO_LINKS, &behind_proxy()).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved["enabled"], true);
         assert_eq!(saved["port"], 8080);
@@ -2343,16 +2441,19 @@ mod tests {
     }
 
     #[test]
-    fn the_prefix_is_nobodys_before_the_subscriptions_are_dropped() {
+    fn the_prefix_and_the_links_key_are_nobodys_before_the_subscriptions_are_dropped() {
         let dir = scratch("nobodys");
         std::fs::write(dir.join("web.json"), "not json").unwrap();
         // A directory where the subscriptions are saved: they can't be.
         std::fs::create_dir_all(dir.join("web-push.json")).unwrap();
         assert!(clear_subscriptions(&dir).is_err());
-        assert_eq!(
-            std::fs::read_to_string(dir.join(PREFIX_IDENTITY)).unwrap(),
-            "null"
-        );
+        for whose in ["web-prefix-identity.json", "gateway-key-identity.json"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(whose)).ok().as_deref(),
+                Some("null"),
+                "{whose}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2399,6 +2500,7 @@ mod tests {
             identity_header: Some(HEADER.into()),
             owner: Some("me@example.com".into()),
             host: None,
+            gateway_host: None,
         };
         let error = bind_free(&elsewhere).err().unwrap();
         assert!(
@@ -2425,8 +2527,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn its_port_is_free_at_once_while_a_forked_child_waits_to_exec() {
-        use std::os::unix::net::UnixStream;
-        use std::os::unix::process::CommandExt as _;
         let dir = scratch("forked");
         let named = WebProxy::default();
         // Out of the ports the system hands out, so no one takes it between.
@@ -2434,25 +2534,10 @@ mod tests {
             .map(|step| 30_000 + ((std::process::id() + step) % 2_000) as u16)
             .find(|port| bind(*port, &dir, &named).is_ok_and(|bound| bound.listeners.len() == 2))
             .expect("a free port");
-        // Runs `free` between the child's fork and its exec.
         let while_forked = |free: &mut dyn FnMut()| {
-            let (forked, mut forked_seen) = UnixStream::pair().unwrap();
-            let (mut go, go_seen) = UnixStream::pair().unwrap();
-            let mut command = std::process::Command::new("true");
-            // SAFETY: between fork and exec the closure only writes and
-            // reads its own sockets, which allocates nothing.
-            unsafe {
-                command.pre_exec(move || {
-                    (&forked).write_all(b"f")?;
-                    (&go_seen).read_exact(&mut [0])
-                });
-            }
-            let child = std::thread::spawn(move || command.status());
-            forked_seen.read_exact(&mut [0]).unwrap();
-            free();
-            let again = bind(port, &dir, &named).map(|bound| bound.listeners.len());
-            go.write_all(b"g").unwrap();
-            assert!(child.join().unwrap().unwrap().success());
+            let again = super::while_forked(free, || {
+                bind(port, &dir, &named).map(|bound| bound.listeners.len())
+            });
             assert_eq!(again.map_err(|error| format!("{error:#}")), Ok(2));
         };
 
@@ -2461,10 +2546,8 @@ mod tests {
 
         let hub = Hub::start(crate::paths::Paths::in_dir(&dir), "test".into(), &[]);
         let auth = Arc::new(Auth {
-            local: true,
-            proxy: named.clone(),
+            door: Door::new(true, named.clone()),
             prefix: "secret".into(),
-            machine: Seen::default(),
             push: None,
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -2496,13 +2579,7 @@ mod tests {
 
     #[test]
     fn what_tailscale_says_of_this_machine_is_read_again_after_five_minutes() {
-        let auth = Auth {
-            local: false,
-            proxy: WebProxy::default(),
-            prefix: String::new(),
-            machine: Seen::default(),
-            push: None,
-        };
+        let auth = Door::new(false, WebProxy::default());
         // Ahead of the clock: each read is kept as of when it's asked.
         let start = Instant::now() + Duration::from_secs(60);
         let reads = std::cell::Cell::new(0);

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use pi_rpc::remote::phone_serve::{GatewayRoute, gateway_route};
+use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::{Connection, plain, relay};
 use serde_json::json;
 
@@ -99,7 +100,7 @@ fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
     if local::lock_held(paths) || local::answers(paths) {
-        if options.web.is_some() || options.proxy.is_some() {
+        if options.web.is_some() || options.proxy.is_some() || options.web_gateway.is_some() {
             eprintln!(
                 "a server is already running here; its phone access settings were not \
                  changed: change them in Desktop, or stop it and start again"
@@ -171,20 +172,20 @@ fn wait_for_started(
     }
 }
 
-/// Keep the phone access switch (`--web`, switched on at its port) and the
-/// proxy settings `options` give (checked when they were parsed) in
-/// `web.json`, either kept as saved when not given; the options for the
-/// service `install` sets up, without them. The server reads `web.json` at
-/// every start, so a service restarted later keeps a change made since from
-/// Gentle Shell Desktop instead of going back to the options it was
-/// installed with. Saved proxy settings that can't be used are not replaced
-/// by the default ones: that fails, saying why, before `stop` runs. Once
-/// `stop` returns, what `options` give is saved again over what `web.json`
-/// says then: the switch only with `--web`, the proxy settings only when
-/// given; what they leave out stays as the stopped server last saved it.
-/// When it needs something from `web.json` then and can't read it, it is
-/// gone, or its proxy settings can't be used, it fails saying the server was
-/// stopped, and leaves the file as it is.
+/// Keep the phone access switch (`--web`, switched on at its port), the one
+/// for sharing links (`--web-gateway`, alike) and the proxy settings
+/// `options` give (checked when they were parsed) in `web.json`, each kept as
+/// saved when not given; the options for the service `install` sets up,
+/// without them. The server reads `web.json` at every start, so a service
+/// restarted later keeps a change made since from Gentle Shell Desktop instead
+/// of going back to the options it was installed with. Saved proxy settings
+/// that can't be used are not replaced by the default ones: that fails, saying
+/// why, before `stop` runs. Once `stop` returns, what `options` give is saved
+/// again over what `web.json` says then: the switch only with `--web`, the
+/// proxy settings only when given; what they leave out stays as the stopped
+/// server last saved it. When it needs something from `web.json` then and
+/// can't read it, it is gone, or its proxy settings can't be used, it fails
+/// saying the server was stopped, and leaves the file as it is.
 fn save_web_options(
     paths: &Paths,
     options: &Options,
@@ -192,15 +193,18 @@ fn save_web_options(
 ) -> Result<Options> {
     let mut service = options.clone();
     let (port, given) = (service.web.take(), service.proxy.take());
-    if port.is_none() && given.is_none() {
+    let share = service.web_gateway.take();
+    if port.is_none() && given.is_none() && share.is_none() {
         stop()?;
         return Ok(service);
     }
     let file = paths.dir.join("web.json");
-    let on = port.map(|port| crate::tailnet::Switch {
+    let switched_on = |port| crate::tailnet::Switch {
         enabled: true,
         port,
-    });
+    };
+    let on = port.map(switched_on);
+    let share = share.map(switched_on);
     let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
     let switch = on.unwrap_or(switch);
     // The saved owner changed with the settings given: the phones enrolled
@@ -226,7 +230,8 @@ fn save_web_options(
         web::clear_subscriptions(&paths.dir)
             .with_context(|| "could not clear the push subscriptions of the previous owner")?;
     }
-    web::write_settings(&file, switch, &proxy).with_context(|| {
+    let links = || share.unwrap_or_else(|| web::read_links(&file));
+    web::write_settings(&file, switch, links(), &proxy).with_context(|| {
         format!(
             "could not save the phone access settings in {}",
             file.display()
@@ -265,7 +270,7 @@ fn save_web_options(
             (on.unwrap_or(switch), given.unwrap_or(proxy))
         }
     };
-    web::write_settings(&file, switch, &proxy).with_context(|| {
+    web::write_settings(&file, switch, links(), &proxy).with_context(|| {
         format!(
             "stopped any server running here, but could not save the phone access \
              settings in {}",
@@ -400,11 +405,12 @@ pub fn status(paths: &Paths) -> Result<()> {
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
 /// command with the secret prefix, then the address to open on it; with a
 /// public host set, where the proxy forwards to and `https://<host>/<prefix>/`),
-/// or why it can't; then the preview gateway's: where previews open once
-/// `tailscale serve` publishes it, else the command that does, or why there
-/// is none: it doesn't serve, its route is unsafe, or what `tailscale
-/// serve` publishes can't be read (a server from before it says nothing of
-/// it). It fails when no server answers, and never starts one.
+/// or why it can't; then, while links are shared, where they open once
+/// `tailscale serve` publishes the gateway, else the command that does, or
+/// why there is none: it doesn't serve, its route is unsafe, or what
+/// `tailscale serve` publishes can't be read; behind the owner's own proxy,
+/// what to forward ([`proxied_links`]). It fails when no server answers, and
+/// never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
@@ -434,33 +440,31 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
                 .and_then(|status| status.name)
         })
     );
-    // `tailscale serve` publishes the gateway; behind the owner's own proxy
-    // there is no command to give.
-    if web.proxy.host.is_some() || web.proxy.identity_header.is_some() {
-        return Ok(());
-    }
     match web.gateway {
-        None => {}
+        None | Some(relay::GatewayStatus { enabled: false, .. }) => {}
         Some(relay::GatewayStatus {
             error: Some(error), ..
-        }) => println!("Previews are not available: {error}"),
+        }) => println!("Links to this machine's pages are not available: {error}"),
+        Some(gateway) if let Some(text) = proxied_links(&web.proxy, gateway.port) => {
+            println!("{text}");
+        }
         Some(gateway) => match published_gateway(gateway.port) {
             // No command: it could replace what already uses its port.
             Err(error) => println!(
-                "Previews are not available: what Tailscale Serve publishes on this machine \
-                 can't be read ({error:#}), so neither their address nor a free HTTPS port for \
+                "Links to this machine's pages are not available: what Tailscale Serve publishes \
+                 on this machine can't be read ({error:#}), so neither their address nor a free HTTPS port for \
                  them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
                  then run `gentle-shell-server phone-url` again."
             ),
             Ok(route) => match (route.url(), route.command(gateway.port)) {
-                (Some(url), _) => println!("Previews open at {url} through the preview gateway."),
+                (Some(url), _) => println!("Links to this machine's pages open at {url}."),
                 (None, Some(command)) => println!(
-                    "For previews (the web pages your projects start), run this \
-                     once too:\n  {command}"
+                    "For links to this machine's pages (what your projects and agents serve), \
+                     run this once too:\n  {command}"
                 ),
                 (None, None) => println!(
-                    "Previews are not available: Tailscale Serve reaches the preview gateway by \
-                     a route that isn't its alone over private HTTPS (another path on its port, \
+                    "Links to this machine's pages are not available: Tailscale Serve reaches \
+                     the gateway they open through by a route that isn't its alone over private HTTPS (another path on its port, \
                      plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
                      can't be read. Look for it in `tailscale serve status`, turn it off \
                      (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
@@ -470,6 +474,34 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         },
     }
     Ok(())
+}
+
+/// What `phone-url` says of links behind the owner's own `proxy`, the gateway
+/// on `port`: where the proxy forwards the host it has for them, or that it
+/// needs one. None when `tailscale serve` can publish it: it reaches loopback,
+/// and names who is behind it with no other header than its own.
+fn proxied_links(proxy: &WebProxy, port: u16) -> Option<String> {
+    let address = crate::gateway::address(proxy);
+    let Some(host) = &proxy.gateway_host else {
+        let served = address.is_none()
+            && proxy
+                .identity_header
+                .as_ref()
+                .is_none_or(|header| header.eq_ignore_ascii_case("Tailscale-User-Login"));
+        return (!served).then(|| {
+            "Links to this machine's pages need a public host of their own on your reverse \
+             proxy: give it with the other proxy settings, as --web-gateway-host or in Desktop."
+                .to_string()
+        });
+    };
+    let behind = std::net::SocketAddr::from((
+        address.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+        port,
+    ));
+    Some(format!(
+        "For links to this machine's pages, forward https://{host}/ on your reverse proxy to \
+         http://{behind}/ too. They open at https://{host}/ through your proxy."
+    ))
 }
 
 /// What `phone-url` prints for phone access serving as `web` says; `name`
@@ -1192,6 +1224,19 @@ mod tests {
             )
         );
         assert_eq!(service.args(), ["--web-local"]);
+        // Sharing links alike, and the rest stays.
+        let shared = save_web_options(
+            &paths,
+            &Options::parse(&["--web-gateway=8081".into()]).unwrap(),
+            || Ok(()),
+        );
+        assert_eq!(shared.unwrap().args(), Vec::<String>::new());
+        let links = || crate::web::read_links(&dir.join("web.json"));
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 8081,
+        };
+        assert_eq!(links(), on);
         let exe = Path::new("/home/me/.local/bin/gentle-shell-server");
         let unit = unit_text(exe, &service.args(), &paths.log, None);
         assert!(unit.contains("\" run --web-local\n"), "{unit}");
@@ -1232,6 +1277,7 @@ mod tests {
             port: 9090,
         };
         assert_eq!(read(), (on, Ok(given.proxy.unwrap())));
+        assert_eq!((links().enabled, links().port), (true, 8081));
         // Saved proxy settings that can't be used are not replaced by the
         // default ones: it says why, and leaves them.
         let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
@@ -1276,7 +1322,7 @@ mod tests {
             enabled: true,
             port: 8080,
         };
-        web::write_settings(&file, switch, &old).unwrap();
+        web::write_settings(&file, switch, web::NO_LINKS, &old).unwrap();
         let enroll = || {
             crate::push::Store::load(&dir)
                 .add(crate::push::Subscription {
@@ -1338,7 +1384,7 @@ mod tests {
             enabled: true,
             port: 8080,
         };
-        web::write_settings(&file, switch, &old).unwrap();
+        web::write_settings(&file, switch, web::NO_LINKS, &old).unwrap();
         let push = dir.join("web-push.json");
         crate::push::Store::load(&dir)
             .add(crate::push::Subscription {
@@ -1498,7 +1544,7 @@ mod tests {
                 enabled: false,
                 port: 9090,
             };
-            crate::web::write_settings(&file, off, &Default::default())
+            crate::web::write_settings(&file, off, crate::web::NO_LINKS, &Default::default())
         };
         save_web_options(&paths, &given, old_server_writes).unwrap();
         let on = crate::tailnet::Switch {
@@ -1535,7 +1581,8 @@ mod tests {
             .into_iter()
             .chain([("{not json", &Options::parse(&["--web".into()]).unwrap())])
         {
-            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            crate::web::write_settings(&file, off, crate::web::NO_LINKS, &Default::default())
+                .unwrap();
             let failed = save_web_options(&paths, options, || Ok(std::fs::write(&file, written)?))
                 .unwrap_err();
             let why = format!("{failed:#}");
@@ -1551,7 +1598,8 @@ mod tests {
         // `web.json` removed while the server stopped (install's first save
         // wrote it): what install wasn't given isn't made up from defaults.
         for options in [&proxy_only, &Options::parse(&["--web".into()]).unwrap()] {
-            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            crate::web::write_settings(&file, off, crate::web::NO_LINKS, &Default::default())
+                .unwrap();
             let failed =
                 save_web_options(&paths, options, || Ok(std::fs::remove_file(&file)?)).unwrap_err();
             let why = format!("{failed:#}");
@@ -1653,6 +1701,57 @@ mod tests {
                  http://127.0.0.1:47472/abc/"
             )
         );
+    }
+
+    /// Links behind the owner's own proxy: the gateway is forwarded where it
+    /// listens, under a host of its own, which is asked for when `tailscale
+    /// serve` can't publish it either.
+    #[test]
+    fn phone_url_says_what_the_owners_proxy_forwards_links_to() {
+        let named = |header: &str, host: Option<&str>| WebProxy {
+            identity_header: Some(header.into()),
+            owner: Some("me@example.com".into()),
+            gateway_host: host.map(String::from),
+            ..Default::default()
+        };
+        let forwarded = |to: &str| {
+            Some(format!(
+                "For links to this machine's pages, forward https://links.example.com/ on your \
+                 reverse proxy to http://{to}/ too. They open at https://links.example.com/ \
+                 through your proxy."
+            ))
+        };
+        let own = named("X-Email", Some("links.example.com"));
+        assert_eq!(proxied_links(&own, 47474), forwarded("127.0.0.1:47474"));
+        // On another box: the address phone access listens on.
+        let apart = WebProxy {
+            bind: Some("fd00::5".parse().unwrap()),
+            trusted: vec!["fd00::6".parse().unwrap()],
+            ..own
+        };
+        assert_eq!(proxied_links(&apart, 8080), forwarded("[fd00::5]:8080"));
+        let needs = "Links to this machine's pages need a public host of their own on your \
+                     reverse proxy: give it with the other proxy settings, as \
+                     --web-gateway-host or in Desktop.";
+        assert_eq!(
+            proxied_links(&named("X-Email", None), 47474).as_deref(),
+            Some(needs)
+        );
+        assert_eq!(
+            proxied_links(
+                &WebProxy {
+                    gateway_host: None,
+                    ..apart
+                },
+                47474
+            )
+            .as_deref(),
+            Some(needs)
+        );
+        // `tailscale serve` publishes it.
+        for served in [WebProxy::default(), named("tailscale-user-login", None)] {
+            assert_eq!(proxied_links(&served, 47474), None);
+        }
     }
 
     /// `tailscale serve` sends only `Tailscale-User-Login`: with another
