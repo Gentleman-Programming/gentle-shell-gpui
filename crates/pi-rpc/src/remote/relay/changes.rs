@@ -28,21 +28,119 @@ pub fn create(path: &Path, is_dir: bool) -> io::Result<()> {
 }
 
 /// Rename in place, refusing to replace another entry
-/// ([`io::ErrorKind::AlreadyExists`]). A case-only rename on a
-/// case-insensitive disk is allowed: both names are the same entry.
+/// ([`io::ErrorKind::AlreadyExists`]), one made meanwhile included
+/// ([`rename_new`]). A case-only rename on a case-insensitive disk is
+/// allowed: both names are the same entry.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    if to != from && fs::symlink_metadata(to).is_ok() && !same_entry(from, to) {
+    if fs::symlink_metadata(to).is_ok() {
+        if !same_entry(from, to) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "an entry with that name already exists",
+            ));
+        }
+        // Linux and macOS refuse an entry's own other spelling as taken.
+        #[cfg(unix)]
+        return fs::rename(from, to);
+    }
+    rename_new(from, to)
+}
+
+/// Rename `from` to `to` in one step that fails when `to` exists
+/// ([`io::ErrorKind::AlreadyExists`]), even when it was made just before.
+/// On a file system that has no such step (some network and FUSE ones) it
+/// is a plain rename, which replaces a file made at `to` since the caller
+/// looked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let (old, new) = (
+        CString::new(from.as_os_str().as_bytes())?,
+        CString::new(to.as_os_str().as_bytes())?,
+    );
+    // By number: glibc has the function only since 2.28.
+    #[cfg(target_os = "linux")]
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let renamed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0;
+    #[cfg(target_os = "macos")]
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let renamed = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0;
+    if renamed {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => fs::rename(from, to),
+        _ => Err(error),
+    }
+}
+
+/// As on the other systems: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+/// (which [`fs::rename`] asks for) fails when `to` exists.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    // The Win32 code, whose kind `io::Error` knows.
+    .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+/// `path` for a Windows call: NUL-terminated, and verbatim (`\\?\`) when it
+/// is too long for a plain one, as [`fs`] passes its own.
+#[cfg(windows)]
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let path = std::path::absolute(path)?;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
         return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "an entry with that name already exists",
+            io::ErrorKind::InvalidInput,
+            "a path can't hold a NUL",
         ));
     }
+    let starts = |prefix: &str| wide.iter().copied().take(4).eq(prefix.encode_utf16());
+    // A folder's limit, the shortest one.
+    if wide.len() >= 248 && !starts(r"\\?\") && !starts(r"\\.\") {
+        let share = wide.starts_with(&[u16::from(b'\\'); 2]);
+        let (prefix, from) = if share {
+            (r"\\?\UNC\", 2)
+        } else {
+            (r"\\?\", 0)
+        };
+        wide = prefix.encode_utf16().chain(wide.split_off(from)).collect();
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// Move `from` to `to` (which must not exist), copying across disks.
+/// Move `from` to `to` (which must not exist, and is never replaced),
+/// copying across disks.
 pub fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    match rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             copy_all(from, to)?;
             remove_all(from)
@@ -224,5 +322,76 @@ mod tests {
         move_entry(&dir.join("new"), &dir.join("src/new")).unwrap();
         assert!(dir.join("src/new/deep.rs").is_file());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scratch folder of its own, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("gentle-changes-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Two entries renamed, or moved, to the same new name at once: one
+    /// takes it and the other is refused and stays, never replacing it.
+    #[test]
+    fn a_name_taken_meanwhile_is_never_replaced() {
+        let scratch = Scratch::new("raced");
+        let to = scratch.0.join("wanted");
+        for change in [rename, move_entry] {
+            for _ in 0..500 {
+                let _ = fs::remove_file(&to);
+                let start = std::sync::Barrier::new(2);
+                let made = std::thread::scope(|scope| {
+                    ["a", "b"]
+                        .map(|name| {
+                            let (from, to, start) = (scratch.0.join(name), &to, &start);
+                            fs::write(&from, name).unwrap();
+                            scope.spawn(move || {
+                                start.wait();
+                                change(&from, to)
+                            })
+                        })
+                        .map(|renaming| renaming.join().unwrap())
+                });
+                let (won, lost) = if made[0].is_ok() {
+                    ("a", "b")
+                } else {
+                    ("b", "a")
+                };
+                let refused: Vec<_> = made.into_iter().filter_map(Result::err).collect();
+                assert_eq!(refused.len(), 1, "both took the name");
+                assert_eq!(refused[0].kind(), io::ErrorKind::AlreadyExists);
+                assert_eq!(fs::read_to_string(&to).unwrap(), won);
+                assert_eq!(fs::read_to_string(scratch.0.join(lost)).unwrap(), lost);
+            }
+        }
+    }
+
+    /// Renaming to the name it has, or to another spelling of it where the
+    /// disk takes both for the same entry, isn't refused as taken.
+    #[test]
+    fn an_entry_never_stands_in_its_own_way() {
+        let scratch = Scratch::new("own-way");
+        let file = scratch.0.join("Notes.md");
+        fs::write(&file, "notes").unwrap();
+        rename(&file, &file).unwrap();
+        let spelled = scratch.0.join("notes.md");
+        rename(&file, &spelled).unwrap();
+        let names: Vec<_> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["notes.md"]);
+        assert_eq!(fs::read_to_string(&spelled).unwrap(), "notes");
     }
 }
