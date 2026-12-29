@@ -150,7 +150,8 @@ pub fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Copy a file, or a folder with everything in it, to `to`. Symlinks are
-/// copied as links on Unix.
+/// copied as links on Unix. A device, a pipe or a socket is refused, naming
+/// it, and never opened.
 pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     #[cfg(unix)]
@@ -174,8 +175,25 @@ pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
 /// as it is (`fs::copy` would write over it). Only its owner's until it is
 /// whole.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    let mut source = fs::File::open(from)?;
-    let permissions = source.metadata()?.permissions();
+    let regular = |meta: fs::Metadata| {
+        if meta.is_file() {
+            return Ok(meta);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", from.display()),
+        ))
+    };
+    // Checked before it is opened: opening or reading a pipe or a device can
+    // wait, or go on, forever. Opened without waiting, and checked again, in
+    // case it was swapped meanwhile.
+    regular(fs::metadata(from)?)?;
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let mut source = open.open(from)?;
+    let permissions = regular(source.metadata()?)?.permissions();
     let mut copy = new_file(true).open(to)?;
     io::copy(&mut source, &mut copy)?;
     copy.set_permissions(permissions)
@@ -487,5 +505,42 @@ mod tests {
             assert_eq!(fs::metadata(&to).unwrap().len(), 64 << 20);
             fs::remove_file(&to).unwrap();
         }
+    }
+
+    /// A pipe is refused by name without opening it (which would wait for
+    /// whoever writes to it), alone or in a folder, and a link to one is
+    /// still copied as a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_copied_nor_opened() {
+        let scratch = Scratch::new("pipe");
+        let folder = scratch.0.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let pipe = folder.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for (from, to) in [(&pipe, "pipe copy"), (&folder, "folder copy")] {
+            let to = scratch.0.join(to);
+            let (done, copied) = std::sync::mpsc::channel();
+            let job = (from.clone(), to.clone());
+            std::thread::spawn(move || done.send(copy_all(&job.0, &job.1)));
+            let refused = copied
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("it waits on the pipe")
+                .unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                refused.to_string(),
+                format!("{} is not a regular file", pipe.display())
+            );
+            assert!(!to.is_file() && !to.join("pipe").exists());
+        }
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        copy_all(&link, &scratch.0.join("link copy")).unwrap();
+        assert_eq!(fs::read_link(scratch.0.join("link copy")).unwrap(), pipe);
     }
 }
