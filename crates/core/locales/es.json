@@ -1056,7 +1056,7 @@
   "session.composer.pasted_lines.one": "línea",
   "session.composer.pasted_lines.other": "líneas",
   "session.composer.open_pasted": "Ver texto pegado {}",
-  "session.composer.pasted_preview.holds_token": "Contiene un [Pasted text #N] o [Image #N] propio, que se tomaría como uno de los tuyos",
+  "session.composer.pasted_preview.would_change": "Volverlo a texto cambiaría lo que se envía",
   "session.composer.pasted_preview.title": "Texto pegado #{}",
   "session.composer.pasted_preview.expand": "Volver a texto",
   "session.composer.remove": "Quitar",

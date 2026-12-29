@@ -84,8 +84,8 @@ pub(crate) fn attach_strip(
             .id(("pasted-card", ix))
             .debug_selector(move || format!("composer-pasted-{ix}"));
         let card = match open.clone() {
-            Some(open) => card
-                .role(Role::Button)
+            // Tab reaches it; Enter or Space opens it, as a click does.
+            Some(open) => ui::tab_stop(card.role(Role::Button))
                 .aria_label(
                     language::text(cx, "session.composer.open_pasted")
                         .replace("{}", &(ix + 1).to_string()),

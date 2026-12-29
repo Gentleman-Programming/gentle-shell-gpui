@@ -18,8 +18,7 @@ impl SessionView {
     /// composer's text and one that closes it. Nothing while none is shown
     /// (or it is gone).
     pub(super) fn render_pasted_preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ix = self.live.pasted_preview?;
-        let paste = self.pasted.get(ix)?;
+        let (ix, paste) = self.previewed_paste()?;
         let unit = if paste.lines == 1 {
             language::text(cx, "session.composer.pasted_lines.one")
         } else {
@@ -28,7 +27,10 @@ impl SessionView {
         let title = language::text(cx, "session.composer.pasted_preview.title")
             .replace("{}", &(ix + 1).to_string());
         let lines = format!("{} {unit}", paste.lines);
-        let expandable = crate::features::session::attachments::expandable(&paste.text);
+        let composer = self.composer.read(cx).value();
+        let expandable =
+            crate::features::session::attachments::expansion(&composer, ix + 1, &self.pasted)
+                .is_some();
         Some(
             v_flex()
                 .id("pasted-preview")
@@ -82,7 +84,7 @@ impl SessionView {
                                         .when(!expandable, |button| {
                                             button.tooltip(language::text(
                                                 cx,
-                                                "session.composer.pasted_preview.holds_token",
+                                                "session.composer.pasted_preview.would_change",
                                             ))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
