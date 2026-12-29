@@ -642,6 +642,8 @@
   "settings.nav.general.backend.description": "This computer, a WSL distro or a command",
   "settings.nav.general.workspaces": "Workspaces",
   "settings.nav.general.workspaces.description": "What closing a workspace's last tab does",
+  "settings.nav.general.command_center.description": "Context usage on session cards",
+  "settings.general.command_center.context": "Enable context window indicator",
   "settings.nav.general.diagnostics": "Diagnostics",
   "settings.nav.general.diagnostics.description": "Resource diagnostics and anonymous usage telemetry",
   "settings.nav.general.feedback": "Report a bug",

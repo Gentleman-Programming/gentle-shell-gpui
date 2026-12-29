@@ -1268,6 +1268,9 @@ impl CommandCenter {
         let line = || h_flex().min_w_0().text_xs().line_height(rems(1.));
         let agent = self.agent(&key);
         let meter = agent.as_ref().and_then(|agent| {
+            if !super::indicator::shown(cx) {
+                return None;
+            }
             let talk = self.talk(&key, cx);
             let id = agent.entity_id();
             let center = cx.weak_entity();

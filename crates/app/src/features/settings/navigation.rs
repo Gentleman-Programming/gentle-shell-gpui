@@ -122,6 +122,7 @@ pub(super) enum SettingsPage {
     GeneralShell,
     GeneralBackend,
     GeneralWorkspaces,
+    GeneralCommandCenter,
     GeneralDiagnostics,
     GeneralFeedback,
     AppearanceWorkspace,
@@ -166,10 +167,11 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
+        Self::GeneralCommandCenter,
         Self::GeneralDiagnostics,
         Self::GeneralFeedback,
         Self::AppearanceWorkspace,
@@ -225,6 +227,13 @@ impl SettingsPage {
                 "settings.nav.general.workspaces",
                 "settings.nav.general.workspaces.description",
                 "workspace workspaces close closing last tab keep ask",
+            ),
+            Self::GeneralCommandCenter => (
+                C::General,
+                "settings-nav-general-command-center",
+                "command_center.name",
+                "settings.nav.general.command_center.description",
+                "command center context window indicator ring",
             ),
             Self::GeneralDiagnostics => (
                 C::General,

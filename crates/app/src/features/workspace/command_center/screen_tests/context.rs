@@ -12,6 +12,24 @@ impl Home {
 }
 
 #[gpui::test]
+fn context_indicator_follows_general_settings(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.context(ONE);
+    assert!(home.shows("command-center-meter-0"));
+    for visible in [false, true] {
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            ws.open_settings(window, cx);
+        });
+        home.click("settings-nav-general-command-center");
+        home.click("settings-command-center-context");
+        home.keys("escape");
+        assert!(home.shows("command-center-card-0"));
+        assert_eq!(home.shows("command-center-meter-0"), visible);
+    }
+    assert_eq!(home.started.get(), 0);
+}
+
+#[gpui::test]
 fn context_fits_beside_the_status_at_each_scale(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.context(ONE);
