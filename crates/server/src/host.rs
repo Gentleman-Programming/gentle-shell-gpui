@@ -2516,7 +2516,7 @@ impl Server {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local, &proxy)
+                    bound.serve(hub, Arc::downgrade(self), local, &proxy)
                 });
                 match started {
                     Ok(running) => {
@@ -2634,7 +2634,7 @@ impl Server {
     /// The public address that opens `path` on what this machine serves on
     /// `port`, once and within a minute, in the place of the page on
     /// `replace` when given ([`gateway::Gate::link`]); why there is none.
-    fn page_link(
+    pub(crate) fn page_link(
         &self,
         port: u16,
         path: &str,
@@ -2670,10 +2670,6 @@ impl Server {
     /// may be missing. Ask from a thread that may wait, within a deadline: it
     /// runs programs and asks ports, once for everyone who asks meanwhile,
     /// with nothing locked.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "phone access's GET /api/pages is to ask for them")
-    )]
     pub(crate) fn find_pages(self: &Arc<Self>) -> Found {
         let gate = {
             let web = self.web.lock().unwrap();

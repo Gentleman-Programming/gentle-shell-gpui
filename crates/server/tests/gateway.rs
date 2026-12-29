@@ -5881,3 +5881,347 @@ fn what_a_client_sends_is_logged_on_one_line_and_cut() {
     assert!(log.lines().all(|line| line.len() < 1000), "{log}");
     assert!(!log.contains("\nforged"), "{log}");
 }
+
+/// Phone access's secret prefix.
+fn prefix_of(client: &Connection) -> String {
+    client.send(&relay::web(None)).unwrap();
+    web_of(client).prefix
+}
+
+/// What phone access on `phone` answers to `asked` (`GET /api/pages`), under
+/// `prefix`, with `more` headers and `sent` as its body.
+fn phone_says(phone: u16, prefix: &str, asked: &str, more: &str, sent: &str) -> Vec<u8> {
+    let (method, path) = asked.split_once(' ').unwrap();
+    let request = format!(
+        "{method} /{prefix}{path} HTTP/1.1\r\nHost: 127.0.0.1:{phone}\r\n{more}\
+         Content-Length: {}\r\n\r\n{sent}",
+        sent.len()
+    );
+    closed(phone, request.as_bytes())
+}
+
+/// The headers the owner's phone sends, through `tailscale serve`.
+const AS_OWNER: &str = "Tailscale-User-Login: me@example.com\r\nContent-Type: application/json\r\n";
+
+/// What the owner's phone gets for `sent` to `POST /api/page-link`: never to
+/// be stored.
+fn phone_link(phone: u16, prefix: &str, sent: &Value) -> Value {
+    let asked = "POST /api/page-link";
+    let answer = phone_says(phone, prefix, asked, AS_OWNER, &sent.to_string());
+    let said = text(&answer);
+    assert_eq!(status(&answer), 200, "{said}");
+    assert!(said.contains("\r\nCache-Control: no-store\r\n"), "{said}");
+    serde_json::from_str(&body(&answer)).unwrap()
+}
+
+/// What the owner's phone gets for `GET /api/pages`: never to be stored.
+fn phone_pages(phone: u16, prefix: &str) -> Value {
+    let answer = phone_says(phone, prefix, "GET /api/pages", AS_OWNER, "");
+    let said = text(&answer);
+    assert_eq!(status(&answer), 200, "{said}");
+    assert!(said.contains("\r\nCache-Control: no-store\r\n"), "{said}");
+    serde_json::from_str(&body(&answer)).unwrap()
+}
+
+/// A project's own web server, a process working in its folder: this test
+/// binary again, running [`project_server`]. It ends when dropped, or with
+/// this process (its stdin closes).
+struct ProjectServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+/// The file in a folder that makes [`project_server`] serve there; `quiet` in
+/// it, it never answers.
+const SERVES: &str = "serves";
+
+impl ProjectServer {
+    fn start(folder: &std::path::Path, quiet: bool) -> Self {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(SERVES), if quiet { "quiet" } else { "" }).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["project_server", "--exact", "--nocapture"])
+            // An argument no page may show.
+            .arg("token=hunter2")
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut server = Self { child, port: 0 };
+        let port = || {
+            std::fs::read_to_string(folder.join("port"))
+                .ok()?
+                .parse()
+                .ok()
+        };
+        wait_for("the project's server", Duration::from_secs(30), || {
+            port().is_some()
+        });
+        server.port = port().unwrap();
+        server
+    }
+}
+
+impl Drop for ProjectServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Not a test of its own: a [`ProjectServer`]'s process, in a folder with
+/// [`SERVES`]; nothing anywhere else.
+#[test]
+fn project_server() {
+    let Ok(how) = std::fs::read_to_string(SERVES) else {
+        return;
+    };
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        std::process::exit(0);
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    std::fs::write(
+        "port.new",
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    std::fs::rename("port.new", "port").unwrap();
+    let mut open = Vec::new();
+    for socket in listener.incoming() {
+        let mut socket = socket.unwrap();
+        if how == "quiet" {
+            open.push(socket);
+            continue;
+        }
+        let (mut head, mut byte) = (Vec::new(), [0u8]);
+        while !head.ends_with(b"\r\n\r\n") && socket.read_exact(&mut byte).is_ok() {
+            head.push(byte[0]);
+        }
+        let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    }
+}
+
+/// The routes of phone access to the pages are let in to as any other of its
+/// API: nobody else learns of a page nor gets a link.
+#[test]
+fn only_who_phone_access_lets_in_gets_the_pages_or_a_link() {
+    let scratch = Scratch::new("gwphone");
+    let (phone, gateway, up) = (free_port(), free_port(), free_port());
+    let home = scratch.0.join("home");
+    let client = serve(&scratch, phone, gateway, &[], &[("HOME", home)]);
+    let prefix = prefix_of(&client);
+    let (list, link) = ("GET /api/pages", "POST /api/page-link");
+    let sent = json!({"port": up, "path": "/"}).to_string();
+    let json = "Content-Type: application/json\r\n";
+    let other = format!("Tailscale-User-Login: you@example.com\r\n{json}");
+    let nowhere = "0".repeat(64);
+    let elsewhere = format!("{AS_OWNER}Sec-Fetch-Site: cross-site\r\n");
+    let origin = format!("{AS_OWNER}Origin: https://example.com\r\n");
+    let plain = "Tailscale-User-Login: me@example.com\r\nContent-Type: text/plain\r\n";
+    for (expected, asked, prefix, more) in [
+        (403, list, &prefix, json),
+        (403, link, &prefix, json),
+        (403, list, &prefix, &*other),
+        (403, link, &prefix, &*other),
+        (404, list, &nowhere, AS_OWNER),
+        (404, link, &nowhere, AS_OWNER),
+        (403, link, &prefix, &*elsewhere),
+        (403, link, &prefix, &*origin),
+        (415, link, &prefix, plain),
+        (405, "POST /api/pages", &prefix, AS_OWNER),
+        (405, "GET /api/page-link", &prefix, AS_OWNER),
+    ] {
+        let answer = phone_says(phone, prefix, asked, more, &sent);
+        assert_eq!(status(&answer), expected, "{asked} {more}");
+        let said: Value = serde_json::from_str(&body(&answer)).unwrap();
+        let fields: Vec<_> = said.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["error"], "{asked} {more}");
+    }
+    // Let in, but not asked for as it must be.
+    for bad in [
+        json!([]),
+        json!({}),
+        json!({"port": 70000}),
+        json!({"port": up, "path": 1}),
+        json!({"port": up, "replace": "x"}),
+    ] {
+        let answer = phone_says(phone, &prefix, link, AS_OWNER, &bad.to_string());
+        assert_eq!(status(&answer), 400, "{bad}: {}", text(&answer));
+    }
+    // None of those took an address: the owner's is the first link.
+    assert_eq!(
+        phone_pages(phone, &prefix),
+        json!({"pages": [], "why": null})
+    );
+    let made = phone_link(phone, &prefix, &json!({"port": up}));
+    let url = made["url"].as_str().unwrap_or_else(|| panic!("{made}"));
+    assert!(url.starts_with(PUBLISHED), "{url}");
+}
+
+/// The phone's list says each page by its project, command and port, and
+/// nothing else of it; why some may be missing, or none can be opened. The
+/// rest of phone access answers while it is looked for.
+#[test]
+fn the_phone_lists_the_pages_of_projects_and_says_nothing_else_of_them() {
+    let scratch = Scratch::new("gwlist");
+    let home = scratch.0.join("home");
+    let (shop, slow) = (home.join("shop"), home.join("slow"));
+    let up = ProjectServer::start(&shop, false);
+    // Told apart only once its time is up: the list takes that long.
+    let _quiet = ProjectServer::start(&slow, true);
+    std::fs::write(shop.join("package.json"), r#"{"name":"coffee-shop"}"#).unwrap();
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let asleep = |id: &str, folder: &PathBuf| json!({"id": id, "title": id, "cwd": folder, "hibernated": true});
+    let sessions = json!([asleep("a1", &shop), asleep("b1", &slow)]);
+    std::fs::write(state.join("sessions.json"), sessions.to_string()).unwrap();
+    let desktop = scratch.0.join("desktop");
+    std::fs::create_dir_all(desktop.join("devices")).unwrap();
+    let phone = free_port();
+    let client = serve(
+        &scratch,
+        phone,
+        free_port(),
+        &[],
+        &[
+            ("HOME", home.clone()),
+            ("GENTLE_SHELL_GPUI_DATA_DIR", desktop.clone()),
+        ],
+    );
+    let prefix = prefix_of(&client);
+
+    let listing = std::thread::spawn({
+        let prefix = prefix.clone();
+        move || phone_pages(phone, &prefix)
+    });
+    let mut meanwhile = 0;
+    while !listing.is_finished() {
+        let began = Instant::now();
+        let answer = phone_says(phone, &prefix, "GET /api/workspaces", AS_OWNER, "");
+        assert_eq!(status(&answer), 200, "{}", text(&answer));
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        meanwhile += usize::from(!listing.is_finished());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(meanwhile > 3, "{meanwhile}");
+    let program = std::env::current_exe().unwrap();
+    let command = program.file_name().unwrap().to_str().unwrap();
+    let page = json!({"project": "coffee-shop", "command": command, "port": up.port});
+    let listed = listing.join().unwrap();
+    assert_eq!(listed, json!({"pages": [page], "why": null}));
+
+    // The saved sessions can't be read: those of the sessions here.
+    std::fs::write(state.join("sessions.json"), "{not json").unwrap();
+    let listed = phone_pages(phone, &prefix);
+    assert_eq!(listed["pages"], json!([page]));
+    let missing = listed["why"].as_str().unwrap();
+    assert!(missing.contains("sessions.json"), "{missing}");
+    // Nor can the hub's port: no port is opened, and none is listed.
+    std::fs::write(desktop.join("devices/hub.json"), "").unwrap();
+    let listed = phone_pages(phone, &prefix);
+    assert_eq!(listed["pages"], json!([]));
+    let refused = listed["why"].as_str().unwrap();
+    assert!(refused.contains("devices/hub.json"), "{refused}");
+    for why in [missing, refused] {
+        assert!(!why.contains(scratch.0.to_str().unwrap()), "{why}");
+    }
+}
+
+/// A link the phone asks for is the one a client on this machine gets: it
+/// opens its page once, only a port links open, and with every address taken
+/// it says which pages are open, for the phone to name the one that goes. Its
+/// address is in no log.
+#[test]
+fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
+    let scratch = Scratch::new("gwasks");
+    let (one, two, three) = (Upstream::start(), Upstream::start(), Upstream::start());
+    let (phone, gateway) = (free_port(), free_port());
+    let client = serve(&scratch, phone, gateway, &["--web-local"], &[]);
+    publish(&scratch, &[gateway, gateway + 1]);
+    let prefix = prefix_of(&client);
+    let key = key_of(&scratch);
+    let ask = |sent: Value| phone_link(phone, &prefix, &sent);
+    let shows = |listener: u16, page: &Upstream| {
+        let cookies = cookies_of(&key, listener, page.port);
+        let shown = status(&get_at(listener, "/", &format!("Cookie: {cookies}\r\n"))) == 207;
+        if shown {
+            page.next();
+        }
+        shown
+    };
+    let mut codes = Vec::new();
+    // The link in `made`, at the address `at` this place: what follows it.
+    let mut target = |made: &Value, at: u16| {
+        let fields: Vec<_> = made.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["url"], "{made}");
+        let url = made["url"].as_str().unwrap();
+        let target = url.strip_prefix(&address(at)).expect(url).to_string();
+        codes.push(target.split_once("code=").expect(url).1.to_string());
+        target
+    };
+
+    let link = target(&ask(json!({"port": one.port, "path": "/doc?x=1"})), 0);
+    assert_eq!(goes_to(&get_at(gateway, &link, "")), "/doc?x=1");
+    turned_away(&get_at(gateway, &link, ""), "code");
+    assert!(shows(gateway, &one));
+
+    // Refused for what a client here is.
+    let refused = |port: u16, path: &str| {
+        let why = ask_link(&client, port, path).unwrap_err();
+        let said = ask(json!({"port": port, "path": path}));
+        assert_eq!(said, json!({"error": why}));
+    };
+    refused(phone, "/");
+    refused(gateway, "/");
+    refused(0, "/");
+    refused(two.port, "//elsewhere.example/");
+    refused(two.port, "docs");
+
+    let link = target(&ask(json!({"port": two.port})), 1);
+    assert_eq!(goes_to(&get_at(gateway + 1, &link, "")), "/");
+    // Every address taken: which are open, and nothing changes.
+    let full = ask(json!({"port": three.port, "path": "/"}));
+    let here = asked(&client, three.port, json!({}));
+    assert_eq!(
+        full,
+        json!({"error": here["message"], "pages": here["pages"]})
+    );
+    let open = json!([
+        {"port": one.port, "url": address(0)},
+        {"port": two.port, "url": address(1)},
+    ]);
+    assert_eq!(full["pages"], open);
+    assert!(shows(gateway, &one) && shows(gateway + 1, &two));
+    // The one named goes, once the new one is opened, and no other.
+    let named = json!({"port": three.port, "path": "/", "replace": two.port});
+    let link = target(&ask(named), 1);
+    assert!(shows(gateway + 1, &two));
+    assert_eq!(goes_to(&get_at(gateway + 1, &link, "")), "/");
+    assert!(shows(gateway + 1, &three) && !shows(gateway + 1, &two));
+    assert!(shows(gateway, &one));
+
+    // Switched off, both say why, and there is no link.
+    client
+        .send(&json!({"type": "web", "shareLinks": false}))
+        .unwrap();
+    wait_for("the links off", Duration::from_secs(10), || {
+        TcpStream::connect(("127.0.0.1", gateway)).is_err()
+    });
+    let why = ask_link(&client, one.port, "/").unwrap_err();
+    assert!(why.starts_with("links aren't shared"), "{why}");
+    assert_eq!(ask(json!({"port": one.port})), json!({"error": why}));
+    assert_eq!(
+        phone_pages(phone, &prefix),
+        json!({"pages": [], "why": why})
+    );
+
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert_eq!(codes.len(), 3);
+    for code in codes {
+        assert!(!log.contains(&code), "{log}");
+    }
+}
