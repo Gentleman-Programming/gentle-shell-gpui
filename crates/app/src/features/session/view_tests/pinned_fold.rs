@@ -369,6 +369,144 @@ fn pinning_opens_it_and_restoring_pins_does_not(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The open panel is the shown conversation's: another one starts folded,
+/// though it has a pinned surface too and no frame is drawn between them.
+#[gpui::test]
+fn another_conversation_starts_with_the_panel_folded(cx: &mut TestAppContext) {
+    let dir = data_dir("switch", None);
+    let (_root, view, cx) = narrow(cx, &dir);
+    let messages = |text: &str| {
+        let details = json!({"id": "plan", "version": 1, "kind": "checklist",
+            "title": "Plan", "spec": {"items": ["One"]}});
+        vec![
+            json!({"role": "user", "content": text}),
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "c", "name": gentle_core::genui::TOOL,
+                 "arguments": {"action": "show", "id": "plan", "kind": "checklist"}}]}),
+            json!({"role": "toolResult", "toolCallId": "c", "details": details,
+                "content": [{"type": "text", "text": "shown"}]}),
+            json!({"role": "user", "content": "thanks"}),
+        ]
+    };
+    // A server's snapshot brings the whole conversation at once.
+    let snapshot = |cx: &mut VisualTestContext, session: &str, messages: &[Value]| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Event(event)], window, cx);
+        });
+        settle(cx);
+    };
+    let mut shown = messages("hello");
+    snapshot(cx, "a", &shown);
+    click(cx, TOGGLE);
+    shown.push(json!({"role": "user", "content": "and more"}));
+    snapshot(cx, "a", &shown);
+    assert!(drawn(cx, PANEL), "the same one, further on");
+    snapshot(cx, "b", &messages("bye"));
+    assert!(drawn(cx, TOGGLE));
+    assert!(!drawn(cx, PANEL), "another session's snapshot");
+
+    // A switch asked here: its file and messages are two answers.
+    let file = dir.join("other.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let pins = json!({"sessions": {file.to_str().unwrap(): ["plan"]}});
+    std::fs::write(dir.join("genui-pins.json"), pins.to_string()).unwrap();
+    for frame_between in [true, false] {
+        click(cx, TOGGLE);
+        assert!(drawn(cx, PANEL));
+        if frame_between {
+            view.update(cx, |view, cx| {
+                view.reset_conversation();
+                view.sync_view(cx);
+                cx.notify();
+            });
+            settle(cx);
+        }
+        view.update(cx, |view, cx| {
+            if !frame_between {
+                view.reset_conversation();
+            }
+            view.session_file = Some(file.clone());
+            view.transcript.load_messages(&messages("switched"));
+            view.sync_view(cx);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(drawn(cx, TOGGLE));
+        assert!(!drawn(cx, PANEL), "a frame between: {frame_between}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Folding takes the keyboard from the surface the panel showed, which isn't
+/// the tab last chosen while that one is expanded or the agent closed it.
+#[gpui::test]
+fn folding_gives_the_keyboard_back_whichever_surface_had_it(cx: &mut TestAppContext) {
+    let dir = data_dir("keyboard", None);
+    let (root, view, cx) = narrow(cx, &dir);
+    let composer_focused = |cx: &mut VisualTestContext| {
+        settle(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.keyboard_target(cx).is_focused(window)
+        })
+    };
+    let expand = |cx: &mut VisualTestContext, id: Option<&str>| {
+        view.update(cx, |view, cx| {
+            view.genui.set_expanded(id.map(str::to_string), cx);
+            cx.notify();
+        });
+        settle(cx);
+    };
+    // "plan" beside the expanded "other", as the chosen tab or in its place.
+    for chosen in ["plan", "other"] {
+        resize(&root, cx, 1000.);
+        view.update(cx, |view, cx| view.genui.pin(chosen, true, None, cx));
+        expand(cx, Some("other"));
+        click(cx, "genui-item-i1");
+        assert!(!composer_focused(cx));
+        resize(&root, cx, 500.);
+        assert!(composer_focused(cx), "{chosen} chosen, other expanded");
+        expand(cx, None);
+    }
+
+    // The expanded surface itself is in sight: it keeps the keyboard.
+    resize(&root, cx, 1000.);
+    view.update(cx, |view, cx| view.genui.pin("plan", true, None, cx));
+    expand(cx, Some("plan"));
+    click(cx, "genui-item-i1");
+    let focused = cx.update(|window, cx| window.focused(cx));
+    resize(&root, cx, 500.);
+    assert!(focused.is_some());
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), focused);
+    expand(cx, None);
+
+    // The agent closes the chosen tab: the other one takes its place.
+    resize(&root, cx, 1000.);
+    view.update(cx, |view, cx| {
+        view.genui.pin("other", true, None, cx);
+        view.transcript.items.push(Item::Tool {
+            call_id: "call-close".into(),
+            name: gentle_core::genui::TOOL.into(),
+            args: json!({"action": "close", "id": "other"}),
+            status: ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: json!({"id": "other", "version": 3, "kind": "checklist",
+                "title": "other", "spec": null, "closed": true}),
+            duration_ms: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        cx.notify();
+    });
+    click(cx, "genui-item-i1");
+    assert!(!composer_focused(cx));
+    resize(&root, cx, 500.);
+    assert!(composer_focused(cx), "the chosen tab closed");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Folding, opening and going back beside the conversation move the same
 /// live view: its scroll, its selection and its unsent edits stay.
 #[gpui::test]

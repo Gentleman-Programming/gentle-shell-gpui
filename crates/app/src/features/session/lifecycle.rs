@@ -1044,6 +1044,8 @@ impl SessionView {
         self.backend.preload = Preload::Off;
         self.markdown.clear();
         self.expanded.clear();
+        // The next one's pinned surfaces wait behind their button.
+        self.genui.set_pinned_open(false);
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
         self.activity.phase = None;
