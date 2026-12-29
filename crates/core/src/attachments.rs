@@ -744,7 +744,8 @@ pub fn expandable(text: &str) -> bool {
 /// put back into it as plain text ([`expand_token`]), or `None` when that
 /// would change what is sent: the paste holds a token of its own
 /// ([`expandable`]), its text joins what is around its chip into a token,
-/// or it starts the message with `!` or `/`, which would make it a command.
+/// or the message would start with `!` or `/`, which could make it a
+/// command.
 /// Expanding is only ever a change of how the composer shows the message.
 pub fn expansion(text: &str, n: usize, pasted: &[PastedText]) -> Option<String> {
     let ix = n.checked_sub(1)?;
@@ -777,7 +778,11 @@ pub fn expansion(text: &str, n: usize, pasted: &[PastedText]) -> Option<String> 
         .count();
     let tokens_kept = count(&out, Kind::Pasted) + own == count(text, Kind::Pasted)
         && count(&out, Kind::Image) == count(text, Kind::Image);
-    (same && tokens_kept && command(text) == command(&out)).then_some(out)
+    // Never a message that starts with `!` or `/`: once its last paste is
+    // gone, sending would run it as a command (`/exit` closes the tab) where
+    // the paste kept it a prompt. Refused even when the composer already
+    // started that way.
+    (same && tokens_kept && !command(&out)).then_some(out)
 }
 
 /// `text` with every token of paste `n` (of `count` attached) replaced by
@@ -867,6 +872,11 @@ mod tests {
             expansion("[Pasted text #1]1] [Pasted text #2]", 1, &joins),
             None,
             "its end and the text after the chip would make a token"
+        );
+        assert_eq!(
+            expansion("/[Pasted text #1]", 1, &[paste(&format!("exit{lines}"))]),
+            None,
+            "a slash before the chip would make /exit a command once the paste is gone"
         );
         for start in ["!echo ", "/exit"] {
             let command = [paste(&format!("{start}{lines}"))];
