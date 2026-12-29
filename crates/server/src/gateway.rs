@@ -18,8 +18,13 @@
 //!   key: [`Target::cookie`]), keep the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
 //!   and 303 to `path` on it (`/` by default). Without the key, or with
-//!   another, 404 before its other parameters are looked at (once let in,
-//!   its form and method checked), and nothing is set.
+//!   another, refused before its other parameters are looked at (once let
+//!   in, its form and method checked), and nothing is set. Refused for
+//!   whatever reason, it is never answered at its own address, which has the
+//!   key and stays in the history every page shares: 303 to the page that
+//!   says why ([`turn_away`]).
+//! - `GET /__gentle/refused/<code>`: why a link wasn't opened, one of the
+//!   fixed texts of [`Reason`], with its status.
 //! - `GET /__gentle/health`: `{"ok":true}`.
 //! - Any other path under `/__gentle/` is 404 (another method, 405): never
 //!   the preview's.
@@ -38,7 +43,9 @@
 //!   The request head is rewritten as if made on this machine
 //!   ([`forward_head`]): `Host: localhost:<port>`, an `Origin`
 //!   `http://localhost:<port>`, no header that says otherwise
-//!   (`Tailscale-*`, `X-Forwarded-*`, `Forwarded`), no [`COOKIE`] nor
+//!   (`Tailscale-*`, `X-Forwarded-*`, `Forwarded`), none of what the
+//!   owner's own proxy adds of who signed in ([`PROXY_HEADERS`],
+//!   [`PROXY_COOKIE_STARTS`]), no [`COOKIE`] nor
 //!   [`KEY_COOKIE`] (other cookies stay), no `If-None-Match` nor
 //!   `If-Modified-Since` on a `GET` or `HEAD` (what the browser stored may
 //!   be another preview's; any other method's say when to write, and stay),
@@ -74,8 +81,8 @@
 //! `SameSite=Lax`, so a page of another site can't make the phone's browser
 //! send them along with a subrequest, which then gets 404; nor can a
 //! previewed page's scripts read the key to open another preview with
-//! `/__gentle/open` (the URL that carries it is only answered with a
-//! redirect), nor name another preview with a
+//! `/__gentle/open` (the URL that carries it is only answered with
+//! redirects, whatever comes of it), nor name another preview with a
 //! [`COOKIE`] of their own for a path of theirs, which the browser would
 //! send first: they can't sign it. A request
 //! that names an `Origin` other than the gateway's own as the browser sees
@@ -147,7 +154,173 @@ pub const DEFAULT_PORT: u16 = 47474;
 
 /// Why this machine's port isn't opened as a page: a service of its own has
 /// it. None for any other.
-pub type OwnPort = Box<dyn Fn(u16) -> Option<String> + Send + Sync>;
+pub type OwnPort = Box<dyn Fn(u16) -> Option<(Reason, String)> + Send + Sync>;
+
+/// Why a link isn't opened, as the page that says so knows it: only its
+/// [`Self::code`] is in that page's address, so a link can't have it show
+/// words of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    NotLetIn,
+    Key,
+    Link,
+    Request,
+    Method,
+    Late,
+    TooLong,
+    Busy,
+    Machine,
+    NoPort,
+    PhoneAccess,
+    Links,
+    Tailnet,
+    Agents,
+    Pairing,
+    Devices,
+    DevicesUnread,
+    Stopping,
+}
+
+impl Reason {
+    const ALL: [Self; 18] = [
+        Self::NotLetIn,
+        Self::Key,
+        Self::Link,
+        Self::Request,
+        Self::Method,
+        Self::Late,
+        Self::TooLong,
+        Self::Busy,
+        Self::Machine,
+        Self::NoPort,
+        Self::PhoneAccess,
+        Self::Links,
+        Self::Tailnet,
+        Self::Agents,
+        Self::Pairing,
+        Self::Devices,
+        Self::DevicesUnread,
+        Self::Stopping,
+    ];
+
+    /// Its name in the address of its page, the status that page has, and
+    /// what it says.
+    fn said(self) -> (&'static str, u16, &'static str) {
+        match self {
+            Self::NotLetIn => (
+                "not-let-in",
+                403,
+                "This link wasn't opened: only this machine's owner is let in.",
+            ),
+            Self::Key => (
+                "key",
+                404,
+                "This link wasn't opened: its key isn't the one this machine has now. Open it \
+                 again with the current one.",
+            ),
+            Self::Link => (
+                "link",
+                400,
+                "This link wasn't opened: it isn't written as it should be. It names a machine, \
+                 a port from 1 to 65535 and, if any, a path that starts with one /.",
+            ),
+            Self::Request => (
+                "request",
+                400,
+                "This link wasn't opened: the request for it can't be read.",
+            ),
+            Self::Method => (
+                "method",
+                405,
+                "This link wasn't opened: links are opened with GET only.",
+            ),
+            Self::Late => (
+                "late",
+                408,
+                "This link wasn't opened: the request for it took too long to arrive.",
+            ),
+            Self::TooLong => (
+                "too-long",
+                431,
+                "This link wasn't opened: the request for it is too long.",
+            ),
+            Self::Busy => (
+                "busy",
+                503,
+                "This link wasn't opened: too many connections were open at once. Open it again.",
+            ),
+            Self::Machine => (
+                "machine",
+                404,
+                "This link wasn't opened: it is for another machine, and only this one's pages \
+                 can be opened here.",
+            ),
+            Self::NoPort => (
+                "no-port",
+                403,
+                "This link wasn't opened: no page is ever on port 0.",
+            ),
+            Self::PhoneAccess => (
+                "phone-access",
+                403,
+                "This link wasn't opened: its port is phone access's, never a page's.",
+            ),
+            Self::Links => (
+                "links",
+                403,
+                "This link wasn't opened: its port is the one links open through, never a page's.",
+            ),
+            Self::Tailnet => (
+                "tailnet",
+                403,
+                "This link wasn't opened: its port is this server's own, for the tailnet.",
+            ),
+            Self::Agents => (
+                "agents",
+                403,
+                "This link wasn't opened: its port is this server's own, for messages between \
+                 agents.",
+            ),
+            Self::Pairing => (
+                "pairing",
+                403,
+                "This link wasn't opened: its port is this server's own, for devices that pair.",
+            ),
+            Self::Devices => (
+                "devices",
+                403,
+                "This link wasn't opened: its port is the desktop app's device hub's.",
+            ),
+            Self::DevicesUnread => (
+                "devices-unread",
+                403,
+                "This link wasn't opened: which port the desktop app's device hub has can't be \
+                 read (devices/hub.json in the app's data), so no port is opened.",
+            ),
+            Self::Stopping => (
+                "stopping",
+                403,
+                "This link wasn't opened: this machine's server is stopping.",
+            ),
+        }
+    }
+
+    fn code(self) -> &'static str {
+        self.said().0
+    }
+
+    fn status(self) -> u16 {
+        self.said().1
+    }
+
+    /// The one named `code`.
+    fn named(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.code() == code)
+    }
+}
+
+/// Why a request isn't served: which [`Reason`], and in detail.
+type Refused = (Reason, String);
 
 /// The cookie that names the preview: `<machine>:<port>:<signature>`, the
 /// signature the gateway's key's ([`Target::cookie`]).
@@ -159,6 +332,29 @@ const KEY_COOKIE: &str = "__gentle_key";
 
 /// Where the gateway's own paths are, never the preview's.
 const RESERVED: &str = "/__gentle/";
+
+/// The path that opens a page, with the key in its query.
+const OPEN: &str = "/__gentle/open";
+
+/// Where the pages that say why a link wasn't opened are: a [`Reason::code`]
+/// follows.
+const REFUSED: &str = "/__gentle/refused/";
+
+/// The headers a proxy that knows who signed in sets besides the one the
+/// gateway reads, all credentials or names of the owner: Cloudflare Access's
+/// and oauth2-proxy's by how they begin, Authelia's (and others') whole.
+/// Lowercase. `X-Forwarded-*` never passes, whoever set it.
+const PROXY_HEADER_STARTS: [&str; 2] = ["cf-access-", "x-auth-request-"];
+const PROXY_HEADERS: [&str; 4] = [
+    "remote-user",
+    "remote-email",
+    "remote-groups",
+    "remote-name",
+];
+
+/// How the cookies those proxies keep who signed in with begin: Cloudflare
+/// Access's, and oauth2-proxy's (`_oauth2_proxy_0`, `_oauth2_proxy_csrf`).
+const PROXY_COOKIE_STARTS: [&str; 2] = ["CF_Authorization", "_oauth2_proxy"];
 
 /// The most connections served at once, spliced ones included.
 const CONNECTIONS: usize = 128;
@@ -423,24 +619,31 @@ impl Gate {
         cookies(request, KEY_COOKIE).any(|given| self.is_key(given))
     }
 
-    /// Whether `target` may be previewed; the status and why not.
-    fn previewable(&self, target: &Target) -> Result<(), (u16, String)> {
+    /// Whether `target` may be previewed; why not.
+    fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {
-            0 => Some("no page is on it".to_string()),
-            port if port == self.phone => Some("it is phone access's".into()),
-            port if port == self.port => Some("it is the one links open through".into()),
+            0 => Some((Reason::NoPort, "no page is on it".to_string())),
+            port if port == self.phone => {
+                Some((Reason::PhoneAccess, "it is phone access's".into()))
+            }
+            port if port == self.port => {
+                Some((Reason::Links, "it is the one links open through".into()))
+            }
             port => (self.own)(port),
         };
-        if let Some(why) = own {
+        if let Some((reason, why)) = own {
             let port = target.port;
-            return Err((403, format!("port {port} can't be opened as a page: {why}")));
+            return Err((
+                reason,
+                format!("port {port} can't be opened as a page: {why}"),
+            ));
         }
         if target.machine != THIS {
             let why = format!(
                 "pages of {:?} can't be opened here, only this machine's",
                 target.machine
             );
-            return Err((404, why));
+            return Err((Reason::Machine, why));
         }
         Ok(())
     }
@@ -834,11 +1037,19 @@ impl Busy {
     }
 }
 
-/// Answer `client` 503, with `Retry-After: 1`, and close it.
+/// Answer `client` 503, with `Retry-After: 1`, and close it; one that asks
+/// to open a page, as [`turn_away`] does. It has [`LINGER`] to say what it
+/// asks for.
 fn refuse(mut client: TcpStream) {
     let _ = client.set_write_timeout(Some(LINGER));
-    let why =
-        json!({"error": "the preview gateway is busy: too many connections at once"}).to_string();
+    let why = "the preview gateway is busy: too many connections at once";
+    if opens(&target_of(&request_line(&mut client))) {
+        if see_why(&mut client, Reason::Busy, why).is_ok() {
+            finish(&client);
+        }
+        return;
+    }
+    let why = json!({ "error": why }).to_string();
     let head = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nRetry-After: 1\r\nCache-Control: no-store\r\n\
@@ -852,6 +1063,25 @@ fn refuse(mut client: TcpStream) {
     if answered.is_ok() {
         finish(&client);
     }
+}
+
+/// What `client` sends until its request's first line is whole, within
+/// [`LINGER`].
+fn request_line(client: &mut TcpStream) -> Vec<u8> {
+    let until = Instant::now() + LINGER;
+    let mut came = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !came.trim_ascii_start().contains(&b'\n') && came.len() < web::HEAD_LIMIT {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || client.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match client.read(&mut chunk) {
+            Ok(read @ 1..) => came.extend_from_slice(&chunk[..read]),
+            _ => break,
+        }
+    }
+    came
 }
 
 fn accept(
@@ -894,6 +1124,51 @@ fn failed(stream: &mut TcpStream, (status, why): (u16, String)) {
     let _ = web::reply(stream, status, &json!({"error": why}));
 }
 
+/// Answer the request for `target` (as sent) that it isn't served, and why.
+/// One that opens a page is sent to another address that says so, never
+/// answered at its own: the key is in it, and every page opened later could
+/// read it there in the history they share.
+fn turn_away(client: &mut TcpStream, target: &str, (reason, why): Refused) {
+    if opens(target) {
+        let _ = see_why(client, reason, &why);
+    } else {
+        failed(client, (reason.status(), why));
+    }
+}
+
+/// Whether `target`, as sent, opens a page and says anything of it: whatever
+/// that is, it may hold the key, under another name or beside what can't be
+/// read.
+fn opens(target: &str) -> bool {
+    target
+        .split_once('?')
+        .is_some_and(|(path, _)| web::decode(path).as_deref() == Some(OPEN))
+}
+
+/// The target of the request that begins `came`, as sent; as much of it as
+/// came.
+fn target_of(came: &[u8]) -> String {
+    let line = came.trim_ascii_start().split(|byte| *byte == b'\n').next();
+    let target = line.and_then(|line| line.split(|byte| *byte == b' ').nth(1));
+    String::from_utf8_lossy(target.unwrap_or_default()).into_owned()
+}
+
+/// 303 to the page that says `reason`, with `why` in detail for who doesn't
+/// follow it.
+fn see_why(stream: &mut impl Write, reason: Reason, why: &str) -> std::io::Result<()> {
+    let why = json!({ "error": why }).to_string();
+    let head = format!(
+        "HTTP/1.1 303 See Other\r\nLocation: {REFUSED}{}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+         Connection: close\r\n\r\n{why}",
+        reason.code(),
+        why.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
 /// What a request leaves its connection to.
 enum Next {
     /// Read the next request on it: what came of that already.
@@ -919,10 +1194,15 @@ fn serve(
         let mut came = Vec::new();
         let mut first = true;
         sending = loop {
-            let asked = match next_request(&mut client, came, first) {
+            let asked = match next_request(&mut client, &mut came, first) {
                 Ok(asked) => asked,
-                Err(Some(error)) => {
-                    failed(&mut client, error);
+                Err(Some((status, why))) => {
+                    let reason = match status {
+                        408 => Reason::Late,
+                        431 => Reason::TooLong,
+                        _ => Reason::Request,
+                    };
+                    turn_away(&mut client, &target_of(&came), (reason, why));
                     break None;
                 }
                 // A later request that never began.
@@ -957,13 +1237,14 @@ struct Asked {
     persistent: bool,
 }
 
-/// The next request on `client`, `came` what arrived of it already. The first comes whole within phone
+/// The next request on `client`, `came` what arrived of it already, and then
+/// what did when it can't be read. The first comes whole within phone
 /// access's read deadline; a later one begins within [`KEEP_IDLE`], then
 /// has as long. The status and why it can't be read; none when a later one
 /// never began (the connection idle, closed or cut).
 fn next_request(
     client: &mut TcpStream,
-    mut came: Vec<u8>,
+    came: &mut Vec<u8>,
     first: bool,
 ) -> Result<Asked, Option<(u16, String)>> {
     let mut idle = !first && came.is_empty();
@@ -972,10 +1253,10 @@ fn next_request(
     let mut chunk = [0u8; 4096];
     loop {
         if !came.is_empty()
-            && let Some((length, request)) = web::parse_head(&came).map_err(Some)?
+            && let Some((length, request)) = web::parse_head(came).map_err(Some)?
         {
             let rest = came.split_off(length);
-            let persistent = persistent(&came, &request);
+            let persistent = persistent(came, &request);
             return Ok(Asked {
                 request,
                 rest,
@@ -1048,7 +1329,7 @@ fn answer(
             "preview gateway: refused {} {}: {why}",
             request.method, request.path
         );
-        failed(client, (403, why));
+        turn_away(client, &request.target, (Reason::NotLetIn, why));
         return Next::Close(None);
     }
     let refused = if request.method == "CONNECT" || !request.target.starts_with('/') {
@@ -1059,13 +1340,14 @@ fn answer(
         None
     };
     if let Some(why) = refused {
-        failed(client, (400, why));
+        turn_away(client, &request.target, (Reason::Request, why));
         return Next::Close(None);
     }
     match request.path.strip_prefix(RESERVED) {
         None => return proxy(client, request, rest, persistent, gate, stop, spliced),
         Some(_) if request.method != "GET" => {
-            failed(client, (405, "that method is not served there".into()));
+            let why = "that method is not served there".to_string();
+            turn_away(client, &request.target, (Reason::Method, why));
         }
         Some("health") => {
             let _ = web::reply(client, 200, &json!({"ok": true}));
@@ -1075,8 +1357,15 @@ fn answer(
                 let secure = gate.scheme(request) == "https";
                 let _ = see_other(client, &target, &path, &gate.key, secure);
             }
-            Err(error) => failed(client, error),
+            Err(refused) => turn_away(client, &request.target, refused),
         },
+        Some(_)
+            if let Some(reason) = request.path.strip_prefix(REFUSED).and_then(Reason::named) =>
+        {
+            let (_, status, text) = reason.said();
+            let kind = "text/plain; charset=utf-8";
+            let _ = web::send(client, status, kind, text.as_bytes(), true);
+        }
         Some(_) => failed(client, (404, "not found".into())),
     }
     Next::Close(None)
@@ -1108,23 +1397,23 @@ fn finish(client: &TcpStream) {
 
 /// `GET /__gentle/open`: the preview it chooses and where to go on it. Not
 /// found without the gateway's key, whatever else it says.
-fn open(request: &Request, gate: &Gate) -> Result<(Target, String), (u16, String)> {
+fn open(request: &Request, gate: &Gate) -> Result<(Target, String), Refused> {
     if !request.query("key").is_some_and(|key| gate.is_key(key)) {
-        return Err((404, "not found".into()));
+        return Err((Reason::Key, "not found".into()));
     }
     let machine = request
         .query("machine")
         .filter(|machine| !machine.is_empty())
-        .ok_or((400, "machine is required".to_string()))?;
+        .ok_or((Reason::Link, "machine is required".to_string()))?;
     let port = request
         .query("port")
-        .ok_or((400, "port is required".to_string()))?
+        .ok_or((Reason::Link, "port is required".to_string()))?
         .parse::<u16>()
-        .map_err(|_| (400, "port must be a port number".to_string()))?;
+        .map_err(|_| (Reason::Link, "port must be a port number".to_string()))?;
     let path = request.query("path").unwrap_or("/");
     if !on_the_preview(path) {
         return Err((
-            400,
+            Reason::Link,
             "path must be a path on the preview, starting with /".into(),
         ));
     }
@@ -1159,7 +1448,7 @@ fn see_other(
         "HTTP/1.1 303 See Other\r\nLocation: {path}\r\n\
          Set-Cookie: {COOKIE}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
          Set-Cookie: {KEY_COOKIE}={key}; Path=/; HttpOnly; SameSite=Lax{secure}\r\n\
-         Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         target.cookie(key)
     );
     stream.write_all(head.as_bytes())?;
@@ -1219,8 +1508,8 @@ fn proxy(
         );
         return Next::Close(None);
     };
-    if let Err(error) = gate.previewable(&target) {
-        failed(client, error);
+    if let Err((reason, why)) = gate.previewable(&target) {
+        failed(client, (reason.status(), why));
         return Next::Close(None);
     }
     if fetches_service_worker(request) {
@@ -1911,18 +2200,27 @@ fn fetches_service_worker(request: &Request) -> bool {
 
 /// `request`'s head as the dev server on `port` gets it: as if made on this
 /// machine, without what only the gateway reads (its cookies, the key's
-/// too, and `identity`, the header that names who signed in), what says it
+/// too, and `identity`, the header that names who signed in), what else the
+/// owner's proxy says of them behind one ([`PROXY_HEADERS`]), what says it
 /// came from elsewhere (its public host would contradict `Host` and `Origin`),
 /// what a `GET` or `HEAD` asks about an answer the browser stored, perhaps
 /// another preview's, nor what its `Connection` names ([`named_by_connection`]).
 fn forward_head(request: &Request, port: u16, identity: Option<&str>) -> String {
     let upgrade = upgrades(request);
     let named = named_by_connection(fields(request), upgrade);
+    // Else they are the page's own.
+    let behind_proxy = identity.is_some();
     // Of any other method, they say when to write.
     let reads = matches!(request.method.as_str(), "GET" | "HEAD");
     let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
     for (name, value) in &request.headers {
         let lower = name.to_ascii_lowercase();
+        if behind_proxy
+            && (PROXY_HEADERS.contains(&lower.as_str())
+                || PROXY_HEADER_STARTS.iter().any(|own| lower.starts_with(own)))
+        {
+            continue;
+        }
         if named.contains(&lower) || identity.is_some_and(|own| own.eq_ignore_ascii_case(name)) {
             continue;
         }
@@ -1935,7 +2233,10 @@ fn forward_head(request: &Request, port: u16, identity: Option<&str>) -> String 
                     .map(str::trim)
                     .filter(|pair| {
                         let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
-                        !pair.is_empty() && ![COOKIE, KEY_COOKIE].contains(&name.trim())
+                        let name = name.trim();
+                        let proxys = behind_proxy
+                            && PROXY_COOKIE_STARTS.iter().any(|own| name.starts_with(own));
+                        !pair.is_empty() && !proxys && ![COOKIE, KEY_COOKIE].contains(&name)
                     })
                     .collect::<Vec<_>>();
                 if kept.is_empty() {
@@ -2053,6 +2354,33 @@ mod tests {
         assert!(!upgrades(&request(
             "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n"
         )));
+    }
+
+    /// Only behind the owner's proxy is a header or a cookie with a proxy's
+    /// name that proxy's: else it is the page's own, and stays; as do names
+    /// that only look like them.
+    #[test]
+    fn a_proxys_credentials_are_dropped_only_behind_one() {
+        let sent = request(
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Me: me\r\nCF-Access-Jwt-Assertion: j\r\n\
+             Remote-User: me\r\nRemote-Username: kept\r\nX-Auth-Request-Email: me\r\n\
+             X-Auth: kept\r\nAuthorization: Bearer page\r\n\
+             Cookie: CF_Authorization=j; a=1; _oauth2_proxy_1=s; cf_authorization=kept\r\n\r\n",
+        );
+        assert_eq!(
+            forward_head(&sent, 80, Some("x-me")),
+            "GET / HTTP/1.1\r\nHost: localhost:80\r\nRemote-Username: kept\r\n\
+             X-Auth: kept\r\nAuthorization: Bearer page\r\n\
+             Cookie: a=1; cf_authorization=kept\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            forward_head(&sent, 80, None),
+            "GET / HTTP/1.1\r\nHost: localhost:80\r\nX-Me: me\r\n\
+             CF-Access-Jwt-Assertion: j\r\nRemote-User: me\r\nRemote-Username: kept\r\n\
+             X-Auth-Request-Email: me\r\nX-Auth: kept\r\nAuthorization: Bearer page\r\n\
+             Cookie: CF_Authorization=j; a=1; _oauth2_proxy_1=s; cf_authorization=kept\r\n\
+             Connection: close\r\n\r\n"
+        );
     }
 
     /// `named` (`<machine>:<port>`) signed with [`KEY`], computed
@@ -2197,7 +2525,7 @@ mod tests {
                 &gate,
             )
             .map(|(target, path)| (target.named(), path))
-            .map_err(|(status, _)| status)
+            .map_err(|(reason, _)| reason.status())
         };
         let open = |query: &str| opened(&format!("{query}&key={KEY}"));
         // Without the key, or with another: not found, whatever else it says.

@@ -122,7 +122,7 @@ pub const DEFAULT_PORT: u16 = 47472;
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// The longest request head, and body.
-const HEAD_LIMIT: usize = 16 * 1024;
+pub(crate) const HEAD_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
 /// A message to the agent may carry images the phone already shrank: its
 /// body may be larger, and take longer to arrive over a phone's network.
@@ -1087,7 +1087,7 @@ fn split_target(target: &str) -> Option<(String, HashMap<String, String>)> {
 
 /// `text` with its `%XX` escapes and `+` decoded; none when they aren't
 /// UTF-8 or are cut short.
-fn decode(text: &str) -> Option<String> {
+pub(crate) fn decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

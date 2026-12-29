@@ -66,6 +66,11 @@ impl Pairing {
         }
     }
 
+    /// The port it listens on, whether it does now or not.
+    pub fn port(&self) -> u16 {
+        self.setting.port
+    }
+
     pub fn status(&self) -> Hosting {
         Hosting {
             setting: self.setting,

@@ -489,6 +489,27 @@ fn refusal(status: u16, why: &str) -> String {
     )
 }
 
+/// Why `/__gentle/open` turned a link away, in `answer`: always a redirect to
+/// the page that says so for `code`, off the address that carries the key,
+/// which nothing in it repeats, with nothing set nor stored.
+fn turned_away(answer: &[u8], code: &str) -> String {
+    let said = text(answer);
+    let (head, body) = said.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        head,
+        format!(
+            "HTTP/1.1 303 See Other\r\nLocation: /__gentle/refused/{code}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+             Connection: close",
+            body.len()
+        ),
+        "{said}"
+    );
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["error"].as_str().unwrap().to_string()
+}
+
 /// The gateway's 409: no preview chosen, closing its connection.
 fn no_preview() -> String {
     let body = "No page is chosen here: open its link again.";
@@ -627,7 +648,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
             &format!("/__gentle/open?machine=this&port={up}&key={key}&{bad}"),
             owner,
         );
-        assert_eq!(status(&answer), 400, "{bad}: {}", text(&answer));
+        turned_away(&answer, "link");
     }
     for bad in [
         "machine=this",
@@ -636,7 +657,7 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
         "machine=this&port=70000",
     ] {
         let answer = get(&format!("/__gentle/open?{bad}&key={key}"), owner);
-        assert_eq!(status(&answer), 400, "{bad}: {}", text(&answer));
+        turned_away(&answer, "link");
     }
     let answer = get("/__gentle/other", owner);
     assert_eq!(status(&answer), 404, "{}", text(&answer));
@@ -750,12 +771,12 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
     drop(socket);
 
     // Not a preview: no port, phone access, the gateway itself.
-    for port in [0, phone, gateway] {
+    for (port, code) in [(0, "no-port"), (phone, "phone-access"), (gateway, "links")] {
         let answer = get(
             &format!("/__gentle/open?machine=this&port={port}&key={key}"),
             owner,
         );
-        assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
+        turned_away(&answer, code);
         let answer = get(
             "/",
             &format!(
@@ -770,10 +791,9 @@ fn the_gateway_lets_the_owner_preview_a_local_port_through_tailscale_serve() {
         &format!("/__gentle/open?machine=ssh%3A%2F%2Fme%40box&port={up}&key={key}"),
         owner,
     );
-    assert_eq!(status(&answer), 404, "{}", text(&answer));
     assert_eq!(
-        serde_json::from_str::<Value>(&body(&answer)).unwrap(),
-        json!({"error": "pages of \"ssh://me@box\" can't be opened here, only this machine's"})
+        turned_away(&answer, "machine"),
+        "pages of \"ssh://me@box\" can't be opened here, only this machine's"
     );
     let answer = get(
         "/",
@@ -1108,6 +1128,11 @@ fn the_gateway_caps_its_connections() {
     let scratch = Scratch::new("gwcap");
     let (_client, gateway) = serve_local(&scratch);
     let get = format!("GET /__gentle/health HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\n\r\n");
+    let key = key_of(&scratch);
+    let open = format!(
+        "GET /__gentle/open?machine=this&port=80&key={key} HTTP/1.1\r\n\
+         Host: 127.0.0.1:{gateway}\r\n\r\n"
+    );
     let why = r#"{"error":"the preview gateway is busy: too many connections at once"}"#;
     let busy = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
@@ -1130,14 +1155,20 @@ fn the_gateway_caps_its_connections() {
             let answer = closed(gateway, get.as_bytes());
             assert_eq!(text(&answer), busy);
         }
+        // Nor is a link's own address left on the screen then.
+        assert_eq!(
+            turned_away(&closed(gateway, open.as_bytes()), "busy"),
+            "the preview gateway is busy: too many connections at once"
+        );
         // One leaves and another takes its place: still the same burst.
         let mut held = held;
         drop(held.pop());
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(20);
         let taken = loop {
             let mut socket = TcpStream::connect(("127.0.0.1", gateway)).unwrap();
+            // Past the 2 s a refused one has to say what it asks for.
             socket
-                .set_read_timeout(Some(Duration::from_millis(300)))
+                .set_read_timeout(Some(Duration::from_secs(4)))
                 .unwrap();
             match socket.read(&mut [0u8; 64]) {
                 // Told it's busy: the one that left isn't gone yet.
@@ -1260,7 +1291,7 @@ fn the_gateway_follows_phone_access_to_another_port() {
             .as_bytes(),
         )
     };
-    assert_eq!(status(&open(old)), 403);
+    turned_away(&open(old), "phone-access");
     assert_eq!(status(&proxied(old)), 403);
 
     client.send(&json!({"type": "web", "port": new})).unwrap();
@@ -1280,7 +1311,7 @@ fn the_gateway_follows_phone_access_to_another_port() {
         &format!("GET /__gentle/health HTTP/1.1\r\n{host}\r\n"),
     );
     assert_eq!(status(&answer), 200, "{}", text(&answer));
-    assert_eq!(status(&open(new)), 403);
+    turned_away(&open(new), "phone-access");
     assert_eq!(status(&proxied(new)), 403);
 
     // Something else listening on the old port now is previewed.
@@ -1673,6 +1704,9 @@ fn the_gateway_lets_in_only_with_its_key() {
 
     // Opening: only with the key; without it, nothing to tell, not even
     // what is malformed.
+    let no_key = |answer: &[u8], what: &str| {
+        assert_eq!(turned_away(answer, "key"), "not found", "{what}");
+    };
     let open = format!("/__gentle/open?machine=this&port={up}");
     for query in [
         String::new(),
@@ -1683,10 +1717,11 @@ fn the_gateway_lets_in_only_with_its_key() {
         format!("&key={}", key.to_ascii_uppercase()),
         format!("&Key={key}"),
     ] {
-        not_found(&get(&format!("{open}{query}"), ""), &query);
+        no_key(&get(&format!("{open}{query}"), ""), &query);
     }
-    not_found(&get("/__gentle/open?machine=this&port=x", ""), "malformed");
-    not_found(
+    no_key(&get("/__gentle/open?machine=this&port=x", ""), "malformed");
+    not_found(&get("/__gentle/open", ""), "nothing asked");
+    no_key(
         &get(&open, &format!("Cookie: __gentle_key={key}\r\n")),
         "the key as a cookie",
     );
@@ -1805,7 +1840,7 @@ fn the_gateway_lets_in_only_with_its_key() {
     let rotated = key_of(&scratch);
     assert_ne!(rotated, key);
     not_found(&get("/x", &with(&key)), "the old key");
-    not_found(&get(&format!("{open}&key={key}"), ""), "the old key");
+    no_key(&get(&format!("{open}&key={key}"), ""), "the old key");
     // The preview chosen under the old key isn't one under the new.
     let answer = get(
         "/x",
@@ -3183,6 +3218,16 @@ fn the_gateway_lets_no_browser_store_a_preview() {
     });
     let (_client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
+    // The next request for `path`: another program of the machine may send
+    // the dev server's port one of its own (`GET /`), which isn't ours.
+    let asked = |path: &str| loop {
+        let head = heads
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request reached the dev server");
+        if head.split(' ').nth(1) == Some(path) {
+            break head;
+        }
+    };
     let ask = |method: &str, path: &str, more: &str| {
         let answer = closed(
             gateway,
@@ -3202,7 +3247,7 @@ fn the_gateway_lets_no_browser_store_a_preview() {
         get("/app.js", close),
         format!("HTTP/1.1 200 OK\r\nETag: \"a\"\r\nContent-Length: 2\r\n{none}ok")
     );
-    heads.recv().unwrap();
+    asked("/app.js");
     assert_eq!(
         get(
             "/same",
@@ -3214,7 +3259,7 @@ fn the_gateway_lets_no_browser_store_a_preview() {
         format!("HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n{none}")
     );
     assert_eq!(
-        heads.recv().unwrap(),
+        asked("/same"),
         format!(
             "GET /same HTTP/1.1\r\nHost: localhost:{port}\r\nX-Kept: 1\r\n\
              Connection: close\r\n\r\n"
@@ -3227,12 +3272,12 @@ fn the_gateway_lets_no_browser_store_a_preview() {
         ("PATCH", conditions),
         ("DELETE", conditions),
     ] {
-        let answer = ask(method, "/", &format!("{conditions}{close}"));
+        let answer = ask(method, "/own", &format!("{conditions}{close}"));
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert_eq!(
-            heads.recv().unwrap(),
+            asked("/own"),
             format!(
-                "{method} / HTTP/1.1\r\nHost: localhost:{port}\r\n{reached}\
+                "{method} /own HTTP/1.1\r\nHost: localhost:{port}\r\n{reached}\
                  Connection: close\r\n\r\n"
             )
         );
@@ -3246,7 +3291,7 @@ fn the_gateway_lets_no_browser_store_a_preview() {
         format!("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{none}")
     );
     assert_eq!(
-        get("/", close),
+        get("/own", close),
         format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{none}ok")
     );
 }
@@ -3742,11 +3787,25 @@ fn links_are_shared_only_while_switched_on_and_need_phone_access() {
     assert!(serves());
 }
 
+/// What an owner's proxy says of who signed in, besides the header the
+/// gateway reads: Cloudflare Access's, Authelia's, oauth2-proxy's.
+const PROXYS_OWN: &str = "Cf-Access-Jwt-Assertion: j\r\n\
+    cf-access-authenticated-user-email: me@example.com\r\nRemote-User: me\r\n\
+    Remote-Email: me@example.com\r\nREMOTE-GROUPS: g\r\nRemote-Name: Me\r\n\
+    X-Auth-Request-User: me\r\nX-Auth-Request-Access-Token: t\r\nX-Forwarded-User: me\r\n\
+    X-Forwarded-Email: me@example.com\r\nX-Forwarded-Groups: g\r\n\
+    X-Forwarded-Preferred-Username: me\r\nX-Forwarded-Access-Token: t\r\n";
+
+/// The cookies those proxies keep who signed in with.
+const PROXYS_COOKIES: &str =
+    "CF_Authorization=j; _oauth2_proxy=s; _oauth2_proxy_0=s; _oauth2_proxy_csrf=c";
+
 /// Behind the owner's own proxy the gateway lets in exactly whom phone
 /// access does: the owner its header names, on every request, with
 /// Tailscale never asked and its header worth nothing. The proxy's public
 /// host for links is HTTPS whatever the hop to the gateway says, and the
-/// page never sees who signed in. Another owner makes the key, and every
+/// page never sees who signed in, nor that proxy's other credentials; its
+/// own `Authorization` and cookies reach it. Another owner makes the key, and every
 /// cookie signed with it, stop working.
 #[test]
 fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_owner() {
@@ -3796,8 +3855,7 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
         "X-Auth-Email: you@example.com\r\n",
         "X-Auth-Email: me@example.com\r\nX-Auth-Email: me@example.com\r\n",
     ] {
-        let answer = open(&key, refused);
-        assert_eq!(status(&answer), 403, "{refused}: {}", text(&answer));
+        turned_away(&open(&key, refused), "not-let-in");
     }
     let opened = open(&key, owner);
     assert_eq!(status(&opened), 303, "{}", text(&opened));
@@ -3816,8 +3874,9 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
     };
     let page = |key: &str, login: &str| {
         format!(
-            "GET /keepalive HTTP/1.1\r\n{host}{login}{}\
-             X-Forwarded-Proto: http\r\nOrigin: https://links.example.com\r\n\r\n",
+            "GET /keepalive HTTP/1.1\r\n{host}{login}{}{PROXYS_OWN}\
+             X-Forwarded-Proto: http\r\nOrigin: https://links.example.com\r\n\
+             Authorization: Bearer page\r\nCookie: session=page; {PROXYS_COOKIES}\r\n\r\n",
             cookie(key)
         )
     };
@@ -3838,7 +3897,8 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
         upstream.next(),
         format!(
             "GET /keepalive HTTP/1.1\r\nHost: localhost:{up}\r\n\
-             Origin: http://localhost:{up}\r\nConnection: close\r\n\r\n"
+             Origin: http://localhost:{up}\r\nAuthorization: Bearer page\r\n\
+             Cookie: session=page\r\nConnection: close\r\n\r\n"
         )
     );
     upstream.untouched();
@@ -3884,8 +3944,8 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
     let new = key_of(&scratch);
     assert_ne!(new, key);
     let you = "X-Auth-Email: you@example.com\r\n";
-    assert_eq!(status(&open(&key, you)), 404);
-    assert_eq!(status(&open(&new, owner)), 403);
+    turned_away(&open(&key, you), "key");
+    turned_away(&open(&new, owner), "not-let-in");
     assert_eq!(status(&open(&new, you)), 303);
     assert_eq!(status(&closed(gateway, page(&key, you).as_bytes())), 404);
     upstream.untouched();
@@ -3897,7 +3957,7 @@ fn the_gateway_lets_in_whom_the_owners_proxy_names_and_its_key_goes_with_the_own
         .send(&json!({"type": "web", "proxy": first}))
         .unwrap();
     assert_eq!(links_of(&client)["on"], true);
-    assert_eq!(status(&open(&key, owner)), 404);
+    turned_away(&open(&key, owner), "key");
     // The same owner served again keeps it.
     let kept = key_of(&scratch);
     client.send(&relay::web(Some(false))).unwrap();
@@ -3916,13 +3976,17 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
     let scratch = Scratch::new("gwown");
     let upstream = Upstream::start();
     let up = upstream.port;
-    let (tailnet, intercom) = (free_port(), free_port());
+    let (tailnet, intercom, pairing) = (free_port(), free_port(), free_port());
     let state = scratch.0.join("state");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     for (file, saved) in [
         ("tailnet.json", json!({"enabled": false, "port": tailnet})),
         ("intercom.json", json!({"port": intercom, "machines": []})),
+        (
+            "host.json",
+            json!({"enabled": false, "address": "127.0.0.1", "port": pairing}),
+        ),
     ] {
         std::fs::write(state.join(file), saved.to_string()).unwrap();
     }
@@ -3930,7 +3994,7 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
     std::fs::create_dir_all(desktop.join("devices")).unwrap();
     let hub = desktop.join("devices/hub.json");
     let (phone, gateway) = (free_port(), free_port());
-    let _client = serve(
+    let client = serve(
         &scratch,
         phone,
         gateway,
@@ -3958,31 +4022,51 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
             .as_bytes(),
         )
     };
-    let refused = |port: u16, what: &str| {
-        let why = json!({"error": format!("port {port} can't be opened as a page: {what}")});
-        for answer in [open(port), page(port)] {
-            assert_eq!(status(&answer), 403, "{port}: {}", text(&answer));
-            assert_eq!(serde_json::from_str::<Value>(&body(&answer)).unwrap(), why);
-        }
+    let refused = |port: u16, code: &str, what: &str| {
+        let why = format!("port {port} can't be opened as a page: {what}");
+        assert_eq!(turned_away(&open(port), code), why);
+        assert_eq!(text(&page(port)), refusal(403, &why));
     };
-    refused(phone, "it is phone access's");
-    refused(gateway, "it is the one links open through");
-    refused(tailnet, "it is this server's own, for the tailnet");
-    refused(
-        intercom,
-        "it is this server's own, for messages between agents",
-    );
+    refused(phone, "phone-access", "it is phone access's");
+    refused(gateway, "links", "it is the one links open through");
+    let on_tailnet = "it is this server's own, for the tailnet";
+    refused(tailnet, "tailnet", on_tailnet);
+    let between_agents = "it is this server's own, for messages between agents";
+    refused(intercom, "agents", between_agents);
+    let to_pair = "it is this server's own, for devices that pair";
+    refused(pairing, "pairing", to_pair);
+    // Changed since: the new one, and the old one is any other.
+    client
+        .send(&json!({"type": "host", "enabled": false, "address": "127.0.0.1", "port": up}))
+        .unwrap();
+    wait_for("the new pairing port", Duration::from_secs(10), || {
+        status(&page(up)) == 403
+    });
+    refused(up, "pairing", to_pair);
+    assert_eq!(status(&page(pairing)), 502);
+    client
+        .send(&json!({"type": "host", "enabled": false, "address": "127.0.0.1", "port": pairing}))
+        .unwrap();
+    wait_for("the pairing port back", Duration::from_secs(10), || {
+        status(&page(up)) == 200
+    });
+    while upstream
+        .heads
+        .recv_timeout(Duration::from_millis(500))
+        .is_ok()
+    {}
     assert_eq!(status(&open(up)), 303);
     assert_eq!(status(&page(up)), 200);
     upstream.next();
 
     // The hub started on that port since.
     std::fs::write(&hub, json!({"port": up, "pid": 1}).to_string()).unwrap();
-    refused(up, "it is the desktop app's device hub's");
+    refused(up, "devices", "it is the desktop app's device hub's");
     // A record that can't be read could be any port's.
     std::fs::write(&hub, "").unwrap();
     refused(
         up,
+        "devices-unread",
         &format!(
             "which port the desktop app's device hub has can't be read in {}",
             hub.display()
@@ -3993,4 +4077,202 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
     std::fs::remove_file(&hub).unwrap();
     assert_eq!(status(&page(up)), 200);
     upstream.next();
+}
+
+/// Whatever comes of `/__gentle/open`, no page stays at its address, which
+/// carries the key in the history every opened page shares: each way it is
+/// turned away redirects to a page of the gateway's own, without the key,
+/// that says why in fixed words, with the status the failure has. Nothing a
+/// link says is shown there, and a reason that isn't one is not found.
+#[test]
+fn no_answer_to_open_leaves_a_page_at_the_address_with_the_key() {
+    let scratch = Scratch::new("gwopen");
+    let (_client, gateway) = serve_local(&scratch);
+    let key = key_of(&scratch);
+    let host = format!("Host: 127.0.0.1:{gateway}\r\n");
+    let nothing_there = free_port();
+    let good = format!("/__gentle/open?machine=this&port={nothing_there}&key={key}");
+    let get = |target: &str, headers: &str| {
+        format!("GET {target} HTTP/1.1\r\n{headers}\r\n").into_bytes()
+    };
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let mut not_text = format!("GET {good} HTTP/1.1\r\n{host}X-A: ").into_bytes();
+    not_text.extend_from_slice(b"\xff\r\n\r\n");
+    let many = "X-A: 1\r\n".repeat(80);
+    let long = "a".repeat(20 * 1024);
+    let cases: Vec<(Vec<u8>, &str, u16, &str)> = vec![
+        (
+            get(&good, "Host: evil.example\r\n"),
+            "not-let-in",
+            403,
+            "owner",
+        ),
+        (
+            get(&format!("{}{last}", &good[..good.len() - 1]), &host),
+            "key",
+            404,
+            "key",
+        ),
+        // The key under another name is in the address all the same.
+        (get(&good.replace("&key", "&Key"), &host), "key", 404, "key"),
+        (
+            get(&good.replace("this", "%3Cb%3Ebox"), &host),
+            "machine",
+            404,
+            "another machine",
+        ),
+        (
+            get(&format!("{good}&port=0"), &host),
+            "no-port",
+            403,
+            "port 0",
+        ),
+        (
+            get(&format!("{good}&port=x"), &host),
+            "link",
+            400,
+            "isn't written",
+        ),
+        (
+            get(&format!("{good}&path=%2F%2Fevil.example"), &host),
+            "link",
+            400,
+            "isn't written",
+        ),
+        // The key is right and the rest can't be read.
+        (
+            get(&format!("{good}&path=%zz"), &host),
+            "request",
+            400,
+            "can't be read",
+        ),
+        (
+            get(&format!("/__gentle/%6Fpen?key={key}&path=%"), &host),
+            "request",
+            400,
+            "can't be read",
+        ),
+        (
+            get(&good, &format!("{host}a b\r\n")),
+            "request",
+            400,
+            "can't be read",
+        ),
+        (not_text, "request", 400, "can't be read"),
+        (
+            get(&good, &format!("{host}{many}")),
+            "too-long",
+            431,
+            "too long",
+        ),
+        (
+            get(&format!("{good}&path=%2F{long}"), &host),
+            "too-long",
+            431,
+            "too long",
+        ),
+        (
+            format!("POST {good} HTTP/1.1\r\n{host}Content-Length: 2\r\n\r\nhi").into_bytes(),
+            "method",
+            405,
+            "GET",
+        ),
+        (
+            format!("HEAD {good} HTTP/1.1\r\n{host}\r\n").into_bytes(),
+            "method",
+            405,
+            "GET",
+        ),
+        // The request never ends.
+        (
+            format!("GET {good} HTTP/1.1\r\n{host}").into_bytes(),
+            "late",
+            408,
+            "too long to",
+        ),
+    ];
+    for (request, code, failure, says) in cases {
+        let answer = closed(gateway, &request);
+        let what = text(&request[..request.len().min(200)]);
+        assert!(!text(&answer).contains(&key), "{what}");
+        turned_away(&answer, code);
+        let page = closed(gateway, &get(&format!("/__gentle/refused/{code}"), &host));
+        assert_eq!(status(&page), failure, "{what}: {}", text(&page));
+        assert!(
+            text(&page).contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+            "{}",
+            text(&page)
+        );
+        assert!(body(&page).contains(says), "{what}: {}", text(&page));
+    }
+    // Who isn't let in reads why at that address too, as anywhere else.
+    let page = closed(
+        gateway,
+        &get("/__gentle/refused/not-let-in", "Host: evil.example\r\n"),
+    );
+    assert_eq!(status(&page), 403, "{}", text(&page));
+    for none in ["", "nope", "%3Cb%3Ehi", "key/x"] {
+        let page = closed(gateway, &get(&format!("/__gentle/refused/{none}"), &host));
+        assert_eq!(text(&page), refusal(404, "not found"), "{none}");
+    }
+
+    // Opened, it goes to the page, whose server not answering is said there.
+    let opened = closed(gateway, &get(&good, &host));
+    assert_eq!(
+        text(&opened),
+        format!(
+            "HTTP/1.1 303 See Other\r\nLocation: /\r\n\
+             Set-Cookie: __gentle_target={}; Path=/; HttpOnly; SameSite=Lax\r\n\
+             Set-Cookie: __gentle_key={key}; Path=/; HttpOnly; SameSite=Lax\r\n\
+             Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            signed_target(&key, "this", nothing_there)
+        )
+    );
+    let cookies = format!(
+        "{host}Cookie: __gentle_key={key}; __gentle_target={}\r\n",
+        signed_target(&key, "this", nothing_there)
+    );
+    let page = closed(gateway, &get("/", &cookies));
+    let why = format!("nothing answers on port {nothing_there} of this machine");
+    assert_eq!(text(&page), refusal(502, &why));
+}
+
+/// While the saved proxy settings can't be used, phone access doesn't serve
+/// and neither do shared links, which say why as it does; saved again,
+/// valid, both serve.
+#[test]
+fn shared_links_say_the_saved_proxy_settings_cant_be_used() {
+    let scratch = Scratch::new("gwinvalid");
+    let (phone, gateway) = (free_port(), free_port());
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // An identity header without its owner.
+    let mut saved = json!({"enabled": true, "port": phone, "identityHeader": "X-Auth-Email",
+        "shareLinks": true, "gatewayPort": gateway});
+    let why = "the saved proxy settings are invalid: an identity header and an owner go \
+               together; save them again or remove web.json";
+    for (share, error) in [(false, json!(null)), (true, json!(why))] {
+        saved["shareLinks"] = json!(share);
+        std::fs::write(&file, saved.to_string()).unwrap();
+        assert!(scratch.command("start").output().unwrap().status.success());
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        assert_eq!(
+            links_of(&client),
+            json!({"enabled": share, "port": gateway, "on": false, "error": error})
+        );
+        if share {
+            client
+                .send(&relay::web_proxy(
+                    &pi_rpc::remote::proxy::WebProxy::default(),
+                ))
+                .unwrap();
+            let fixed = web_once(&client, Duration::from_secs(20), |web| web.error.is_none());
+            let links = fixed.gateway.unwrap();
+            assert_eq!((links.on, links.error), (true, None));
+        }
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+    }
 }

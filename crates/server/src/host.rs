@@ -55,7 +55,7 @@ use serde_json::{Map, Value, json};
 
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
-use crate::gateway;
+use crate::gateway::{self, Reason};
 use crate::hub::Hub;
 use crate::hub::details::{Told, dialog};
 use crate::hub::letters;
@@ -417,16 +417,32 @@ fn start_web_settings(
 }
 
 /// Why `port` isn't opened as a page: this server listens there for the
-/// `tailnet` or for messages between agents (`intercom`), whether it does now
-/// or not, or the desktop app whose data is in `app` has its device hub there,
-/// which asks nobody who they are. A record of the hub that can't be read
-/// could name any port.
-fn own_port(port: u16, tailnet: u16, intercom: u16, app: Option<&Path>) -> Option<String> {
+/// `tailnet`, for messages between agents (`intercom`) or for devices that
+/// pair (`pairing`), whether it does now or not, or the desktop app whose
+/// data is in `app` has its device hub there, which asks nobody who they
+/// are. A record of the hub that can't be read could name any port.
+fn own_port(
+    port: u16,
+    tailnet: u16,
+    intercom: u16,
+    pairing: u16,
+    app: Option<&Path>,
+) -> Option<(Reason, String)> {
+    let own = |reason, why: &str| Some((reason, why.to_string()));
     if port == tailnet {
-        return Some("it is this server's own, for the tailnet".into());
+        return own(Reason::Tailnet, "it is this server's own, for the tailnet");
     }
     if port == intercom {
-        return Some("it is this server's own, for messages between agents".into());
+        return own(
+            Reason::Agents,
+            "it is this server's own, for messages between agents",
+        );
+    }
+    if port == pairing {
+        return own(
+            Reason::Pairing,
+            "it is this server's own, for devices that pair",
+        );
     }
     // Written by the app's `features/devices/hub.rs`.
     let record = app?.join("devices").join("hub.json");
@@ -438,11 +454,14 @@ fn own_port(port: u16, tailnet: u16, intercom: u16, app: Option<&Path>) -> Optio
             .and_then(|hub| u16::try_from(hub["port"].as_u64()?).ok()),
     };
     match hub {
-        Some(hub) if hub == port => Some("it is the desktop app's device hub's".into()),
+        Some(hub) if hub == port => own(Reason::Devices, "it is the desktop app's device hub's"),
         Some(_) => None,
-        None => Some(format!(
-            "which port the desktop app's device hub has can't be read in {}",
-            record.display()
+        None => Some((
+            Reason::DevicesUnread,
+            format!(
+                "which port the desktop app's device hub has can't be read in {}",
+                record.display()
+            ),
         )),
     }
 }
@@ -2368,6 +2387,7 @@ impl Server {
             if proxy.is_none()
                 && let Some(why) = web.invalid.clone()
             {
+                web.gateway_error = web.links.enabled.then(|| why.clone());
                 web.error = Some(why);
                 drop(web);
                 self.tell_local(&self.hosting_message());
@@ -2580,12 +2600,13 @@ impl Server {
         let server = Arc::downgrade(self);
         Box::new(move |port| {
             let Some(server) = server.upgrade() else {
-                return Some("this server is stopping".into());
+                return Some((Reason::Stopping, "this server is stopping".into()));
             };
             own_port(
                 port,
                 tailnet,
                 server.intercom.port(),
+                server.pairing.lock().unwrap().port(),
                 crate::theme::app_data_dir().as_deref(),
             )
         })
