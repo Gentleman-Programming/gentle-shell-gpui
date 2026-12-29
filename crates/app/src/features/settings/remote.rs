@@ -202,8 +202,8 @@ fn phone_error_key(error: &PhoneError) -> &'static str {
 }
 
 /// The last check of a route to `target`, which finds a `T` (its URL) or
-/// fails with `E`: phone access's link ([`PhoneChecks`]), or what Serve
-/// publishes of links ([`LinksSetup`]).
+/// fails with `E`: phone access's link ([`PhoneChecks`]), or where Serve
+/// publishes links and whether they are reached there ([`LinksSetup`]).
 struct RouteChecks<E, T = String> {
     generation: u64,
     probe: Option<RouteProbe<E, T>>,
@@ -435,6 +435,22 @@ fn links_status(web: &WebStatus, cx: &App) -> Option<Div> {
 /// couldn't be read.
 type LinksSetup = Result<GatewaySetup, PhoneError>;
 
+/// Each published URL, and how the gateway answered there.
+type LinksAnswers = Vec<(String, Result<(), Unreached>)>;
+
+/// Why a published address doesn't reach the gateway.
+#[derive(Debug, Clone, PartialEq)]
+enum Unreached {
+    /// Nothing answered there: what failed.
+    NoAnswer(String),
+    /// Something did, but not as the gateway: its status, and why if it said.
+    Answered(String),
+}
+
+/// How long a published address may take to answer: the first time,
+/// Tailscale gets its certificate meanwhile.
+const LINKS_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// How `status` (`tailscale serve status --json`) publishes the gateway's
 /// `listeners` on the node `node_status` says this is, by the server's own
 /// rule ([`gateway_routes`]).
@@ -453,6 +469,51 @@ fn links_setup(
 /// from a background executor.
 fn read_links_setup(listeners: &[u16]) -> LinksSetup {
     probe_diagnosed(|status, node| links_setup(status, listeners, node))
+}
+
+/// Whether the gateway answers its health check at `url`. Blocks.
+fn gateway_answers(url: &str) -> Result<(), Unreached> {
+    use std::io::Read as _;
+    let agent: ureq::Agent = crate::shared::http::config()
+        .timeout_global(Some(LINKS_CHECK_DEADLINE))
+        .http_status_as_error(false)
+        // The tailnet isn't reached through a proxy, nor does the gateway
+        // redirect: another server's answer would be taken for its own.
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut answer = agent
+        .get(format!("{url}/__gentle/health"))
+        .call()
+        .map_err(|error| Unreached::NoAnswer(error.to_string()))?;
+    let status = answer.status().as_u16();
+    let mut body = String::new();
+    // Text or not: what can't be read is no answer of the gateway's.
+    let _ = answer
+        .body_mut()
+        .as_reader()
+        .take(4096)
+        .read_to_string(&mut body);
+    if gentle_core::phone_serve::gateway_health_ok(status, &body) {
+        return Ok(());
+    }
+    // The gateway says why it lets nobody in.
+    let why = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|body| {
+            Some(
+                body["error"]
+                    .as_str()?
+                    .chars()
+                    .take(200)
+                    .collect::<String>(),
+            )
+        });
+    Err(Unreached::Answered(match why {
+        Some(why) => format!("{status}: {why}"),
+        None => status.to_string(),
+    }))
 }
 
 /// The ports links open through on this machine, the host, while they are on.
@@ -511,10 +572,36 @@ fn links_command(index: usize, command: &str, cx: &App) -> Div {
         )
 }
 
+/// How a published address stands: what its last check in `answers` found.
+fn links_address(url: &str, answers: Option<&LinksAnswers>, cx: &App) -> Div {
+    let answer = answers
+        .and_then(|answers| answers.iter().find(|(asked, _)| asked == url))
+        .map(|(_, answer)| answer);
+    let text = |key| language::text(cx, key).replace("{url}", url);
+    match answer {
+        None => status_line(
+            IconName::Globe,
+            ui::muted(),
+            text("settings.remote.web.links.published"),
+        ),
+        Some(Ok(())) => status_line(
+            IconName::CircleCheck,
+            ui::success(),
+            text("settings.remote.web.links.reached"),
+        ),
+        Some(Err(Unreached::NoAnswer(why))) => {
+            error_notice(text("settings.remote.web.links.no_answer").replace("{why}", why))
+        }
+        Some(Err(Unreached::Answered(said))) => {
+            error_notice(text("settings.remote.web.links.other_answer").replace("{said}", said))
+        }
+    }
+}
+
 /// The addresses links open at, as `setup` has them: those published, the
 /// command that is enough to start, the ones only for more pages, and what
-/// can't be published.
-fn links_addresses(setup: &GatewaySetup, cx: &App) -> Div {
+/// can't be published. `answers` are the last check's.
+fn links_addresses(setup: &GatewaySetup, answers: Option<&LinksAnswers>, cx: &App) -> Div {
     let step = |key| {
         div()
             .text_xs()
@@ -533,13 +620,12 @@ fn links_addresses(setup: &GatewaySetup, cx: &App) -> Div {
     };
     v_flex()
         .gap_2()
-        .children(setup.published.iter().map(|url| {
-            status_line(
-                IconName::Globe,
-                ui::muted(),
-                language::text(cx, "settings.remote.web.links.published").replace("{url}", url),
-            )
-        }))
+        .children(
+            setup
+                .published
+                .iter()
+                .map(|url| links_address(url, answers, cx)),
+        )
         .when(!setup.unsafe_routes.is_empty(), |rows| {
             rows.child(error_notice(
                 language::text(cx, "settings.remote.web.links.unsafe_route")
@@ -560,13 +646,24 @@ fn links_addresses(setup: &GatewaySetup, cx: &App) -> Div {
             rows.child(step("settings.remote.web.links.more"))
                 .children(more)
         })
+        // Checked, with nothing published to check.
+        .when(answers.is_some() && setup.start.is_some(), |rows| {
+            rows.child(status_line(
+                IconName::Info,
+                ui::muted(),
+                language::text(cx, "settings.remote.web.links.none_published"),
+            ))
+        })
 }
 
 pub(super) struct RemoteUi {
     phone_checks: PhoneChecks,
     phone_task: Option<Task<()>>,
-    /// What Serve publishes of links: read once that shows.
+    /// What Serve publishes of links: read once that shows, and again by each
+    /// check.
     links_setup: RouteChecks<PhoneError, GatewaySetup>,
+    /// Whether the published addresses reach the gateway.
+    links_checks: RouteChecks<PhoneError, LinksAnswers>,
     links_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
@@ -783,7 +880,8 @@ impl RemoteUi {
                 }
                 let links = links_to_serve(cx).map(|listeners| links_target(&listeners));
                 let read = this.remote.links_setup.invalidate_unless(links.as_deref());
-                if read {
+                let checked = this.remote.links_checks.invalidate_unless(links.as_deref());
+                if read || checked {
                     this.remote.links_task = None;
                     cx.notify();
                 }
@@ -809,6 +907,7 @@ impl RemoteUi {
             phone_checks: PhoneChecks::default(),
             phone_task: None,
             links_setup: RouteChecks::default(),
+            links_checks: RouteChecks::default(),
             links_task: None,
             proxy,
             proxy_refused: None,
@@ -1488,7 +1587,7 @@ impl SettingsView {
 
     /// While links are on, what publishes them: the `tailscale serve`
     /// commands left to run ([`links_addresses`]), once Serve's configuration
-    /// was read.
+    /// was read, and a check that each published address reaches the gateway.
     /// Behind the owner's own proxy, what that one forwards.
     fn remote_links_publishing(&self, cx: &mut Context<Self>) -> Option<Div> {
         let muted = |text: String| div().pt_2().text_xs().text_color(ui::muted()).child(text);
@@ -1524,18 +1623,45 @@ impl SettingsView {
                 "settings.remote.web.links.reading",
             )));
         };
+        let check = self.remote.links_checks.for_target(&target);
+        let checking = check.is_some_and(|probe| probe.result.is_none());
+        let answers = check.and_then(|probe| probe.result.as_ref()?.as_ref().ok());
         let addresses = match setup {
-            Ok(setup) => links_addresses(setup, cx),
+            Ok(setup) => links_addresses(setup, answers, cx),
             Err(error) => error_notice(
                 language::text(cx, "settings.remote.web.links.unread")
                     .replace("{why}", &language::text(cx, phone_error_key(error))),
             ),
         };
-        Some(v_flex().pt_2().child(addresses))
+        let button = Button::new("remote-check-links")
+            .debug_selector(|| "remote-check-links".into())
+            .ghost()
+            .small()
+            .disabled(checking)
+            .label(language::text(
+                cx,
+                if checking {
+                    "settings.remote.web.checking"
+                } else {
+                    "settings.remote.web.links.check"
+                },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.check_links(cx)));
+        Some(
+            v_flex()
+                .pt_2()
+                .gap_2()
+                .child(addresses)
+                .child(muted(language::text(
+                    cx,
+                    "settings.remote.web.links.check_hint",
+                )))
+                .child(h_flex().flex_wrap().child(button)),
+        )
     }
 
     /// Read, in the background, what Serve publishes of links; once while
-    /// this screen is open.
+    /// this screen is open, as each check reads it again.
     fn read_links(&mut self, cx: &mut Context<Self>) {
         let Some(listeners) = links_to_serve(cx) else {
             return;
@@ -1556,6 +1682,61 @@ impl SettingsView {
                 }
             });
         }));
+    }
+
+    /// Read again what Serve publishes of links, and ask the gateway for its
+    /// health at each published address, in the background.
+    fn check_links(&mut self, cx: &mut Context<Self>) {
+        let Some(listeners) = links_to_serve(cx) else {
+            return;
+        };
+        let target = links_target(&listeners);
+        let checking = self.remote.links_checks.for_target(&target);
+        if checking.is_some_and(|probe| probe.result.is_none()) {
+            return;
+        }
+        let generation = self.remote.links_checks.start(target.clone());
+        self.remote.links_task = Some(cx.spawn(async move |this, cx| {
+            let background = cx.background_executor();
+            let setup = background
+                .spawn(async move { read_links_setup(&listeners) })
+                .await;
+            let answers = match &setup {
+                Ok(setup) => {
+                    // All at once: each may take its whole deadline.
+                    let asked: Vec<_> = setup
+                        .published
+                        .iter()
+                        .cloned()
+                        .map(|url| {
+                            background.spawn(async move {
+                                let answer = gateway_answers(&url);
+                                (url, answer)
+                            })
+                        })
+                        .collect();
+                    let mut answers = Vec::new();
+                    for answer in asked {
+                        answers.push(answer.await);
+                    }
+                    Ok(answers)
+                }
+                Err(error) => Err(error.clone()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .remote
+                    .links_checks
+                    .complete(&target, generation, answers)
+                {
+                    // The commands follow what was just read.
+                    let read = this.remote.links_setup.start(target.clone());
+                    this.remote.links_setup.complete(&target, read, setup);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     /// "Behind your own proxy": the fields of phone access's proxy
@@ -2713,7 +2894,7 @@ mod previews_tests {
 
 #[cfg(test)]
 mod links_tests {
-    use super::{GatewaySetup, links_setup};
+    use super::{GatewaySetup, LinksAnswers, Unreached, gateway_answers, links_setup};
     use gentle_core::phone_serve::ServeError;
     use gpui_kit::{
         AppContext as _, Context, IntoElement, Modifiers, Render, TestAppContext,
@@ -2749,11 +2930,58 @@ mod links_tests {
         );
     }
 
-    struct Addresses(GatewaySetup);
+    /// The health check takes only the route's own answer: one it is
+    /// redirected to would be another server's.
+    #[test]
+    fn the_gateway_s_health_is_its_own_answer_not_a_redirect_s() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut head = [0u8; 2048];
+                let read = socket.read(&mut head).unwrap_or(0);
+                let (status, body) = match &head[..read] {
+                    head if head.starts_with(b"GET /__gentle/health ") => {
+                        ("200 OK", r#"{"ok":true}"#)
+                    }
+                    head if head.starts_with(b"GET /refused/") => {
+                        ("403 Forbidden", r#"{"error":"not the owner"}"#)
+                    }
+                    head if head.starts_with(b"GET /page/") => ("200 OK", "<p>a page</p>"),
+                    _ => ("302 Found\r\nLocation: /__gentle/health", ""),
+                };
+                let _ = socket.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let answered = |said: &str| Err(Unreached::Answered(said.into()));
+        assert_eq!(gateway_answers(&url), Ok(()));
+        assert_eq!(
+            gateway_answers(&format!("{url}/refused")),
+            answered("403: not the owner")
+        );
+        assert_eq!(gateway_answers(&format!("{url}/page")), answered("200"));
+        assert_eq!(gateway_answers(&format!("{url}/moved")), answered("302"));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(matches!(
+            gateway_answers(&gone),
+            Err(Unreached::NoAnswer(_))
+        ));
+    }
+
+    struct Addresses(GatewaySetup, Option<LinksAnswers>);
 
     impl Render for Addresses {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            super::links_addresses(&self.0, cx)
+            super::links_addresses(&self.0, self.1.as_ref(), cx)
         }
     }
 
@@ -2768,7 +2996,7 @@ mod links_tests {
         // Copy says so in a notification, which the window's root shows.
         let mut card = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|_| Addresses(setup));
+            let view = cx.new(|_| Addresses(setup, None));
             card = Some(view.clone());
             gpui_kit::base::Root::new(view, window, cx)
         });
@@ -2813,10 +3041,11 @@ mod links_tests {
         }
     }
 
-    /// Published, an address is told as such, with no command to run again.
+    /// Published, an address is told as such, with no command to run again;
+    /// checked, that it is reached or what is wrong with it.
     #[gpui::test]
     fn a_published_address_says_how_it_stands_instead_of_its_command(cx: &mut TestAppContext) {
-        let (_, cx) = open(
+        let (card, cx) = open(
             cx,
             GatewaySetup {
                 published: vec![URL.into()],
@@ -2836,6 +3065,34 @@ mod links_tests {
             cx,
             format!("remote-links-command:{}", command(8444, 47474))
         ));
+        for (answer, text) in [
+            (
+                Ok(()),
+                format!("Published at {URL}, and it reaches this computer."),
+            ),
+            (
+                Err(Unreached::Answered("502".into())),
+                format!(
+                    "{URL} is published, but it wasn’t the links gateway that answered there \
+                     (502). Review tailscale serve status, then check again."
+                ),
+            ),
+            (
+                Err(Unreached::NoAnswer("timeout".into())),
+                format!(
+                    "{URL} is published, but nothing answered there (timeout). Check that \
+                     Tailscale is connected and that HTTPS certificates are enabled in your \
+                     tailnet, then check again: the first time can take a little longer."
+                ),
+            ),
+        ] {
+            card.update(cx, |card, cx| {
+                card.1 = Some(vec![(URL.into(), answer)]);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(said(cx, text.clone()), "{text}");
+        }
     }
 }
 
@@ -2846,7 +3103,8 @@ mod links_screen_tests {
     use serde_json::json;
 
     /// Remote access reads Serve's configuration once links are on and show,
-    /// in the background and changing nothing. What can't be read, and the owner's own proxy, give no
+    /// in the background and changing nothing, and again with each check, whose
+    /// commands follow. What can't be read, and the owner's own proxy, give no
     /// command. `tailscale` is a stand-in.
     #[gpui::test]
     fn the_commands_follow_what_serve_publishes(cx: &mut gpui_kit::TestAppContext) {
@@ -2925,6 +3183,7 @@ mod links_screen_tests {
         });
         draw(cx);
         assert!(asked().is_empty(), "links are off");
+        assert!(!shows(cx, "remote-check-links".into()));
 
         serve(json!({}));
         let hear = |cx: &mut VisualTestContext, message: serde_json::Value| {
@@ -2946,16 +3205,22 @@ mod links_screen_tests {
             json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"studio.example.ts.net:8444":
             {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}),
         );
-        // Off and on: read again.
-        let again = |cx: &mut VisualTestContext| {
-            hear(cx, hosting(false, json!({})));
-            hear(cx, hosting(true, json!({})));
+        let check = |cx: &mut VisualTestContext| {
+            settings.update(cx, |this, cx| this.check_links(cx));
+            draw(cx);
         };
-        again(cx);
+        check(cx);
         let next = [(8445, 47474), (8446, 47475), (8447, 47476), (8448, 47477)];
         assert_eq!(shown(cx), next);
+        assert!(shows(
+            cx,
+            "remote-error-detail:No address is published yet. Run the first command, then check \
+             again."
+                .into()
+        ));
+
         std::fs::remove_file(file("serve")).unwrap();
-        again(cx);
+        check(cx);
         assert_eq!(shown(cx), []);
         assert!(shows(
             cx,
@@ -2964,13 +3229,15 @@ mod links_screen_tests {
              configuration can be read, since they could replace what a port already serves."
                 .into()
         ));
+        assert!(shows(cx, "remote-check-links".into()), "to try again");
 
-        // The first one published.
+        // Switched off and on: read again, with the first one published.
         serve(
             json!({"TCP": {"8444": {"HTTPS": true}}, "Web": {"studio.example.ts.net:8444":
             {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47474"}}}}}),
         );
-        again(cx);
+        hear(cx, hosting(false, json!({})));
+        hear(cx, hosting(true, json!({})));
         assert_eq!(shown(cx), four[1..].to_vec());
         assert!(shows(
             cx,
@@ -2985,6 +3252,8 @@ mod links_screen_tests {
         );
         assert_eq!(shown(cx), []);
         assert!(shows(cx, "remote-links-proxy".into()));
+        assert!(!shows(cx, "remote-check-links".into()));
+        check(cx);
         assert_eq!(asked(), reads, "nothing of Serve's is read behind a proxy");
     }
 }
