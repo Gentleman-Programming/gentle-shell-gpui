@@ -371,6 +371,11 @@ test('fixed sheet backdrops and dialogs fit the same visible area as the compose
   assert.match(rule('.sheet'), /padding-bottom: env\(safe-area-inset-bottom\)/);
 });
 
+test('a full-screen sheet keeps its header, with Back and Close, out of the status bar and the notch', () => {
+  assert.match(rule('.sheet-back.full .sheet'), /padding-top: env\(safe-area-inset-top\)/);
+  assert.match(css, /\.sheet-back\.full \.sheet \{ max-width: none;[^}]*padding-left: env\(safe-area-inset-left\); padding-right: env\(safe-area-inset-right\)/);
+});
+
 function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
   // One listener table per target: a window scroll is not a viewport scroll.
   const handlers = { vv: {}, doc: {}, win: {} };
