@@ -244,9 +244,7 @@ pub fn status(paths: &Paths) -> Result<()> {
             return Ok(());
         }
     };
-    connection.send(&json!({"type": "list"}))?;
-    let list = plain::first_message(&connection, ANSWER_DEADLINE)
-        .ok_or_else(|| anyhow!("the server did not list its sessions"))?;
+    let list = listed_sessions(&connection)?;
     let sessions = list["sessions"].as_array().cloned().unwrap_or_default();
     println!(
         "running; endpoint {}; {} session(s)",
@@ -315,6 +313,19 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// The server's `sessions` answer; what it tells every client meanwhile is
+/// passed over.
+fn listed_sessions(connection: &Connection) -> Result<serde_json::Value> {
+    connection.send(&json!({"type": "list"}))?;
+    loop {
+        let message = plain::first_message(connection, ANSWER_DEADLINE)
+            .ok_or_else(|| anyhow!("the server did not list its sessions"))?;
+        if message["type"] == "sessions" {
+            return Ok(message);
+        }
+    }
+}
+
 /// How the server says phone access stands.
 fn web_status(connection: &Connection) -> Result<relay::WebStatus> {
     connection.send(&relay::web(None))?;
@@ -336,14 +347,7 @@ pub fn list(paths: &Paths, json: bool) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!("no server runs here ({error:#}); `gentle-shell-server start` starts one")
     })?;
-    connection.send(&json!({"type": "list"}))?;
-    let listed = loop {
-        let message = plain::first_message(&connection, ANSWER_DEADLINE)
-            .ok_or_else(|| anyhow!("the server did not list its sessions"))?;
-        if message["type"] == "sessions" {
-            break message;
-        }
-    };
+    let listed = listed_sessions(&connection)?;
     let sessions: Vec<relay::SessionInfo> = relay::parse_sessions(&listed)
         .into_iter()
         .filter(|session| !session.closed)
@@ -786,6 +790,20 @@ mod tests {
         assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
         assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
         assert!(!with(&[]));
+    }
+
+    /// The server may tell every client something before it answers one.
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_before_the_session_list_is_not_taken_for_it() {
+        use pi_rpc::remote::Stream;
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = Connection::plain(Stream::Unix(client), "test".into()).unwrap();
+        let server = Connection::plain(Stream::Unix(server), "test".into()).unwrap();
+        let sessions = json!({"type": "sessions", "sessions": [{"id": "one", "title": "One"}]});
+        server.send(&relay::bots_changed()).unwrap();
+        server.send(&sessions).unwrap();
+        assert_eq!(listed_sessions(&client).unwrap(), sessions);
     }
 
     fn options() -> Options {
