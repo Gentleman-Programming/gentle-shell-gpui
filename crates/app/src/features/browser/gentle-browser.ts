@@ -44,7 +44,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		description:
 			"Drive a web page in the Gentle Shell app's browser, where the user watches it. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
-			"tabs lists every page. snapshot {tab, textOnly?, root?, nodes?} is an outline with refs (e12) to act on (textOnly: just the page's text). " +
+			"tabs lists every page but the ones the user pinned. snapshot {tab, textOnly?, root?, nodes?} is an outline with refs (e12) to act on (textOnly: just the page's text). " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +

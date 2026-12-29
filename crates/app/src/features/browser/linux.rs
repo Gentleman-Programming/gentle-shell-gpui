@@ -272,6 +272,10 @@ impl NativeView {
         let _ = self.webview.load_url(url);
     }
 
+    pub(super) fn url(&self) -> Option<String> {
+        self.webview.url().ok()
+    }
+
     pub(super) fn reload(&self) {
         let _ = self.webview.reload();
     }

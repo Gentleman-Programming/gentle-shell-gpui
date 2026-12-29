@@ -229,6 +229,10 @@ impl NativeView {
         }
     }
 
+    pub(super) fn url(&self) -> Option<String> {
+        self.webview.as_ref()?.url().ok()
+    }
+
     pub(super) fn reload(&self) {
         if let Some(webview) = &self.webview {
             let _ = webview.reload();

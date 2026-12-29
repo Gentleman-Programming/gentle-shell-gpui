@@ -21,13 +21,13 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gentle_core::browser::{CardLayout, LAYOUT_KEY, Profile};
+use gentle_core::browser::{CardLayout, LAYOUT_KEY, PinnedPage, Profile};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -39,6 +39,7 @@ use crate::shared::ui;
 pub mod automation;
 pub mod cli;
 pub mod external;
+pub mod pins;
 mod surface;
 pub use surface::WebSurface;
 #[cfg(any(test, not(target_os = "macos")))]
@@ -536,10 +537,11 @@ struct NamedProfiles(Vec<String>);
 
 impl Global for NamedProfiles {}
 
-/// Read the profiles the user made, how cards open, and where pages outside
-/// the app open.
+/// Read the profiles the user made, the pages they pinned, how cards open,
+/// and where pages outside the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
+    pins::init(cx);
     #[cfg(any(test, not(target_os = "macos")))]
     toasts::init(cx);
     let layout = crate::shared::themes::store_path()
@@ -595,6 +597,8 @@ pub struct BrowserPanel {
     /// An agent drives it: the header says so, and the page keeps running
     /// out of sight until the user takes it back.
     driven: bool,
+    /// The pin this card is the page of ([`Self::pin`]).
+    pin: Option<String>,
     /// The workspace's folder, offered as the Repository profile.
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
@@ -713,6 +717,7 @@ impl BrowserPanel {
             label,
             name: None,
             driven: false,
+            pin: None,
             repository: None,
             choosing: None,
             address_field: None,
@@ -736,6 +741,14 @@ impl BrowserPanel {
             _escapes: escaped,
             _popups: popped,
         }
+    }
+
+    /// The card of a pinned page, at its address and in its profile.
+    pub fn pinned(page: &PinnedPage, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self::new(page.url.clone(), None, cx);
+        panel.set_profile(Profile::parse(&page.profile), cx);
+        panel.pin = Some(page.id.clone());
+        panel
     }
 
     /// A user-requested card starts beside the chat, independently of the
@@ -940,6 +953,7 @@ impl BrowserPanel {
             // An agent takes the page: what the user was typing doesn't apply.
             if driven {
                 self.editing = None;
+                self.pin = None;
             }
             self.surface
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
@@ -951,7 +965,47 @@ impl BrowserPanel {
         self.surface.read(cx).profile().clone()
     }
 
+    /// The pin this card is the page of, while it is pinned. It stays through
+    /// the links the user follows; another address or profile is another page.
+    pub fn pin(&self, cx: &App) -> Option<&str> {
+        let id = self.pin.as_deref()?;
+        pins::pages(cx).iter().any(|pin| pin.id == id).then_some(id)
+    }
+
+    /// Not a page an agent drives, nor the design canvas (its address ends
+    /// with it), nor a Private one, which keeps nothing.
+    fn can_pin(&self, cx: &App) -> bool {
+        !self.driven && !self.is_design() && !self.profile(cx).is_private()
+    }
+
+    /// Become `page`'s card, if this is the user's own card on it.
+    pub fn take_pin(&mut self, page: &PinnedPage, cx: &mut Context<Self>) -> bool {
+        let mine = self.can_pin(cx) && self.name.is_none() && self.pin(cx).is_none();
+        let taken = mine && page.is(&self.url, &self.profile(cx).key());
+        if taken {
+            self.pin = Some(page.id.clone());
+            cx.notify();
+        }
+        taken
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.pin(cx).map(str::to_string) {
+            pins::unpin(&id, cx);
+            return;
+        }
+        // The header doesn't follow the links the user opens: ask the page.
+        if let Some(url) = self.surface.read(cx).address() {
+            self.set_url(url, cx);
+        }
+        let page = PinnedPage::new(self.title(cx), self.url.clone(), &self.profile(cx));
+        self.pin = Some(pins::pin(page, cx));
+    }
+
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
+        if self.profile(cx) != profile {
+            self.pin = None;
+        }
         self.surface
             .update(cx, |surface, cx| surface.set_profile(profile, cx));
         cx.notify();
@@ -1056,6 +1110,9 @@ impl BrowserPanel {
         }
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
+        if !gentle_core::web::same_page(&self.url, &url) {
+            self.pin = None;
+        }
         self.url = url;
         self.label = label;
         self.address_field = None;
@@ -1286,6 +1343,7 @@ impl BrowserPanel {
         let zoomed = maximized || self.pane_zoomed;
         let id = cx.entity_id().as_u64();
         let in_pane = self.pane.is_some();
+        let pinned = self.pin(cx).is_some();
         let docked = !in_pane && self.mode() == Mode::Docked;
         let floating = !in_pane && !docked;
         let preferred_docked = !in_pane && self.mode == Mode::Docked;
@@ -1459,6 +1517,34 @@ impl BrowserPanel {
                                 self.tipped_button(button, language::text(cx, "browser.reload"))
                             }),
                     )
+                    .when(self.can_pin(cx), |row| {
+                        row.child(
+                            ActionButton::new("browser-pin")
+                                .disabled(self.address_field.is_some())
+                                .ghost()
+                                .xsmall()
+                                .selected(pinned)
+                                .icon(Icon::new(if pinned {
+                                    IconName::PinOff
+                                } else {
+                                    IconName::Pin
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
+                                .map(|button| {
+                                    self.tipped_button(
+                                        button,
+                                        language::text(
+                                            cx,
+                                            if pinned {
+                                                "browser.unpin"
+                                            } else {
+                                                "browser.pin"
+                                            },
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         ActionButton::new("browser-copy-url")
                             .disabled(self.address_field.is_some())
