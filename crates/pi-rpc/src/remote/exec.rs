@@ -1,18 +1,21 @@
 //! The client end of `exec` ([`super::relay::Exec`]), `engram`
-//! ([`super::relay::EngramRead`]) and the file reads `fs_list` and
-//! `fs_read`: run a program on the machine at the other end of a
-//! [`Connection`] to its `gentle-shell-server` and wait for how it ended,
-//! or read its Engram or its files and wait for what it answered.
+//! ([`super::relay::EngramRead`]), the file reads `fs_list` and `fs_read`
+//! and the file changes ([`super::relay::FsChange`]): run a program on the
+//! machine at the other end of a [`Connection`] to its
+//! `gentle-shell-server` and wait for how it ended, or read its Engram or
+//! its files, or change its files, and wait for what it answered.
 //!
 //! Whoever reads the connection hands every message to [`Execs::deliver`]
 //! first, which takes the answers to all of them, and calls [`Execs::lost`]
 //! once the connection ends; a caller waits in [`Execs::run`],
-//! [`Execs::read_engram`], [`Execs::list_dir`] or [`Execs::read_file`] on
-//! a thread of its own (it blocks) for its own answer. Ask only a server
-//! whose `hello` says it runs exec ([`super::plain::runs_exec`]), reads
-//! Engram ([`super::plain::runs_engram`]) or reads files
-//! ([`super::plain::runs_files`]); an older one answers "unknown message
-//! type".
+//! [`Execs::read_engram`], [`Execs::list_dir`], [`Execs::read_file`] or
+//! [`Execs::change_file`] on a thread of its own (it blocks) for its own
+//! answer. Ask only a server whose `hello` says it runs exec
+//! ([`super::plain::runs_exec`]), reads Engram
+//! ([`super::plain::runs_engram`]), reads files
+//! ([`super::plain::runs_files`]) or changes them
+//! ([`super::plain::runs_file_writes`]); an older one answers "unknown
+//! message type".
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,11 +25,19 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::Connection;
-use super::relay::{self as wire, EngramAnswer, EngramRead, Exec, ExecOutput, FsFile, FsListing};
+use super::relay::{
+    self as wire, EngramAnswer, EngramRead, Exec, ExecOutput, FsChange, FsFile, FsListing,
+    FsRefusal, FsStamp, FsWriteRefusal,
+};
 
 /// How long past an exec's own time its answer may take to arrive: its
 /// output on the way, up to two [`wire::EXEC_OUTPUT_LIMIT`] streams.
 const ANSWER_MARGIN: Duration = Duration::from_secs(30);
+
+/// How long a file change may take to be answered: a copy or a move of a
+/// large folder, or a cross-disk move, runs as long as it has to there,
+/// and an answer given up on would report a change that is still made.
+const CHANGE_WAIT: Duration = Duration::from_secs(600);
 
 /// Why a run ended without an answer once its connection was lost.
 pub const LOST: &str = "the connection to the machine was lost";
@@ -125,6 +136,60 @@ impl Execs {
             .unwrap_or_else(|| Err("the server's answer was malformed".into()))
     }
 
+    /// Make `change` to the files of the machine `connection` reaches, and
+    /// wait, blocking, up to [`CHANGE_WAIT`] for it to be made. An `Err`
+    /// says why it wasn't, and whether it was a delete that machine has no
+    /// trash for ([`FsRefusal::no_trash`]).
+    pub fn change_file(&self, connection: &Connection, change: &FsChange) -> Result<(), FsRefusal> {
+        let refused = |message: String| FsRefusal {
+            message,
+            no_trash: false,
+        };
+        let answer = self
+            .ask(
+                connection,
+                "fs",
+                |id| wire::fs_change(id, change),
+                CHANGE_WAIT,
+            )
+            .map_err(refused)?;
+        wire::parse_fs_done_answer(&answer)
+            .unwrap_or_else(|| Err(refused("the server's answer was malformed".into())))
+    }
+
+    /// Save `data` as the file `path` of the machine `connection` reaches,
+    /// while it is still as `expect` says (as it was read), and wait,
+    /// blocking, up to [`CHANGE_WAIT`] for its size and last write now. An
+    /// `Err` says why it wasn't saved, and when it was written since it was
+    /// read, how it is now ([`FsWriteRefusal::conflict`]).
+    pub fn write_file(
+        &self,
+        connection: &Connection,
+        path: &str,
+        data: &[u8],
+        expect: FsStamp,
+    ) -> Result<FsStamp, FsWriteRefusal> {
+        let refused = |message: String| FsWriteRefusal {
+            message,
+            conflict: None,
+        };
+        // The server would refuse it, or drop the connection over its line.
+        if data.len() as u64 > wire::FS_READ_LIMIT {
+            let limit = wire::FS_READ_LIMIT / (1024 * 1024);
+            return Err(refused(format!("{path} is larger than {limit} MB")));
+        }
+        let answer = self
+            .ask(
+                connection,
+                "fs",
+                |id| wire::fs_write(id, path, data, expect),
+                CHANGE_WAIT,
+            )
+            .map_err(refused)?;
+        wire::parse_fs_write_answer(&answer)
+            .unwrap_or_else(|| Err(refused("the server's answer was malformed".into())))
+    }
+
     /// Send what `message` makes of a new id starting with `kind`, and
     /// wait at most `wait` for the message that answers it.
     fn ask(
@@ -159,7 +224,8 @@ impl Execs {
 
     /// Give `message` to the run or read waiting for it, when it answers
     /// one. Whether it was one: `exec_result`, `exec_error`,
-    /// `engram_result`, `fs_list_result` and `fs_read_result` always are
+    /// `engram_result`, `fs_list_result`, `fs_read_result`, `fs_done` and
+    /// `fs_write_result` always are
     /// (one nobody waits for any more is dropped), an `error` only when it
     /// names one in flight.
     pub fn deliver(&self, message: &Value) -> bool {
@@ -168,7 +234,7 @@ impl Execs {
             Some(id),
             Some(
                 "exec_result" | "exec_error" | "engram_result" | "fs_list_result"
-                | "fs_read_result" | "error",
+                | "fs_read_result" | "fs_done" | "fs_write_result" | "error",
             ),
         ) = (message["id"].as_str(), kind)
         else {
@@ -434,6 +500,104 @@ mod tests {
         assert_eq!(
             execs.read_file(&client, "/w/a", 10),
             Err("/w/a is a folder, not a file".to_string())
+        );
+        drop(host.join().unwrap());
+        drop(client);
+        assert!(reader.join().unwrap().is_empty());
+    }
+
+    /// A save waits for its own answer: the file's stamp after, or the one
+    /// it has now when it was written since it was read.
+    #[test]
+    fn saves_wait_for_their_own_answers() {
+        let (client, server) = pair();
+        let execs = Arc::new(Execs::default());
+        let reader = read(&client, &execs);
+        let read_as = FsStamp {
+            len: 3,
+            modified: Some(10),
+        };
+        let now = FsStamp {
+            len: 4,
+            modified: Some(20),
+        };
+        let host = std::thread::spawn(move || {
+            let incoming = server.incoming();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            assert_eq!(asked, wire::fs_write(&id, "/w/f", b"new!", read_as));
+            server.send(&wire::fs_write_result(&id, now)).unwrap();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            let conflict = FsWriteRefusal {
+                message: "written since".into(),
+                conflict: Some(now),
+            };
+            server
+                .send(&wire::fs_write_refused(&id, &conflict))
+                .unwrap();
+            server
+        });
+        // Past what a save carries: refused here, and nothing is sent.
+        let large = vec![b'x'; wire::FS_READ_LIMIT as usize + 1];
+        assert_eq!(
+            execs.write_file(&client, "/w/f", &large, read_as),
+            Err(FsWriteRefusal {
+                message: "/w/f is larger than 8 MB".into(),
+                conflict: None
+            })
+        );
+        assert_eq!(execs.write_file(&client, "/w/f", b"new!", read_as), Ok(now));
+        assert_eq!(
+            execs.write_file(&client, "/w/f", b"mine", read_as),
+            Err(FsWriteRefusal {
+                message: "written since".into(),
+                conflict: Some(now)
+            })
+        );
+        drop(host.join().unwrap());
+        drop(client);
+        assert!(reader.join().unwrap().is_empty());
+    }
+
+    /// A file change waits for its own `fs_done`; a refused delete says
+    /// whether the machine has no trash.
+    #[test]
+    fn file_changes_wait_for_their_own_answers() {
+        let (client, server) = pair();
+        let execs = Arc::new(Execs::default());
+        let reader = read(&client, &execs);
+        let create = FsChange::Create {
+            path: "/w/a".into(),
+            is_dir: false,
+        };
+        let delete = FsChange::Delete {
+            path: "/w/a".into(),
+            permanent: false,
+        };
+        let (sent_create, sent_delete) = (create.clone(), delete.clone());
+        let host = std::thread::spawn(move || {
+            let incoming = server.incoming();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            assert_eq!(asked, wire::fs_change(&id, &sent_create));
+            server.send(&wire::fs_done("someone-else")).unwrap();
+            server.send(&wire::fs_done(&id)).unwrap();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            assert_eq!(asked, wire::fs_change(&id, &sent_delete));
+            server
+                .send(&wire::fs_refused(&id, "no trash here", true))
+                .unwrap();
+            server
+        });
+        assert_eq!(execs.change_file(&client, &create), Ok(()));
+        assert_eq!(
+            execs.change_file(&client, &delete),
+            Err(FsRefusal {
+                message: "no trash here".into(),
+                no_trash: true
+            })
         );
         drop(host.join().unwrap());
         drop(client);

@@ -774,7 +774,7 @@ impl Workspace {
         self.place_machine_pane(view, window, cx);
     }
 
-    /// A remote tab's file from its Files: shown read-only, read on its
+    /// A remote tab's file from its Files: read, and saved, on its
     /// machine, placed like a preview. Keyed by no path of this computer's,
     /// as [`Self::on_open_machine_diff`]'s pane.
     pub(super) fn on_open_machine_file(
@@ -795,7 +795,7 @@ impl Workspace {
     }
 
     /// Another machine's diff or file `view` as a pane placed like a
-    /// preview, with nothing to save.
+    /// preview; a file with unsaved edits is asked about as one here is.
     fn place_machine_pane(
         &mut self,
         view: Entity<crate::features::files::FileView>,
@@ -803,12 +803,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let title_view = view.clone();
+        let edited = view.clone();
         let item = PaneItem {
             kind: PaneKind::File,
             focus: view.focus_handle(cx),
             view: view.into(),
             title: Rc::new(move |cx: &App| title_view.read(cx).title()),
-            unsaved: None,
+            unsaved: Some(Rc::new(move |cx: &App| edited.read(cx).has_unsaved())),
         };
         let id = self.register_built_pane(item, self.root(), None, cx);
         self.place_preview(id, window, cx);

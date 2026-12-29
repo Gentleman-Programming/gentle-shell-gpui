@@ -168,9 +168,13 @@ pub struct Machine {
     /// machine's owner: its tabs' Memory reads there ([`engram_folder`]).
     engram: bool,
     /// Its server said in its `hello` that it lists and reads its files for
-    /// the machine's owner: its tabs' Files show them there, read-only
-    /// ([`files_folder`]).
+    /// the machine's owner: its tabs' Files show them there
+    /// ([`files_folder`]), changed there only with `file_writes`.
     files: bool,
+    /// Its server said in its `hello` that it creates, renames, copies and
+    /// deletes its files for the machine's owner: its tabs' Files change
+    /// them there ([`offers_file_writes`]).
+    file_writes: bool,
     /// Its server said in its `hello` that it signs in to providers there
     /// for the machine's owner, with its own helper and `auth.json`: its
     /// tabs' Sign in acts there ([`login_target`]).
@@ -906,6 +910,7 @@ impl Machine {
             exec: false,
             engram: false,
             files: false,
+            file_writes: false,
             login: false,
             runner,
             last_seen: None,
@@ -2266,6 +2271,7 @@ fn attached(
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
+    machine.file_writes = plain::runs_file_writes(hello);
     machine.login = plain::runs_login(hello);
     machine
         .runner
@@ -3459,6 +3465,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         exec: false,
         engram: false,
         files: false,
+        file_writes: false,
         login: false,
         runner,
         last_seen: None,
@@ -3493,7 +3500,7 @@ pub fn engram_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backe
 }
 
 /// Where Files lists for a tab following `at`: its session's folder on
-/// that machine, whose server lists and reads its files, read-only, when
+/// that machine, whose server lists and reads its files, when
 /// that server says it does and listed the folder; `None` otherwise, and
 /// the tab's Files keeps saying why it shows nothing.
 pub fn files_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backend::Folder> {
@@ -3546,6 +3553,25 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
 /// connection serves any more.
 pub fn offers_files(runner: &Runner, cx: &App) -> Option<bool> {
     offers(runner, |machine| machine.files, cx)
+}
+
+/// Whether the machine `runner` reaches is still in the list, as
+/// [`offers_files`] says it, and its server creates, renames, copies and
+/// deletes its files.
+pub fn offers_file_writes(runner: &Runner, cx: &App) -> Option<bool> {
+    offers(runner, |machine| machine.file_writes, cx)
+}
+
+/// The runner of the machine whose key is `fingerprint`, while it is in
+/// the list and its server creates, renames, copies and deletes its files;
+/// `None` otherwise (an older server among them).
+pub fn file_writes_runner(fingerprint: &str, cx: &App) -> Option<Runner> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint && machine.file_writes)
+        .map(|machine| machine.runner.clone())
 }
 
 /// Whether the machine `runner` reaches is still in the list, as
@@ -3692,6 +3718,7 @@ pub(crate) fn serve_machine(
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
+    machine.file_writes = plain::runs_file_writes(hello);
     machine.login = plain::runs_login(hello);
     machine.list(sessions);
     cx.global_mut::<Remote>().machines.list.push(machine);

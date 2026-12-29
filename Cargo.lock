@@ -2589,7 +2589,6 @@ dependencies = [
  "smol",
  "sysinfo",
  "tar",
- "trash",
  "ureq",
  "webkit2gtk",
  "webview2-com",
@@ -6526,6 +6525,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "trash",
  "which",
  "windows 0.62.2",
 ]

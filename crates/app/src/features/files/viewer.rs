@@ -2,17 +2,18 @@
 //! ⌘S and follows outside writes, or a file's read-only working-tree diff
 //! against HEAD. Markdown files also render: in place of the buffer, or
 //! beside it, live as you type. Another machine's file (a remote tab's
-//! Files) shows the same way but read-only, read there, following its
-//! writes there.
+//! Files) shows the same way, read there and following its writes there; it
+//! saves there when that machine's server changes files, and is read-only
+//! otherwise.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,13 +31,14 @@ use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView,
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::relay::changes;
 
 use super::{content_language, file_icon, human_size, mermaid};
 use crate::features::git::{self, Folder};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
-use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile};
+use pi_rpc::remote::relay::{FS_READ_LIMIT, FsFile, FsStamp};
 
 actions!(file_view, [Save]);
 
@@ -91,7 +93,8 @@ pub struct FileView {
     commit: Option<String>,
     body: Body,
     meta: Meta,
-    /// File mode with an editable buffer; `None` for diffs and notices.
+    /// File mode with an editable buffer; `None` for diffs, notices and
+    /// another machine's file that can't be saved there.
     edit: Option<Editing>,
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
@@ -104,8 +107,8 @@ pub struct FileView {
     /// Long diff lines wrap; `None` follows the mode (Split wraps, so the
     /// new side stays in view) until the header's wrap button picks.
     diff_wrap: Option<bool>,
-    /// Another machine's file, shown read-only ([`Self::machine_file`]);
-    /// `None` for this computer's.
+    /// Another machine's file ([`Self::machine_file`]); `None` for this
+    /// computer's.
     remote: Option<Remote>,
 }
 
@@ -114,7 +117,8 @@ struct Remote {
     /// The folder there it was opened from (a remote tab's Files root):
     /// the pane belongs to that machine's folder.
     root: Folder,
-    /// The file's stamp there when last read.
+    /// The file's stamp there when last seen, so a write is read once. What
+    /// a save expects is [`Editing::stamp`]: the write whose text was read.
     stamp: Option<Stamp>,
     _poll: Task<()>,
 }
@@ -261,11 +265,11 @@ impl FileView {
     }
 
     /// Show `path`, a file of `root`, a folder on another machine (a remote
-    /// tab's Files), read there and shown read-only: its text, binary and
-    /// size notices and Markdown as for a file here, following writes there.
+    /// tab's Files), read there: its text, binary and size notices and
+    /// Markdown as for a file here, following writes there. It is edited and
+    /// saved there when that machine's server changes files, else read-only.
     /// Nothing of it is read from, written to or opened on this computer:
-    /// its path there isn't one here. Editing it is that tab's agent's or a
-    /// terminal's job there.
+    /// its path there isn't one here.
     pub fn machine_file(
         root: Folder,
         path: PathBuf,
@@ -439,36 +443,38 @@ impl FileView {
             .default_value(text)
         });
         self.meta.lines = Some(rope_lines(editor.read(cx).text()));
-        // Another machine's file has no edits to keep: it follows the file
-        // there.
+        // Another machine's file is edited only where it can be saved, and
+        // when all of it was read: saving a part would lose the rest.
         let there = self.remote.as_ref().map(|remote| remote.root.clone());
-        match there {
+        let (editable, poll) = match there {
             Some(root) => {
+                let whole = stamp.is_some_and(|stamp| stamp.len == size);
+                let editable = whole && writes_there(&root, cx);
                 let poll = Self::watch_there(root, path.clone(), asked, window, cx);
                 if let Some(remote) = self.remote.as_mut() {
                     remote.stamp = stamp;
                     remote._poll = poll;
                 }
+                (editable, Task::ready(()))
             }
-            None => {
-                self.edit = Some(Editing {
-                    saved: editor.read(cx).text().clone(),
-                    dirty: stamp.is_none(),
-                    stamp,
-                    saving: false,
-                    just_saved: false,
-                    banner: None,
-                    _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.refresh_dirty(cx);
-                            this.schedule_preview(cx);
-                        }
-                    }),
-                    _poll: Self::watch(path.clone(), asked, window, cx),
-                    _flash: Task::ready(()),
-                });
-            }
-        }
+            None => (true, Self::watch(path.clone(), asked, window, cx)),
+        };
+        self.edit = editable.then(|| Editing {
+            saved: editor.read(cx).text().clone(),
+            dirty: stamp.is_none(),
+            stamp,
+            saving: false,
+            just_saved: false,
+            banner: None,
+            _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_dirty(cx);
+                    this.schedule_preview(cx);
+                }
+            }),
+            _poll: poll,
+            _flash: Task::ready(()),
+        });
         let there = self
             .remote
             .as_ref()
@@ -811,7 +817,12 @@ impl FileView {
                 let buffer = editor.read(cx).text();
                 match outside_write(&text, &edit.saved, buffer) {
                     Outside::Same => {}
-                    Outside::Adopt => edit.saved = buffer.clone(),
+                    Outside::Adopt => {
+                        edit.saved = buffer.clone();
+                        // It holds these edits: a save said to have failed
+                        // (its answer lost) landed.
+                        edit.banner = None;
+                    }
                     Outside::Reload => {
                         replace_buffer(editor, text, window, cx);
                         edit.saved = editor.read(cx).text().clone();
@@ -826,7 +837,7 @@ impl FileView {
 
     /// Check another machine's file for writes there while the window is in
     /// front, as [`Self::watch`] checks one here: its stamp read there, and
-    /// its text only when it changed. Shown read-only, it simply follows.
+    /// its text only when it changed. What a save overtook is dropped.
     fn watch_there(
         root: Folder,
         path: PathBuf,
@@ -858,10 +869,13 @@ impl FileView {
                     .background_executor()
                     .spawn(async move { stamp_there(&job_root, &job_path) })
                     .await;
-                let Ok(changed) = this.update(cx, |this, _| this.stale_there(stamp)) else {
+                let Ok(changed) = this.update(cx, |this, _| {
+                    this.stale_there(stamp)
+                        .then(|| this.remote.as_ref().and_then(|remote| remote.stamp))
+                }) else {
                     break;
                 };
-                let (true, Some(stamp)) = (changed, stamp) else {
+                let (Some(seen), Some(stamp)) = (changed, stamp) else {
                     continue;
                 };
                 let (job_root, job_path) = (root.clone(), path.clone());
@@ -871,7 +885,10 @@ impl FileView {
                     .await;
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.changed_there(stamp, read, window, cx)
+                        let now = this.remote.as_ref().and_then(|remote| remote.stamp);
+                        if now == seen && !this.edit.as_ref().is_some_and(|e| e.saving) {
+                            this.changed_there(stamp, read, window, cx)
+                        }
                     })
                     .is_err()
                 {
@@ -889,8 +906,10 @@ impl FileView {
     }
 
     /// Another machine's file changed there, to `stamp`: show it as it is
-    /// now. One that can no longer be read or shown as text keeps what was
-    /// shown, and isn't read again until it changes again.
+    /// now, or ask when it has unsaved edits. One that can no longer be read
+    /// or shown as text keeps what was shown, and isn't read again until it
+    /// changes again; saving over it is refused, since what it holds now
+    /// was never shown.
     fn changed_there(
         &mut self,
         stamp: Stamp,
@@ -904,8 +923,16 @@ impl FileView {
         let (Body::Code(editor), Ok((text, size, stamp))) = (&self.body, read) else {
             return;
         };
+        // Written while it was read: only part of it came.
+        if self.edit.is_some() && stamp.len != size {
+            return;
+        }
         if let Some(remote) = self.remote.as_mut() {
             remote.stamp = Some(stamp);
+        }
+        if self.edit.is_some() {
+            self.on_disk_change(Some(stamp), Some(Ok((text, size))), window, cx);
+            return;
         }
         self.meta.size = Some(size);
         replace_buffer(editor, text, window, cx);
@@ -914,19 +941,27 @@ impl FileView {
         cx.notify();
     }
 
-    /// Recompute the dirty flag and line count from the buffer.
+    /// Recompute the dirty flag and line count from the buffer. While a save
+    /// is on its way it counts as dirty whatever it holds: what the file
+    /// will hold isn't known yet.
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
         let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
             return;
         };
         let buffer = editor.read(cx).text();
-        edit.dirty = edit.stamp.is_none() || *buffer != edit.saved;
+        edit.dirty = edit.saving || edit.stamp.is_none() || *buffer != edit.saved;
         self.meta.lines = Some(rope_lines(buffer));
         cx.notify();
     }
 
-    /// Write the buffer to disk off the UI thread.
-    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+    /// Write the buffer to disk off the UI thread; another machine's file,
+    /// to that machine's.
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote {
+            let root = remote.root.clone();
+            self.save_there(root, window, cx);
+            return;
+        }
         let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
             return;
         };
@@ -945,6 +980,75 @@ impl FileView {
                 .spawn(async move { save_rope(&path, &job_text) })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_save(text, result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Save another machine's file there, through `root`'s machine, only
+    /// while it is still as it was read. Written there meanwhile, nothing is
+    /// saved and the conflict banner asks; until it is answered, saving
+    /// again does nothing: that write was never seen by who edits here.
+    fn save_there(&mut self, root: Folder, window: &mut Window, cx: &mut Context<Self>) {
+        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+            return;
+        };
+        if edit.saving || !edit.dirty || matches!(edit.banner, Some(Banner::Conflict(_))) {
+            return;
+        }
+        let (Some(expect), Some(machine)) = (edit.stamp, root.machine().cloned()) else {
+            return;
+        };
+        if !writes_there(&root, cx) {
+            let why = crate::features::remote::read_only(machine.name(), cx);
+            edit.banner = Some(Banner::SaveFailed(why.into()));
+            cx.notify();
+            return;
+        }
+        edit.banner = None;
+        edit.saving = true;
+        let text = editor.read(cx).text().clone();
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let job_text = text.clone();
+            let (saved, now) = cx
+                .background_executor()
+                .spawn(async move {
+                    let data = job_text.to_string();
+                    let saved = machine.write(&path, data.as_bytes(), wire_stamp(expect));
+                    // Written meanwhile: what it holds now, for the banner.
+                    let now = matches!(&saved, Err(why) if why.conflict.is_some())
+                        .then(|| read_there(&root, &path, true));
+                    (saved, now)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match (saved, now) {
+                (Ok(stamp), _) => {
+                    let stamp = Some(stamp_of_there(stamp));
+                    if let Some(remote) = this.remote.as_mut() {
+                        remote.stamp = stamp;
+                    }
+                    this.finish_save(text, Ok(stamp), cx);
+                }
+                (Err(why), now) => {
+                    if let Some(edit) = this.edit.as_mut() {
+                        edit.saving = false;
+                    }
+                    this.refresh_dirty(cx);
+                    if let (Some(stamp), Some(read)) = (why.conflict, now) {
+                        this.changed_there(stamp_of_there(stamp), read, window, cx);
+                    }
+                    // Not saved, and nothing says so yet: the write there
+                    // left the same text, or one that can't be shown.
+                    if let Some(edit) = this.edit.as_mut()
+                        && edit.dirty
+                        && edit.banner.is_none()
+                    {
+                        edit.banner = Some(Banner::SaveFailed(why.message.into()));
+                    }
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -1294,10 +1398,12 @@ impl FileView {
                 let label = change_label.as_deref().unwrap_or_default();
                 budget.take(chars(&counts) * 7. + chars(label) * 6. + 42.)
             });
-        // Another machine's file says it is read-only, and why.
+        // Another machine's file that can't be saved there says it is
+        // read-only, and why.
         let read_only = self
             .remote
             .as_ref()
+            .filter(|_| self.edit.is_none())
             .and_then(|remote| remote.root.machine())
             .map(|machine| crate::features::remote::read_only(machine.name(), cx));
         let read_only_label = language::text(cx, "files.viewer.read_only");
@@ -1707,7 +1813,7 @@ impl Render for FileView {
                 .child(Spinner::new().small().color(ui::muted()))
                 .into_any_element(),
             Body::Code(editor) => {
-                let read_only = self.remote.is_some();
+                let read_only = self.remote.is_some() && self.edit.is_none();
                 let code = || {
                     Editor::new(editor)
                         .readonly(read_only)
@@ -2005,7 +2111,7 @@ fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, S
     let limit = if asked { limits.hard } else { limits.soft };
     let file = machine.read(path, limit).map_err(unreadable)?;
     fits(file.len, limits, asked)?;
-    let stamp = stamp_of_there(&file);
+    let stamp = stamp_read_there(&file);
     let (text, size) = text_of(file.data)?;
     Ok((text, size, stamp))
 }
@@ -2015,16 +2121,42 @@ fn stamp_there(root: &Folder, path: &Path) -> Option<Stamp> {
     root.machine()?
         .read(path, 0)
         .ok()
-        .map(|file| stamp_of_there(&file))
+        .map(|file| stamp_read_there(&file))
+}
+
+/// Whether `root`'s machine is in the list and its server saves files.
+fn writes_there(root: &Folder, cx: &App) -> bool {
+    root.machine().is_some_and(|machine| {
+        crate::features::remote::offers_file_writes(machine, cx) == Some(true)
+    })
 }
 
 /// What a read there says of the file's metadata.
-fn stamp_of_there(file: &FsFile) -> Stamp {
+fn stamp_read_there(file: &FsFile) -> Stamp {
+    stamp_of_there(FsStamp {
+        len: file.len,
+        modified: file.modified,
+    })
+}
+
+/// A file's stamp as its machine says it.
+fn stamp_of_there(stamp: FsStamp) -> Stamp {
     Stamp {
-        modified: file
+        modified: stamp
             .modified
             .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-        len: file.len,
+        len: stamp.len,
+    }
+}
+
+/// `stamp`, read there ([`stamp_of_there`]), as a save tells it back.
+fn wire_stamp(stamp: Stamp) -> FsStamp {
+    FsStamp {
+        len: stamp.len,
+        modified: stamp
+            .modified
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_millis() as u64),
     }
 }
 
@@ -2295,61 +2427,11 @@ fn replace_buffer(editor: &Entity<EditorState>, text: String, window: &mut Windo
 
 /// Save `text` to `path` and return the file's new stamp.
 fn save_rope(path: &Path, text: &Rope) -> io::Result<Option<Stamp>> {
-    atomic_write(path, |out| {
+    changes::atomic_write(path, |out| {
         text.chunks()
             .try_for_each(|chunk| out.write_all(chunk.as_bytes()))
     })?;
     Ok(stamp_of(path))
-}
-
-/// Replace the file at `path` with what `write` produces. The bytes go to a
-/// sibling temp file that takes the file's permissions and is renamed over
-/// it, so a failed write leaves the file as it was. A symlink is followed:
-/// the link stays and its target is replaced.
-fn atomic_write(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> io::Result<()> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let permissions = match fs::metadata(&target) {
-        Ok(meta) if meta.permissions().readonly() => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the file is read-only",
-            ));
-        }
-        Ok(meta) => Some(meta.permissions()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    let name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
-    let temp = target.with_file_name(format!(
-        ".{}.{}-{}.saving",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let mut out = BufWriter::new(file);
-        write(&mut out)?;
-        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.sync_all()?;
-        fs::rename(&temp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
 
 /// A diff of `size` bytes loads, or the notice that takes its place.
@@ -2615,9 +2697,9 @@ mod tests {
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
-        EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        EmbeddedImages, Outside, Rope, changes, data_image, has_scheme, is_markdown, local_target,
+        looks_binary, offline_image, outside_write, parse_patch, percent_decode, read_text,
+        rope_lines, save_rope, scroll_share, status_key, untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2774,7 +2856,7 @@ Binary files a/logo.png and b/logo.png differ
         let dir = temp_dir("failed");
         let path = dir.join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
-        let result = atomic_write(&path, |out| {
+        let result = changes::atomic_write(&path, |out| {
             out.write_all(b"fn ma")?;
             Err(io::Error::other("disk full"))
         });
@@ -3329,5 +3411,339 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(title, "Couldn't read the diff");
         assert!(why.starts_with("studio: "), "{why}");
         let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A pane showing `name`, a file of the folder `there` of a machine of
+    /// the list whose server says `hello`; that folder is `here` on this
+    /// computer (a played machine), and what the machine was asked comes in
+    /// the `Heard`.
+    #[cfg(unix)]
+    fn file_on_machine<'a>(
+        hello: serde_json::Value,
+        there: &std::path::Path,
+        here: &std::path::Path,
+        name: &str,
+        cx: &'a mut gpui_kit::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::FileView>,
+        &'a mut gpui_kit::VisualTestContext,
+        crate::features::git::tests::Heard,
+        std::net::TcpStream,
+    ) {
+        use crate::features::git;
+        use crate::features::remote::{self, SavedMachine, SessionRef};
+        use gentle_core::remote_machines::SshAddress;
+        use pi_rpc::remote::relay::SessionInfo;
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let store = temp_dir(&format!("{name}-store"));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@studio").unwrap());
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let kept = listener.accept().unwrap().0;
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into())
+                .unwrap();
+        let (played, heard) = git::tests::connection_at(there, here);
+        let session = SessionInfo {
+            cwd: Some(there.to_string_lossy().into_owned()),
+            ..SessionInfo::named("far", "far")
+        };
+        let folder = cx.update(|cx| {
+            remote::load(
+                Some(store.join("settings.json")),
+                Some(store.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved, connection, &hello, vec![session], cx);
+            remote::run_over(&at.machine, played, cx);
+            remote::files_folder(&at, cx).expect("its files are listed there")
+        });
+        let path = folder.join(name);
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::machine_file(folder, path, window, cx)
+        });
+        (view, cx, heard, kept)
+    }
+
+    /// Replace what the pane's editor holds with `text`, as typing would.
+    #[cfg(unix)]
+    fn type_over(
+        view: &gpui_kit::Entity<super::FileView>,
+        text: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                if let super::Body::Code(editor) = &view.body {
+                    let editor = editor.clone();
+                    super::replace_buffer(&editor, text.into(), window, cx);
+                }
+                view.refresh_dirty(cx);
+            })
+        });
+    }
+
+    /// Save the pane, and wait for the machine's answer.
+    #[cfg(unix)]
+    fn save_now(view: &gpui_kit::Entity<super::FileView>, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.save(&super::Save, window, cx)));
+        cx.run_until_parked();
+    }
+
+    /// Whether the pane shows the banner of a file written meanwhile.
+    #[cfg(unix)]
+    fn conflicted(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> bool {
+        view.read_with(cx, |view, _| {
+            view.edit
+                .as_ref()
+                .is_some_and(|edit| matches!(edit.banner, Some(super::Banner::Conflict(_))))
+        })
+    }
+
+    /// What a file's size and last write are, as its machine says them.
+    #[cfg(unix)]
+    fn stamp_json(path: &std::path::Path) -> serde_json::Value {
+        let meta = fs::metadata(path).unwrap();
+        let ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        serde_json::json!({"len": meta.len(), "modified": ms})
+    }
+
+    /// S3: on a machine whose server changes its files (`fileWrites`), an
+    /// opened file is edited as one here is and saved there, expecting the
+    /// size and last write it was read with. Written there meanwhile, the
+    /// save is refused and the conflict banner shows, the file there kept
+    /// until it is answered: Reload shows it; Keep mine lets a save replace
+    /// it, unless it was written yet again. A write there under unsaved
+    /// edits asks too, and one that can't be shown is never replaced.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_machine_that_changes_its_files_saves_an_opened_one_there(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let here = temp_dir("save-there");
+        let file = here.join("notes.txt");
+        fs::write(&file, "one\n").unwrap();
+        let there = PathBuf::from(format!("/gs-viewer-save-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, heard, _kept) = file_on_machine(hello, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx).as_deref(), Some("one\n"));
+        view.read_with(cx, |view, _| assert!(view.edit.is_some(), "editable"));
+        let read = stamp_json(&file);
+
+        type_over(&view, "two\n", cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.has_unsaved());
+            assert_eq!(view.title(), "notes.txt •");
+        });
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two\n");
+        let write = heard
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|message| message["type"] == "fs_write")
+            .cloned()
+            .expect("saved there");
+        assert_eq!(
+            (&write["path"], &write["expect"]),
+            (
+                &serde_json::json!(there.join("notes.txt").to_string_lossy()),
+                &read
+            )
+        );
+        view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+
+        // Written there meanwhile: refused, nothing written, it asks.
+        type_over(&view, "mine\n", cx);
+        fs::write(&file, "theirs, longer\n").unwrap();
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs, longer\n");
+        assert!(conflicted(&view, cx));
+        view.read_with(cx, |view, _| assert!(view.has_unsaved()));
+        // Saving again without an answer writes nothing either.
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs, longer\n");
+        assert!(conflicted(&view, cx));
+        // Reload: what is there now, editable still.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload_from_disk(window, cx)));
+        assert_eq!(text(&view, cx).as_deref(), Some("theirs, longer\n"));
+        view.read_with(cx, |view, _| {
+            assert!(view.edit.is_some() && !view.has_unsaved());
+        });
+
+        // Keep mine keeps the edits, and saving then replaces the write it
+        // was asked about, but not one made since.
+        type_over(&view, "mine again\n", cx);
+        fs::write(&file, "a third party\n").unwrap();
+        save_now(&view, cx);
+        assert!(conflicted(&view, cx));
+        fs::write(&file, "and a fourth one\n").unwrap();
+        view.update(cx, |view, cx| view.keep_mine(cx));
+        save_now(&view, cx);
+        assert!(conflicted(&view, cx), "written again since");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "and a fourth one\n");
+        view.update(cx, |view, cx| view.keep_mine(cx));
+        save_now(&view, cx);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine again\n");
+        view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+
+        // Written there as something it can't show: refused still, however
+        // often it is saved.
+        type_over(&view, "over a binary\n", cx);
+        fs::write(&file, [0u8, 1, 2, 3]).unwrap();
+        for _ in 0..2 {
+            save_now(&view, cx);
+            assert_eq!(fs::read(&file).unwrap(), [0u8, 1, 2, 3]);
+            view.read_with(cx, |view, _| {
+                assert!(view.has_unsaved());
+                assert!(matches!(
+                    view.edit.as_ref().unwrap().banner,
+                    Some(super::Banner::SaveFailed(_))
+                ));
+            });
+        }
+
+        // Written there under unsaved edits: they stay, and it asks.
+        type_over(&view, "unsaved\n", cx);
+        fs::write(&file, "outside\n").unwrap();
+        let (root, main) = view.read_with(cx, |view, _| {
+            (
+                view.remote.as_ref().unwrap().root.clone(),
+                view.path.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            let stamp = super::stamp_there(&root, &main).expect("its stamp there");
+            let read = super::read_there(&root, &main, false);
+            view.update(cx, |view, cx| {
+                assert!(view.stale_there(Some(stamp)), "written there");
+                view.changed_there(stamp, read, window, cx);
+            });
+        });
+        assert_eq!(text(&view, cx).as_deref(), Some("unsaved\n"));
+        assert!(conflicted(&view, cx));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "outside\n");
+
+        // A save that landed there but whose answer was lost says it failed
+        // until the file is seen to hold these edits.
+        fs::write(&file, "unsaved\n").unwrap();
+        cx.update(|window, cx| {
+            let stamp = super::stamp_there(&root, &main).expect("its stamp there");
+            let read = super::read_there(&root, &main, false);
+            view.update(cx, |view, cx| {
+                view.edit.as_mut().unwrap().banner =
+                    Some(super::Banner::SaveFailed("connection lost".into()));
+                view.changed_there(stamp, read, window, cx);
+                assert!(!view.has_unsaved());
+                assert!(view.edit.as_ref().unwrap().banner.is_none());
+            });
+        });
+        assert!(!there.exists());
+        let _ = fs::remove_dir_all(&here);
+    }
+
+    /// Undone to the saved text while a save is on its way, on a machine or
+    /// here, the file still counts as unsaved: what is being written differs
+    /// from the editor. The answer settles it: unsaved when it was written,
+    /// not when it wasn't.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_save_on_its_way_counts_as_unsaved(cx: &mut gpui_kit::TestAppContext) {
+        let here = temp_dir("save-on-its-way");
+        let (far, near) = (here.join("far.txt"), here.join("near.txt"));
+        for file in [&far, &near] {
+            fs::write(file, "one\n").unwrap();
+        }
+        let there = PathBuf::from(format!("/gs-viewer-on-its-way-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, _heard, _kept) = file_on_machine(hello, &there, &here, "far.txt", cx);
+        let path = near.clone();
+        let local = cx.update(|window, cx| {
+            gpui_kit::AppContext::new(cx, |cx| super::FileView::open(path, window, cx))
+        });
+        cx.run_until_parked();
+        for (view, file) in [(&view, &far), (&local, &near)] {
+            for written in [true, false] {
+                type_over(view, "one\n", cx);
+                save_now(view, cx);
+                view.read_with(cx, |view, _| assert!(!view.has_unsaved()));
+                type_over(view, "two\n", cx);
+                if !written {
+                    // Neither machine nor here can save it any more.
+                    fs::remove_file(file).unwrap();
+                    fs::create_dir(file).unwrap();
+                }
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.save(&super::Save, window, cx))
+                });
+                type_over(view, "one\n", cx);
+                view.read_with(cx, |view, _| assert!(view.has_unsaved(), "on its way"));
+                cx.run_until_parked();
+                if written {
+                    assert_eq!(fs::read_to_string(file).unwrap(), "two\n");
+                }
+                view.read_with(cx, |view, _| assert_eq!(view.has_unsaved(), written));
+            }
+        }
+        let _ = fs::remove_dir_all(&here);
+    }
+
+    /// S4/L11: a machine whose server doesn't change its files keeps an
+    /// opened file read-only, and so does one that does when the read came
+    /// cut (it isn't all of the file, so saving it would lose the rest).
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_file_stays_read_only_without_file_writes_or_whole_text(cx: &mut gpui_kit::TestAppContext) {
+        let here = temp_dir("read-only-there");
+        fs::write(here.join("notes.txt"), "one\n").unwrap();
+        let there = PathBuf::from(format!("/gs-viewer-ro-{}/app", std::process::id()));
+        let older = serde_json::json!({"type": "hello", "version": 1, "files": true});
+        let (view, cx_older, heard, _kept) = file_on_machine(older, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx_older).as_deref(), Some("one\n"));
+        view.read_with(cx_older, |view, _| assert!(view.edit.is_none()));
+        save_now(&view, cx_older);
+        assert!(
+            !heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message["type"] == "fs_write")
+        );
+
+        let writes = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (view, cx, _, _kept) = file_on_machine(writes, &there, &here, "notes.txt", cx);
+        assert_eq!(text(&view, cx).as_deref(), Some("one\n"));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.edit.is_some(), "editable");
+                let cut = super::Stamp {
+                    modified: None,
+                    len: 4 + 1,
+                };
+                view.show_text("one\n".into(), 4, Some(cut), false, window, cx);
+                assert!(view.edit.is_none(), "only part of it");
+            })
+        });
+        assert_eq!(fs::read_to_string(here.join("notes.txt")).unwrap(), "one\n");
+        let _ = fs::remove_dir_all(&here);
     }
 }

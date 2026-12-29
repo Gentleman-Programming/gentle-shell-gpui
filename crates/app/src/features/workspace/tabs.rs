@@ -8,6 +8,11 @@ impl Workspace {
         self.next_id
     }
 
+    /// [`Self::tab`]'s id, the same wherever it is moved to.
+    pub(crate) fn shown_tab(&self) -> Option<usize> {
+        self.tab().map(|tab| tab.id)
+    }
+
     /// The tab on screen: none in an empty workspace, nor while the Command
     /// center shows in its place.
     pub(super) fn tab(&self) -> Option<&Tab> {

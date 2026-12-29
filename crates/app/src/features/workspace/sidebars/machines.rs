@@ -3456,6 +3456,306 @@ pub(super) mod launcher_tests {
         assert_eq!(browse["type"], "browse");
         assert_eq!(browse["path"], "~");
     }
+
+    /// What a machine's relay was sent (`browse`, `open`…), in order.
+    #[cfg(unix)]
+    type Sent = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// The launcher's Agent (+ → Agent) on a machine whose `hello` is
+    /// `hello`, its home `there` being `here` on this computer: its relay
+    /// answers `browse` from `here` and hears the rest, its files change in
+    /// `here` (the played machine). The picker shows once its home is listed.
+    #[cfg(unix)]
+    fn machine_picker(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+        hello: serde_json::Value,
+        there: &std::path::Path,
+        here: &std::path::Path,
+    ) -> (VisualTestContext, Sent) {
+        use crate::features::git;
+        use pi_rpc::remote::relay::FolderEntry;
+        cx.executor().allow_parking();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@far").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let (desktop, relay) = relay_pair();
+        let sent = Sent::default();
+        {
+            let (sent, there, here) = (sent.clone(), there.to_path_buf(), here.to_path_buf());
+            std::thread::spawn(move || {
+                let incoming = relay.incoming();
+                while let Ok(message) = incoming.recv_blocking() {
+                    sent.lock().unwrap().push(message.clone());
+                    if message["type"] != "browse" {
+                        continue;
+                    }
+                    let path = match message["path"].as_str().unwrap_or_default() {
+                        "~" | "" => there.clone(),
+                        path => std::path::PathBuf::from(path),
+                    };
+                    let dir = here.join(path.strip_prefix(&there).unwrap());
+                    let entries: Vec<FolderEntry> = std::fs::read_dir(dir)
+                        .unwrap()
+                        .flatten()
+                        .map(|e| FolderEntry {
+                            name: e.file_name().to_string_lossy().into_owned(),
+                            dir: e.path().is_dir(),
+                            repo: false,
+                        })
+                        .collect();
+                    let id = message["id"].as_str().unwrap_or_default();
+                    let _ = relay.send(&pi_rpc::remote::relay::folder(
+                        id,
+                        &path.to_string_lossy(),
+                        &entries,
+                    ));
+                }
+            });
+        }
+        let (unused, _) = relay_pair();
+        let (played, _) = git::tests::connection_at(there, here);
+        cx.update(|window, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved, unused, &hello, Vec::new(), cx);
+            remote::reconnect(&fingerprint, Some(desktop), &hello, cx);
+            remote::run_over(&fingerprint, played, cx);
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+            let _ = window.draw(cx);
+        });
+        for selector in ["machine-launcher", "Agent"] {
+            redraw_until(&mut cx, |cx| cx.debug_bounds(selector).is_some());
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+        }
+        assert!(
+            workspace.read_with(&cx, |ws, _| matches!(
+                ws.overlay,
+                Some((Overlay::Explorer(_), _))
+            )),
+            "Agent opens the machine's picker"
+        );
+        redraw_until(&mut cx, |cx| cx.debug_bounds("explorer-row-0").is_some());
+        (cx, sent)
+    }
+
+    #[cfg(unix)]
+    fn new_folder_key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-shift-n"
+        } else {
+            "ctrl-shift-n"
+        }
+    }
+
+    /// A machine whose server changes its files (`fileWrites`): its picker
+    /// offers New folder (button, ⌘⇧N, hint); Esc drops the name; a name
+    /// that isn't one, or one taken there, changes nothing and says why,
+    /// the name kept; a new one is made there and the agent starts in it.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn new_folder_in_a_machine_picker_makes_it_there_and_starts_the_agent_in_it(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-picker-new-folder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(here.join("old")).unwrap();
+        let there = std::path::PathBuf::from(format!("/gs-new-folder-{}/home", std::process::id()));
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["files"] = true.into();
+        hello["fileWrites"] = true.into();
+        let (mut cx, sent) = machine_picker(cx, &scratch, hello, &there, &here);
+        let cx = &mut cx;
+        let notices =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        let names = |here: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(here)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let opened = |sent: &Sent| sent.lock().unwrap().iter().any(|m| m["type"] == "open");
+
+        assert!(
+            cx.debug_bounds("explorer-new-folder").is_some(),
+            "the button"
+        );
+        assert!(
+            cx.debug_bounds("explorer-new-folder-key").is_some(),
+            "the hint"
+        );
+        assert!(cx.debug_bounds("explorer-new-folder-name").is_none());
+
+        // ⌘⇧N names one; Esc drops it, the picker stays.
+        cx.simulate_keystrokes(new_folder_key());
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("explorer-new-folder-name").is_some()
+        });
+        cx.simulate_keystrokes("escape");
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("explorer-new-folder-name").is_none()
+        });
+        assert!(
+            cx.debug_bounds("explorer-row-0").is_some(),
+            "the picker stays"
+        );
+
+        // The button names one too.
+        let at = cx.debug_bounds("explorer-new-folder").unwrap().center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("explorer-new-folder-name").is_some()
+        });
+
+        // Not a name: nothing changes there, a toast says why, the row stays.
+        for (typed, erase) in [
+            ("a/b", "backspace backspace backspace"),
+            ("..", "backspace backspace"),
+        ] {
+            let before = notices(cx);
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes("enter");
+            redraw_until(cx, |cx| notices(cx) > before);
+            assert!(
+                cx.debug_bounds("explorer-new-folder-name").is_some(),
+                "{typed}: row kept"
+            );
+            assert_eq!(names(&here), ["old"], "{typed} changed nothing");
+            cx.simulate_keystrokes(erase);
+        }
+        // Taken there: the machine refuses, the toast says so.
+        let before = notices(cx);
+        cx.simulate_input("old");
+        cx.simulate_keystrokes("enter");
+        redraw_until(cx, |cx| notices(cx) > before);
+        assert!(
+            cx.debug_bounds("explorer-new-folder-name").is_some(),
+            "taken: row kept"
+        );
+        assert_eq!(names(&here), ["old"]);
+        assert!(!opened(&sent), "no session for a refused name");
+        cx.simulate_keystrokes("backspace backspace backspace");
+
+        // A new name: made there, and the agent starts in it.
+        cx.simulate_input("fresh");
+        cx.simulate_keystrokes("enter");
+        redraw_until(cx, |_| opened(&sent));
+        assert!(here.join("fresh").is_dir(), "made on that machine");
+        let open = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m["type"] == "open")
+            .cloned()
+            .unwrap();
+        assert_eq!(open["cwd"], there.join("fresh").to_string_lossy().as_ref());
+    }
+
+    /// A folder made there is no longer opened once another one is asked
+    /// for in the picker before the machine answers: the picker stays, on
+    /// the folder asked for last.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_folder_answered_after_moving_on_opens_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::InputEvent as _;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-picker-moved-on-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(here.join("old/deep")).unwrap();
+        let there = std::path::PathBuf::from(format!("/gs-moved-on-{}/home", std::process::id()));
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["files"] = true.into();
+        hello["fileWrites"] = true.into();
+        let (mut cx, sent) = machine_picker(cx, &scratch, hello, &there, &here);
+        let cx = &mut cx;
+        let count = |sent: &Sent, kind: &str| {
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|m| m["type"] == kind).count()
+        };
+        // Into `old`, where a new folder is named.
+        cx.simulate_keystrokes("right");
+        redraw_until(cx, |_| count(&sent, "browse") == 2);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(new_folder_key());
+        redraw_until(cx, |cx| {
+            cx.debug_bounds("explorer-new-folder-name").is_some()
+        });
+        cx.simulate_input("fresh");
+        redraw_until(cx, |cx| cx.debug_bounds("explorer-up").is_some());
+        let up = cx.debug_bounds("explorer-up").unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+            let (button, modifiers) = (gpui_kit::MouseButton::Left, Default::default());
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: up,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: up,
+                    modifiers,
+                    button,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        redraw_until(cx, |cx| {
+            here.join("old/fresh").is_dir() && cx.debug_bounds("explorer-new-folder-name").is_none()
+        });
+        cx.run_until_parked();
+        assert_eq!(count(&sent, "open"), 0, "an agent started in it");
+        assert_eq!(count(&sent, "browse"), 3, "went back to its folder");
+        assert!(cx.debug_bounds("explorer").is_some(), "the picker stays");
+    }
+
+    /// A machine whose server doesn't change its files keeps today's picker:
+    /// no New folder button, hint or key.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_machine_picker_without_file_writes_offers_no_new_folder(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-picker-no-new-folder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(here.join("old")).unwrap();
+        let there =
+            std::path::PathBuf::from(format!("/gs-no-new-folder-{}/home", std::process::id()));
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["files"] = true.into();
+        let (mut cx, _) = machine_picker(cx, &scratch, hello, &there, &here);
+        assert!(cx.debug_bounds("explorer-new-folder").is_none());
+        assert!(cx.debug_bounds("explorer-new-folder-key").is_none());
+        cx.simulate_keystrokes(new_folder_key());
+        redraw_until(&mut cx, |_| true);
+        assert!(cx.debug_bounds("explorer-new-folder-name").is_none());
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -4566,6 +4866,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.path());
     }
 
+    /// Edits typed in a file of a machine that changes its files are kept
+    /// as a local file's are: opening another file there leaves that pane
+    /// be, and closing it asks first.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn unsaved_edits_of_a_machines_file_are_kept_and_asked_about(cx: &mut TestAppContext) {
+        use crate::features::files::FileView;
+        use crate::features::git;
+
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-unsaved-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("app");
+        std::fs::create_dir_all(&here).unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(here.join(name), "text\n").unwrap();
+        }
+        let there =
+            std::path::PathBuf::from(format!("/gs-unsaved-nowhere-{}/app", std::process::id()));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), here.clone()), 1280., 1.);
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@far").unwrap());
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, _) = recorded();
+        let (played, _) = git::tests::connection_at(&there, &here);
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let folder = cx.update(|_, cx| {
+            crate::features::files::init(cx);
+            let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_machine(saved, connection, &hello, vec![listed("far", &there)], cx);
+            remote::run_over(&at.machine, played, cx);
+            remote::files_folder(&at, cx).expect("its files are listed there")
+        });
+        let open = |name: &str, cx: &mut VisualTestContext| {
+            let file = remote::OpenFile {
+                root: folder.clone(),
+                path: there.join(name),
+            };
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.on_open_machine_file(&file, window, cx))
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, _| ws.focused_pane().unwrap())
+        };
+        let one = open("one.txt", &mut cx);
+        cx.simulate_input("mine ");
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, cx| {
+            let view = ws.panes[&one].item.view.clone();
+            assert!(view.downcast::<FileView>().unwrap().read(cx).has_unsaved());
+        });
+
+        let two = open("two.txt", &mut cx);
+        assert_ne!(one, two, "the edited file's pane was taken");
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.unsaved_titles([one, two], cx), ["one.txt •"]);
+        });
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_pane(one, window, cx)));
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.panes.contains_key(&one), "closed without asking");
+        });
+    }
+
     /// A remote tab with the sidebar on `root`, following session "far" of
     /// a machine whose server says `hello`, listed in `session` there and
     /// played over `here` for `there`; with the tree and the machine's key.
@@ -4600,11 +4978,13 @@ mod tests {
             crate::features::files::init(cx);
             remote::load(Some(store), Some(dir), false, cx);
             let fingerprint = saved.fingerprint.clone();
-            remote::serve_machine(saved, connection, &hello, vec![listed("far", session)], cx);
+            let sessions = ["far", "near"].map(|name| listed(name, session)).to_vec();
+            remote::serve_machine(saved, connection, &hello, sessions, cx);
             remote::run_over(&fingerprint, played, cx);
             let tree = gpui_kit::AppContext::new(cx, |cx| {
                 crate::features::files::FileTreeView::new(root.clone(), window, cx)
             });
+            tree.update(cx, |tree, cx| tree.set_workspace(workspace.downgrade(), cx));
             workspace.update(cx, |ws, cx| {
                 ws.set_sidebar(tree.clone(), window, cx);
                 ws.sidebar_visible = true;
@@ -4615,6 +4995,97 @@ mod tests {
         });
         cx.run_until_parked();
         (workspace, cx, tree, at)
+    }
+
+    /// A file made on a machine opens in the tab it was asked from, and in
+    /// no other: not in one of this computer, nor in one that shows the same
+    /// folder there.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_new_file_answered_in_another_tab_opens_nothing(cx: &mut TestAppContext) {
+        use crate::features::files::NewFile;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-new-file-tab-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        let there =
+            std::path::PathBuf::from(format!("/gs-new-file-tab-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let (workspace, mut cx, tree, at) =
+            remote_files_tab(cx, &scratch, hello, (&there, &here, &there));
+        let cx = &mut cx;
+        let local = scratch.0.join("app/local.txt");
+        std::fs::write(&local, "local").unwrap();
+        let shown = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, _| (ws.space().unwrap().active, ws.shown_tab()))
+        };
+        let far = shown(cx);
+        cx.update(|window, cx| {
+            let view = gpui_kit::AppContext::new(cx, |cx| {
+                crate::features::files::FileView::open(local.clone(), window, cx)
+            });
+            workspace.update(cx, |ws, cx| {
+                let item = crate::shared::pane::PaneItem {
+                    kind: PaneKind::File,
+                    focus: gpui_kit::Focusable::focus_handle(&view, cx),
+                    view: view.into(),
+                    title: std::rc::Rc::new(|_| "local.txt".into()),
+                    unsaved: None,
+                };
+                let pane = ws.file_pane(item, local, cx);
+                ws.push_pane_tab(pane, window, cx);
+            })
+        });
+        drawn(cx, "file-tree-files");
+        let file = shown(cx);
+        let session = SessionRef {
+            session: "near".into(),
+            ..at
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(session), window, cx)
+            })
+        });
+        drawn(cx, "file-tree-files");
+        let near = shown(cx);
+        assert!(far.1 != file.1 && file.1 != near.1 && near.1 != far.1);
+        // A field is left only in the window in front.
+        cx.update(|window, _| window.activate_window());
+        // Named with Enter, or by leaving the field as another tab shows.
+        let make = |name: &str, enter: bool, shown: usize, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(far.0, window, cx)));
+            drawn(cx, "file-tree-files");
+            cx.update(|window, cx| {
+                tree.update(cx, |tree, cx| tree.focus_files(window, cx));
+                window.dispatch_action(Box::new(NewFile), cx);
+            });
+            drawn(cx, "file-tree-files");
+            cx.simulate_input(name);
+            let before = workspace.read_with(cx, |ws, _| ws.panes.len());
+            if enter {
+                cx.update(|window, cx| {
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx)
+                });
+            }
+            assert!(!here.join(name).exists(), "not asked there yet");
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(shown, window, cx)));
+            // The field is left as the tab draws, and asks there then.
+            for _ in 0..2 {
+                drawn(cx, "file-tree-files");
+            }
+            assert!(here.join(name).is_file(), "made there");
+            workspace.read_with(cx, |ws, _| ws.panes.len() - before)
+        };
+        assert_eq!(make("one.txt", true, file.0, cx), 0, "in this computer's");
+        for (name, enter) in [("two.txt", true), ("left.txt", false)] {
+            assert_eq!(make(name, enter, near.0, cx), 0, "{name}: in the other's");
+        }
+        assert_eq!(make("three.txt", true, far.0, cx), 1, "in its own");
     }
 
     /// Whether the window draws `selector` now.

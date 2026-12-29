@@ -148,7 +148,7 @@
 //! - To a server whose `hello` says `"files": true`
 //!   ([`super::plain::runs_files`]), from the same clients `exec` is for,
 //!   refused alike, two reads of its machine's files for a remote tab's
-//!   Files, and nothing else (no write, create, rename or delete):
+//!   Files (changes are only for a `"fileWrites": true` server, below):
 //!   `{"type":"fs_list","id":"…","path":"/abs/folder","showIgnored":false}`
 //!   lists one folder level as the app's tree does ([`listing::list_dir`]:
 //!   `.gitignore` and the other ignore files honored unless `showIgnored`,
@@ -159,6 +159,28 @@
 //!   path that can't be read (a folder that can't be listed, a FIFO, a
 //!   device or a socket, which a read is never opened on) is answered
 //!   `error`.
+//! - To a server whose `hello` says `"fileWrites": true`
+//!   ([`super::plain::runs_file_writes`]), from the same clients `exec` is
+//!   for, refused alike, four changes of its machine's files for a remote
+//!   tab's Files ([`FsChange`], every path absolute, as `fs_read`'s), each
+//!   as the app's tree changes this computer ([`changes`]), none replacing
+//!   an existing entry: `{"type":"fs_create","id":"…","path":"/abs/new","isDir":false}`
+//!   makes an empty file or folder; `{"type":"fs_rename","id":"…","from":"/abs/a","to":"/abs/b"}`
+//!   renames or moves one; `{"type":"fs_copy","id":"…","from":"/abs/a","to":"/abs/b"}`
+//!   copies a file or a folder with everything in it;
+//!   `{"type":"fs_delete","id":"…","path":"/abs/a","permanent":false}`
+//!   moves one to the machine's trash, or with `permanent` (absent is
+//!   false) removes it for good. Each is answered `fs_done`, or `error`;
+//!   a delete that couldn't go to the machine's trash (it has none, or
+//!   moving it there failed) is answered `error` with `"noTrash":true` and
+//!   why. And one save, as the app's file pane saves this computer's
+//!   ([`changes::atomic_write`]):
+//!   `{"type":"fs_write","id":"…","path":"/abs/file","data":"<base64>","expect":{"len":12,"modified":1765000000000}}`
+//!   replaces an existing file's content (at most [`FS_READ_LIMIT`] bytes)
+//!   only while it still has the size and last write `expect` says (what
+//!   the pane read), answered `fs_write_result` with its new ones; a file
+//!   written since is left as it is, answered `error` with
+//!   `"conflict":true` and its current `len` and `modified` ([`FsStamp`]).
 //! - To a server whose `hello` says `"login": true`
 //!   ([`super::plain::runs_login`]), from the same clients `exec` is for,
 //!   refused alike: sign in to model providers on that machine, as the
@@ -315,6 +337,12 @@
 //!   the file's size, when it was last written (Unix ms, `null` when the
 //!   system doesn't say) and its first bytes, base64; `truncated` when
 //!   they aren't all of it ([`FsFile`]).
+//! - `{"type":"fs_write_result","id":"…","len":12,"modified":1765000000000}`:
+//!   save `id` was made; the file's size and last write now
+//!   ([`parse_fs_write_answer`]).
+//! - `{"type":"fs_done","id":"…"}`: file change `id` was made
+//!   ([`parse_fs_done_answer`]); its `error` carries `"noTrash":true` when
+//!   it was a delete the machine has no trash for ([`FsRefusal`]).
 //! - `{"type":"login_opened","id":"…"}`: the sign-in helper `id` runs;
 //!   `{"type":"login_message","id":"…","message":{…}}` is one of its
 //!   messages as it wrote it ([`crate::LoginMessage`]: `ready`,
@@ -341,6 +369,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
+pub mod changes;
 pub mod listing;
 mod question;
 
@@ -761,6 +790,19 @@ pub enum DeviceMessage {
         id: String,
         path: String,
         limit: u64,
+    },
+    /// Change a file or folder of the server's machine.
+    FsChange {
+        id: String,
+        change: FsChange,
+    },
+    /// Save `data` as the file `path` of the server's machine, while it is
+    /// still as `expect` says.
+    FsWrite {
+        id: String,
+        path: String,
+        data: Vec<u8>,
+        expect: FsStamp,
     },
     /// Start the server's machine's sign-in helper, as `id`.
     LoginOpen {
@@ -1342,6 +1384,185 @@ pub fn fs_read(id: &str, path: &str, limit: u64) -> Value {
 pub fn fs_read_result(id: &str, file: &FsFile) -> Value {
     json!({"type": "fs_read_result", "id": id, "len": file.len, "modified": file.modified,
         "data": BASE64.encode(&file.data), "truncated": file.truncated})
+}
+
+/// A change of a file or folder of a server's machine (`fs_create`,
+/// `fs_rename`, `fs_copy`, `fs_delete`), every path absolute; none
+/// replaces an existing entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsChange {
+    /// A new empty file, or folder when `is_dir`.
+    Create { path: String, is_dir: bool },
+    /// Rename or move `from` to `to`.
+    Rename { from: String, to: String },
+    /// Copy `from`, a file or a folder with everything in it, to `to`.
+    Copy { from: String, to: String },
+    /// Into the machine's trash, or removed for good when `permanent`.
+    Delete { path: String, permanent: bool },
+}
+
+impl FsChange {
+    /// The change a `fs_create`, `fs_rename`, `fs_copy` or `fs_delete`
+    /// asks for.
+    fn parse(message: &Value) -> Result<Self, String> {
+        Ok(match message["type"].as_str() {
+            Some("fs_create") => Self::Create {
+                path: absolute_path(message, "path")?,
+                is_dir: message["isDir"]
+                    .as_bool()
+                    .ok_or("isDir must be true or false")?,
+            },
+            Some("fs_rename") => Self::Rename {
+                from: absolute_path(message, "from")?,
+                to: absolute_path(message, "to")?,
+            },
+            Some("fs_copy") => Self::Copy {
+                from: absolute_path(message, "from")?,
+                to: absolute_path(message, "to")?,
+            },
+            Some("fs_delete") => Self::Delete {
+                path: absolute_path(message, "path")?,
+                permanent: match message.get("permanent") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(permanent)) => *permanent,
+                    Some(_) => return Err("permanent must be true or false".into()),
+                },
+            },
+            _ => return Err("type must be fs_create, fs_rename, fs_copy or fs_delete".into()),
+        })
+    }
+}
+
+/// Why a file change wasn't made: what the server said, and whether it
+/// was a delete the machine has no trash for (`"noTrash":true`), which
+/// changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsRefusal {
+    pub message: String,
+    pub no_trash: bool,
+}
+
+/// A file change, to a server: make `change`, answered under `id`.
+pub fn fs_change(id: &str, change: &FsChange) -> Value {
+    match change {
+        FsChange::Create { path, is_dir } => {
+            json!({"type": "fs_create", "id": id, "path": path, "isDir": is_dir})
+        }
+        FsChange::Rename { from, to } => {
+            json!({"type": "fs_rename", "id": id, "from": from, "to": to})
+        }
+        FsChange::Copy { from, to } => {
+            json!({"type": "fs_copy", "id": id, "from": from, "to": to})
+        }
+        FsChange::Delete { path, permanent } => {
+            json!({"type": "fs_delete", "id": id, "path": path, "permanent": permanent})
+        }
+    }
+}
+
+/// `fs_done`: file change `id` was made.
+pub fn fs_done(id: &str) -> Value {
+    json!({"type": "fs_done", "id": id})
+}
+
+/// The `error` for file change `id`, with `"noTrash":true` when it was a
+/// delete the machine has no trash for.
+pub fn fs_refused(id: &str, message: &str, no_trash: bool) -> Value {
+    let mut refused = json!({"type": "error", "id": id, "message": message});
+    if no_trash {
+        refused["noTrash"] = Value::Bool(true);
+    }
+    refused
+}
+
+/// A file's size and last write (Unix ms, when the system says): what a
+/// save expects it still to be, and what it is after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStamp {
+    pub len: u64,
+    pub modified: Option<u64>,
+}
+
+impl FsStamp {
+    fn to_json(self) -> Value {
+        json!({"len": self.len, "modified": self.modified})
+    }
+
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            len: value["len"].as_u64()?,
+            modified: match &value["modified"] {
+                Value::Null => None,
+                modified => Some(modified.as_u64()?),
+            },
+        })
+    }
+}
+
+/// Why a save wasn't made: what the server said, and when the file was
+/// written since it was read, its size and last write now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsWriteRefusal {
+    pub message: String,
+    pub conflict: Option<FsStamp>,
+}
+
+/// `fs_write`, to a server: save `data` as its file `path` while it is
+/// still as `expect` says, answered under `id`.
+pub fn fs_write(id: &str, path: &str, data: &[u8], expect: FsStamp) -> Value {
+    json!({"type": "fs_write", "id": id, "path": path, "data": BASE64.encode(data),
+        "expect": expect.to_json()})
+}
+
+/// `fs_write_result`: save `id` was made; the file is `now`.
+pub fn fs_write_result(id: &str, now: FsStamp) -> Value {
+    let mut answer = now.to_json();
+    answer["type"] = json!("fs_write_result");
+    answer["id"] = json!(id);
+    answer
+}
+
+/// The `error` for save `id`: with `"conflict":true` and the file's size
+/// and last write when it was written since it was read.
+pub fn fs_write_refused(id: &str, refused: &FsWriteRefusal) -> Value {
+    let mut answer = json!({"type": "error", "id": id, "message": refused.message});
+    if let Some(now) = refused.conflict {
+        answer["conflict"] = json!(true);
+        answer["len"] = json!(now.len);
+        answer["modified"] = json!(now.modified);
+    }
+    answer
+}
+
+/// What `message` says of a save, when it is an `fs_write_result` or an
+/// `error`: the file's size and last write now, or why it wasn't saved.
+pub fn parse_fs_write_answer(message: &Value) -> Option<Result<FsStamp, FsWriteRefusal>> {
+    Some(match message["type"].as_str()? {
+        "fs_write_result" => FsStamp::parse(message).ok_or_else(|| FsWriteRefusal {
+            message: MALFORMED.to_string(),
+            conflict: None,
+        }),
+        "error" => Err(FsWriteRefusal {
+            message: refusal(message),
+            conflict: (message["conflict"] == true)
+                .then(|| FsStamp::parse(message))
+                .flatten(),
+        }),
+        _ => return None,
+    })
+}
+
+/// What `message` says of a file change, when it is an `fs_done` or an
+/// `error`: that it was made, or why not.
+pub fn parse_fs_done_answer(message: &Value) -> Option<Result<(), FsRefusal>> {
+    Some(match message["type"].as_str()? {
+        "fs_done" => Ok(()),
+        "error" => Err(FsRefusal {
+            message: refusal(message),
+            no_trash: message["noTrash"] == true,
+        }),
+        _ => return None,
+    })
 }
 
 /// What `message` says of an `fs_list`, when it is an `fs_list_result` or
@@ -2390,6 +2611,23 @@ impl DeviceMessage {
                     .ok_or(format!(
                         "limit must be a whole number of bytes from 0 to {FS_READ_LIMIT}"
                     ))?,
+            },
+            "fs_write" => Self::FsWrite {
+                id: id(message, "id")?,
+                path: absolute_path(message, "path")?,
+                data: message["data"]
+                    .as_str()
+                    .and_then(|data| BASE64.decode(data).ok())
+                    .filter(|data| data.len() as u64 <= FS_READ_LIMIT)
+                    .ok_or(format!(
+                        "data must be base64 of at most {FS_READ_LIMIT} bytes"
+                    ))?,
+                expect: FsStamp::parse(&message["expect"])
+                    .ok_or("expect must have the file's len and modified")?,
+            },
+            "fs_create" | "fs_rename" | "fs_copy" | "fs_delete" => Self::FsChange {
+                id: id(message, "id")?,
+                change: FsChange::parse(message)?,
             },
             "login_open" => Self::LoginOpen {
                 id: id(message, "id")?,
@@ -5051,6 +5289,155 @@ mod tests {
         let refused = json!({"type": "error", "id": "m2", "message": "no"});
         assert_eq!(parse_fs_read_answer(&refused), Some(Err("no".into())));
         assert_eq!(parse_fs_list_answer(&json!({"type": "sessions"})), None);
+    }
+
+    /// A save goes as sent and comes back the same; a relative path, data
+    /// past [`FS_READ_LIMIT`] or not base64, or an `expect` without the
+    /// file's size is refused before anything is written. A conflict
+    /// carries the file's size and last write now.
+    #[test]
+    fn a_save_goes_and_comes_back_the_same() {
+        let path = if cfg!(windows) { "C:\\w\\f" } else { "/w/f" };
+        let expect = FsStamp {
+            len: 3,
+            modified: Some(1_765_000_000_000),
+        };
+        assert!(matches!(
+            DeviceMessage::parse(&fs_write("w1", path, b"new", expect)),
+            Ok(DeviceMessage::FsWrite { id, path: p, data, expect: e })
+                if id == "w1" && p == path && data == b"new" && e == expect
+        ));
+        let unknown = FsStamp {
+            len: 0,
+            modified: None,
+        };
+        assert!(matches!(
+            DeviceMessage::parse(&fs_write("w1", path, b"", unknown)),
+            Ok(DeviceMessage::FsWrite { expect, .. }) if expect == unknown
+        ));
+        let too_big = vec![0u8; FS_READ_LIMIT as usize + 1];
+        for wrong in [
+            fs_write("w1", "relative", b"x", expect),
+            fs_write("w1", path, &too_big, expect),
+            json!({"type": "fs_write", "id": "w1", "path": path, "data": "not base64!",
+                "expect": {"len": 1, "modified": 2}}),
+            json!({"type": "fs_write", "id": "w1", "path": path, "data": ""}),
+            json!({"type": "fs_write", "id": "w1", "path": path, "data": "",
+                "expect": {"modified": 2}}),
+            json!({"type": "fs_write", "id": "w1", "path": path, "data": "",
+                "expect": {"len": 1, "modified": "soon"}}),
+        ] {
+            assert!(DeviceMessage::parse(&wrong).is_err(), "{wrong}");
+        }
+        let now = FsStamp {
+            len: 5,
+            modified: Some(1_765_000_000_500),
+        };
+        assert_eq!(
+            parse_fs_write_answer(&fs_write_result("w1", now)),
+            Some(Ok(now))
+        );
+        let conflict = FsWriteRefusal {
+            message: "/w/f was written since it was read".into(),
+            conflict: Some(now),
+        };
+        assert_eq!(
+            parse_fs_write_answer(&fs_write_refused("w1", &conflict)),
+            Some(Err(conflict))
+        );
+        let failed = FsWriteRefusal {
+            message: "/w/f: permission denied".into(),
+            conflict: None,
+        };
+        let sent = fs_write_refused("w1", &failed);
+        assert!(sent.get("conflict").is_none(), "{sent}");
+        assert_eq!(parse_fs_write_answer(&sent), Some(Err(failed)));
+        assert_eq!(parse_fs_write_answer(&json!({"type": "fs_done"})), None);
+    }
+
+    /// The four file changes go as sent and come back the same, each on
+    /// its own message type; a path that isn't absolute, or a flag that
+    /// isn't true or false, is refused before anything changes.
+    #[test]
+    fn file_changes_go_and_come_back_the_same() {
+        let (a, b) = if cfg!(windows) {
+            ("C:\\w\\a", "C:\\w\\b")
+        } else {
+            ("/w/a", "/w/b")
+        };
+        let changes = [
+            FsChange::Create {
+                path: a.into(),
+                is_dir: true,
+            },
+            FsChange::Rename {
+                from: a.into(),
+                to: b.into(),
+            },
+            FsChange::Copy {
+                from: a.into(),
+                to: b.into(),
+            },
+            FsChange::Delete {
+                path: a.into(),
+                permanent: false,
+            },
+        ];
+        let types = ["fs_create", "fs_rename", "fs_copy", "fs_delete"];
+        for (change, kind) in changes.into_iter().zip(types) {
+            let sent = fs_change("c1", &change);
+            assert_eq!(sent["type"], kind);
+            assert!(
+                matches!(
+                    DeviceMessage::parse(&sent),
+                    Ok(DeviceMessage::FsChange { id, change: parsed })
+                        if id == "c1" && parsed == change
+                ),
+                "{sent}"
+            );
+        }
+        assert!(
+            matches!(
+                DeviceMessage::parse(&json!({"type": "fs_delete", "id": "c1", "path": a})),
+                Ok(DeviceMessage::FsChange {
+                    change: FsChange::Delete {
+                        permanent: false,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "permanent left out is false"
+        );
+        for wrong in [
+            json!({"type": "fs_create", "id": "c1", "path": "w/a", "isDir": false}),
+            json!({"type": "fs_create", "id": "c1", "path": a, "isDir": "no"}),
+            json!({"type": "fs_create", "id": "c1", "path": a}),
+            json!({"type": "fs_rename", "id": "c1", "from": a, "to": "b"}),
+            json!({"type": "fs_copy", "id": "c1", "from": "", "to": b}),
+            json!({"type": "fs_delete", "id": "c1", "path": "a"}),
+            json!({"type": "fs_delete", "id": "c1", "path": a, "permanent": 1}),
+        ] {
+            assert!(DeviceMessage::parse(&wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(parse_fs_done_answer(&fs_done("c1")), Some(Ok(())));
+        assert_eq!(
+            parse_fs_done_answer(&fs_refused("c1", "gone", false)),
+            Some(Err(FsRefusal {
+                message: "gone".into(),
+                no_trash: false
+            }))
+        );
+        let no_trash = fs_refused("c1", "no trash here", true);
+        assert_eq!(no_trash["type"], "error");
+        assert_eq!(
+            parse_fs_done_answer(&no_trash),
+            Some(Err(FsRefusal {
+                message: "no trash here".into(),
+                no_trash: true
+            }))
+        );
+        assert_eq!(parse_fs_done_answer(&json!({"type": "sessions"})), None);
     }
 
     /// A listing of more than [`FOLDER_LIMIT`] entries goes with its first
