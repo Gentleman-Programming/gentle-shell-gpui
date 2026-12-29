@@ -65,6 +65,151 @@ pub enum ProjectsEvent {
     OpenImage(Vec<u8>),
 }
 
+/// A node row being dragged, to land on another row of its project.
+#[derive(Clone, PartialEq, Eq)]
+struct NodeDrag {
+    id: i64,
+    name: String,
+}
+
+/// Where on the row under the pointer a dragged node would land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPlace {
+    /// Above the row: before it, under its parent.
+    Before,
+    /// On the row: its last child.
+    Into,
+    /// Below the row: after it, under its parent.
+    After,
+}
+
+/// Why a dragged node can't land where it was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    OtherProject,
+    OwnSubtree,
+    TooDeep,
+}
+
+impl Refusal {
+    fn key(self) -> &'static str {
+        match self {
+            Self::OtherProject => "projects.move.other_project",
+            Self::OwnSubtree => "projects.move.own_subtree",
+            Self::TooDeep => "projects.move.too_deep",
+        }
+    }
+}
+
+/// Where a node sits in the tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    project: i64,
+    /// The node it is a child of; a project's own row and a root have none.
+    parent: Option<i64>,
+    depth: usize,
+    index: usize,
+    children: usize,
+    /// How many levels lie below it (0 for a leaf).
+    height: usize,
+}
+
+/// `id`'s place in the tree, or `None` when it isn't in it.
+fn located(tree: &[Project], id: i64) -> Option<Place> {
+    for (index, project) in tree.iter().enumerate() {
+        if project.id == id {
+            return Some(Place {
+                project: id,
+                parent: None,
+                depth: 0,
+                index,
+                children: project.children.len(),
+                height: below(&project.children),
+            });
+        }
+        if let Some(place) = placed(&project.children, project.id, None, 1, id) {
+            return Some(place);
+        }
+    }
+    None
+}
+
+fn placed(
+    nodes: &[projects::Node],
+    project: i64,
+    parent: Option<i64>,
+    depth: usize,
+    id: i64,
+) -> Option<Place> {
+    for (index, node) in nodes.iter().enumerate() {
+        if node.id == id {
+            return Some(Place {
+                project,
+                parent,
+                depth,
+                index,
+                children: node.children.len(),
+                height: below(&node.children),
+            });
+        }
+        if let Some(place) = placed(&node.children, project, Some(node.id), depth + 1, id) {
+            return Some(place);
+        }
+    }
+    None
+}
+
+fn below(nodes: &[projects::Node]) -> usize {
+    nodes
+        .iter()
+        .map(|node| 1 + below(&node.children))
+        .max()
+        .unwrap_or(0)
+}
+
+/// What follows the pointer while a node is dragged: the app's drag chip.
+struct DragGhost(SharedString);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_lg()
+            .bg(ui::raised())
+            .border_1()
+            .border_color(ui::petal().opacity(0.5))
+            .shadow_lg()
+            .text_xs()
+            .text_color(ui::fg())
+            .child(
+                Icon::new(IconName::GripHorizontal)
+                    .xsmall()
+                    .text_color(ui::petal()),
+            )
+            .child(self.0.clone())
+    }
+}
+
+/// The drop hint of a row: a line where a sibling would go, nothing for a
+/// row that takes the node as its child (that row is highlighted instead).
+fn drop_marker(place: Option<DropPlace>) -> Option<Div> {
+    let edge = match place? {
+        DropPlace::Before => div().top_0(),
+        DropPlace::After => div().bottom_0(),
+        DropPlace::Into => return None,
+    };
+    Some(
+        edge.absolute()
+            .left_0()
+            .right_0()
+            .h(px(2.))
+            .rounded_full()
+            .bg(ui::accent()),
+    )
+}
+
 /// What the inline name field edits: a node's name, or a new node under
 /// `parent` (`None`: a new project).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +274,9 @@ pub struct ProjectsView {
     notes: Option<Notes>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// While a node is dragged: it, the row under the pointer and where on
+    /// it; every row draws its hint from this.
+    drag_over: Option<(i64, i64, DropPlace)>,
 }
 
 impl EventEmitter<ProjectsEvent> for ProjectsView {}
@@ -152,6 +300,7 @@ impl ProjectsView {
             notes: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            drag_over: None,
         };
         this.reload(cx);
         this
@@ -417,6 +566,168 @@ impl ProjectsView {
             return;
         }
         self.reload(cx);
+    }
+
+    /// Where the node `dragged` lands when dropped at `place` on the row
+    /// `target`: its new parent (`None`: a root of its project) and its
+    /// index among the new parent's children once moved. `Ok(None)` when
+    /// nothing would change (itself, or beside a project); a `Refusal` for
+    /// another project, its own subtree, and a place past the last level.
+    fn move_target(
+        &self,
+        dragged: i64,
+        target: i64,
+        place: DropPlace,
+    ) -> Result<Option<(Option<i64>, usize)>, Refusal> {
+        if dragged == target {
+            return Ok(None);
+        }
+        let (Some(from), Some(on)) = (located(&self.tree, dragged), located(&self.tree, target))
+        else {
+            return Ok(None);
+        };
+        // Dropping beside a project would make the node a project's sibling.
+        if on.depth == 0 && place != DropPlace::Into {
+            return Ok(None);
+        }
+        if from.project != on.project {
+            return Err(Refusal::OtherProject);
+        }
+        // The target's own parent is the dragged node or below it.
+        let mut above = on.parent;
+        while let Some(ancestor) = above {
+            if ancestor == dragged {
+                return Err(Refusal::OwnSubtree);
+            }
+            above = located(&self.tree, ancestor).and_then(|place| place.parent);
+        }
+        Ok(Some(match place {
+            DropPlace::Into => {
+                if !projects::can_add(on.depth) || on.depth + 1 + from.height > projects::MAX_DEPTH
+                {
+                    return Err(Refusal::TooDeep);
+                }
+                ((on.depth > 0).then_some(target), on.children)
+            }
+            DropPlace::Before | DropPlace::After => {
+                // The index counts the dragged node as already removed.
+                let mut index = on.index + usize::from(place == DropPlace::After);
+                if from.parent == on.parent && from.index < on.index {
+                    index -= 1;
+                }
+                (on.parent, index)
+            }
+        }))
+    }
+
+    /// The hint a row shows while a node is dragged over it: where the node
+    /// would land, when it can land there.
+    fn drop_hint(&self, target: i64) -> Option<DropPlace> {
+        let (dragged, row, place) = self.drag_over?;
+        if row != target {
+            return None;
+        }
+        matches!(self.move_target(dragged, target, place), Ok(Some(_))).then_some(place)
+    }
+
+    /// Drop the dragged node `dragged` on the row `target` at `place`;
+    /// the mouse handlers hand this over. The move goes through the store,
+    /// the node stays visible under its new parent and is the one selected.
+    /// A refused drop says why and changes nothing.
+    pub fn drop_node(
+        &mut self,
+        dragged: i64,
+        target: i64,
+        place: DropPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_over = None;
+        let moved = match self.move_target(dragged, target, place) {
+            Ok(None) => return,
+            Ok(Some(moved)) => moved,
+            Err(refusal) => {
+                window
+                    .push_notification(Notification::error(language::text(cx, refusal.key())), cx);
+                cx.notify();
+                return;
+            }
+        };
+        let (parent, position) = moved;
+        let already_there = located(&self.tree, dragged)
+            .is_some_and(|from| from.parent == parent && from.index == position);
+        if !already_there {
+            let written = self
+                .store
+                .as_ref()
+                .map(|store| store.move_node(dragged, parent, position));
+            if let Some(Err(error)) = written {
+                let reason =
+                    language::text(cx, "projects.move.failed").replace("{}", &error.to_string());
+                window.push_notification(Notification::error(reason), cx);
+                cx.notify();
+                return;
+            }
+        }
+        // The new parent, its project and every node above it show the moved
+        // node (read from the tree as it was: nothing above it moved).
+        if let Some(project) = located(&self.tree, dragged).map(|from| from.project) {
+            self.expanded.insert(project);
+            let mut above = parent;
+            while let Some(ancestor) = above {
+                self.expanded.insert(ancestor);
+                above = located(&self.tree, ancestor).and_then(|place| place.parent);
+            }
+        }
+        self.selected = Some(dragged);
+        self.reload(cx);
+        if let Some(ix) = self.row_index(dragged) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// While a node is dragged over this row: remember it and where on it,
+    /// from which the row draws its hint.
+    fn track_drag(&mut self, id: i64, event: &DragMoveEvent<NodeDrag>, cx: &mut Context<Self>) {
+        let bounds = event.bounds;
+        let y = event.event.position.y;
+        if y < bounds.top() || y >= bounds.bottom() {
+            return;
+        }
+        let along = f32::from(y - bounds.top()) / f32::from(bounds.size.height);
+        let place = if along < 0.25 {
+            DropPlace::Before
+        } else if along >= 0.75 {
+            DropPlace::After
+        } else {
+            DropPlace::Into
+        };
+        let over = Some((event.drag(cx).id, id, place));
+        if self.drag_over != over {
+            self.drag_over = over;
+            cx.notify();
+        }
+    }
+
+    /// The tree runs this before its rows on every move of a drag: what was
+    /// remembered is dropped, and the row under the pointer remembers again.
+    fn leave_drag(
+        &mut self,
+        event: &DragMoveEvent<NodeDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dragged = event.drag(cx).id;
+        if self.drag_over.is_some_and(|over| over.0 == dragged) && self.drag_over.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The drag is over, dropped or not: no hint remains.
+    fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_over.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The Notes dialog of the visible node `id`, over the pane, showing its
@@ -692,43 +1003,48 @@ impl ProjectsView {
             IconName::File
         };
         let element_id = SharedString::from(format!("projects-row-{id}"));
-        let shell = row_shell(element_id, row.depth, selected || renaming)
-            .debug_selector({
-                let name = node.name.clone();
-                move || format!("projects-row-{name}")
-            })
-            .role(Role::TreeItem)
-            .aria_label(node.name.clone())
-            .aria_level(row.depth + 1)
-            .aria_selected(selected)
-            .when(selected, |d| d.aria_active_descendant())
-            .when(node.has_children, |d| d.aria_expanded(open))
-            .child(
-                div()
-                    .id(SharedString::from(format!("projects-chevron-{id}")))
-                    .w(rems(14. / 16.))
-                    .flex()
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(node.has_children, |d| {
-                        d.child(
-                            Icon::new(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .xsmall()
-                            .text_color(ui::faint()),
-                        )
-                    })
-                    // The chevron folds and expands; the click doesn't
-                    // reach the row, which only selects.
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle(id, cx);
-                    })),
-            )
-            .child(Icon::new(icon).small().text_color(ui::muted()));
+        let hint = self.drop_hint(id);
+        let shell = row_shell(
+            element_id,
+            row.depth,
+            selected || renaming || hint == Some(DropPlace::Into),
+        )
+        .debug_selector({
+            let name = node.name.clone();
+            move || format!("projects-row-{name}")
+        })
+        .role(Role::TreeItem)
+        .aria_label(node.name.clone())
+        .aria_level(row.depth + 1)
+        .aria_selected(selected)
+        .when(selected, |d| d.aria_active_descendant())
+        .when(node.has_children, |d| d.aria_expanded(open))
+        .child(
+            div()
+                .id(SharedString::from(format!("projects-chevron-{id}")))
+                .w(rems(14. / 16.))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .when(node.has_children, |d| {
+                    d.child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    )
+                })
+                // The chevron folds and expands; the click doesn't
+                // reach the row, which only selects.
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle(id, cx);
+                })),
+        )
+        .child(Icon::new(icon).small().text_color(ui::muted()));
         if renaming {
             return shell.children(self.render_name_field(cx));
         }
@@ -759,6 +1075,31 @@ impl ProjectsView {
                 this.click_row(id, event.click_count(), window, cx)
             }))
             .child(self.render_notes(id, row.has_note, cx))
+            .children(drop_marker(hint))
+            // Projects stay put; a node follows the pointer as a drag chip.
+            .when(!node.is_project, |d| {
+                d.on_drag(
+                    NodeDrag {
+                        id,
+                        name: node.name.clone(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| DragGhost(drag.name.clone().into())),
+                )
+            })
+            // Every move of a drag reaches every row; the one under the
+            // pointer keeps it.
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
+                    this.track_drag(id, event, cx)
+                }),
+            )
+            .on_drop(cx.listener(move |this, drag: &NodeDrag, window, cx| {
+                let place = this
+                    .drag_over
+                    .filter(|(_, row, _)| *row == id)
+                    .map_or(DropPlace::Into, |(_, _, place)| place);
+                this.drop_node(drag.id, id, place, window, cx);
+            }))
     }
 
     /// The four status dots of the node `id`: a radio group, the set one
@@ -901,6 +1242,8 @@ impl ProjectsView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
             )
+            .on_drag_move(cx.listener(Self::leave_drag))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
             .child(body)
             .vertical_scrollbar(&self.scroll)
             .into_any_element()
@@ -989,6 +1332,7 @@ fn row_shell(id: SharedString, depth: usize, highlighted: bool) -> Stateful<Div>
         .id(id)
         .h(rems(ROW_HEIGHT / 16.))
         .w_full()
+        .relative()
         .pl(rems((6. + depth as f32 * INDENT) / 16.))
         .pr_2()
         .gap_1p5()
@@ -1022,9 +1366,11 @@ fn empty_state(icon: IconName, text: String) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, ProjectsEvent, ProjectsView, Status, Store, TOOLTIPS_BUILT};
+    use super::{DropPlace, Item, ProjectsEvent, ProjectsView, Status, Store, TOOLTIPS_BUILT};
+    use gpui_kit::AppContext as _;
     use gpui_kit::{
-        ClipboardItem, Entity, Image, ImageFormat, Modifiers, TestAppContext, VisualTestContext,
+        ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton, Point, TestAppContext,
+        VisualTestContext, point, px,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -1504,5 +1850,201 @@ mod tests {
             cx.simulate_mouse_move(away, None, Modifiers::default());
             cx.run_until_parked();
         }
+    }
+
+    // ── Moving ────────────────────────────────────────────────────────────
+
+    /// A store with `One > a, b` (`a > a1 > a2`) and `Two > x`: the ids in
+    /// that order.
+    fn movable() -> (Store, [i64; 7]) {
+        let store = Store::in_memory().unwrap();
+        let one = store.add_project("One", None).unwrap();
+        let a = store.add_node(one, "a").unwrap();
+        let b = store.add_node(one, "b").unwrap();
+        let a1 = store.add_node(a, "a1").unwrap();
+        let a2 = store.add_node(a1, "a2").unwrap();
+        let two = store.add_project("Two", None).unwrap();
+        let x = store.add_node(two, "x").unwrap();
+        (store, [one, a, b, a1, a2, two, x])
+    }
+
+    /// The pane over a store, under the app's root as the app opens it: a
+    /// refused move can then say why in a notification.
+    fn rooted(
+        store: Store,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ProjectsView>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(|cx| cx.new(|cx| ProjectsView::with_store(Some(store), cx)));
+        let (_, cx) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
+        });
+        (view, cx)
+    }
+
+    /// The pane over a movable store, everything expanded.
+    fn expanded_view(
+        cx: &mut TestAppContext,
+        store: Store,
+        [one, a, _, a1, _, two, ..]: [i64; 7],
+    ) -> (Entity<ProjectsView>, &mut VisualTestContext) {
+        let (view, cx) = rooted(store, cx);
+        for id in [one, a, a1, two] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
+        assert_eq!(depths(&view, cx), [0, 1, 2, 3, 1, 0, 1]);
+        (view, cx)
+    }
+
+    fn drop_on(
+        view: &Entity<ProjectsView>,
+        cx: &mut VisualTestContext,
+        dragged: i64,
+        target: i64,
+        place: DropPlace,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.drop_node(dragged, target, place, window, cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn tree(
+        view: &Entity<ProjectsView>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<gentle_core::projects::Project> {
+        view.read_with(cx, |view, _| view.tree.clone())
+    }
+
+    #[gpui::test]
+    fn dropping_a_subtask_on_a_tasks_middle_makes_it_that_tasks_child(cx: &mut TestAppContext) {
+        let (store, ids) = movable();
+        let [_, _, b, a1, a2, _, _] = ids;
+        let (view, cx) = expanded_view(cx, store, ids);
+        drop_on(&view, cx, a1, b, DropPlace::Into);
+        assert_eq!(rows(&view, cx), ["One", "a", "b", "a1", "a2", "Two", "x"]);
+        assert_eq!(depths(&view, cx), [0, 1, 1, 2, 3, 0, 1]);
+        // The store holds the new parent, and the moved node is selected.
+        let one = &tree(&view, cx)[0];
+        assert_eq!(one.children[1].id, b);
+        assert_eq!(one.children[1].children[0].id, a1);
+        assert_eq!(one.children[1].children[0].children[0].id, a2);
+        assert_eq!(view.read_with(cx, |view, _| view.selected), Some(a1));
+        // It survives reading the store again.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
+        assert_eq!(rows(&view, cx), ["One", "a", "b", "a1", "a2", "Two", "x"]);
+    }
+
+    #[gpui::test]
+    fn dropping_before_or_after_a_sibling_reorders_the_rows(cx: &mut TestAppContext) {
+        let (store, ids) = movable();
+        let [one, a, b, _, _, _, _] = ids;
+        let (view, cx) = expanded_view(cx, store, ids);
+        drop_on(&view, cx, b, a, DropPlace::Before);
+        assert_eq!(rows(&view, cx), ["One", "b", "a", "a1", "a2", "Two", "x"]);
+        drop_on(&view, cx, b, a, DropPlace::After);
+        assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
+        // On its own project's middle: the last of its roots, so `b`, now
+        // first, goes back to the end.
+        drop_on(&view, cx, b, a, DropPlace::Before);
+        assert_eq!(rows(&view, cx), ["One", "b", "a", "a1", "a2", "Two", "x"]);
+        drop_on(&view, cx, b, one, DropPlace::Into);
+        assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
+        assert_eq!(depths(&view, cx), [0, 1, 2, 3, 1, 0, 1]);
+    }
+
+    #[gpui::test]
+    fn a_drop_past_the_last_level_or_into_another_project_changes_nothing(cx: &mut TestAppContext) {
+        let (store, ids) = movable();
+        let [_, a, b, a1, a2, two, x] = ids;
+        let (view, cx) = expanded_view(cx, store, ids);
+        let before = tree(&view, cx);
+        let shown = rows(&view, cx);
+        // `a` holds two levels below it: under `b` its `a2` would sit at the
+        // fifth level.
+        for (dragged, target, place) in [
+            (a, b, DropPlace::Into),
+            (a, a2, DropPlace::Into),
+            (a1, a, DropPlace::Into),
+            (a, x, DropPlace::Into),
+            (a, x, DropPlace::Before),
+            (a1, two, DropPlace::Into),
+            (a1, two, DropPlace::Before),
+        ] {
+            drop_on(&view, cx, dragged, target, place);
+            assert_eq!(rows(&view, cx), shown, "{dragged} on {target}");
+            assert_eq!(tree(&view, cx), before, "{dragged} on {target}");
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.drag_over), None);
+    }
+
+    #[gpui::test]
+    fn a_project_row_never_starts_a_drag_and_a_node_lands_where_it_is_dropped(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, ids) = movable();
+        let [_, a, b, _, _, _, x] = ids;
+        let (view, cx) = expanded_view(cx, store, ids);
+        let on = |cx: &mut VisualTestContext, name: &str| -> Point<gpui_kit::Pixels> {
+            let selector: &'static str = Box::leak(format!("projects-row-{name}").into_boxed_str());
+            bounds(cx, selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .center()
+        };
+        let pressing = MouseButton::Left;
+        let (one, a_row, other) = (on(cx, "One"), on(cx, "a"), on(cx, "x"));
+        // Pressing a project row and moving drags nothing.
+        cx.simulate_mouse_down(one, pressing, Modifiers::default());
+        cx.simulate_mouse_move(one + point(px(20.), px(0.)), pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_, cx| cx.has_active_drag()),
+            "a project row isn't draggable"
+        );
+        cx.simulate_mouse_up(one, pressing, Modifiers::default());
+        cx.run_until_parked();
+        // A node row does, and resting on the middle of another row hints
+        // that it takes the node as its child.
+        let b_row = on(cx, "b");
+        cx.simulate_mouse_down(b_row, pressing, Modifiers::default());
+        cx.simulate_mouse_move(
+            a_row + point(px(20.), px(0.)),
+            pressing,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| cx.has_active_drag()), "a node row drags");
+        cx.simulate_mouse_move(a_row, pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.drag_over, view.drop_hint(a))),
+            (Some((b, a, DropPlace::Into)), Some(DropPlace::Into))
+        );
+        // Its upper quarter: before it.
+        let top = bounds(cx, "projects-row-a").unwrap().origin + point(px(60.), px(2.));
+        cx.simulate_mouse_move(top, pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.drag_over, view.drop_hint(a))),
+            (Some((b, a, DropPlace::Before)), Some(DropPlace::Before))
+        );
+        // Another project's row takes nothing: no hint, and the drop there
+        // changes nothing.
+        cx.simulate_mouse_move(other, pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.drag_over, view.drop_hint(x))),
+            (Some((b, x, DropPlace::Into)), None)
+        );
+        let before = tree(&view, cx);
+        cx.simulate_mouse_up(other, pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(tree(&view, cx), before);
+        assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
+        assert_eq!(view.read_with(cx, |view, _| view.drag_over), None);
     }
 }

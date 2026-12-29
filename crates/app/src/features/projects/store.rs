@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 const MIGRATIONS: [(u64, &str); 2] = [
     (
@@ -56,6 +56,14 @@ const NEXT_NODE_POSITION: &str =
     "SELECT COALESCE(MAX(position) + 1, 0) FROM nodes WHERE parent_id IS ?1";
 const NEXT_ROOT_POSITION: &str =
     "SELECT COALESCE(MAX(position) + 1, 0) FROM nodes WHERE parent_id IS NULL AND project_id = ?1";
+const LOCATION: &str = "SELECT parent_id, project_id FROM nodes WHERE id = ?1";
+/// How far the deepest node under `?1` is below it (0 for a leaf).
+const SUBTREE_HEIGHT: &str = "WITH RECURSIVE below(id, d) AS (
+        SELECT id, 0 FROM nodes WHERE id = ?1
+        UNION ALL
+        SELECT nodes.id, below.d + 1 FROM nodes, below WHERE nodes.parent_id = below.id
+    )
+    SELECT COALESCE(MAX(d), 0) FROM below";
 
 #[derive(Debug)]
 pub enum Error {
@@ -63,6 +71,8 @@ pub enum Error {
     Depth,
     Name,
     NotFound,
+    OtherProject,
+    OwnSubtree,
     Image(String),
 }
 
@@ -123,6 +133,8 @@ impl fmt::Display for Error {
             Self::Depth => write!(f, "a node at depth {MAX_DEPTH} cannot hold children"),
             Self::Name => write!(f, "the name is blank"),
             Self::NotFound => write!(f, "the node does not exist"),
+            Self::OtherProject => write!(f, "a node can't move to another project"),
+            Self::OwnSubtree => write!(f, "a node can't go under itself or its own subtree"),
             Self::Image(reason) => write!(f, "the image cannot be used: {reason}"),
         }
     }
@@ -253,6 +265,83 @@ impl Store {
         };
         debug_assert_eq!(changed, 1);
         Ok(id)
+    }
+
+    /// Move the node `id` under `new_parent` (`None`: a root of its project)
+    /// at `position`, its index among the new parent's children once moved;
+    /// its subtree goes with it. Refused, with nothing written, for an
+    /// unknown id or parent, a project, another project's parent, the node's
+    /// own subtree, and a depth past the limit (by the subtree's height).
+    /// Both sibling lists end up numbered from 0 in their old order.
+    pub fn move_node(
+        &self,
+        id: i64,
+        new_parent: Option<i64>,
+        position: usize,
+    ) -> Result<(), Error> {
+        let (old_parent, project) = self
+            .conn
+            .query_row(LOCATION, params![id], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let (new_parent, new_depth, owner) = match new_parent {
+            None => (None, 1, project),
+            Some(parent) => {
+                let depth = self.depth_of(parent).ok_or(Error::NotFound)?;
+                // A project's own row has no node row; its id owns the project.
+                let owner = self
+                    .conn
+                    .query_row(LOCATION, params![parent], |row| row.get::<_, i64>(1))
+                    .optional()?
+                    .unwrap_or(parent);
+                (Some(parent), depth + 1, owner)
+            }
+        };
+        if owner != project {
+            return Err(Error::OtherProject);
+        }
+        // Neither under itself nor under one of its descendants.
+        let mut above = new_parent;
+        while let Some(ancestor) = above {
+            if ancestor == id {
+                return Err(Error::OwnSubtree);
+            }
+            above = self
+                .conn
+                .query_row(LOCATION, params![ancestor], |row| {
+                    row.get::<_, Option<i64>>(0)
+                })
+                .optional()?
+                .flatten();
+        }
+        let height: i64 = self
+            .conn
+            .query_row(SUBTREE_HEIGHT, params![id], |row| row.get(0))?;
+        if new_depth + height as usize > MAX_DEPTH {
+            return Err(Error::Depth);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut old = siblings(&tx, old_parent, project)?;
+        old.retain(|sibling| *sibling != id);
+        let mut new = if new_parent == old_parent {
+            old.clone()
+        } else {
+            siblings(&tx, new_parent, project)?
+        };
+        new.insert(position.min(new.len()), id);
+        tx.execute(
+            "UPDATE nodes SET parent_id = ?1 WHERE id = ?2",
+            params![new_parent, id],
+        )?;
+        if old_parent != new_parent {
+            renumber(&tx, &old)?;
+        }
+        renumber(&tx, &new)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn rename(&self, id: i64, name: &str) -> Result<(), Error> {
@@ -458,6 +547,32 @@ fn take_children(children: &mut HashMap<i64, Vec<(i64, i64, String)>>, parent: i
             children: take_children(children, id),
         })
         .collect()
+}
+
+/// The children of `parent` (`None`: the roots of `project`) in order.
+fn siblings(tx: &Transaction<'_>, parent: Option<i64>, project: i64) -> Result<Vec<i64>, Error> {
+    let sql = match parent {
+        Some(_) => "SELECT id FROM nodes WHERE parent_id = ?1 ORDER BY position, id",
+        None => {
+            "SELECT id FROM nodes WHERE parent_id IS NULL AND project_id = ?1 ORDER BY position, id"
+        }
+    };
+    let ids = tx
+        .prepare(sql)?
+        .query_map(params![parent.unwrap_or(project)], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Number `ids` from 0, in the order given.
+fn renumber(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), Error> {
+    for (position, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE nodes SET position = ?1 WHERE id = ?2",
+            params![position as i64, id],
+        )?;
+    }
+    Ok(())
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), Error> {
@@ -939,5 +1054,211 @@ mod tests {
         let dir = scratch.0.clone();
         Store::app(Some(dir)).unwrap().unwrap();
         assert!(scratch.db().is_file());
+    }
+
+    // ── Moving ────────────────────────────────────────────────────────────
+
+    /// `P > a, b, c` with `a > a1, a2`: (project, a, b, c, a1, a2).
+    fn movable() -> (Store, [i64; 6]) {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        let b = store.add_node(p, "b").unwrap();
+        let c = store.add_node(p, "c").unwrap();
+        let a1 = store.add_node(a, "a1").unwrap();
+        let a2 = store.add_node(a, "a2").unwrap();
+        (store, [p, a, b, c, a1, a2])
+    }
+
+    /// Every node of the tree as (depth, id), in order.
+    fn outline(tree: &[Project]) -> Vec<(usize, i64)> {
+        fn walk(nodes: &[Node], depth: usize, out: &mut Vec<(usize, i64)>) {
+            for node in nodes {
+                out.push((depth, node.id));
+                walk(&node.children, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        for project in tree {
+            out.push((0, project.id));
+            walk(&project.children, 1, &mut out);
+        }
+        out
+    }
+
+    /// The stored `position` of each of `ids`, in the order given, and
+    /// whether every sibling list is numbered from 0 without a gap.
+    fn positions(store: &Store, ids: &[i64]) -> (Vec<i64>, bool) {
+        let of = |id: i64| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT position FROM nodes WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let listed = ids.iter().map(|id| of(*id)).collect();
+        let tree = store.tree().unwrap();
+        let mut contiguous = true;
+        // The roots of each project, then every node's children.
+        let mut lists: Vec<(String, Option<i64>)> = tree
+            .iter()
+            .map(|project| {
+                (
+                    "SELECT position FROM nodes WHERE parent_id IS NULL AND project_id = ?1 ORDER BY position"
+                        .to_string(),
+                    Some(project.id),
+                )
+            })
+            .collect();
+        lists.extend(outline(&tree).into_iter().map(|(_, id)| {
+            (
+                "SELECT position FROM nodes WHERE parent_id = ?1 ORDER BY position".to_string(),
+                Some(id),
+            )
+        }));
+        for (sql, owner) in lists {
+            let found: Vec<i64> = store
+                .conn
+                .prepare(&sql)
+                .unwrap()
+                .query_map(params![owner], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            contiguous &= found
+                .iter()
+                .enumerate()
+                .all(|(i, position)| i as i64 == *position);
+        }
+        (listed, contiguous)
+    }
+
+    #[test]
+    fn moving_between_parents_takes_the_subtree_and_renumbers_both_lists() {
+        let (store, [p, a, b, c, a1, a2]) = movable();
+        store.move_node(a1, Some(b), 0).unwrap();
+        assert_eq!(
+            outline(&store.tree().unwrap()),
+            vec![(0, p), (1, a), (2, a2), (1, b), (2, a1), (1, c)]
+        );
+        assert_eq!(positions(&store, &[a2, a1]), (vec![0, 0], true));
+        // Back under `a`, after `a2`.
+        store.move_node(a1, Some(a), 5).unwrap();
+        assert_eq!(
+            outline(&store.tree().unwrap()),
+            vec![(0, p), (1, a), (2, a2), (2, a1), (1, b), (1, c)]
+        );
+        assert_eq!(positions(&store, &[a2, a1]), (vec![0, 1], true));
+        // A child takes its subtree along: `a` under `c` carries `a2` and `a1`.
+        store.move_node(a, Some(c), 0).unwrap();
+        assert_eq!(
+            outline(&store.tree().unwrap()),
+            vec![(0, p), (1, b), (1, c), (2, a), (3, a2), (3, a1)]
+        );
+        assert_eq!(
+            positions(&store, &[a, b, c, a1, a2]),
+            (vec![0, 0, 1, 1, 0], true)
+        );
+    }
+
+    #[test]
+    fn reordering_among_siblings_to_first_middle_and_last_keeps_them_numbered() {
+        let (store, [p, a, b, c, a1, a2]) = movable();
+        store.move_node(c, None, 0).unwrap();
+        assert_eq!(positions(&store, &[a, b, c]), (vec![1, 2, 0], true));
+        store.move_node(c, None, 2).unwrap();
+        assert_eq!(positions(&store, &[a, b, c]), (vec![0, 1, 2], true));
+        store.move_node(a, None, 1).unwrap();
+        assert_eq!(positions(&store, &[a, b, c]), (vec![1, 0, 2], true));
+        // A position past the end lands at the end.
+        store.move_node(b, None, 99).unwrap();
+        assert_eq!(
+            outline(&store.tree().unwrap()),
+            vec![(0, p), (1, a), (2, a1), (2, a2), (1, c), (1, b)]
+        );
+        assert_eq!(positions(&store, &[a, b, c]), (vec![0, 2, 1], true));
+    }
+
+    #[test]
+    fn a_subtree_that_would_go_past_the_last_level_is_refused_and_writes_nothing() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let t = store.add_node(p, "t").unwrap();
+        let t1 = store.add_node(t, "t1").unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        let b = store.add_node(a, "b").unwrap();
+        let c = store.add_node(b, "c").unwrap();
+        assert_eq!(MAX_DEPTH, 3);
+        let before = store.tree().unwrap();
+
+        // `a` holds two levels below it: under `t1` its great-grandchild
+        // would sit at depth 4.
+        assert!(matches!(store.move_node(a, Some(t1), 0), Err(Error::Depth)));
+        assert_eq!(store.tree().unwrap(), before);
+        assert_eq!(positions(&store, &[t, a, b]), (vec![0, 1, 0], true));
+
+        // `b` holds one level: under `t` its child lands on the last level.
+        store.move_node(b, Some(t), 0).unwrap();
+        assert_eq!(
+            outline(&store.tree().unwrap()),
+            vec![(0, p), (1, t), (2, b), (3, c), (2, t1), (1, a)]
+        );
+    }
+
+    #[test]
+    fn moving_under_itself_or_its_own_descendant_is_refused_and_writes_nothing() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        let b = store.add_node(a, "b").unwrap();
+        let c = store.add_node(b, "c").unwrap();
+        let before = store.tree().unwrap();
+
+        assert!(matches!(
+            store.move_node(a, Some(a), 0),
+            Err(Error::OwnSubtree)
+        ));
+        assert!(matches!(
+            store.move_node(a, Some(c), 0),
+            Err(Error::OwnSubtree)
+        ));
+        assert_eq!(store.tree().unwrap(), before);
+        assert_eq!(positions(&store, &[a, b, c]), (vec![0, 0, 0], true));
+    }
+
+    #[test]
+    fn moving_into_another_project_or_to_an_unknown_place_is_refused_and_writes_nothing() {
+        let store = Store::in_memory().unwrap();
+        let one = store.add_project("One", None).unwrap();
+        let a = store.add_node(one, "a").unwrap();
+        let two = store.add_project("Two", None).unwrap();
+        let x = store.add_node(two, "x").unwrap();
+        let before = store.tree().unwrap();
+
+        assert!(matches!(
+            store.move_node(a, Some(x), 0),
+            Err(Error::OtherProject)
+        ));
+        assert!(matches!(
+            store.move_node(a, Some(two), 0),
+            Err(Error::OtherProject)
+        ));
+        assert!(matches!(
+            store.move_node(a, Some(999), 0),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            store.move_node(999, None, 0),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            store.move_node(one, None, 0),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(store.tree().unwrap(), before);
+        assert_eq!(positions(&store, &[a, x]), (vec![0, 0], true));
     }
 }
