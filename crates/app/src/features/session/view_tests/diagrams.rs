@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::backend::Backend;
 use gpui_kit::{Entity, ImageSource, TestAppContext, VisualTestContext};
 use pi_rpc::Incoming;
 use serde_json::{Value, json};
@@ -68,7 +69,7 @@ impl Dir {
     /// Renderers whose drawing fails and, where a script can stand in for
     /// one, whose drawing succeeds.
     fn renderers(&self) -> Vec<PathBuf> {
-        let mut renderers = vec![self.0.join("missing")];
+        let missing = self.0.join("missing");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -76,9 +77,12 @@ impl Dir {
             let script = "#!/bin/sh\ncat > /dev/null\nprintf '<svg>late</svg>'\n";
             std::fs::write(&draws, script).unwrap();
             std::fs::set_permissions(&draws, std::fs::Permissions::from_mode(0o755)).unwrap();
-            renderers.push(draws);
+            vec![missing, draws]
         }
-        renderers
+        #[cfg(not(unix))]
+        {
+            vec![missing]
+        }
     }
 }
 
@@ -160,6 +164,45 @@ fn a_restart_keeps_the_diagrams_of_the_same_session(cx: &mut TestAppContext) {
         assert!(view.markdown.is_empty());
     });
     assert_eq!(shown(&view, cx), "source");
+}
+
+/// A restored tab draws its session's file before its backend names any: that
+/// same session keeps them, also when it grew meanwhile, and another doesn't.
+#[gpui_kit::test]
+fn the_session_of_the_file_shown_first_keeps_its_diagrams(cx: &mut TestAppContext) {
+    let dir = Dir::new("file");
+    // The header names the session, whatever the file is called.
+    let file = dir.0.join("2026-01-01_copy.jsonl");
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "a", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "m", "parentId": null, "message": user("one")}),
+    ];
+    std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+
+    for (session, expected) in [("a", DRAWN), ("b", "source")] {
+        for told in ["state", "first snapshot", "later snapshot"] {
+            let (view, cx) = tab(cx);
+            view.update(cx, |view, cx| {
+                view.runs_on = Some(Backend::Local);
+                view.preload_session(file.clone(), cx);
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert_eq!(view.transcript.items.len(), 1, "the file shows");
+                drawn(view, DRAWN);
+                let state = json!({"sessionId": session});
+                if told == "state" {
+                    return view.apply_state(&state);
+                }
+                view.awaiting_workspace_snapshot = told == "first snapshot";
+                let messages = [user("one"), user("two")];
+                view.apply_snapshot(&json!({"messages": messages, "state": state}), cx);
+            });
+            assert_eq!(shown(&view, cx), expected, "{session} by its {told}");
+        }
+    }
 }
 
 /// A session that slept and woke, or is followed again, comes back as a

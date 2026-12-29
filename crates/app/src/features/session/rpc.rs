@@ -1208,8 +1208,10 @@ impl SessionView {
         if let Some(id) = state["sessionId"].as_str() {
             let shown = self.identity.shown();
             self.identity.identified(id);
-            // Another client's switch, or a restart with nothing to resume.
-            if self.identity.shown() != shown {
+            // Another client's switch, or a restart with nothing to resume. The
+            // first one named is another when the file shown wasn't its own.
+            let of_file = self.diagrams_file.take();
+            if self.identity.shown() != shown || of_file.is_some_and(|file| file != id) {
                 self.renew_diagrams();
             }
         }
@@ -1293,9 +1295,10 @@ impl SessionView {
             let capture = self.capture.take();
             // The same session's too, compacted or followed again: only
             // another one, told by its state below, starts without them.
-            let diagrams = self.diagrams.clone();
+            let diagrams = (self.diagrams.clone(), self.diagrams_file.take());
             self.reset_conversation();
-            (self.capture, self.diagrams) = (capture, diagrams);
+            self.capture = capture;
+            (self.diagrams, self.diagrams_file) = diagrams;
         }
         let asked = self.extension.dialogs.drain(..);
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
