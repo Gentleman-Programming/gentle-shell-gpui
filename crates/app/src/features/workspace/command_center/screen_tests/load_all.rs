@@ -31,6 +31,7 @@ impl Home {
                     session: None,
                     title: Some(title.into()),
                     served: None,
+                    machine: None,
                 }))
             };
             let layout = PaneTree::Split {

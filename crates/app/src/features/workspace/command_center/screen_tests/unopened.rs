@@ -6,7 +6,7 @@ use gentle_core::remote_machines::THIS_MACHINE;
 use pi_rpc::remote::Connection;
 use pi_rpc::remote::relay::{self, Activity, Question, SessionInfo};
 
-use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::super::super::all_sessions::tests::{Served, listed, serve, serve_wsl};
 use super::super::tests::change_saved;
 use super::*;
 use crate::features::remote::{self, MachineState};
@@ -138,6 +138,26 @@ fn a_question_shows_and_is_answered_before_its_tab_is_built(cx: &mut TestAppCont
     let answer = home.asked(&server, "answer");
     let no = UiAnswer::Confirmed(false);
     assert_eq!(answer, relay::answer_to("s", "q2", &no));
+    home.nothing_opened();
+}
+
+/// The question of a WSL distro's session is read from that distro's server,
+/// which gets the answer.
+#[gpui::test]
+fn a_wsl_question_is_answered_in_its_distro(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::reopened(cx, Vec::new());
+    let (wsl, _) = serve_wsl(Vec::new(), &mut home.cx);
+    act(&home.workspace, &mut home.cx, |ws, _, _| {
+        change_saved(ws, 11, |pane| pane.machine = Some(wsl.clone()))
+    });
+    let server = home.answers(&wsl, None, &[asks("s", choice("q1"))]);
+    home.says("1. Deploy: Where to?");
+    home.click("command-center-row-1");
+    home.redraw();
+    home.click("command-center-option-0");
+    let answer = home.asked(&server, "answer");
+    let here = UiAnswer::Value("Here".into());
+    assert_eq!(answer, relay::answer_to("s", "q1", &here));
     home.nothing_opened();
 }
 

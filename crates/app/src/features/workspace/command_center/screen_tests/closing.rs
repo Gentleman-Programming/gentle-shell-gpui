@@ -8,7 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 use pi_rpc::remote::{Connection, plain};
 
-use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::super::super::all_sessions::tests::{Served, listed, serve, serve_wsl};
 use super::super::super::last_tab::Choice;
 use super::super::super::{SplitAxis, TabState, remote_close};
 use super::super::tests::change_saved;
@@ -206,6 +206,7 @@ fn one_of_an_unbuilt_split_waits_until_it_is_loaded(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: None,
+                machine: None,
             }))
         };
         let layout = PaneTree::Split {
@@ -255,6 +256,39 @@ fn one_not_loaded_closes_with_its_tab(cx: &mut TestAppContext) {
     home.says("This session closed");
     home.undoes();
     assert_eq!(home.tabs(), 5);
+}
+
+/// The same for a WSL distro's: its own server is told, and the notice brings
+/// it back there.
+#[gpui::test]
+fn one_of_a_wsl_distro_not_loaded_closes_there(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 2);
+    let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let there = [listed("q", Activity::Idle, None)];
+    let (wsl, _) = serve_wsl(there.to_vec(), &mut home.cx);
+    let mut hello = plain::hello();
+    hello["closeUndo"] = json!(true);
+    let end = home.answers_as(&wsl, hello, &there);
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        change_saved(ws, 100, |pane| {
+            pane.served = Some("q".into());
+            pane.machine = Some(wsl.clone());
+        });
+        cx.notify();
+    });
+    home.chooses("Quiet 0");
+    home.closes();
+    assert!(!home.asking());
+    assert_eq!((home.tabs(), home.started.get()), (4, 0));
+    let closed = home.asked_all(&end, "close", 1);
+    let close = json!({"type": "close", "session": "q", "undo": 300});
+    assert_eq!(closed, [close]);
+    home.undoes();
+    assert_eq!(home.tabs(), 5);
+    home.workspace.read_with(&home.cx, |ws, cx| {
+        let back = ws.saved_pane(ws.focused_pane().unwrap(), cx).unwrap();
+        assert_eq!((back.served, back.machine), (Some("q".into()), Some(wsl)));
+    });
 }
 
 /// S1b, S1e: the last tab of a workspace that isn't shown, whatever the user
