@@ -2,11 +2,13 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::command_center::{points_to, said};
 use super::{SessionView, state::Link};
 use crate::shared::language;
 
@@ -218,6 +220,9 @@ pub(super) struct History {
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
+    // What was last said by then, and what it pointed to.
+    last_said: Option<String>,
+    points: Vec<Resource>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -358,6 +363,11 @@ impl History {
         let at_end = latest.bounds.after.is_none()
             && latest.fragment.as_ref().is_none_or(|f| f.next.is_none());
         if at_end {
+            // Its open calls wait still, as on the live end.
+            let live = self.detached.as_ref().unwrap_or(transcript);
+            if live.running && live.running_tools() > 0 {
+                projection.resume(&messages);
+            }
             let prior = if let Some(live) = self.detached.take() {
                 *transcript = live;
                 0
@@ -368,6 +378,10 @@ impl History {
         } else {
             if self.detached.is_none() {
                 let mut live = std::mem::take(transcript);
+                // What the live end keeps is read there, as it changes.
+                let goes = &live.items[..old_len.min(live.items.len())];
+                self.last_said = goes.iter().rev().find_map(said).map(str::to_string);
+                self.points = goes.iter().flat_map(points_to).collect();
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
             }
@@ -380,6 +394,26 @@ impl History {
     /// Whether the rows on screen are older pages, not the live end.
     pub(super) fn is_detached(&self) -> bool {
         self.detached.is_some()
+    }
+
+    /// What the pages the live end was left without point to, while the rows on
+    /// screen are older ones.
+    pub(super) fn points(&self) -> &[Resource] {
+        match self.is_detached() {
+            true => &self.points,
+            false => &[],
+        }
+    }
+
+    /// What was last said in the pages the live end was left without, while
+    /// the rows on screen are older ones.
+    pub(super) fn last_said(&self) -> Option<&str> {
+        self.last_said.as_deref().filter(|_| self.is_detached())
+    }
+
+    /// The live end, while the rows on screen are older pages.
+    pub(super) fn live(&self) -> Option<&Transcript> {
+        self.detached.as_ref()
     }
 
     pub(super) fn detached(&mut self) -> Option<&mut Transcript> {
