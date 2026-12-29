@@ -743,7 +743,8 @@ impl Launched {
     }
 
     /// Change the list as it is saved now, not as this command read it, and
-    /// drop the processes that ended.
+    /// drop the processes that ended. The file is replaced whole: commands
+    /// that only read it don't take the lock.
     fn update(&self, change: impl FnOnce(&mut Vec<u32>)) -> io::Result<()> {
         let path = self.path.as_deref().ok_or(io::ErrorKind::NotFound)?;
         if let Some(dir) = path.parent() {
@@ -757,7 +758,9 @@ impl Launched {
         lock.lock()?;
         let mut saved = Self::read(path)?;
         change(&mut saved);
-        fs::write(path, serde_json::to_string(&saved)?)
+        let new = path.with_extension("json.tmp");
+        fs::write(&new, serde_json::to_string(&saved)?)?;
+        fs::rename(&new, path)
     }
 
     fn allows(&self, pid: u32) -> bool {
@@ -830,6 +833,18 @@ mod tests {
             drop(lock);
             kept.join().unwrap().unwrap();
         });
+        assert_eq!(test.load().pids, [a, b]);
+    }
+
+    #[test]
+    fn a_command_reading_the_list_never_sees_half_of_a_new_one() {
+        let test = Fixture::new("replace");
+        let [a, b] = test.running;
+        test.load().keep(a).unwrap();
+        // A reader that opened the list just before another launch saves it.
+        let reader = File::open(test.dir.join("launched.json")).unwrap();
+        test.load().keep(b).unwrap();
+        assert_eq!(io::read_to_string(reader).unwrap(), format!("[{a}]"));
         assert_eq!(test.load().pids, [a, b]);
     }
 
