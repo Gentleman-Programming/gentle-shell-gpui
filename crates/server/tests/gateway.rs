@@ -6009,7 +6009,8 @@ fn project_server() {
 #[test]
 fn only_who_phone_access_lets_in_gets_the_pages_or_a_link() {
     let scratch = Scratch::new("gwphone");
-    let (phone, gateway, up) = (free_port(), free_port(), free_port());
+    let (phone, gateway) = (free_port(), free_port());
+    let (_page, up) = bind_free();
     let home = scratch.0.join("home");
     let client = serve(&scratch, phone, gateway, &[], &[("HOME", home)]);
     let prefix = prefix_of(&client);
@@ -6153,6 +6154,11 @@ fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
         }
         shown
     };
+    // A port nothing answers on, mistyped say, takes no address: the first
+    // link below still gets the first.
+    let nobody = free_port();
+    let why = format!("nothing answers on port {nobody} of this machine");
+    assert_eq!(ask(json!({"port": nobody})), json!({"error": why}));
     let mut codes = Vec::new();
     // The link in `made`, at the address `at` this place: what follows it.
     let mut target = |made: &Value, at: u16| {

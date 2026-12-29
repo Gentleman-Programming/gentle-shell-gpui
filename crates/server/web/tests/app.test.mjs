@@ -10159,8 +10159,11 @@ test('Pages always says why some are missing, in either language, and how to swi
   await again({ pages: [], why: LINKS_OFF });
   assert.ok(v.root.textContent.includes(LINKS_OFF));
   assert.match(v.root.textContent, /Compartir enlaces entre mis dispositivos.*Configuración → Acceso remoto → Tailnet/);
+  await again({ pages: [], why: null });
+  assert.match(v.root.textContent, /No hay páginas en marcha/);
   await again(null);
   assert.match(v.alert(), /No se pudieron buscar las páginas: this server is stopping/);
+  assert.doesNotMatch(v.root.textContent, /No hay páginas en marcha/, 'it isn’t known any more');
   await again({ pages: [vite], why: null });
   assert.equal(v.alert(), '');
   assert.equal(v.rows().length, 1);

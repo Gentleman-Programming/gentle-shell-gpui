@@ -7230,6 +7230,9 @@ function statsScreen() {
 const LINK_LASTS = 60_000;
 // How the host says that links aren't switched on, word for word.
 const LINKS_OFF = "links aren't shared from this machine";
+// What the host says to leave out when `replace` no longer fits, as its own
+// tests pin it: the one chosen gave its address up, or the page got one.
+const REPLACE_GONE = 'leave --replace out';
 
 const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`].filter(Boolean).join(' · ');
 const pageName = (page) => [page.project, pageDetail(page)].filter(Boolean).join(' · ');
@@ -7307,7 +7310,7 @@ function pagesScreen() {
       looking ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_looking')) : null,
       error && !looking ? h('p', { class: 'err', role: 'alert' }, ui('pages_failed', { error })) : null,
       found?.pages.length ? [h('ul', { class: 'opts' }, found.pages.map(row)), found.why ? h('p', { class: 'hint' }, found.why) : null]
-        : found && !looking ? nothing(found.why) : null,
+        : found && !looking && !error ? nothing(found.why) : null,
       found || error ? h('button', { class: 'btn sec small pages-again', type: 'button', 'data-key': 'pages-again', onclick: look }, ui('pages_again')) : null,
     ]);
   }
@@ -7340,8 +7343,7 @@ function pagesScreen() {
         say();
         choose(page, failed.pages);
       } else {
-        // The one chosen gave its address up, or `page` got one, since.
-        const changed = replace && failed.message.includes('--replace');
+        const changed = replace && failed.message.includes(REPLACE_GONE);
         say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: failed.message })),
           failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
       }

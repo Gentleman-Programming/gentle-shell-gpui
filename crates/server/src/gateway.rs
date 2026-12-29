@@ -1044,10 +1044,7 @@ impl Gate {
 
     /// A connection to `target`'s port on this machine's loopback.
     fn reach(&self, target: &Target) -> Result<Preview, (u16, String)> {
-        let socket = connect(target.port).ok_or_else(|| {
-            let why = format!("nothing answers on port {} of this machine", target.port);
-            (502, why)
-        })?;
+        let socket = connect(target.port).ok_or_else(|| (502, no_answer(target.port)))?;
         let _ = socket.set_write_timeout(Some(web::WRITE_DEADLINE));
         let cloned = || {
             socket
@@ -2711,6 +2708,16 @@ fn connect(port: u16) -> Option<TcpStream> {
     ]
     .iter()
     .find_map(|address| TcpStream::connect_timeout(address, CONNECT_DEADLINE).ok())
+}
+
+/// That nothing answers on this machine's `port`.
+fn no_answer(port: u16) -> String {
+    format!("nothing answers on port {port} of this machine")
+}
+
+/// Whether something answers on this machine's `port`; why not.
+pub fn answers(port: u16) -> Result<(), String> {
+    connect(port).map(drop).ok_or_else(|| no_answer(port))
 }
 
 /// Whether `request` asks to switch protocols (a WebSocket): an `Upgrade`,

@@ -2634,11 +2634,14 @@ impl Server {
     /// The public address that opens `path` on what this machine serves on
     /// `port`, once and within a minute, in the place of the page on
     /// `replace` when given ([`gateway::Gate::link`]); why there is none.
+    /// `ready` may still refuse a port that may be opened, before the page
+    /// takes an address.
     pub(crate) fn page_link(
         &self,
         port: u16,
         path: &str,
         replace: Option<u16>,
+        ready: impl FnOnce(u16) -> Result<(), String>,
     ) -> Result<String, gateway::NoLink> {
         let (gate, listeners, proxy) = {
             let web = self.web.lock().unwrap();
@@ -2649,6 +2652,7 @@ impl Server {
         };
         // Out of the lock: Tailscale may take its time.
         let link = gate.link(port, path, replace, || {
+            ready(port)?;
             crate::service::links_addresses(&proxy, &listeners)
         });
         // Its links died with it if it was stopped meanwhile.
@@ -3735,7 +3739,7 @@ impl Server {
                 only_here("get a link to this machine's pages")?;
                 let server = self.clone();
                 self.answer_apart(number, "page-link", move |_| {
-                    match server.page_link(port, &path, replace) {
+                    match server.page_link(port, &path, replace, |_| Ok(())) {
                         Ok(url) => wire::page_link_made(&id, &url),
                         Err(no) => wire::page_link_refused(&id, &no.why, &no.pages),
                     }
