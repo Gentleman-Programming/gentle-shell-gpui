@@ -444,6 +444,8 @@ impl Render for Workspace {
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
             panel.set_covered(concealed, cx);
         });
+        // User extensions' notices and overlay, over everything else.
+        let extensions_layer = crate::features::extensions::layer(window, cx);
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
             covered || active_overlay.is_some() || maximized_id.is_some(),
@@ -1253,7 +1255,8 @@ impl Render for Workspace {
             })
             .when_some(crate::features::hydration::playing(cx), |root, run| {
                 root.child(crate::features::hydration::overlay(run, cx))
-            });
+            })
+            .children(extensions_layer);
         // Siblings: keys typed in the floating PTY never dispatch into the
         // screens, panes or workspace shortcuts underneath it.
         div()

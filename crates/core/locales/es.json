@@ -3290,6 +3290,7 @@
   "palette.group.branches": "Ramas",
   "palette.group.browser_card": "Tarjeta del navegador",
   "palette.group.commands": "Comandos",
+  "extensions.palette.command": "{extension}: {command}",
   "palette.group.files": "Archivos",
   "palette.group.machines": "Máquinas",
   "palette.group.gentle_commands": "Comandos de Gentle",

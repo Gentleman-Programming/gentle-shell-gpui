@@ -37,7 +37,9 @@ pub use model::{Backdrop, SHARE_EXTENSION};
 use model::{Fit, LayerSource, VideoSource};
 use runner::{Pointer, Runner, RunnerSetup, Status, Wish};
 pub use scene::AppState;
-use scene::{Pace, STRIDE, Scene, Setup};
+// What an extension's canvas (features/extensions) draws with and produces.
+pub(crate) use scene::{Frame, KIT, MAX_POINTS, MAX_SHAPES, STRIDE, copy_f64s};
+use scene::{Pace, Scene, Setup};
 
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
 /// `themes/scenes/LICENSE`) plus the app's own.
@@ -2081,8 +2083,9 @@ fn run_end(chunks: &[[f64; STRIDE]], start: usize) -> usize {
 /// Paint a scene's frame (`kit.js` documents the commands) in `bounds`, in
 /// the order it drew them: each run [`run_end`] finds in one layer, so
 /// thousands of shapes share a few draw orders instead of each being placed
-/// in GPUI's bounds tree.
-fn paint_frame(
+/// in GPUI's bounds tree. Extension canvases paint with it too
+/// (`features/extensions`).
+pub(crate) fn paint_frame(
     commands: &[f64],
     points: &[f64],
     bounds: Bounds<Pixels>,

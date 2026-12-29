@@ -127,6 +127,8 @@ pub fn run(
     url: Option<String>,
     requests: async_channel::Receiver<instance::Incoming>,
 ) {
+    // User extensions' `gentle.uptime()` counts from here.
+    let app_start = std::time::Instant::now();
     let app = gpui_kit::application().with_assets(assets::AppAssets);
     // Under a Wayland session the window runs on XWayland, where the in-app
     // browser can embed (`platform::display`).
@@ -151,6 +153,7 @@ pub fn run(
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);
         crate::shared::language::init(cx);
+        crate::features::extensions::init(app_start, cx);
         crate::features::session::todo_style::init(cx);
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
