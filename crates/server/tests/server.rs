@@ -13716,6 +13716,28 @@ fn files_sent_to_a_session_on_its_way_elsewhere_outlive_an_open() {
     }
 }
 
+/// A tab left asleep holds its session without being attached: another one
+/// that opens the conversation, with another launch too, gets that session.
+#[test]
+fn a_session_held_by_a_sleeping_tab_is_given_not_ended() {
+    let scratch = Scratch::new("oneh");
+    let (tab, project, file) = conversation_project(&scratch);
+    let session = opened_file(&tab, &project, &relay::Launch::default(), &file);
+    attached(&tab, &session);
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&tab, &session);
+    detached(&tab, &session);
+    tab.send(&relay::hold(&session)).unwrap();
+    // Answered after the hold: it is known by then.
+    tab.send(&relay::attach("none")).unwrap();
+    next(&tab, "error");
+    let other = scratch.client();
+    let given = opened_file(&other, &project, &chosen_launch(), &file);
+    assert_eq!(given, session);
+    attached(&tab, &session);
+}
+
 /// The one it goes to, opened while an open of the one it leaves ends its
 /// agent, waits for it: no second agent starts on that file meanwhile.
 #[test]

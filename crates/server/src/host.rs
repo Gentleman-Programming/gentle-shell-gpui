@@ -4317,12 +4317,13 @@ impl Server {
     /// given to client `number` that `asked` to open it: one closed with its
     /// window open, left in the background, asleep or just started. In another
     /// folder or by another launch than `launch` (when stated) it is given as
-    /// it is while it works ([`Self::works`]) or waits for the client it was
-    /// given to. The others are ended, so the caller has the only agent on the
-    /// file: an idle one, one still on its way to or from it ([`Switch`]), and
-    /// one ending already. One that keeps files sent to it is put to sleep
-    /// instead, on the conversation it was last known on, and wakes as asked.
-    /// The caller holds the file's lock ([`Self::file_lock`]).
+    /// it is while it works ([`Self::works`]), waits for the client it was
+    /// given to or has a tab on it left asleep (`hold`). The others are ended,
+    /// so the caller has the only agent on the file: an idle one, one still on
+    /// its way to or from it ([`Switch`]), and one ending already. One that
+    /// keeps files sent to it is put to sleep instead, on the conversation it
+    /// was last known on, and wakes as asked. The caller holds the file's lock
+    /// ([`Self::file_lock`]).
     fn kept_running(
         self: &Arc<Self>,
         number: u64,
@@ -4355,7 +4356,8 @@ impl Server {
                     && (session.awake() || session.cwd.is_dir());
                 let as_asked = session.cwd == cwd
                     && launch.is_none_or(|l| *l == session.launch.clone().unwrap_or_default());
-                let spared = followed(clients, id) || !leaving && awaited;
+                let held = clients.iter().any(|c| c.held.contains(id));
+                let spared = followed(clients, id) || held || !leaving && awaited;
                 (session.closing, leaving, as_asked, spared)
             };
             let first = given.is_none();
@@ -4388,6 +4390,8 @@ impl Server {
                     continue;
                 }
                 session.awaited.push(number);
+                // Its tab is on its way: too long asleep, it isn't closed now.
+                session.last_followed = Instant::now();
                 session.given = Some(Instant::now());
                 let moves = files && !session.awake();
                 if moves {
