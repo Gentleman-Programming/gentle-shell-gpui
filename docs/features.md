@@ -285,6 +285,8 @@ What agents open (dev-server pages, `gentle-open`, the design canvas, emulators 
 
 Click it for the list: each row shows the device or page, the agent tab that opened it, its status and, for devices, the last command the agent ran on it (`adb shell input tap …`, `simctl openurl …`, `maestro test …`). Click a row to open its card, the eye to show or hide it, ⏻ to stop a device or × to close a page; Hide all puts every card back. A hidden page has no web view (and no web process) until you open it, and loads afresh then.
 
+**Pin page** in a page's header keeps it at the top of the list, marked with a pin, after you close it or restart the app; nothing loads until you click it, and then it opens at the address and in the profile it was pinned with. **Unpin page**, in the header or on its row, takes it off. Pins are yours: agents don't see a pinned page or reuse its card, and get one of their own if they open that address. Private pages, pages an agent is driving and the design canvas can't be pinned.
+
 </details>
 
 ---
@@ -678,7 +680,7 @@ The in-app browser is not only for Gentle Design. `gentle-open <url>` is a shim 
 
 A loopback dev-server URL printed by a shell tool (`http://localhost:5173`, `127.0.0.1`, `[::1]`) goes to the tray too. `/web <url>` from the composer shows the card at once. **Each different URL gets its own card**; the same URL reuses it. Web and device cards tile side by side (the hybrid web + mobile case), and the design canvas keeps its own card too. Public URLs need the explicit tool.
 
-To reorder pages in the browser dock, drag the grip at the left of a card’s header onto another card’s header. The page moves to that spot without reloading. The Pages tray stays in creation order.
+To reorder pages in the browser dock, drag the grip at the left of a card’s header onto another card’s header. The page moves to that spot without reloading. The Pages tray stays in creation order, after the pinned pages.
 
 </details>
 

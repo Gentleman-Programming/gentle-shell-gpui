@@ -254,6 +254,14 @@ impl WebSurface {
         );
     }
 
+    /// Where the page is now, its own navigation included, while it runs.
+    pub fn address(&self) -> Option<String> {
+        self.view
+            .as_ref()?
+            .url()
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+    }
+
     /// Why the page can't run, if it can't.
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()

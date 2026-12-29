@@ -7,13 +7,13 @@
 
 use super::*;
 use crate::features::browser::{
-    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, set_card_layout,
+    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, pins, set_card_layout,
 };
 use crate::features::palette::{BrowserCard, CardCommand};
 use crate::shared::button::ActionButton;
 use crate::shared::floating;
 use crate::shared::language;
-use gentle_core::browser::CardLayout;
+use gentle_core::browser::{CardLayout, PinnedPage};
 use gentle_core::web::same_page;
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -114,10 +114,12 @@ impl Workspace {
     // ── Opening ─────────────────────────────────────────────────────────────
 
     /// The card already showing `url` ([`same_page`]), whoever opened it:
-    /// one page never gets two cards.
+    /// one page never gets two cards, except that agents don't get one the
+    /// user pinned.
     fn stage_for(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
+            .filter(|stage| stage.panel.read(cx).pin(cx).is_none())
             .find(|stage| same_page(stage.panel.read(cx).url(), url))
             .map(|stage| (stage.id, stage.panel.clone()))
     }
@@ -273,6 +275,21 @@ impl Workspace {
 
     fn new_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| BrowserPanel::blank(window, cx));
+        self.add_stage(panel, None, true, window, cx);
+    }
+
+    /// The user chose a pinned page no card shows: the card they already have
+    /// on it, or a new one.
+    fn open_pinned(&mut self, page: &PinnedPage, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = self
+            .stages
+            .iter()
+            .find(|stage| stage.panel.update(cx, |panel, cx| panel.take_pin(page, cx)))
+            .map(|stage| stage.id);
+        if let Some(id) = taken {
+            return self.set_stage_shown(id, true, window, cx);
+        }
+        let panel = cx.new(|cx| BrowserPanel::pinned(page, cx));
         self.add_stage(panel, None, true, window, cx);
     }
 
@@ -723,15 +740,18 @@ impl Workspace {
         }
     }
 
-    /// A page by the name it was opened with, or its number in `tabs`.
+    /// A page by the name it was opened with, or its number in `tabs`; not
+    /// one the user pinned.
     pub(super) fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         let tab = tab.trim();
+        let unpinned = |stage: &&Stage| stage.panel.read(cx).pin(cx).is_none();
         self.stages
             .iter()
+            .filter(unpinned)
             .find(|stage| stage.panel.read(cx).name() == Some(tab))
             .or_else(|| {
                 let n: usize = tab.parse().ok()?;
-                self.stages.get(n.checked_sub(1)?)
+                self.stages.get(n.checked_sub(1)?).filter(unpinned)
             })
             .map(|stage| (stage.id, stage.panel.clone()))
     }
@@ -748,9 +768,12 @@ impl Workspace {
             .map_or_else(|| (index + 1).to_string(), str::to_string)
     }
 
+    /// The pages agents know about: a pinned one is the user's, and the rest
+    /// keep their numbers.
     fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
         self.stages
             .iter()
+            .filter(|stage| stage.panel.read(cx).pin(cx).is_none())
             .map(|stage| {
                 let panel = stage.panel.read(cx);
                 serde_json::json!({
@@ -1333,12 +1356,12 @@ impl Workspace {
 
     // ── The tray ────────────────────────────────────────────────────────────
 
-    /// The title bar's Pages button: open a new page or manage existing cards.
-    pub(super) fn render_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows: Vec<TrayRow> = self
-            .stages
+    /// The rows of the cards on the pinned page `pin`, or of those on none.
+    fn tray_rows(&self, pin: Option<&PinnedPage>, cx: &App) -> impl Iterator<Item = TrayRow> {
+        self.stages
             .iter()
-            .map(|stage| {
+            .filter(move |stage| stage.panel.read(cx).pin(cx) == pin.map(|pin| pin.id.as_str()))
+            .map(move |stage| {
                 let (title, mut status) = stage.summary.clone();
                 let suspended = stage.panel.read(cx).responsive_suspended();
                 if suspended {
@@ -1348,7 +1371,8 @@ impl Workspace {
                     ));
                 }
                 TrayRow {
-                    id: stage.id,
+                    id: Some(stage.id),
+                    pin: pin.cloned(),
                     design: stage.panel.read(cx).is_design(),
                     title,
                     status,
@@ -1364,8 +1388,30 @@ impl Workspace {
                     shown: stage.shown,
                 }
             })
-            .collect();
-        let count = rows.len();
+    }
+
+    /// The title bar's Pages button: open a new page or manage existing cards.
+    pub(super) fn render_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Pinned pages first, open or not, then the others.
+        let mut rows = Vec::new();
+        for page in pins::pages(cx) {
+            let before = rows.len();
+            rows.extend(self.tray_rows(Some(page), cx));
+            if rows.len() == before {
+                rows.push(TrayRow {
+                    id: None,
+                    pin: Some(page.clone()),
+                    design: false,
+                    title: page.title.clone(),
+                    status: address(&page.url),
+                    color: ui::faint(),
+                    source: SharedString::default(),
+                    shown: false,
+                });
+            }
+        }
+        rows.extend(self.tray_rows(None, cx));
+        let count = self.stages.len();
         let weak = cx.entity().downgrade();
         Some(
             div()
@@ -1393,10 +1439,12 @@ impl Workspace {
     }
 }
 
-/// What the tray shows for one stage, captured when the window draws.
+/// What the tray shows for one page, captured when the window draws.
 #[derive(Clone)]
 struct TrayRow {
-    id: u64,
+    /// Its stage; `None` for a pinned page no card shows.
+    id: Option<u64>,
+    pin: Option<PinnedPage>,
     design: bool,
     title: String,
     status: String,
@@ -1415,7 +1463,7 @@ fn tray_panel(
     // ↑/↓ through the pages, Enter opens one, as a click on its text.
     let keys = ui::PopoverKeys::new("instances-keys", 0, window, cx);
     let cursor = keys.cursor(cx);
-    let ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
+    let targets: Vec<_> = rows.iter().map(|row| (row.id, row.pin.clone())).collect();
     let any_shown = rows.iter().any(|row| row.shown);
     let header = h_flex()
         .px_3()
@@ -1455,14 +1503,15 @@ fn tray_panel(
         });
     let pick = {
         let workspace = workspace.clone();
-        move |id: Option<u64>,
+        move |target: Option<(Option<u64>, Option<PinnedPage>)>,
               state: &mut PopoverState,
               window: &mut Window,
               cx: &mut Context<PopoverState>| {
             state.dismiss(window, cx);
-            let _ = workspace.update(cx, |this, cx| match id {
-                Some(id) => this.set_stage_shown(id, true, window, cx),
-                None => this.new_page(window, cx),
+            let _ = workspace.update(cx, |this, cx| match target {
+                Some((Some(id), _)) => this.set_stage_shown(id, true, window, cx),
+                Some((None, Some(page))) => this.open_pinned(&page, window, cx),
+                _ => this.new_page(window, cx),
             });
         }
     };
@@ -1480,6 +1529,11 @@ fn tray_panel(
         .test_support();
     let rows = rows.into_iter().enumerate().map(|(i, row)| {
         let id = row.id;
+        let target = (row.id, row.pin.clone());
+        let pin = row.pin.map(|pin| pin.id);
+        let key = id.map_or_else(|| pin.clone().unwrap_or_default(), |id| id.to_string());
+        let part = |name: &str| SharedString::from(format!("{name}-{key}"));
+        let row_selector = part("page-row");
         let icon = if row.design {
             IconName::Palette
         } else {
@@ -1495,7 +1549,7 @@ fn tray_panel(
         let close = workspace.clone();
         let shown = row.shown;
         h_flex()
-            .id(("instance", id as usize))
+            .id(part("instance"))
             .w_full()
             .items_start()
             .gap_2p5()
@@ -1520,24 +1574,32 @@ fn tray_panel(
             .child(
                 // The row's text opens the card and closes the list.
                 v_flex()
-                    .id(("instance-open", id as usize))
+                    .id(part("instance-open"))
                     .role(Role::ListBoxOption)
                     .aria_label(row.title.clone())
                     .aria_selected(i + 1 == cursor)
-                    .debug_selector(move || format!("page-row-{id}"))
+                    .debug_selector(move || row_selector.to_string())
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
                     .cursor_pointer()
                     .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
-                        open(Some(id), state, window, cx);
+                        open(Some(target.clone()), state, window, cx);
                     }))
                     .child(
-                        div()
-                            .text_size(rems(12.5 / 16.))
-                            .truncate()
-                            .text_color(if shown { ui::fg() } else { ui::muted() })
-                            .child(row.title),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(rems(12.5 / 16.))
+                                    .truncate()
+                                    .text_color(if shown { ui::fg() } else { ui::muted() })
+                                    .child(row.title),
+                            )
+                            .when(pin.is_some(), |d| {
+                                d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
+                            }),
                     )
                     .child(
                         div()
@@ -1552,37 +1614,53 @@ fn tray_panel(
                 h_flex()
                     .flex_none()
                     .gap_0p5()
-                    .child(
-                        ActionButton::new(("instance-toggle", id as usize))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(if shown {
-                                IconName::EyeOff
-                            } else {
-                                IconName::Eye
-                            }))
-                            .tooltip(if shown {
-                                language::text(cx, "workspace.browser.hide")
-                            } else {
-                                language::text(cx, "workspace.browser.show")
-                            })
-                            .on_click(move |_, window, cx| {
-                                let _ = toggle.update(cx, |this, cx| {
-                                    this.set_stage_shown(id, !shown, window, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        ActionButton::new(("instance-close", id as usize))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .tooltip(language::text(cx, "workspace.browser.close"))
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    close.update(cx, |this, cx| this.remove_stage(id, window, cx));
-                            }),
-                    ),
+                    .when_some(pin, |buttons, pin| {
+                        let selector = format!("page-unpin-{pin}");
+                        buttons.child(
+                            ActionButton::new(part("instance-unpin"))
+                                .debug_selector(move || selector)
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::PinOff))
+                                .tooltip(language::text(cx, "browser.unpin"))
+                                .on_click(move |_, _, cx| pins::unpin(&pin, cx)),
+                        )
+                    })
+                    .when_some(id, |buttons, id| {
+                        buttons
+                            .child(
+                                ActionButton::new(("instance-toggle", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(if shown {
+                                        IconName::EyeOff
+                                    } else {
+                                        IconName::Eye
+                                    }))
+                                    .tooltip(if shown {
+                                        language::text(cx, "workspace.browser.hide")
+                                    } else {
+                                        language::text(cx, "workspace.browser.show")
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = toggle.update(cx, |this, cx| {
+                                            this.set_stage_shown(id, !shown, window, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                ActionButton::new(("instance-close", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .tooltip(language::text(cx, "workspace.browser.close"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = close.update(cx, |this, cx| {
+                                            this.remove_stage(id, window, cx)
+                                        });
+                                    }),
+                            )
+                    }),
             )
     });
     let scroll = keys.scroll(cx);
@@ -1607,8 +1685,13 @@ fn tray_panel(
                 )
                 .vertical_scrollbar(&scroll),
         );
-    keys.list(panel, ids.len() + 1, move |i, state, window, cx| {
-        pick(i.checked_sub(1).map(|row| ids[row]), state, window, cx)
+    keys.list(panel, targets.len() + 1, move |i, state, window, cx| {
+        pick(
+            i.checked_sub(1).map(|row| targets[row].clone()),
+            state,
+            window,
+            cx,
+        )
     })
 }
 
@@ -1697,6 +1780,9 @@ fn opens_outside(canvas: &CanvasNotice) -> bool {
         } | CanvasNotice::Reopen { .. }
     )
 }
+
+#[cfg(test)]
+mod pin_tests;
 
 #[cfg(test)]
 mod tests {

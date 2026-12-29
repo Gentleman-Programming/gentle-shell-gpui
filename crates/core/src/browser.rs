@@ -24,7 +24,8 @@ pub enum Op {
         #[serde(default = "yes")]
         show: bool,
     },
-    /// Every page open in the window, the user's too.
+    /// Every page open in the window, the user's too, but for the ones they
+    /// pinned.
     Tabs,
     Goto {
         tab: String,
@@ -507,6 +508,64 @@ impl CardLayout {
     }
 }
 
+// ── Pinned pages ────────────────────────────────────────────────────────────
+
+/// Key of the app's `settings.json` for the user's [`PinnedPage`]s.
+pub const PINS_KEY: &str = "pinnedPages";
+
+/// A page the user pinned to the Pages list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPage {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    /// The [`Profile::key`] it opens in.
+    pub profile: String,
+}
+
+impl PinnedPage {
+    pub fn new(title: String, url: String, profile: &Profile) -> Self {
+        let profile = profile.key();
+        Self {
+            id: format!("{:016x}", fnv(format!("{profile} {url}").as_bytes(), 0)),
+            title,
+            url,
+            profile,
+        }
+    }
+
+    /// Whether it is the page at `url` in the profile with key `profile`.
+    pub fn is(&self, url: &str, profile: &str) -> bool {
+        self.profile == profile && crate::web::same_page(&self.url, url)
+    }
+}
+
+/// Add `page` to `pins`, unless its page is pinned already; the id of its pin.
+pub fn pin_once(pins: &mut Vec<PinnedPage>, page: PinnedPage) -> String {
+    let same = |pin: &&PinnedPage| pin.id == page.id || pin.is(&page.url, &page.profile);
+    if let Some(pin) = pins.iter().find(same) {
+        return pin.id.clone();
+    }
+    let id = page.id.clone();
+    pins.push(page);
+    id
+}
+
+/// The saved pins. One that is broken, or isn't an http(s) address a web view
+/// can load, is skipped.
+pub fn pinned_pages(value: &Value) -> Vec<PinnedPage> {
+    let mut pins = Vec::new();
+    for saved in value.as_array().into_iter().flatten() {
+        if let Ok(page) = PinnedPage::deserialize(saved)
+            && (page.url.starts_with("http://") || page.url.starts_with("https://"))
+            && crate::web::loadable_url(&page.url).is_some()
+        {
+            pin_once(&mut pins, page);
+        }
+    }
+    pins
+}
+
 // ── The command line ────────────────────────────────────────────────────────
 
 pub const USAGE: &str = "\
@@ -840,6 +899,33 @@ mod tests {
         );
         assert!(!Profile::Named("../..".into()).folder().contains('.'));
         assert_ne!(Profile::Agent.store_id(), Profile::Shared.store_id());
+    }
+
+    #[test]
+    fn an_address_is_pinned_once_per_profile() {
+        let page = |url: &str, profile| PinnedPage::new("Mail".into(), url.into(), &profile);
+        let mut pins = Vec::new();
+        let mail = pin_once(&mut pins, page("https://mail.dev/", Profile::Shared));
+        assert_eq!(
+            pin_once(&mut pins, page("https://mail.dev", Profile::Shared)),
+            mail
+        );
+        let work = pin_once(
+            &mut pins,
+            page("https://mail.dev/", Profile::Named("Work".into())),
+        );
+        assert_ne!(work, mail);
+        assert_eq!(pins.len(), 2);
+
+        // Read back, a repeated or broken one is dropped and the rest stay.
+        let mut saved = json!(pins);
+        assert_eq!(pinned_pages(&saved), pins);
+        let list = saved.as_array_mut().unwrap();
+        list.insert(1, json!(pins[0]));
+        list.insert(0, json!({ "id": "x", "url": "https://mail.dev/x" }));
+        list.push(json!(page("file:///etc/hosts", Profile::Shared)));
+        assert_eq!(pinned_pages(&saved), pins);
+        assert!(pinned_pages(&json!({ "id": "x" })).is_empty());
     }
 
     #[test]

@@ -2045,6 +2045,8 @@
   "browser.new_page": "New page",
   "browser.address_placeholder": "Web address",
   "browser.address_error": "Enter a web address, like example.com or localhost:3000",
+  "browser.pin": "Pin page",
+  "browser.unpin": "Unpin page",
   "browser.copy_url": "Copy address",
   "workspace.browser.show": "Show",
   "workspace.browser.suspended": "Suspended by layout",
