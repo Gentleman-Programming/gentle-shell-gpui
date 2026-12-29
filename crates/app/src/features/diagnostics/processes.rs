@@ -39,6 +39,12 @@ impl ProcessTable {
             .refresh_processes_specifics(ProcessesToUpdate::All, self.kind);
     }
 
+    /// The computer's logical CPUs, as the last read counted them to tell the
+    /// processes' CPU; `None` where it didn't need them (macOS).
+    pub fn cores(&self) -> Option<usize> {
+        Some(self.system.cpus().len()).filter(|cores| *cores > 0)
+    }
+
     pub fn list(&self) -> Vec<Process> {
         self.system
             .processes()
@@ -64,12 +70,17 @@ pub fn total_memory() -> u64 {
     system.total_memory()
 }
 
-/// How process `pid` was started: its arguments and the values of its
-/// environment's `variables`. `None` when it is gone or another user's.
-pub fn launch<const N: usize>(
-    pid: u32,
-    variables: [&str; N],
-) -> Option<(Vec<OsString>, [Option<OsString>; N])> {
+/// How a process was started.
+pub struct Launch<const N: usize> {
+    /// Another user's has nothing else to read.
+    pub this_users: bool,
+    pub arguments: Vec<OsString>,
+    /// Of the environment's variables asked for.
+    pub values: [Option<OsString>; N],
+}
+
+/// How process `pid` was started. `None` when it can't be read, now or ever.
+pub fn launch<const N: usize>(pid: u32, variables: [&str; N]) -> Option<Launch<N>> {
     let (pid, own) = (Pid::from_u32(pid), sysinfo::get_current_pid().ok()?);
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -80,7 +91,8 @@ pub fn launch<const N: usize>(
             .with_environ(UpdateKind::Always),
     );
     let process = system.process(pid)?;
-    if process.user_id() != system.process(own)?.user_id() {
+    let this_users = process.user_id()? == system.process(own)?.user_id()?;
+    if this_users && (process.cmd().is_empty() || process.environ().is_empty()) {
         return None;
     }
     let values = variables.map(|variable| {
@@ -89,5 +101,9 @@ pub fn launch<const N: usize>(
             (name == variable).then(|| OsString::from(value))
         })
     });
-    Some((process.cmd().to_vec(), values))
+    Some(Launch {
+        this_users,
+        arguments: process.cmd().to_vec(),
+        values,
+    })
 }

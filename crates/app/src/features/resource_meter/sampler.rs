@@ -16,12 +16,17 @@ use crate::shared::data_dir;
 /// The server's program, and the variable that says where its state is.
 const SERVER: &str = "gentle-shell-server";
 const SERVER_DIR: &str = "GENTLE_SHELL_SERVER_DIR";
-/// Without it the state is under this one's folder.
-const HOME: &str = if cfg!(windows) {
-    "LOCALAPPDATA"
-} else {
-    "HOME"
-};
+/// What the state's folder depends on (`state`).
+const STATE: [&str; 4] = [
+    SERVER_DIR,
+    if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_STATE_HOME"
+    },
+    "HOME",
+    "USERPROFILE",
+];
 /// Linux keeps this much of a process's name.
 const SHORT_NAME: usize = 15;
 
@@ -121,7 +126,11 @@ impl Default for Local {
 impl Local {
     fn computer(&mut self) -> Computer {
         *self.computer.get_or_insert_with(|| Computer {
-            cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            // `available_parallelism` is what this process may use, which a
+            // container or an affinity makes less than the computer's.
+            cores: self.table.cores().unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |allowed| allowed.get())
+            }),
             memory: processes::total_memory(),
         })
     }
@@ -164,17 +173,26 @@ impl Local {
             .filter(|process| is_server(&process.name))
             .map(|process| (process.pid, process.started))
             .collect();
-        self.servers.retain(|server, _| found.contains(server));
-        found
-            .into_iter()
-            .find(|server| {
-                *self
-                    .servers
-                    .entry(*server)
-                    .or_insert_with(|| is_ours(server.0))
-            })
-            .map(|(pid, _)| pid)
+        first_ours(&mut self.servers, &found, is_ours)
     }
+}
+
+/// The first of `found` that is this app's server, by what is `known` of each
+/// or by asking; what can't be read is asked again the next time.
+fn first_ours(
+    known: &mut HashMap<(u32, u64), bool>,
+    found: &[(u32, u64)],
+    ask: impl Fn(u32) -> Option<bool>,
+) -> Option<u32> {
+    known.retain(|server, _| found.contains(server));
+    let ours = found.iter().find(|server| {
+        let read = known.get(server).copied().or_else(|| ask(server.0));
+        if let Some(ours) = read {
+            known.insert(**server, ours);
+        }
+        read == Some(true)
+    });
+    ours.map(|(pid, _)| *pid)
 }
 
 fn is_server(name: &str) -> bool {
@@ -184,27 +202,37 @@ fn is_server(name: &str) -> bool {
 
 /// Whether process `pid`, of the server's program, is the server this app
 /// joins: this user's, it runs as one, not as a bridge to it, and keeps its
-/// state where this app's does.
-fn is_ours(pid: u32) -> bool {
+/// state where this app's does. `None` when it can't be read.
+fn is_ours(pid: u32) -> Option<bool> {
+    let os = std::env::consts::OS;
     let ours = if data_dir::overridden() {
-        data_dir::app().map(|dir| dir.join("server").into_os_string())
+        data_dir::app().map(|dir| dir.join("server"))
     } else {
-        std::env::var_os(SERVER_DIR)
+        state(STATE.map(std::env::var_os), os)
     };
-    let ours = [ours, std::env::var_os(HOME)];
-    processes::launch(pid, [SERVER_DIR, HOME])
-        .is_some_and(|(arguments, its)| serves(&arguments, its, ours))
+    let its = processes::launch(pid, STATE)?;
+    Some(its.this_users && serves(&its.arguments, state(its.values, os), ours))
 }
 
-/// `its` and `ours` are the state's folder and the home of each.
-fn serves(arguments: &[OsString], its: [Option<OsString>; 2], ours: [Option<OsString>; 2]) -> bool {
-    let said = |dir: Option<OsString>| dir.filter(|dir| !dir.is_empty()).map(PathBuf::from);
-    let ([dir, home], [our_dir, our_home]) = (its.map(said), ours.map(said));
-    // A home that can't be read says nothing against it.
-    let same_home = home.is_none() || our_home.is_none() || home == our_home;
-    arguments.get(1).is_some_and(|action| action == "run")
-        && dir == our_dir
-        && (dir.is_some() || same_home)
+fn serves(arguments: &[OsString], its: Option<PathBuf>, ours: Option<PathBuf>) -> bool {
+    arguments.get(1).is_some_and(|action| action == "run") && its.is_some() && its == ours
+}
+
+/// Where a server keeps its state on system `os` with these values of
+/// [`STATE`], as `Paths::resolve` in `crates/server/src/paths.rs` finds it.
+fn state(said: [Option<OsString>; 4], os: &str) -> Option<PathBuf> {
+    let said = said.map(|value| value.filter(|value| !value.is_empty()).map(PathBuf::from));
+    let [dir, folder, home, profile] = said;
+    if dir.is_some() {
+        return dir;
+    }
+    let home = |under: &str| Some(home.or(profile)?.join(under));
+    let folder = match os {
+        "macos" => home("Library/Application Support"),
+        "windows" => folder.or_else(|| home("AppData/Local")),
+        _ => (folder.filter(|folder| folder.is_absolute())).or_else(|| home(".local/state")),
+    };
+    Some(folder?.join(SERVER))
 }
 
 #[cfg(test)]
@@ -221,24 +249,54 @@ mod tests {
 
         let run = ["/bin/gentle-shell-server", "run", "--port", "1"].map(OsString::from);
         let bridge = ["/bin/gentle-shell-server", "stdio"].map(OsString::from);
-        let dir = |dir: &str| Some(OsString::from(dir));
-        let (none, copy) = ([None, None], [dir("/copy/server"), None]);
-        assert!(serves(&run, none.clone(), none.clone()));
-        assert!(serves(&run, [dir(""), None], none.clone()));
-        assert!(serves(&run, copy.clone(), copy.clone()));
-        assert!(!serves(&bridge, none.clone(), none.clone()));
-        let its = copy.clone();
-        assert!(!serves(&run, its, none.clone()), "another copy's");
-        assert!(!serves(&run, none.clone(), copy.clone()));
-        assert!(!serves(&[], none.clone(), none.clone()));
+        let dir = |dir: &str| Some(PathBuf::from(dir));
+        assert!(serves(&run, dir("/state"), dir("/state")));
+        assert!(!serves(&run, dir("/copy"), dir("/state")), "another copy's");
+        assert!(!serves(&bridge, dir("/state"), dir("/state")));
+        assert!(!serves(&run, None, None));
+        assert!(!serves(&[], dir("/state"), dir("/state")));
+    }
 
-        // With no folder said, it is under each one's home.
-        let (me, other) = ([None, dir("/home/me")], [None, dir("/tmp/other")]);
-        assert!(serves(&run, me.clone(), me.clone()));
-        assert!(!serves(&run, other.clone(), me.clone()));
-        assert!(serves(&run, none, me), "one that can't be read");
-        let [_, home] = other;
-        assert!(serves(&run, [copy[0].clone(), home], copy));
+    #[test]
+    fn a_servers_state_is_where_its_system_puts_it() {
+        let at = |os: &str, said: [&str; 4]| state(said.map(|value| Some(value.into())), os);
+        let under = |dir: &str| Some(PathBuf::from(dir).join(SERVER));
+        // Absolute on the system the test runs on: `/xdg` isn't on Windows.
+        let xdg = if cfg!(windows) { "C:\\xdg" } else { "/xdg" };
+        assert_eq!(at("linux", ["", xdg, "/me", ""]), under(xdg));
+        assert_eq!(at("linux", ["", "", "/me", ""]), under("/me/.local/state"));
+        let relative = at("linux", ["", "rel", "/me", ""]);
+        assert_eq!(relative, under("/me/.local/state"));
+        let mac = under("/me/Library/Application Support");
+        assert_eq!(at("macos", ["", xdg, "/me", ""]), mac);
+        assert_eq!(at("windows", ["", "/local", "/me", ""]), under("/local"));
+        let profile = at("windows", ["", "", "", "/me"]);
+        assert_eq!(profile, under("/me/AppData/Local"));
+        for os in ["linux", "macos", "windows"] {
+            let said = at(os, ["/copy", xdg, "/me", "/me"]);
+            assert_eq!(said, Some(PathBuf::from("/copy")));
+            assert_eq!(at(os, [""; 4]), None);
+        }
+    }
+
+    #[test]
+    fn a_server_that_could_not_be_read_is_asked_again() {
+        let asked = std::cell::Cell::new(0);
+        let mut known = HashMap::new();
+        let mut first = |found: &[(u32, u64)], answer: Option<bool>| {
+            asked.set(0);
+            let ours = first_ours(&mut known, found, |_| {
+                asked.set(asked.get() + 1);
+                answer
+            });
+            (ours, asked.get())
+        };
+        assert_eq!(first(&[(7, 1)], None), (None, 1));
+        assert_eq!(first(&[(7, 1)], Some(true)), (Some(7), 1));
+        // What was read is kept, for that process only.
+        assert_eq!(first(&[(7, 1)], None), (Some(7), 0));
+        assert_eq!(first(&[(7, 2)], Some(false)), (None, 1));
+        assert_eq!(first(&[(7, 2)], Some(true)), (None, 0));
     }
 
     /// The real system: this process and a child of it, with what both hold,
@@ -269,6 +327,13 @@ mod tests {
         assert!(below.rss > 0 && below.rss < app.rss, "{below:?}");
         let computer = local.computer();
         assert!(computer.cores > 0 && computer.memory > 1 << 30);
+        // The computer's, never fewer than this process may use.
+        let mut full = ProcessTable::new();
+        full.refresh();
+        let allowed = std::thread::available_parallelism().unwrap().get();
+        assert!(full.cores().is_none_or(|cores| cores >= allowed));
+        // macOS doesn't count them there, and allows them all.
+        assert!(full.cores().is_some() || cfg!(target_os = "macos"));
         let roots = Roots {
             app: own,
             server: None,
@@ -277,14 +342,15 @@ mod tests {
         assert!(all.memory >= app.rss + below.rss);
 
         // Windows doesn't write that name the same everywhere.
-        let (arguments, [path]) = processes::launch(own, ["PATH"]).unwrap();
-        assert!(!arguments.is_empty());
-        assert!(path.is_some() || cfg!(windows));
+        let launch = processes::launch(own, ["PATH"]).unwrap();
+        assert!(launch.this_users && !launch.arguments.is_empty());
+        assert!(launch.values[0].is_some() || cfg!(windows));
         // Process 1 is the system's: another user's.
         #[cfg(unix)]
         // SAFETY: it only says who runs this.
         if unsafe { libc::geteuid() } != 0 {
-            assert!(processes::launch(1, ["PATH"]).is_none());
+            let first = processes::launch(1, ["PATH"]);
+            assert!(first.is_none_or(|first| !first.this_users));
         }
     }
 }
