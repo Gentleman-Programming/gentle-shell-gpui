@@ -68,6 +68,7 @@ actions!(
     [
         Abort,
         Stop,
+        OpenHistory,
         ToggleAgents,
         ToggleVoice,
         DeleteToLineStart,
@@ -221,6 +222,9 @@ pub struct SessionView {
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
+    /// The hide list nobody could trust, for the Fix of its notice; none
+    /// once a read trusts the store again or the list was moved aside.
+    history_untrusted: Option<PathBuf>,
     history: history::History,
     /// The live item [`Self::last_said`] reads.
     said_at: Option<usize>,
@@ -443,6 +447,11 @@ pub struct SessionView {
     model_search: Entity<InputState>,
     profile_search: Entity<InputState>,
     history_search: Entity<InputState>,
+    /// The `/history` panel over the prompt history store, while open.
+    history_panel: Option<view::HistoryPanel>,
+    history_panel_search: Entity<InputState>,
+    /// Numbers each drain the panel asks for, so a late answer is dropped.
+    history_panel_request: u64,
     /// The `notify` output of the extension command last sent.
     capture: Option<builtins::Capture>,
     /// Numbers [`builtins::Capture`]s, to match Pi's replies.
@@ -512,9 +521,12 @@ impl SessionView {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "session.tab.search_prompts"))
         });
+        let history_panel_search = cx.new(|cx| InputState::new(window, cx));
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
             this.close_lent_voice();
+            // The session of this folder ends: its store is compacted.
+            crate::features::prompt_history::collect_garbage(this.cwd.clone(), cx).detach();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -576,6 +588,11 @@ impl SessionView {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&history_panel_search, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.history_panel_typed(cx);
+                }
+            }),
             cx.subscribe(&model_search, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.model_query_changed(cx);
@@ -597,6 +614,7 @@ impl SessionView {
                         let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
                         edited
                             || interrupted
+                            || this.history_panel_key(&event.keystroke, window, cx)
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -642,6 +660,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
+            history_untrusted: None,
             history: Default::default(),
             said_at: None,
             points: Vec::new(),
@@ -742,6 +761,9 @@ impl SessionView {
             model_search,
             profile_search,
             history_search,
+            history_panel: None,
+            history_panel_search,
+            history_panel_request: 0,
             capture: None,
             capture_seq: 0,
             window_handle: window.window_handle(),
@@ -1424,6 +1446,11 @@ impl SessionView {
         (self.live.escape_down, self.live.escape_closed.is_some())
     }
 
+    /// Ctrl+Shift+R: the prompt history panel, the screen `/history` opens.
+    fn open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history_panel(window, cx);
+    }
+
     fn toggle_agents(&mut self, _: &ToggleAgents, _: &mut Window, cx: &mut Context<Self>) {
         if self.agents_panel.open {
             self.close_agents(cx);
@@ -1636,11 +1663,13 @@ impl SessionView {
     }
 
     /// Text selected in the composer, a dialog's field, the prompt history,
-    /// model or profile search field: the field copies it.
+    /// model or profile search field, or the history panel's search: the field
+    /// copies it.
     fn field_has_selection(&self, cx: &App) -> bool {
         self.composer.read(cx).is_copyable()
             || self.dialog_input.read(cx).is_copyable()
             || self.history_search.read(cx).is_copyable()
+            || self.history_panel_search.read(cx).is_copyable()
             || self.model_search.read(cx).is_copyable()
             || self.profile_search.read(cx).is_copyable()
     }

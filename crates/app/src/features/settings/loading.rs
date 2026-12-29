@@ -263,6 +263,11 @@ impl SettingsView {
             Some(Check::Updates) => self.start_updates(generation, cx),
             None => {}
         }
+        // History's capture preference is a file: it is read when the page
+        // opens, as the TUI may have changed it since.
+        if page == SettingsPage::History {
+            self.history.reload(None, cx);
+        }
     }
 
     fn start_probe(&mut self, generation: u64, cx: &mut Context<Self>) {
