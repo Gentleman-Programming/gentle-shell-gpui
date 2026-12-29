@@ -282,6 +282,7 @@ pub fn distros_of_machines(machines: &[&str]) -> Vec<String> {
 fn wsl_share(path: &str) -> Option<(&str, &str)> {
     let rest = path
         .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix("//?/UNC/"))
         .or_else(|| path.strip_prefix(r"\\"))
         .or_else(|| path.strip_prefix("//"))?;
     let (host, rest) = rest.split_once(['\\', '/'])?;
