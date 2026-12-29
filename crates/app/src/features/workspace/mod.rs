@@ -30,6 +30,7 @@ use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
 use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView, session_models};
+use crate::features::projects::{ProjectsEvent, ProjectsView};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
@@ -692,6 +693,8 @@ pub struct Workspace {
     /// The docked history's scope and graph mode per repository, kept across
     /// sidebar re-mounts (workspace switches).
     history_choices: crate::features::history::Choices,
+    /// The Projects pane, shown while the saved dock is `LayoutTool::Projects`.
+    sidebar_projects: Option<(Entity<ProjectsView>, Subscription)>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -996,6 +999,7 @@ impl Workspace {
             sidebar_agents: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
+            sidebar_projects: None,
             history_choices: Vec::new(),
             sidebar_visible: presentation.sidebar_visible,
             layout_profiles,
@@ -1272,6 +1276,8 @@ impl Workspace {
             self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.layout_profiles.current().dock == LayoutTool::Projects {
+            self.ensure_sidebar_projects(window, cx);
         }
         cx.notify();
     }

@@ -9,6 +9,16 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
+    /// Whether the Projects pane is the right tool on screen: the saved
+    /// dock says so and no pane that overrides the dock is on.
+    pub(super) fn projects_docked(&self) -> bool {
+        self.sidebar_projects.is_some()
+            && !self.sidebar_memory_active
+            && !self.sidebar_history_active
+            && !self.sidebar_agents_active
+            && self.layout_profiles.current().dock == LayoutTool::Projects
+    }
+
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
         if self.sidebar_history_active {
             LayoutTool::History
@@ -16,6 +26,8 @@ impl Workspace {
             LayoutTool::Engram
         } else if self.sidebar_agents_active {
             LayoutTool::Agents
+        } else if self.projects_docked() {
+            LayoutTool::Projects
         } else if self
             .sidebar
             .as_ref()
@@ -42,9 +54,31 @@ impl Workspace {
             self.sidebar_agents
                 .as_ref()
                 .map(|(view, _)| view.clone().into())
+        } else if self.projects_docked() {
+            self.sidebar_projects
+                .as_ref()
+                .map(|(view, _)| view.clone().into())
         } else {
             self.sidebar.clone().map(Into::into)
         }
+    }
+
+    /// Build the Projects pane over the app's data directory, once; its
+    /// "Open folder" shows the workspace of that folder ([`Self::show_folder`]).
+    pub(super) fn ensure_sidebar_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_projects.is_some() {
+            return;
+        }
+        let view = cx.new(|cx| ProjectsView::new(crate::shared::data_dir::app(), cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ProjectsEvent, window, cx| {
+                let ProjectsEvent::OpenFolder(folder) = event;
+                this.show_folder(folder.clone(), window, cx);
+            },
+        );
+        self.sidebar_projects = Some((view, subscription));
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -417,6 +451,8 @@ impl Workspace {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if tool == LayoutTool::Projects {
+            self.ensure_sidebar_projects(window, cx);
         } else if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
                 tree.select_sidebar_tool(tool == LayoutTool::Git, window, cx);
@@ -586,6 +622,8 @@ impl Workspace {
                 self.ensure_sidebar_memory(window, cx);
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
+            } else if p.dock == LayoutTool::Projects {
+                self.ensure_sidebar_projects(window, cx);
             } else if self.sidebar_history_active {
                 self.ensure_sidebar_history(self.history_folder(cx), window, cx);
             } else if let Some(tree) = self.sidebar.clone() {
@@ -1674,5 +1712,56 @@ mod memory_follow_tests {
             reads(|ws, window, cx| ws.toggle_sidebar(window, cx)),
             "open again"
         );
+    }
+}
+
+#[cfg(test)]
+mod projects_dock_tests {
+    use gpui_kit::TestAppContext;
+
+    use super::super::{LayoutTool, render::tests::drawn_workspaces, tab_panel::tests::space_with};
+    use crate::features::projects::ProjectsEvent;
+
+    /// Projects takes the right dock like the other docked tools, and its
+    /// "Open folder" shows the workspace of that folder, created when
+    /// there's none (`show_folder`).
+    #[gpui_kit::test]
+    fn projects_docks_and_opens_its_folder_as_a_workspace(cx: &mut TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("gentle-projects-dock-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                assert_eq!(ws.active_right_tool(cx), LayoutTool::Projects);
+                assert!(ws.right_sidebar_view().is_some());
+                assert!(!ws.files_sidebar_visible());
+                assert_ne!(ws.root(), folder, "shown before: another workspace");
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, _)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFolder(folder.clone()))
+                });
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.root()),
+            crate::features::workspaces::root_key(folder.clone())
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces.len()),
+            2,
+            "the folder got its own workspace"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx)),
+            LayoutTool::Projects
+        );
+        std::fs::remove_dir_all(&folder).ok();
     }
 }

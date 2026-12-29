@@ -319,6 +319,7 @@ impl Workspace {
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::ToggleTabsSidebar => self.toggle_tabs_sidebar(window, cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
+            PaletteAction::OpenProjects => self.select_right_tool(LayoutTool::Projects, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
             PaletteAction::SetLayoutPreset(preset) => {
                 let mut profiles = self.presentation_snapshot(cx);

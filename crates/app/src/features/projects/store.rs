@@ -69,6 +69,8 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// A store for tests and headless UI tests.
+    #[cfg(test)]
     pub fn in_memory() -> Result<Self, Error> {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;

@@ -708,6 +708,7 @@ impl Workspace {
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
+            && !self.projects_docked()
     }
 
     pub(super) fn on_open_providers(

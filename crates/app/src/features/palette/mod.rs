@@ -99,6 +99,7 @@ pub enum PaletteAction {
     /// Go back to the Command center.
     CommandCenter,
     OpenFiles,
+    OpenProjects,
     OpenGit,
     SetLayoutPreset(LayoutPreset),
     /// Focus the active pane's composer (⌘L / Ctrl+Shift+L).

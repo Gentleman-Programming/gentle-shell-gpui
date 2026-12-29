@@ -32,7 +32,14 @@ const KEY_CONTEXT: &str = "Projects && !Input";
 actions!(
     projects,
     [
-        Toggle, SelectPrev, SelectNext, NewChild, Rename, OpenFolder, Delete
+        Toggle,
+        SelectPrev,
+        SelectNext,
+        NewChild,
+        Rename,
+        ChooseFolder,
+        OpenFolder,
+        Delete
     ]
 );
 
@@ -350,6 +357,52 @@ impl ProjectsView {
         self.reload(cx);
     }
 
+    /// Link `folder` to the project `id`: what "Choose folder" writes. Any
+    /// other row, or a failed write, changes nothing.
+    pub fn set_folder(&mut self, id: i64, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if !self.tree.iter().any(|project| project.id == id) {
+            return;
+        }
+        // Kept as picked, spelled like the workspaces' roots.
+        if store
+            .set_folder(id, Some(&folder.to_string_lossy()))
+            .is_err()
+        {
+            return;
+        }
+        self.reload(cx);
+    }
+
+    /// The folder picker for the selected project, as the Files header's
+    /// picks its root; cancelling writes nothing.
+    fn choose_folder(&mut self, _: &ChooseFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        if self.store.is_none() || !self.tree.iter().any(|project| project.id == id) {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(language::text(cx, "workspace.open_folder").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| this.set_folder(id, path, cx));
+        })
+        .detach();
+    }
+
     /// Ask the owner to open the folder of the project `id`.
     pub fn open_folder(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(folder) = self
@@ -437,8 +490,8 @@ impl ProjectsView {
     }
 
     /// The right-click menu for the row `id`: add a child (under the depth
-    /// limit), rename, open the project's folder, delete. Items dispatch the
-    /// pane's actions.
+    /// limit), rename, a project's folder (choose it, or open it once set),
+    /// delete. Items dispatch the pane's actions.
     fn row_menu(&self, id: i64, menu: PopupMenu, cx: &App, rem_size: Pixels) -> PopupMenu {
         let item = |key: &'static str, icon: IconName, action: Box<dyn Action>| {
             PopupMenuItem::new(language::text(cx, key))
@@ -465,6 +518,15 @@ impl ProjectsView {
             IconName::Pencil,
             Box::new(Rename),
         ));
+        let menu = if node.is_project {
+            menu.item(item(
+                "projects.menu_choose_folder",
+                IconName::FolderPlus,
+                Box::new(ChooseFolder),
+            ))
+        } else {
+            menu
+        };
         let menu = if node.is_project && node.folder.is_some() {
             menu.item(item(
                 "projects.menu_open_folder",
@@ -649,6 +711,7 @@ impl ProjectsView {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::new_child))
             .on_action(cx.listener(Self::rename))
+            .on_action(cx.listener(Self::choose_folder))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::delete_selected))
             .relative()
@@ -781,7 +844,7 @@ mod tests {
         cx: &mut TestAppContext,
         store: Option<Store>,
     ) -> (Entity<ProjectsView>, &mut VisualTestContext) {
-        cx.update(|cx| gpui_kit::init(cx));
+        cx.update(gpui_kit::init);
         cx.add_window_view(|_, cx| ProjectsView::with_store(store, cx))
     }
 
@@ -944,6 +1007,41 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(alpha, cx)));
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), [PathBuf::from("/tmp/alpha")]);
+    }
+
+    #[gpui::test]
+    fn a_folder_set_through_the_handler_is_kept_and_opens(cx: &mut TestAppContext) {
+        let (store, [_, _, _, beta]) = seeded();
+        let (view, cx) = host(cx, Some(store));
+        let chosen = PathBuf::from("/tmp/beta-chosen");
+        let folder = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.tree
+                    .iter()
+                    .find(|p| p.id == beta)
+                    .unwrap()
+                    .folder
+                    .clone()
+            })
+        };
+        assert_eq!(folder(cx).as_deref(), None);
+        // Not a project: nothing is written.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_folder(9_999, chosen.clone(), cx)));
+        assert_eq!(folder(cx).as_deref(), None);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_folder(beta, chosen.clone(), cx)));
+        assert_eq!(folder(cx).as_deref(), Some("/tmp/beta-chosen"));
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
+                let ProjectsEvent::OpenFolder(path) = event;
+                seen.borrow_mut().push(path.clone());
+            })
+            .detach();
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(beta, cx)));
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), [chosen]);
     }
 
     #[gpui::test]
