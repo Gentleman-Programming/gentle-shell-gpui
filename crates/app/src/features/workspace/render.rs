@@ -1148,6 +1148,7 @@ impl Render for Workspace {
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
+                    Overlay::ProjectNotes(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
                     // It dims the rails too, but leaves the window's buttons.
                     Overlay::Onboarding(view) => {

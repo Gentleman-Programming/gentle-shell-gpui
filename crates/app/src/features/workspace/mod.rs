@@ -30,6 +30,7 @@ use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
 use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView, session_models};
+use crate::features::projects::notes_dialog::{NotesDialog, NotesDialogEvent};
 use crate::features::projects::{ProjectsEvent, ProjectsView};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
@@ -216,6 +217,8 @@ enum Overlay {
     Review(Entity<ReviewView>),
     Onboarding(Entity<OnboardingView>),
     Welcome(Entity<WelcomeView>),
+    /// The Notes dialog of a project node, opened by the Projects pane.
+    ProjectNotes(Entity<NotesDialog>),
 }
 
 struct Pane {

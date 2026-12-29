@@ -7,7 +7,7 @@ pub mod notes_dialog;
 mod store;
 pub use store::{Status, Store};
 
-use notes_dialog::{NotesDialog, NotesDialogEvent};
+use notes_dialog::NotesDialog;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -63,6 +63,9 @@ pub enum ProjectsEvent {
     OpenFolder(PathBuf),
     /// Show this image of a note (PNG bytes) in the workspace's image pane.
     OpenImage(Vec<u8>),
+    /// Show the Notes dialog of the node `id` over the window: its owner
+    /// hosts it and handles what it asks for.
+    Notes { id: i64, view: Entity<NotesDialog> },
 }
 
 /// A node row being dragged, to land on another row of its project.
@@ -253,12 +256,7 @@ impl Row {
     }
 }
 
-/// The Notes dialog open over the pane.
-struct Notes {
-    view: Entity<NotesDialog>,
-    _subscription: Subscription,
-}
-
+/// The pane over the app's data directory ([`crate::shared::data_dir::app`]).
 pub struct ProjectsView {
     /// `None` without a data directory or when the database couldn't open:
     /// the pane then says it is unavailable.
@@ -271,7 +269,6 @@ pub struct ProjectsView {
     /// The visible tree, flattened; rebuilt when the tree or expansion change.
     rows: Vec<Row>,
     editing: Option<Editing>,
-    notes: Option<Notes>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     /// While a node is dragged: it, the row under the pointer and where on
@@ -297,7 +294,6 @@ impl ProjectsView {
             selected: None,
             rows: Vec::new(),
             editing: None,
-            notes: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             drag_over: None,
@@ -730,9 +726,10 @@ impl ProjectsView {
         }
     }
 
-    /// The Notes dialog of the visible node `id`, over the pane, showing its
-    /// saved note; it replaces one already open.
-    pub fn open_notes(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// The Notes dialog of the visible node `id`, showing its saved note,
+    /// handed to the owner ([`ProjectsEvent::Notes`]) to host over the
+    /// window; it replaces one already open.
+    pub fn open_notes(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(node) = self.row_of(id) else {
             return;
         };
@@ -750,33 +747,14 @@ impl ProjectsView {
         }) else {
             return;
         };
-        self.close_notes(cx);
         let view = cx.new(|cx| NotesDialog::new(title, text, images, files, cx));
-        let subscription = cx.subscribe_in(
-            &view,
-            window,
-            move |this, _, event: &NotesDialogEvent, window, cx| match event {
-                NotesDialogEvent::Save {
-                    text,
-                    images,
-                    files,
-                } => this.save_notes(id, text.clone(), images.clone(), files.clone(), window, cx),
-                NotesDialogEvent::Cancel => this.close_notes(cx),
-                NotesDialogEvent::OpenImage(bytes) => {
-                    cx.emit(ProjectsEvent::OpenImage(bytes.clone()))
-                }
-            },
-        );
-        self.notes = Some(Notes {
-            view,
-            _subscription: subscription,
-        });
-        cx.notify();
+        cx.emit(ProjectsEvent::Notes { id, view });
     }
 
-    /// Save what the dialog hands over as the note of `id`, then close it. A
-    /// failed save says why and keeps the dialog open.
-    fn save_notes(
+    /// Save what the dialog hands over as the note of `id`: `true` once
+    /// saved, for the owner to close the dialog. A failed save says why and
+    /// returns `false`, keeping the dialog open.
+    pub fn save_notes(
         &mut self,
         id: i64,
         text: String,
@@ -784,25 +762,18 @@ impl ProjectsView {
         files: Vec<(String, Vec<u8>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(store) = self.store.as_ref() else {
-            return;
+            return false;
         };
         if let Err(error) = store.save_note(id, &text, &images, &files) {
             let reason =
                 language::text(cx, "projects.notes.save_failed").replace("{}", &error.to_string());
             window.push_notification(Notification::error(reason), cx);
-            return;
+            return false;
         }
-        self.close_notes(cx);
         self.reload(cx);
-    }
-
-    /// Close the Notes dialog, keeping nothing of what was typed.
-    fn close_notes(&mut self, cx: &mut Context<Self>) {
-        if self.notes.take().is_some() {
-            cx.notify();
-        }
+        true
     }
 
     /// The folder picker for the selected project, as the Files header's
@@ -1161,7 +1132,7 @@ impl ProjectsView {
             .flex_none()
             .cursor_pointer()
             .tooltip(move |window, cx| ui::tooltip(language::text(cx, key)).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_notes(id, window, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_notes(id, cx)))
             .child(ui::chip(
                 language::text(cx, "projects.notes.open"),
                 if has_note { ui::accent() } else { ui::muted() },
@@ -1303,8 +1274,6 @@ impl Render for ProjectsView {
             .relative()
             .child(header)
             .child(self.render_tree(cx))
-            // Over the pane: the Notes dialog of the row it was opened from.
-            .children(self.notes.as_ref().map(|notes| notes.view.clone()))
             .into_any_element()
     }
 }
@@ -1376,13 +1345,11 @@ mod tests {
     use super::{DropPlace, Item, ProjectsEvent, ProjectsView, Status, Store, TOOLTIPS_BUILT};
     use gpui_kit::AppContext as _;
     use gpui_kit::{
-        ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton, Point, TestAppContext,
-        VisualTestContext, point, px,
+        Entity, Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::time::Duration;
 
     /// A store with `Alpha` (folder `/tmp/alpha`), whose node `Backend` holds
@@ -1691,144 +1658,33 @@ mod tests {
         }
         assert_eq!(marked(&view, cx), [false, true, false, false]);
     }
-
+    /// Opening a node's notes hands its dialog, showing the saved note, to
+    /// the owner: the pane doesn't host it.
     #[gpui::test]
-    fn saving_through_the_dialog_stores_the_note_and_closes_it(cx: &mut TestAppContext) {
-        let (store, ids) = seeded();
-        let backend = ids[1];
-        let (view, cx) = opened(cx, store, ids);
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
-        cx.run_until_parked();
-        assert!(
-            bounds(cx, "projects-notes").is_some(),
-            "the dialog is drawn over the pane"
-        );
-        // The text area has the keyboard: typing goes into the note (a
-        // simulated space carries no character, so a single word).
-        cx.simulate_keystrokes("shipit");
-        cx.run_until_parked();
-        click(cx, "projects-notes-save");
-        assert!(
-            view.read_with(cx, |view, _| view.notes.is_none()),
-            "the dialog closed"
-        );
-        let note = view.read_with(cx, |view, _| {
-            view.store.as_ref().unwrap().note(backend).unwrap()
-        });
-        assert_eq!(note.text, "shipit");
-        assert_eq!(marked(&view, cx), [false, true, false, false]);
-        // Reopening shows what was saved.
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
-        cx.run_until_parked();
-        let shown = view.read_with(cx, |view, cx| {
-            view.notes.as_ref().unwrap().view.read(cx).text(cx)
-        });
-        assert_eq!(shown, "shipit");
-    }
-
-    #[gpui::test]
-    fn saving_through_the_dialog_stores_the_files_and_reopening_shows_them(
-        cx: &mut TestAppContext,
-    ) {
-        let (store, ids) = seeded();
-        let backend = ids[1];
-        let steps = ("steps.md".to_string(), b"one\ntwo\n".to_vec());
-        let (view, cx) = opened(cx, store, ids);
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
-        cx.run_until_parked();
-        // The prompt isn't driven: the file arrives as an import would.
-        cx.update(|window, cx| {
-            let dialog = view.read(cx).notes.as_ref().unwrap().view.clone();
-            dialog.update(cx, |dialog, cx| {
-                dialog.import_files(vec![steps.clone()], window, cx)
-            })
-        });
-        click(cx, "projects-notes-save");
-        assert!(
-            view.read_with(cx, |view, _| view.notes.is_none()),
-            "the dialog closed"
-        );
-        let files = view.read_with(cx, |view, _| {
-            view.store.as_ref().unwrap().note(backend).unwrap().files
-        });
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "steps.md");
-        assert_eq!(files[0].data, b"one\ntwo\n");
-
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
-        cx.run_until_parked();
-        assert!(
-            bounds(cx, "projects-notes-file-0").is_some(),
-            "the saved file is drawn as a chip"
-        );
-        click(cx, "projects-notes-save");
-        let files = view.read_with(cx, |view, _| {
-            view.store.as_ref().unwrap().note(backend).unwrap().files
-        });
-        assert_eq!(files.len(), 1, "saving again keeps what was loaded");
-        assert_eq!(files[0].data, b"one\ntwo\n");
-    }
-
-    #[gpui::test]
-    fn cancelling_the_dialog_leaves_the_store_unchanged(cx: &mut TestAppContext) {
+    fn opening_notes_hands_the_dialog_to_the_owner(cx: &mut TestAppContext) {
         let (store, ids) = seeded();
         let backend = ids[1];
         store.save_note(backend, "Kept", &[], &[]).unwrap();
         let (view, cx) = opened(cx, store, ids);
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("andmore");
-        cx.run_until_parked();
-        click(cx, "projects-notes-cancel");
-        assert!(view.read_with(cx, |view, _| view.notes.is_none()));
-
-        let note = view.read_with(cx, |view, _| {
-            view.store.as_ref().unwrap().note(backend).unwrap()
-        });
-        assert_eq!(note.text, "Kept");
-    }
-
-    /// The header of a PNG and a byte that differs per image, as the dialog's
-    /// own tests use; nothing decodes it here.
-    fn png(fill: u8) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        bytes.extend(std::iter::repeat_n(fill, 16));
-        bytes
-    }
-
-    #[gpui::test]
-    fn an_image_asked_by_the_dialog_reaches_the_workspace(cx: &mut TestAppContext) {
-        let (store, ids) = seeded();
-        let backend = ids[1];
-        let (view, cx) = opened(cx, store, ids);
-        let asked: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
-        let seen = asked.clone();
+        let handed: Rc<RefCell<Vec<(i64, String)>>> = Rc::default();
+        let seen = handed.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
-                if let ProjectsEvent::OpenImage(bytes) = event {
-                    seen.borrow_mut().push(bytes.clone());
+            cx.subscribe(&view, move |_, event: &ProjectsEvent, cx| {
+                if let ProjectsEvent::Notes { id, view } = event {
+                    let text = view.read_with(cx, |dialog, cx| dialog.text(cx));
+                    seen.borrow_mut().push((*id, text));
                 }
             })
             .detach();
         });
-        cx.update(|window, cx| view.update(cx, |view, cx| view.open_notes(backend, window, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_notes(backend, cx)));
         cx.run_until_parked();
-        // An image pasted into the dialog, asked for as a double-click does.
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, png(21)));
-        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
-        click(cx, "projects-notes-paste-image");
-        assert!(
-            bounds(cx, "projects-notes-image-0").is_some(),
-            "the pasted image shows"
-        );
-        cx.update(|_, cx| {
-            view.update(cx, |view, cx| {
-                let dialog = view.notes.as_ref().unwrap().view.clone();
-                dialog.update(cx, |dialog, cx| dialog.open_image(0, cx));
-            })
-        });
+        // The dialog shows the saved note.
+        assert_eq!(*handed.borrow(), [(backend, "Kept".to_string())]);
+        // An id no row has opens nothing.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_notes(9999, cx)));
         cx.run_until_parked();
-        assert_eq!(*asked.borrow(), vec![png(21)]);
+        assert_eq!(handed.borrow().len(), 1);
     }
 
     #[gpui::test]

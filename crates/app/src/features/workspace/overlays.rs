@@ -45,6 +45,8 @@ impl Workspace {
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
             Overlay::Profiles(view) => view.read(cx).focus_handle().focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
+            // The dialog's own: its text area takes it on the first draw.
+            Overlay::ProjectNotes(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
             // root tracks while an overlay is shown.
             _ => self.focus.focus(window, cx),

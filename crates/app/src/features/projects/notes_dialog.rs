@@ -1,4 +1,4 @@
-//! The Notes dialog of a project node: a movable modal over the tree with
+//! The Notes dialog of a project node: a movable modal over the window with
 //! the note's text, its images as thumbnails (select one to copy, cut or
 //! delete it from the keyboard; right-click for a menu; a click zooms, a
 //! double-click asks the owner to open it), ways to add an image (a file
@@ -158,6 +158,12 @@ impl NotesDialog {
             || initial.clone(),
             |input| input.read(cx).value().to_string(),
         )
+    }
+
+    /// The dialog's keyboard focus: the workspace gives it the keyboard
+    /// when it shows the dialog, as it does the other screens.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
 
     fn thumbnail(bytes: Vec<u8>) -> Arc<Image> {
@@ -767,10 +773,11 @@ impl Render for NotesDialog {
         );
         self.room = Some(room);
         let width = WIDTH.min(f32::from(room.width));
-        let (backdrop, panel) = ui::screen(Some(width));
+        // The workspace paints the scrim of its modals once, under them.
+        let (backdrop, panel) = ui::workspace_screen(Some(width));
         let panel = panel
             .relative()
-            // Never wider than what holds it (the Projects pane).
+            // Never wider than what holds it.
             .max_w_full()
             // Nor taller than the room the window leaves it.
             .max_h(room.height)
