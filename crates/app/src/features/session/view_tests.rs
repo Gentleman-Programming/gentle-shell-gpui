@@ -4,13 +4,15 @@
 
 pub(in crate::features) mod command_center;
 mod conversation_only;
+mod lost_message;
 mod pinned_width;
-mod profile_switch;
-mod remote_profiles;
+pub(in crate::features) mod profile_switch;
+mod remote_files;
+pub(in crate::features) mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod todo_panel_layout;
-mod voice;
+pub(in crate::features) mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -3935,6 +3937,7 @@ fn the_composer_strip_is_one_row_of_equal_tiles(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -3980,6 +3983,7 @@ fn a_composer_file_tile_keeps_its_remove_button(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -4263,6 +4267,7 @@ fn a_prompt_names_its_files_as_the_tabs_backend_reads_them(cx: &mut TestAppConte
         path: std::path::PathBuf::from(path),
         canonical: std::path::PathBuf::from(path),
         bytes: 0,
+        remote: None,
     };
     view.update(cx, |view, _| view.cwd = std::path::PathBuf::from("/work"));
     let files = [
@@ -4581,14 +4586,14 @@ fn send_registers_the_pending_reply_unless_steering(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update(cx, |view, cx| {
         view.transcript.running = true;
-        view.send_prompt_with("steer".into(), Vec::new(), cx);
+        view.send_prompt("steer".into(), cx);
         assert!(
             view.live.pending.is_none(),
             "a steered prompt waits for nothing"
         );
 
         view.transcript.running = false;
-        view.send_prompt_with("one".into(), Vec::new(), cx);
+        view.send_prompt("one".into(), cx);
         assert!(
             view.live
                 .pending
@@ -4598,7 +4603,7 @@ fn send_registers_the_pending_reply_unless_steering(cx: &mut TestAppContext) {
 
         // Another prompt while the first is not picked up: still tracked as
         // before, but its echo cannot be told apart.
-        view.send_prompt_with("/skill:docs look".into(), Vec::new(), cx);
+        view.send_prompt("/skill:docs look".into(), cx);
         assert!(
             view.live
                 .pending
@@ -8073,6 +8078,61 @@ fn a_running_tools_card_shows_its_growing_output(cx: &mut TestAppContext) {
     });
     assert!(drawn(cx, "fold:22 earlier lines"));
     assert!(!drawn(cx, "fold:2 earlier lines"));
+}
+
+/// A step pressed while its row still fades in opens on a release after the
+/// fade: the row keeps its elements when the animation goes.
+#[gpui::test]
+fn a_press_on_a_new_row_outlives_its_entrance(cx: &mut TestAppContext) {
+    // A machine too busy to press within the entrance tries again with a new
+    // tab.
+    assert!(
+        (0..40).any(|_| press_across_the_entrance(cx)),
+        "every press came after the entrance"
+    );
+}
+
+/// Press a new step within its row's entrance and release it after; false,
+/// with nothing checked, when the press came too late.
+fn press_across_the_entrance(cx: &mut TestAppContext) -> bool {
+    use super::view::APPEAR_WINDOW;
+    const STEP: &str = "step-row:Run npm:npm test";
+    const OPEN: &str = "fold:2 earlier lines";
+    let (view, cx) = tab(cx);
+    cx.run_until_parked();
+
+    // The row is born between `before` and `after`.
+    let before = std::time::Instant::now();
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "tool_execution_start", "toolCallId": "r1",
+            "toolName": "bash", "args": {"command": "npm test", "description": "Run npm"}}));
+        view.transcript
+            .apply(&json!({"type": "tool_execution_update", "toolCallId": "r1",
+               "partialResult": {"content": [{"type": "text", "text": lines(10)}]}}));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after = std::time::Instant::now();
+    let row = cx.debug_bounds(STEP).expect("the step is drawn");
+    cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    if before.elapsed() >= APPEAR_WINDOW {
+        return false;
+    }
+    assert!(!drawn(cx, OPEN), "a press alone opens nothing");
+
+    std::thread::sleep(APPEAR_WINDOW.saturating_sub(after.elapsed()));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds(STEP), Some(row), "the row stays in place");
+    cx.simulate_mouse_up(row.center(), MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, OPEN), "the release opens the step");
+
+    // A whole click after the entrance.
+    click(cx, STEP);
+    assert!(!drawn(cx, OPEN), "another click folds it");
+    true
 }
 
 /// A tab whose folder is gone says so and offers its ways out: trying

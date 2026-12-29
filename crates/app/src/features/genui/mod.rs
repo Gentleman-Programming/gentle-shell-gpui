@@ -524,12 +524,19 @@ impl GenUi {
         &self.pins
     }
 
+    /// Whether the pinned surface `id` is in the side panel now: a view is
+    /// drawn in one place, and the expanded one isn't here.
+    fn in_side_panel(&self, id: &str) -> bool {
+        self.expanded.as_deref() != Some(id)
+    }
+
     /// The side panel with the pinned surfaces (tabs when there are
-    /// several); `None` when nothing pinned is open.
+    /// several); `None` when there is none to show in it.
     pub fn render_pinned(&self, owner: EntityId, rem_size: Pixels, cx: &App) -> Option<AnyElement> {
         let pinned: Vec<(String, Surface, String)> = self
             .pins
             .iter()
+            .filter(|id| self.in_side_panel(id))
             .filter_map(|id| {
                 let surface = self.surfaces.get(id)?;
                 Some((id.clone(), surface.clone(), surface.title(cx)))
@@ -548,7 +555,6 @@ impl GenUi {
         Some(pinned::panel(
             &pinned,
             &shown,
-            self.expanded.as_deref(),
             owner,
             &self.session_width,
             rem_size,
