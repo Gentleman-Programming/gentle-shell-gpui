@@ -553,7 +553,7 @@ fn refusal(status: u16, why: &str) -> String {
     let body = json!({ "error": why }).to_string();
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+         Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -611,7 +611,7 @@ fn no_preview() -> String {
     let body = "No page is chosen here: open its link again.";
     format!(
         "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+         Content-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -2441,7 +2441,7 @@ fn the_gateway_keeps_a_connection_and_checks_every_request_on_it() {
         (
             request("GET", "/__gentle/health", ""),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\
-             Cache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}"
+             Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n{\"ok\":true}"
                 .to_string(),
             false,
         ),
