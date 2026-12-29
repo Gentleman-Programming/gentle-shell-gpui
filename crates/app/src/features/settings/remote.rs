@@ -10,6 +10,7 @@
 //! revoking, keeping machines connected and the host are
 //! `features::remote`'s.
 
+use gentle_core::phone_serve::ServeError;
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
 use gentle_core::remote_tab_close::RemoteTabClose;
@@ -21,6 +22,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::phone_serve::ProbeError;
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting, WebStatus};
 
@@ -181,12 +183,9 @@ fn close_choice_label(choice: RemoteTabClose) -> &'static str {
     }
 }
 
-type PhoneError = pi_rpc::remote::phone_serve::ProbeError<gentle_core::phone_serve::ServeError>;
-type PhoneResult = Result<String, PhoneError>;
+type PhoneError = ProbeError<ServeError>;
 
 fn phone_error_key(error: &PhoneError) -> &'static str {
-    use gentle_core::phone_serve::ServeError;
-    use pi_rpc::remote::phone_serve::ProbeError;
     match error {
         ProbeError::Verification(ServeError::NoRoute) => "settings.remote.web.no_route",
         ProbeError::Verification(ServeError::Unavailable) => {
@@ -199,28 +198,41 @@ fn phone_error_key(error: &PhoneError) -> &'static str {
     }
 }
 
-#[derive(Default)]
-struct PhoneChecks {
+/// The last check of a route to `target`, which finds a `T` (its URL) or
+/// fails with `E`.
+struct RouteChecks<E, T = String> {
     generation: u64,
-    probe: Option<PhoneProbe>,
+    probe: Option<RouteProbe<E, T>>,
 }
 
-struct PhoneProbe {
+/// The checks of phone access's link.
+type PhoneChecks = RouteChecks<PhoneError>;
+
+impl<E, T> Default for RouteChecks<E, T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            probe: None,
+        }
+    }
+}
+
+struct RouteProbe<E, T> {
     target: String,
-    result: Option<PhoneResult>,
+    result: Option<Result<T, E>>,
 }
 
-impl PhoneChecks {
+impl<E, T> RouteChecks<E, T> {
     fn start(&mut self, target: String) -> u64 {
         self.generation += 1;
-        self.probe = Some(PhoneProbe {
+        self.probe = Some(RouteProbe {
             target,
             result: None,
         });
         self.generation
     }
 
-    fn for_target(&self, target: &str) -> Option<&PhoneProbe> {
+    fn for_target(&self, target: &str) -> Option<&RouteProbe<E, T>> {
         self.probe.as_ref().filter(|probe| probe.target == target)
     }
 
@@ -237,7 +249,7 @@ impl PhoneChecks {
         }
     }
 
-    fn complete(&mut self, target: &str, generation: u64, result: PhoneResult) -> bool {
+    fn complete(&mut self, target: &str, generation: u64, result: Result<T, E>) -> bool {
         if self.generation == generation
             && let Some(probe) = &mut self.probe
             && probe.target == target
@@ -248,7 +260,9 @@ impl PhoneChecks {
         }
         false
     }
+}
 
+impl<E> RouteChecks<E> {
     fn copy_url(&self, target: &str, generation: u64) -> Option<&str> {
         if self.generation != generation {
             return None;

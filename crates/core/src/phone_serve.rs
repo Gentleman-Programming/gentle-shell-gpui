@@ -168,6 +168,13 @@ fn verified_url(status: &str, target: &str, current_host: Option<&str>) -> Optio
     })
 }
 
+/// Whether the preview gateway's `/__gentle/health` answered as itself:
+/// 200 with `{"ok":true}`.
+pub fn gateway_health_ok(status: u16, body: &str) -> bool {
+    status == 200
+        && serde_json::from_str::<Value>(body).is_ok_and(|body| body["ok"] == Value::Bool(true))
+}
+
 fn valid_host(host: &str) -> bool {
     let Some(name) = host.strip_suffix(".ts.net") else {
         return false;
@@ -183,4 +190,24 @@ fn valid_host(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gateway_health_answer_says_it_is_the_gateway() {
+        assert!(gateway_health_ok(200, r#"{"ok":true}"#));
+        assert!(gateway_health_ok(200, "{\"ok\": true}\n"));
+        for (status, body) in [
+            (200, r#"{"ok":false}"#),
+            (200, "ok"),
+            (200, ""),
+            (403, r#"{"ok":true}"#),
+            (502, r#"{"error":"bad gateway"}"#),
+        ] {
+            assert!(!gateway_health_ok(status, body), "{status} {body}");
+        }
+    }
 }

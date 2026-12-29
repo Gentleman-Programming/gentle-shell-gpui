@@ -15,17 +15,17 @@ const NODE_ARGS: [&str; 3] = ["status", "--json", "--peers=false"];
 const LIMIT: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError<E> {
     Unavailable,
     Changed,
     Verification(E),
 }
 
-pub fn probe_diagnosed_with<E: PartialEq>(
+pub fn probe_diagnosed_with<T: PartialEq, E: PartialEq>(
     mut run: impl FnMut(&[&str]) -> Option<String>,
-    mut verify: impl FnMut(&str, &str) -> Result<String, E>,
-) -> Result<String, ProbeError<E>> {
+    mut verify: impl FnMut(&str, &str) -> Result<T, E>,
+) -> Result<T, ProbeError<E>> {
     let before = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
     let status = run(&ARGS).ok_or(ProbeError::Unavailable)?;
     let after = run(&NODE_ARGS).ok_or(ProbeError::Unavailable)?;
@@ -43,9 +43,9 @@ pub fn probe_diagnosed_with<E: PartialEq>(
     first.map_err(ProbeError::Verification)
 }
 
-pub fn probe_diagnosed<E: PartialEq>(
-    verify: impl FnMut(&str, &str) -> Result<String, E>,
-) -> Result<String, ProbeError<E>> {
+pub fn probe_diagnosed<T: PartialEq, E: PartialEq>(
+    verify: impl FnMut(&str, &str) -> Result<T, E>,
+) -> Result<T, ProbeError<E>> {
     let program = std::env::var_os("GENTLE_SHELL_TAILSCALE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
