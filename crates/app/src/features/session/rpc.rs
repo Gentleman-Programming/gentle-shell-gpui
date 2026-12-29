@@ -1206,7 +1206,12 @@ impl SessionView {
     /// What `get_state` says of the model, thinking, name and compaction.
     pub(super) fn apply_state(&mut self, state: &Value) {
         if let Some(id) = state["sessionId"].as_str() {
+            let shown = self.identity.shown();
             self.identity.identified(id);
+            // Another client's switch, or a restart with nothing to resume.
+            if self.identity.shown() != shown {
+                self.renew_diagrams();
+            }
         }
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
@@ -1286,8 +1291,11 @@ impl SessionView {
             // A command still in flight is answered after the snapshot (the
             // agent that woke for it): its output still goes to its card.
             let capture = self.capture.take();
+            // The same session's too, compacted or followed again: only
+            // another one, told by its state below, starts without them.
+            let diagrams = self.diagrams.clone();
             self.reset_conversation();
-            self.capture = capture;
+            (self.capture, self.diagrams) = (capture, diagrams);
         }
         let asked = self.extension.dialogs.drain(..);
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));

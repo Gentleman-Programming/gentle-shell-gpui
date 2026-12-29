@@ -206,17 +206,12 @@ pub struct Prepared {
 }
 
 impl Diagrams {
-    /// Those of a conversation, until it is [`Self::clear`]ed.
+    /// Those of one conversation: another one gets its own.
     pub fn of_a_conversation() -> Self {
         Self {
             many: true,
             ..Self::default()
         }
-    }
-
-    /// The conversation is another.
-    pub fn clear(&self) {
-        self.lock().clear();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Drawing>> {
@@ -456,8 +451,6 @@ mod tests {
         let uri = first.text.split('(').nth(1).unwrap();
         let uri = uri.split(')').next().unwrap().to_string();
         assert!(diagrams.image(&uri.into()).is_some());
-        diagrams.clear();
-        assert_eq!(draw_all(&diagrams, &doc(0)), 1, "another conversation");
     }
 
     #[test]

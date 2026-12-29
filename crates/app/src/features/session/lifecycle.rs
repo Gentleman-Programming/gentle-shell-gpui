@@ -181,6 +181,7 @@ impl SessionView {
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.remote.is_none() {
             self.give_back_moved(cx);
+            self.renew_diagrams();
         }
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
@@ -1036,14 +1037,22 @@ impl SessionView {
         }
     }
 
+    /// Start another conversation's diagrams. Those still being drawn end in
+    /// the old ones, which their jobs hold, so none reaches the new.
+    pub(super) fn renew_diagrams(&mut self) {
+        self.diagrams =
+            std::sync::Arc::new(crate::features::files::MermaidDiagrams::of_a_conversation());
+        // What it shows drawn names images of the old ones.
+        self.markdown.clear();
+    }
+
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.conversation_read = false;
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
-        self.markdown.clear();
-        self.diagrams.clear();
+        self.renew_diagrams();
         self.expanded.clear();
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
