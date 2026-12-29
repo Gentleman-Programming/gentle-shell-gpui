@@ -29,6 +29,13 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # which zed-xim 0.4.0-zed (`^0.3`) can't use; no 0.3.x fix is published:
 # https://github.com/Riey/xim-rs/issues/57
 xim-ctext = { path = "vendor/xim-ctext" }
+# 1.0.0 panics in `to_mdast` ("Cannot push to non-parent") when consecutive
+# setext underlines precede a paragraph followed by another setext underline
+# (e.g. `a\n---\n---\nb\n---`): `heading_setext::resolve` leaves the deleted
+# old `Paragraph:Enter` name in `events` before `map.consume()` (#1719).
+# No 1.0.x fix is published:
+# https://github.com/wooorm/markdown-rs/issues/275
+markdown = { path = "vendor/markdown" }
 
 [profile.dev]
 debug = "line-tables-only"

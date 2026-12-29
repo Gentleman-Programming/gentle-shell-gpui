@@ -451,4 +451,147 @@ mod tests {
         let expected = "# Heading  \n    one\n    two\n";
         assert_eq!(sent_message(source), expected);
     }
+
+    #[test]
+    fn setext_underline_after_paragraph_parses_without_panicking() {
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+
+        let summarize = |source: &str| -> Vec<(String, String)> {
+            let Node::Root(root) =
+                markdown::to_mdast(source, &options).expect("markdown should parse cleanly")
+            else {
+                panic!("expected root node for {source:?}");
+            };
+            root.children
+                .iter()
+                .map(|node| match node {
+                    Node::Heading(h) => (format!("h{}", h.depth), node.to_string()),
+                    Node::ThematicBreak(_) => ("hr".to_string(), String::new()),
+                    Node::Paragraph(_) => ("p".to_string(), node.to_string()),
+                    other => (format!("{other:?}"), other.to_string()),
+                })
+                .collect()
+        };
+
+        // Consecutive `---` / `===` + `---` must preserve the thematic break.
+        let dash_case = "a\n---\n---\nb\n---";
+        let expected_dash = vec![
+            ("h2".to_string(), "a".to_string()),
+            ("hr".to_string(), String::new()),
+            ("h2".to_string(), "b".to_string()),
+        ];
+        assert_eq!(summarize(dash_case), expected_dash);
+        assert_eq!(summarize(&sent_message(dash_case)), expected_dash);
+
+        let eq_dash_case = "a\n===\n---\nb\n===";
+        let expected_eq_dash = vec![
+            ("h1".to_string(), "a".to_string()),
+            ("hr".to_string(), String::new()),
+            ("h1".to_string(), "b".to_string()),
+        ];
+        assert_eq!(summarize(eq_dash_case), expected_eq_dash);
+        assert_eq!(summarize(&sent_message(eq_dash_case)), expected_eq_dash);
+
+        let triple_dash = "a\n---\n---\n---\nb\n---";
+        let expected_triple = vec![
+            ("h2".to_string(), "a".to_string()),
+            ("hr".to_string(), String::new()),
+            ("hr".to_string(), String::new()),
+            ("h2".to_string(), "b".to_string()),
+        ];
+        assert_eq!(summarize(triple_dash), expected_triple);
+        assert_eq!(summarize(&sent_message(triple_dash)), expected_triple);
+
+        // Non-thematic orphan underlines (`===`, `--`) still merge into the
+        // following paragraph without panicking on a subsequent underline.
+        let eq_eq_case = "a\n===\n===\nb\n===";
+        assert_eq!(
+            summarize(eq_eq_case),
+            vec![
+                ("h1".to_string(), "a".to_string()),
+                ("h1".to_string(), "===\nb".to_string()),
+            ]
+        );
+        assert_eq!(
+            summarize(&sent_message(eq_eq_case)),
+            vec![
+                ("h1".to_string(), "a".to_string()),
+                ("h1".to_string(), "===b".to_string()),
+            ]
+        );
+
+        let short_dash_case = "a\n---\n--\nb\n---";
+        assert_eq!(
+            summarize(short_dash_case),
+            vec![
+                ("h2".to_string(), "a".to_string()),
+                ("h2".to_string(), "--\nb".to_string()),
+            ]
+        );
+        assert_eq!(
+            summarize(&sent_message(short_dash_case)),
+            vec![
+                ("h2".to_string(), "a".to_string()),
+                ("h2".to_string(), "--b".to_string()),
+            ]
+        );
+
+        // Real-world dash-banner terminal output preserves thematic breaks
+        // between both blocks.
+        let banner_case = "--------------------------------\nBase: APP-DB-1\nConexion: EXITOSA\nTablas: 25\n--------------------------------\n--------------------------------\nBase: APP_DB_2\nConexion: EXITOSA\nTablas: 25\n--------------------------------";
+        assert_eq!(
+            summarize(banner_case),
+            vec![
+                ("hr".to_string(), String::new()),
+                (
+                    "h2".to_string(),
+                    "Base: APP-DB-1\nConexion: EXITOSA\nTablas: 25".to_string(),
+                ),
+                ("hr".to_string(), String::new()),
+                (
+                    "h2".to_string(),
+                    "Base: APP_DB_2\nConexion: EXITOSA\nTablas: 25".to_string(),
+                ),
+            ]
+        );
+        let rendered_banner = sent_message(banner_case);
+        assert!(rendered_banner.contains("Base: APP-DB-1  \nConexion: EXITOSA  \nTablas: 25"));
+        assert!(rendered_banner.contains("Base: APP_DB_2  \nConexion: EXITOSA  \nTablas: 25"));
+        assert_eq!(
+            summarize(&rendered_banner),
+            vec![
+                ("hr".to_string(), String::new()),
+                (
+                    "h2".to_string(),
+                    "Base: APP-DB-1Conexion: EXITOSATablas: 25".to_string(),
+                ),
+                ("hr".to_string(), String::new()),
+                (
+                    "h2".to_string(),
+                    "Base: APP_DB_2Conexion: EXITOSATablas: 25".to_string(),
+                ),
+            ]
+        );
+        let Node::Root(banner_root) =
+            markdown::to_mdast(&rendered_banner, &options).expect("rendered banner should parse")
+        else {
+            panic!("expected root node for rendered banner");
+        };
+        let banner_break_counts: Vec<usize> = banner_root
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Heading(h) => Some(
+                    h.children
+                        .iter()
+                        .filter(|child| matches!(child, Node::Break(_)))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(banner_break_counts, vec![2, 2]);
+    }
 }
