@@ -253,7 +253,7 @@ pub struct GenUi {
     pins_for: Option<PathBuf>,
     /// The first pins read while the tab starts and the session file they
     /// were read for, until the server names it: what differs from them was
-    /// pinned or unpinned meanwhile.
+    /// pinned or unpinned meanwhile ([`Self::pin`] keeps it so).
     pins_read: Option<(PathBuf, Vec<String>)>,
     /// Templates being inserted, by the id asked for: an error outcome for
     /// one is reported, as no surface waits for it.
@@ -478,6 +478,14 @@ impl GenUi {
             surface.set_env(self.root.as_deref(), on, cx);
         }
         if had != on {
+            // Pinned back to what was read is a change too: it holds over what
+            // the server's path kept.
+            if let Some((_, read)) = &mut self.pins_read {
+                read.retain(|p| p != id);
+                if !on {
+                    read.push(id.to_string());
+                }
+            }
             self.save_pins(session, cx);
         }
     }
@@ -517,13 +525,12 @@ impl GenUi {
         let before = std::mem::replace(&mut self.pins, kept.clone());
         let shown = self.pinned_shown.take();
         if unsaved {
+            // What changed meanwhile leaves the kept list; what is pinned of
+            // it goes last, in the order it was pinned.
             self.pins
-                .retain(|id| before.contains(id) || !read.contains(id));
-            for id in before {
-                if !read.contains(&id) && !self.pins.contains(&id) {
-                    self.pins.push(id);
-                }
-            }
+                .retain(|id| before.contains(id) == read.contains(id));
+            self.pins
+                .extend(before.into_iter().filter(|id| !read.contains(id)));
             if self.pins != kept {
                 self.save_pins(Some(session), cx);
             }

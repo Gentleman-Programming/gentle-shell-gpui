@@ -320,6 +320,120 @@ fn changes_saved_under_the_launch_path_hold_under_the_servers(cx: &mut TestAppCo
     assert_eq!(kept(&answered), json!(["old", "new"]));
 }
 
+/// Pins `launched` and `answered` keep, then `changes` (id, pinned) made under
+/// the launch path before the server names its own: what that one keeps.
+fn settled(
+    (launched_ids, answered_ids): (&[&str], &[&str]),
+    changes: &[(&str, bool)],
+    cx: &mut TestAppContext,
+) -> (Value, bool) {
+    let (launched, answered) = saved_twice("a.jsonl");
+    let pins = json!({"sessions": {
+        launched.to_string_lossy(): launched_ids, answered.to_string_lossy(): answered_ids,
+    }});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+    let (view, cx) = tab(cx);
+    preload(&view, &launched, cx);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(launched.clone());
+        for (id, on) in changes {
+            view.genui.pin(id, *on, Some(&launched), cx);
+        }
+        cx.notify();
+    });
+    answer(&view, Some(&answered), cx);
+    let shown = drawn(cx, PANEL);
+    (kept(&answered), shown)
+}
+
+/// Unpinned and pinned again while starting: it is pinned, though the
+/// server's path kept no such pin.
+#[gpui::test]
+fn a_surface_pinned_again_while_starting_stays_pinned(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_surface_pinned_again_while_starting_stays_pinned",
+    ) {
+        return;
+    }
+    let changes = [("plan", false), ("plan", true)];
+    let (kept, shown) = settled((&["plan"], &["old"]), &changes, cx);
+    assert!(shown, "the answer unpinned it");
+    assert_eq!(kept, json!(["old", "plan"]));
+}
+
+/// Pinned again while starting, it goes last, as it does at any other time.
+#[gpui::test]
+fn a_surface_pinned_again_while_starting_goes_last(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_surface_pinned_again_while_starting_goes_last",
+    ) {
+        return;
+    }
+    let changes = [("plan", false), ("plan", true)];
+    let ids: &[&str] = &["plan", "old"];
+    let (kept, _) = settled((ids, ids), &changes, cx);
+    assert_eq!(kept, json!(["old", "plan"]));
+}
+
+/// Pinned and unpinned again while starting: it is unpinned, though the
+/// server's path kept it.
+#[gpui::test]
+fn a_surface_unpinned_again_while_starting_stays_unpinned(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_surface_unpinned_again_while_starting_stays_unpinned",
+    ) {
+        return;
+    }
+    let changes = [("plan", true), ("plan", false)];
+    let (kept, shown) = settled((&[], &["plan"]), &changes, cx);
+    assert!(!shown, "the answer pinned it again");
+    assert_eq!(kept, Value::Null);
+}
+
+/// Unpinned in an earlier run under the server's path, the launch path still
+/// lists it: nobody pinned it now, so it stays unpinned.
+#[gpui::test]
+fn an_old_pin_of_the_launch_path_does_not_come_back(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::an_old_pin_of_the_launch_path_does_not_come_back",
+    ) {
+        return;
+    }
+    let (kept, shown) = settled((&["plan"], &["old"]), &[], cx);
+    assert!(!shown, "pinned again by the launch path's list");
+    assert_eq!(kept, json!(["old"]));
+}
+
+/// The file is read after the server's answer and a change made since: its
+/// pins, by then old, change nothing.
+#[gpui::test]
+fn a_file_read_after_the_answer_changes_no_pin(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::session::view_tests::pins::a_file_read_after_the_answer_changes_no_pin",
+    ) {
+        return;
+    }
+    let (launched, answered) = saved_twice("a.jsonl");
+    let pins = json!({"sessions": {
+        launched.to_string_lossy(): ["plan", "gone"], answered.to_string_lossy(): ["plan"],
+    }});
+    std::fs::write(data().join("genui-pins.json"), pins.to_string()).unwrap();
+    let (view, cx) = tab(cx);
+    answer(&view, Some(&answered), cx);
+    assert!(drawn(cx, PANEL));
+    click(cx, "genui-unpin-plan");
+    view.update(cx, |view, cx| {
+        view.genui.pin("new", true, Some(&answered), cx);
+    });
+
+    preload(&view, &launched, cx);
+    assert!(!drawn(cx, PANEL), "the late read pinned it again");
+    view.read_with(cx, |view, _| assert_eq!(view.genui.pins(), ["new"]));
+    assert_eq!(kept(&answered), json!(["new"]));
+    answer(&view, Some(&answered), cx);
+    assert_eq!(kept(&answered), json!(["new"]));
+}
+
 /// The first answer never came and the tab moves to another conversation:
 /// what changed in the first one stays there.
 #[gpui::test]
