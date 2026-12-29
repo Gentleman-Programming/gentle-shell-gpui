@@ -1446,6 +1446,20 @@ fn a_page_with_every_connection_of_its_address_leaves_the_others_theirs() {
     // 128 served, 384 waiting.
     let _served = Held::asking(gateway, 128, &request);
     let _waiting: Vec<Held> = (0..3).map(|_| Held::open(gateway, 128)).collect();
+    // The system may break one of so many opened at once, and leave its place:
+    // others take what is left, until one is told there is none.
+    let mut more = Vec::new();
+    loop {
+        let mut socket = connect(gateway);
+        let wait = Some(Duration::from_millis(500));
+        socket.set_read_timeout(wait).unwrap();
+        socket.write_all(request.as_bytes()).unwrap();
+        if socket.read(&mut [0u8; 1]).is_ok() {
+            break;
+        }
+        more.push(socket);
+        assert!(more.len() < 16, "never full");
+    }
     let asked = Instant::now();
     assert_eq!(health(gateway), 503);
     for listener in gateway + 1..gateway + 4 {
