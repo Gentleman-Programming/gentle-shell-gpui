@@ -1,19 +1,35 @@
-//! What this machine's processes listen on, which of its projects each
-//! works in and what it runs: `lsof` and `ps` say it on macOS and other Unix
-//! systems, `/proc` on Linux.
+//! The web servers of this machine's projects ([`servers`]): its TCP
+//! listeners the gateway reaches on loopback, whose process works in a
+//! project of a session, and that answer HTTP. `lsof` and `ps` say it on
+//! macOS and other Unix systems, `/proc` on Linux.
 //!
 //! - A project is the repository a session's folder is in, else that folder
-//!   ([`project_root`]); never the home folder nor one that holds it.
+//!   ([`project_root`]); never the home folder nor one that holds it. A
+//!   process whose folder can't be read is in none.
+//! - Whether a port answers HTTP is asked with one request, which its HTTP
+//!   layer refuses before any app sees it ([`classifying`]), and only on a
+//!   port the gateway opens. No page is ever asked for: one that doesn't
+//!   answer that request isn't listed.
+//! - Engram's server, the memory, isn't asked nor listed ([`is_engram`]).
 //! - A command line can hold secrets: only a program's or a script's name
 //!   leaves this file ([`short_command`]), and nothing of it is logged.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use crate::pages_found::Page;
+
+/// How long telling whether a port speaks HTTP may take in all: to
+/// connect, ask, and get the start of its answer.
+const CLASSIFY_DEADLINE: Duration = Duration::from_secs(2);
+/// The most ports told apart at once.
+const PROBES_AT_ONCE: usize = 16;
 
 /// How long listing this machine's ports may take.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -27,6 +43,94 @@ struct Listener {
     port: u16,
     pid: Option<u32>,
     process: Option<String>,
+}
+
+/// The web servers of the projects in session folders `folders`, by port,
+/// on ports the gateway `opens`: no other is asked anything. `home` is this
+/// account's home folder. Why they couldn't be read.
+pub fn servers(
+    folders: Vec<PathBuf>,
+    home: Option<&Path>,
+    opens: impl Fn(u16) -> bool,
+) -> Result<Vec<Page>, String> {
+    let roots = project_roots(folders, home);
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = candidates(listeners()?);
+    let cwds = process_cwds(&pids_of(&found))?;
+    let places: HashMap<u32, Place> = cwds
+        .iter()
+        .filter_map(|(pid, cwd)| Some((*pid, project_of(cwd, &roots)?)))
+        .collect();
+    found.retain(|found| found.pid.is_some_and(|pid| places.contains_key(&pid)));
+    found.retain(|found| opens(found.port));
+    let lines = command_lines(&pids_of(&found));
+    let args = |found: &Listener| {
+        let line = found.pid.and_then(|pid| lines.get(&pid));
+        line.map_or(&[][..], Vec::as_slice)
+    };
+    found.retain(|found| !is_engram(found.process.as_deref(), args(found)));
+    let pages = http_servers(found).into_iter().filter_map(|found| {
+        let (folder, root) = places.get(&found.pid?)?;
+        Some(Page {
+            project: project_name(folder, root),
+            command: short_command(args(&found), found.process.as_deref()),
+            port: found.port,
+        })
+    });
+    Ok(pages.collect())
+}
+
+/// Of `found`, the listeners the gateway reaches, one per port, by port:
+/// the one it reaches there ([`reached_first`]), as it is (its process, or
+/// none known), the first listed of those alike.
+fn candidates(found: Vec<Listener>) -> Vec<Listener> {
+    use std::collections::btree_map::Entry;
+    let mut by_port: std::collections::BTreeMap<u16, Listener> = Default::default();
+    for listener in found {
+        if reached_first(listener.address).is_none() {
+            continue;
+        }
+        match by_port.entry(listener.port) {
+            Entry::Vacant(entry) => {
+                entry.insert(listener);
+            }
+            Entry::Occupied(mut entry) => {
+                if reached_first(listener.address) < reached_first(entry.get().address) {
+                    entry.insert(listener);
+                }
+            }
+        }
+    }
+    by_port.into_values().collect()
+}
+
+/// In which order the gateway reaches the listeners of one port bound to
+/// `address`, as it dials 127.0.0.1, then ::1 (`gateway::connect`):
+/// one on 127.0.0.1, on every IPv4 address, on every address, on ::1; none
+/// on any other, another loopback one (127.0.0.2) included: it never does.
+fn reached_first(address: IpAddr) -> Option<u8> {
+    match address.to_canonical() {
+        IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => Some(0),
+        IpAddr::V4(v4) if v4.is_unspecified() => Some(1),
+        IpAddr::V6(v6) if v6.is_unspecified() => Some(2),
+        IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => Some(3),
+        _ => None,
+    }
+}
+
+/// Where `listener` is asked: at its own address; on every address, at
+/// loopback's as the gateway reaches it (127.0.0.1, then ::1).
+fn addresses(listener: &Listener) -> Vec<SocketAddr> {
+    let port = listener.port;
+    match listener.address.to_canonical() {
+        address if address.is_unspecified() => vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ],
+        address => vec![SocketAddr::new(address, port)],
+    }
 }
 
 /// Where a process works: its folder and its project, resolved.
@@ -320,6 +424,98 @@ fn package_name(file: &Path) -> Option<String> {
     let package = serde_json::from_slice::<Value>(&text).ok()?;
     let name = package["name"].as_str()?.trim();
     (!name.is_empty()).then(|| name.chars().take(NAME_CHARS).collect())
+}
+
+/// Of `candidates`, those that answer HTTP ([`is_http`]), as listed.
+fn http_servers(candidates: Vec<Listener>) -> Vec<Listener> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let told = Mutex::new(vec![false; candidates.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..PROBES_AT_ONCE.min(candidates.len()) {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(listener) = candidates.get(at) else {
+                        return;
+                    };
+                    let http = is_http(listener);
+                    told.lock().unwrap()[at] = http;
+                }
+            });
+        }
+    });
+    let told = told.into_inner().unwrap();
+    candidates
+        .into_iter()
+        .zip(told)
+        .filter_map(|(listener, http)| http.then_some(listener))
+        .collect()
+}
+
+/// The request that tells whether loopback `port` speaks HTTP: its request
+/// line has a word too many, which every HTTP server's own parser refuses
+/// with 400 before its app sees it (Node's, so Vite's and Next's, Python's
+/// `http.server`, Go's `net/http`, Ruby's WEBrick); JDK's `HttpServer` takes
+/// that line, but not the `Content-Length` that follows. It names itself.
+fn classifying(port: u16) -> String {
+    format!(
+        "GET / x HTTP/1.1\r\nHost: localhost:{port}\r\nUser-Agent: gentle-shell-server\r\n\
+         Content-Length: x\r\n\r\n"
+    )
+}
+
+/// Whether `listener` speaks HTTP, asked at its [`addresses`]: it answers
+/// [`classifying`] with HTTP within [`CLASSIFY_DEADLINE`]. It is asked
+/// nothing else.
+fn is_http(listener: &Listener) -> bool {
+    let deadline = Instant::now() + CLASSIFY_DEADLINE;
+    let Some(mut stream) = connect(&addresses(listener), deadline) else {
+        return false;
+    };
+    if stream
+        .write_all(classifying(listener.port).as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let (mut answer, mut chunk) = (Vec::new(), [0u8; 16]);
+    loop {
+        if let Some(http) = speaks_http(&answer) {
+            return http;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        // No time left is an error here.
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => answer.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+/// Whether what a port answered so far says it speaks HTTP: it starts with
+/// `HTTP/`; none while it could still.
+fn speaks_http(answer: &[u8]) -> Option<bool> {
+    let start = &answer[..answer.len().min(b"HTTP/".len())];
+    if !b"HTTP/".starts_with(start) {
+        return Some(false);
+    }
+    (start.len() == b"HTTP/".len()).then_some(true)
+}
+
+/// A stream to the first of `addresses` that takes it, connected and its
+/// writes timed by `deadline`.
+fn connect(addresses: &[SocketAddr], deadline: Instant) -> Option<TcpStream> {
+    addresses.iter().find_map(|address| {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        let stream = TcpStream::connect_timeout(address, left).ok()?;
+        stream.set_write_timeout(Some(left)).ok()?;
+        Some(stream)
+    })
 }
 
 /// This machine's TCP listeners: `lsof`.
@@ -656,7 +852,10 @@ fn pids_of(listeners: &[Listener]) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::net::TcpListener;
+    use std::process::{Child, Command, Stdio};
+
     use super::*;
 
     fn listener(address: &str, port: u16, pid: Option<u32>, process: Option<&str>) -> Listener {
@@ -826,6 +1025,92 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_is_a_loopback_or_any_address_listener_once_per_port() {
+        let found = vec![
+            listener("::1", 5173, None, None),
+            listener("127.0.0.1", 5173, Some(10), Some("node")),
+            listener("0.0.0.0", 3000, Some(11), Some("ruby")),
+            listener("::", 3000, Some(11), Some("ruby")),
+            // Several processes on one port: the one the gateway reaches
+            // (127.0.0.1 first, then ::1), as it is, never another's pid.
+            listener("::1", 4001, Some(20), Some("vite")),
+            listener("127.0.0.1", 4001, None, None),
+            listener("::", 3002, Some(30), Some("node")),
+            listener("0.0.0.0", 3002, Some(31), Some("python")),
+            listener("::1", 5175, Some(40), Some("bun")),
+            listener("::", 5175, Some(41), Some("deno")),
+            listener("::ffff:127.0.0.1", 9000, None, None),
+            // Loopback too, but the gateway never dials it.
+            listener("127.0.0.2", 9001, None, None),
+            listener("127.0.0.2", 9002, Some(50), None),
+            listener("::1", 9002, Some(51), None),
+            listener("192.168.1.4", 8080, Some(12), None),
+            listener("100.101.1.2", 8081, Some(12), None),
+        ];
+        assert_eq!(
+            candidates(found),
+            vec![
+                listener("0.0.0.0", 3000, Some(11), Some("ruby")),
+                listener("0.0.0.0", 3002, Some(31), Some("python")),
+                listener("127.0.0.1", 4001, None, None),
+                listener("127.0.0.1", 5173, Some(10), Some("node")),
+                listener("::", 5175, Some(41), Some("deno")),
+                listener("::ffff:127.0.0.1", 9000, None, None),
+                listener("::1", 9002, Some(51), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_speaks_http_when_its_answer_starts_so() {
+        // As Node, Python's http.server, Go and WEBrick refuse
+        // `classifying`.
+        for http in [
+            &b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"[..],
+            b"HTTP/1.0 400 Bad request syntax ('GET / x HTTP/1.1')\r\n",
+            b"HTTP/1.1 200 OK\r\n",
+            b"HTTP/",
+        ] {
+            assert_eq!(speaks_http(http), Some(true), "{http:?}");
+        }
+        for not_http in [
+            &b"SSH-2.0-OpenSSH_9.0\r\n"[..],
+            b"http/1.1 400",
+            b"<html>",
+            b"HTTX",
+            b"\x15\x03\x01",
+        ] {
+            assert_eq!(speaks_http(not_http), Some(false), "{not_http:?}");
+        }
+        for unsure in [&b""[..], b"H", b"HTTP"] {
+            assert_eq!(speaks_http(unsure), None, "{unsure:?}");
+        }
+    }
+
+    #[test]
+    fn a_port_is_told_with_a_request_line_its_http_layer_refuses() {
+        assert_eq!(
+            classifying(5173),
+            "GET / x HTTP/1.1\r\nHost: localhost:5173\r\nUser-Agent: gentle-shell-server\r\n\
+             Content-Length: x\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_listener_is_asked_on_its_own_address() {
+        let asked = |address: &str| addresses(&listener(address, 5173, None, None));
+        let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+        assert_eq!(asked("127.0.0.1"), [at("127.0.0.1:5173")]);
+        assert_eq!(asked("::ffff:127.0.0.1"), [at("127.0.0.1:5173")]);
+        assert_eq!(asked("::1"), [at("[::1]:5173")]);
+        assert_eq!(asked("127.0.0.2"), [at("127.0.0.2:5173")]);
+        // On every address: as the gateway reaches it.
+        for any in ["0.0.0.0", "::"] {
+            assert_eq!(asked(any), [at("127.0.0.1:5173"), at("[::1]:5173")]);
+        }
+    }
+
+    #[test]
     fn engram_is_told_by_its_own_program_not_by_a_mention() {
         let serve = words("/opt/homebrew/bin/engram serve 7437");
         assert!(is_engram(Some("engram"), &serve));
@@ -908,6 +1193,148 @@ mod tests {
             ]
             .map(String::from)
         );
+    }
+
+    /// A process in a folder of the test's choosing that listens on a free
+    /// port of 127.0.0.1 and notes what it is asked: this test binary again,
+    /// running [`dev_server`]. It ends when dropped, or with the test's
+    /// process (its stdin closes).
+    pub(crate) struct DevServer {
+        child: Child,
+        pub(crate) port: u16,
+        log: PathBuf,
+    }
+
+    impl DevServer {
+        /// Running `program`, this test binary or a copy of it, in `cwd`,
+        /// its log in `dir`; it answers as an HTTP server refuses what it
+        /// can't parse, or just closes unless it `answers`.
+        pub(crate) fn start(program: &Path, cwd: &Path, dir: &Path, answers: bool) -> Self {
+            static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let log = dir.join(format!("dev-{number}.log"));
+            let mut command = Command::new(program);
+            command
+                .args(["previews::tests::dev_server", "--exact", "--nocapture"])
+                // An argument no page may show.
+                .arg("token=hunter2")
+                .env("GSS_DEV_SERVER", &log)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if answers {
+                command.env("GSS_DEV_ANSWERS", "1");
+            }
+            let child = command.spawn().unwrap();
+            let mut server = Self {
+                child,
+                port: 0,
+                log,
+            };
+            let until = Instant::now() + Duration::from_secs(30);
+            while server.port == 0 {
+                assert!(Instant::now() < until, "the dev server never listened");
+                std::thread::sleep(Duration::from_millis(20));
+                let log = std::fs::read_to_string(&server.log).unwrap_or_default();
+                if let Some((port, _)) = log.split_once('\n') {
+                    server.port = port.parse().unwrap();
+                }
+            }
+            server
+        }
+
+        /// What each connection to it asked.
+        fn asked(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(&self.log).unwrap();
+            log.lines()
+                .skip(1)
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    impl Drop for DevServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Not a test of its own: a [`DevServer`]'s process, when
+    /// `GSS_DEV_SERVER` names its log; nothing otherwise.
+    #[test]
+    fn dev_server() {
+        let Some(log) = std::env::var_os("GSS_DEV_SERVER") else {
+            return;
+        };
+        let answers = std::env::var_os("GSS_DEV_ANSWERS").is_some();
+        std::thread::spawn(|| {
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(0);
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut log = std::fs::File::create(log).unwrap();
+        writeln!(log, "{}", listener.local_addr().unwrap().port()).unwrap();
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let (mut head, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !head.ends_with(b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => head.extend_from_slice(&chunk[..read]),
+                }
+            }
+            writeln!(log, "{}", Value::from(String::from_utf8_lossy(&head))).unwrap();
+            if answers {
+                let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            }
+        }
+    }
+
+    /// The only servers listed are those of a session's project that answer
+    /// HTTP, on a port the gateway opens; and the only thing any is asked is
+    /// the request its HTTP layer refuses.
+    #[test]
+    fn only_a_project_s_web_servers_are_listed_and_asked_one_odd_request() {
+        let dir = scratch("servers");
+        let (shop, other) = (dir.join("home/shop"), dir.join("home/other"));
+        for folder in [shop.join(".git"), shop.join("web"), other.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(shop.join("package.json"), r#"{"name":"coffee-shop"}"#).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let engram = dir.join("engram");
+        if std::fs::hard_link(&program, &engram).is_err() {
+            std::fs::copy(&program, &engram).unwrap();
+        }
+        let start =
+            |program: &Path, cwd: &Path, answers| DevServer::start(program, cwd, &dir, answers);
+        let web = start(&program, &shop.join("web"), true);
+        let closes = start(&program, &shop, false);
+        let refused = start(&program, &shop, true);
+        let memory = start(&engram, &shop, true);
+        let outside = start(&program, &other, true);
+
+        let home = dir.join("home");
+        let opens = |port| port != refused.port;
+        let listed = servers(vec![shop.join("web")], Some(&home), opens);
+        // A session in the home folder itself brings in none of them.
+        let at_home = servers(vec![home.clone(), dir.clone()], Some(&home), opens);
+        let asked = [&web, &closes, &refused, &memory, &outside].map(DevServer::asked);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            listed,
+            Ok(vec![Page {
+                project: "coffee-shop".into(),
+                command: Some(program.file_name().unwrap().to_str().unwrap().into()),
+                port: web.port,
+            }])
+        );
+        assert_eq!(at_home, Ok(Vec::new()));
+        let odd = |server: &DevServer| vec![classifying(server.port)];
+        assert_eq!(asked, [odd(&web), odd(&closes), vec![], vec![], vec![]]);
     }
 
     #[test]
