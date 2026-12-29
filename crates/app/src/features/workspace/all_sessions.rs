@@ -831,6 +831,47 @@ pub(super) mod tests {
         });
     }
 
+    /// A WSL tab whose session its distro's server lists as failed is red,
+    /// before it is built and after.
+    #[gpui_kit::test]
+    fn a_wsl_tab_fails_as_its_distro_says(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let (_dir, ..) = serve(Vec::new(), Vec::new(), &mut cx);
+        let one = vec![listed("one", Activity::Error, None)];
+        let (wsl, _server) = serve_wsl(one, &mut cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            change_saved(ws, 11, |pane| {
+                pane.served = Some("one".into());
+                pane.machine = Some(wsl);
+            });
+            let failed = |ws: &Workspace, cx: &gpui_kit::App| {
+                [0, 1].map(|tab| ws.tab_failed(&ws.spaces[0].tabs[tab], cx))
+            };
+            assert_eq!(failed(ws, cx), [true, false]);
+            ws.ensure_tab_built(0, 0, window, cx);
+            assert_eq!(failed(ws, cx), [true, false]);
+        });
+    }
+
+    /// One of this computer's that no tab has, in a folder where new tabs run
+    /// in a WSL distro, opens in its own server, not the distro's.
+    #[gpui_kit::test]
+    fn this_computer_s_session_opens_here_from_a_wsl_folder(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        let cwd = Some(r"\\wsl.localhost\Ubuntu\home\ana");
+        let one = vec![listed("one", Activity::Idle, cwd)];
+        let (_dir, ..) = serve(one, Vec::new(), &mut cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let key = SessionKey::Detached {
+                machine: THIS_MACHINE.into(),
+                session: "one".into(),
+            };
+            ws.open_behind(&key, window, cx);
+            assert!(ws.remote_session_pane(THIS_MACHINE, "one", cx).is_some());
+            assert!(ws.all_sessions(cx).0.iter().all(|entry| entry.key != key));
+        });
+    }
+
     /// The Command center's list, as a screen reader hears it.
     fn rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
         act(workspace, cx, |_, _, cx| cx.notify());
