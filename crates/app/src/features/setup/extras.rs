@@ -321,20 +321,43 @@ pub(super) enum EngramSource {
 /// self-contained Gentle Shell keeps in `<prefix>/runtime`, beside the
 /// `<prefix>/bin/gentle-shell` that `launcher` returns. That copy isn't on
 /// the PATH, so without it Setup offered to install a second one.
+///
+/// A copy the app itself downloaded into its toolchain (`own_bin`, which
+/// comes first on its PATH) yields to Gentle Shell's: it is what Setup
+/// installed before it knew about that copy, and its installer keeps that
+/// one current. Engram found anywhere else on the PATH still wins.
 fn locate_engram(
     bin: Option<PathBuf>,
     on_path: impl FnOnce() -> Option<PathBuf>,
+    own_bin: Option<PathBuf>,
     launcher: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<(PathBuf, EngramSource)> {
     if let Some(bin) = bin {
         return Some((bin, EngramSource::Override));
     }
-    if let Some(found) = on_path() {
-        return Some((found, EngramSource::Path));
+    let bundled = || {
+        let launcher = launcher()?;
+        let prefix = launcher.parent()?.parent()?;
+        runtime_engram(&prefix.join("runtime")).map(|found| (found, EngramSource::GentleShell))
+    };
+    match on_path() {
+        Some(found) if in_dir(&found, own_bin.as_deref()) => {
+            Some(bundled().unwrap_or((found, EngramSource::Path)))
+        }
+        Some(found) => Some((found, EngramSource::Path)),
+        None => bundled(),
     }
-    let launcher = launcher()?;
-    let prefix = launcher.parent()?.parent()?;
-    runtime_engram(&prefix.join("runtime")).map(|found| (found, EngramSource::GentleShell))
+}
+
+/// Whether `file` sits right in `dir`, links and `.`/`..` resolved where
+/// the disk allows.
+fn in_dir(file: &Path, dir: Option<&Path>) -> bool {
+    let Some(dir) = dir else {
+        return false;
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    file.parent()
+        .is_some_and(|parent| real(parent) == real(dir))
 }
 
 /// The binary of the Engram a self-contained Gentle Shell keeps in its
@@ -365,6 +388,7 @@ fn located_engram() -> Option<(PathBuf, EngramSource)> {
     locate_engram(
         engram_bin(),
         || pi_rpc::find_program("engram"),
+        crate::features::setup::toolchain_dir().map(|toolchain| toolchain.join("bin")),
         pi_rpc::bundled_launcher,
     )
 }
@@ -840,20 +864,20 @@ mod tests {
         let launcher = || Some(prefix.join("bin").join("gentle-shell"));
 
         assert_eq!(
-            locate_engram(None, || None, launcher),
+            locate_engram(None, || None, None, launcher),
             Some((runtime.join(exe), EngramSource::GentleShell))
         );
         let on_path = PathBuf::from("/usr/local/bin/engram");
         assert_eq!(
-            locate_engram(None, || Some(on_path.clone()), launcher),
+            locate_engram(None, || Some(on_path.clone()), None, launcher),
             Some((on_path, EngramSource::Path))
         );
         let bin = PathBuf::from("/opt/engram");
         assert_eq!(
-            locate_engram(Some(bin.clone()), || None, launcher),
+            locate_engram(Some(bin.clone()), || None, None, launcher),
             Some((bin, EngramSource::Override))
         );
-        assert_eq!(locate_engram(None, || None, || None), None);
+        assert_eq!(locate_engram(None, || None, None, || None), None);
 
         // The newest stable version with its binary wins, compared as numbers.
         let newer = prefix.join("runtime").join("engram-3.10.0");
@@ -866,6 +890,55 @@ mod tests {
         );
         assert_eq!(runtime_engram(&prefix.join("missing")), None);
         std::fs::remove_dir_all(&prefix).unwrap();
+    }
+
+    /// A copy Setup downloaded into the app's toolchain before it knew about
+    /// Gentle Shell's own (that toolchain comes first on the PATH) yields to
+    /// it, so a machine that already has one is fixed too. Engram elsewhere
+    /// on the PATH still wins, and the old copy stays in use when Gentle
+    /// Shell keeps none.
+    #[test]
+    fn the_apps_own_downloaded_engram_yields_to_gentle_shells() {
+        let root = std::env::temp_dir().join(format!("gsg-1058-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let prefix = root.join("gentle-shell");
+        let runtime = prefix.join("runtime").join("engram-3.9.0");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(runtime.join(exe), "").unwrap();
+        let own_bin = root.join("toolchain").join("bin");
+        std::fs::create_dir_all(&own_bin).unwrap();
+        let old = own_bin.join(exe);
+        std::fs::write(&old, "").unwrap();
+        let launcher = || Some(prefix.join("bin").join("gentle-shell"));
+
+        assert_eq!(
+            locate_engram(None, || Some(old.clone()), Some(own_bin.clone()), launcher),
+            Some((runtime.join(exe), EngramSource::GentleShell)),
+            "both exist: Gentle Shell's copy wins over the app's old download"
+        );
+        let elsewhere = root.join("usr-bin").join(exe);
+        assert_eq!(
+            locate_engram(
+                None,
+                || Some(elsewhere.clone()),
+                Some(own_bin.clone()),
+                launcher
+            ),
+            Some((elsewhere, EngramSource::Path)),
+            "an Engram the user installed elsewhere still wins"
+        );
+        assert_eq!(
+            locate_engram(None, || Some(old.clone()), Some(own_bin.clone()), || None),
+            Some((old.clone(), EngramSource::Path)),
+            "without Gentle Shell's copy the old one is still used"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Gentle Shell's own Engram is never installed or updated over, even when
