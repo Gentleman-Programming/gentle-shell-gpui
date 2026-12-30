@@ -50,6 +50,7 @@ mod pairing;
 pub mod pane;
 pub mod phone_serve;
 pub mod plain;
+pub mod proxy;
 pub mod relay;
 mod session;
 pub mod ssh;
@@ -57,12 +58,13 @@ pub mod tailnet;
 #[cfg(test)]
 mod tests;
 mod tls;
+pub mod wsl;
 
 pub use client::{Unreachable, connect, pair};
 pub use connection::{Connection, Stream};
 pub use devices::Device;
 pub use exec::Execs;
-pub use host::{Host, Listener, PairingRequest};
+pub use host::{Host, Listener, PairingRequest, close_port};
 pub use identity::Identity;
 pub use pairing::{CODE_LIFETIME, CONFIRM_LIFETIME, PairingLink};
 pub use session::{
