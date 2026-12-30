@@ -232,7 +232,8 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
+//!   what linked machines call it, once its agent said so.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -1872,8 +1873,7 @@ pub struct WebStatus {
 /// serves (`on`), and why it doesn't although it is switched on (phone
 /// access doesn't serve, its port is taken, or is phone access's too).
 /// While it serves, on which ports (`ports`: that one first, and those of the
-/// next ones it could take; an older server doesn't say, and has that one
-/// alone), and which of the next ones it doesn't serve on, each with why
+/// next ones it could take), and which of the next ones it doesn't serve on, each with why
 /// (`leftOut`: `[{"port","why"}]`; not said when none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayStatus {
@@ -1915,11 +1915,12 @@ impl GatewayStatus {
             port: first,
             on,
             error: gateway["error"].as_str().map(str::to_string),
-            ports: match gateway["ports"].as_array() {
-                Some(ports) => ports.iter().filter_map(port).collect(),
-                None if on => vec![first],
-                None => Vec::new(),
-            },
+            ports: gateway["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(port)
+                .collect(),
             left_out: gateway["leftOut"]
                 .as_array()
                 .into_iter()
@@ -4107,12 +4108,6 @@ mod tests {
         assert_eq!(serving.to_json()["gateway"], said);
         let hosting = json!({"type": "hosting", "web": serving.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
-        // An older server doesn't say on which: its one port.
-        let mut quiet = hosting.clone();
-        let gateway = quiet["web"]["gateway"].as_object_mut().unwrap();
-        gateway.remove("ports");
-        let ports = WebStatus::parse(&quiet).and_then(|web| Some(web.gateway?.ports));
-        assert_eq!(ports, Some(vec![47474]));
         let mut one_taken = serving.clone();
         one_taken.gateway.as_mut().unwrap().left_out = vec![(47476, "taken".into())];
         said["leftOut"] = json!([{"port": 47476, "why": "taken"}]);

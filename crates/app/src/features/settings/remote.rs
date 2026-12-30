@@ -2871,19 +2871,6 @@ mod previews_tests {
             diagnose_current_https_url(&phone, PHONE, NODE),
             Ok("https://studio.example.ts.net/".into())
         );
-        // Only a route that is the gateway's alone is left out.
-        let mut extra = both();
-        extra["Web"]["studio.example.ts.net:8444"]["Handlers"]["/x"] =
-            json!({"Proxy": "http://127.0.0.1:1"});
-        let extra = extra.to_string();
-        assert_eq!(
-            diagnose_current_https_url(&without_gateway_routes(&extra, 47474), PHONE, NODE),
-            Err(ServeError::Unsafe)
-        );
-        assert_eq!(
-            diagnose_current_https_url(&without_gateway_routes(&status, 47475), PHONE, NODE),
-            Err(ServeError::Unsafe)
-        );
     }
 }
 

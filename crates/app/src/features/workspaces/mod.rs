@@ -16,7 +16,9 @@ use crate::shared::pane::{PaneKind, PaneTree};
 mod presentation;
 mod store;
 
-pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, ToolPlacement};
+pub use presentation::{
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabsSidebar, ToolPlacement,
+};
 #[cfg(test)]
 mod tests;
 
@@ -619,6 +621,24 @@ pub fn find_root<'a>(
     roots
         .map(|root| root_key(root.clone()))
         .position(|root| root == folder)
+}
+
+/// The `remembered` folders that still exist, in order. Blocking: a sleeping
+/// disk, a stopped WSL distro or a network share takes seconds to answer.
+pub fn existing_folders(mut remembered: Vec<PathBuf>) -> Vec<PathBuf> {
+    remembered.retain(|folder| folder.is_dir());
+    remembered
+}
+
+/// `folders` (each a [`root_key`]) without those a workspace is open at,
+/// `roots` compared as [`find_root`] does. Blocking, like
+/// [`existing_folders`].
+pub fn without_workspace(mut folders: Vec<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !folders.is_empty() {
+        let open: Vec<PathBuf> = roots.into_iter().map(root_key).collect();
+        folders.retain(|folder| !open.contains(folder));
+    }
+    folders
 }
 
 /// `state` without the folders older builds saved inside gentle-ai's managed
