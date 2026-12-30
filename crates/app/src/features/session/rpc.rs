@@ -578,6 +578,9 @@ impl SessionView {
     /// (it failed or exited) is the direct-file path too: there is no writer
     /// to race.
     pub(crate) fn config_support(&self) -> ConfigSupport {
+        if !self.asks_on_its_own() {
+            return ConfigSupport::Legacy;
+        }
         match self.backend.status {
             BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
                 ConfigSupport::Legacy
@@ -593,6 +596,9 @@ impl SessionView {
         store: ConfigStore,
         cx: &mut Context<Self>,
     ) -> Result<ConfigTicket, ConfigFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ConfigFailure::Dropped);
+        }
         let ticket = self.desktop.config_get(store)?;
         self.sync_config(cx);
         Ok(ticket)
@@ -606,6 +612,9 @@ impl SessionView {
         expected_revision: String,
         cx: &mut Context<Self>,
     ) -> Result<ConfigTicket, ConfigFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ConfigFailure::Dropped);
+        }
         let ticket = self.desktop.config_set(write, expected_revision)?;
         self.sync_config(cx);
         Ok(ticket)
@@ -615,7 +624,8 @@ impl SessionView {
     /// (`apply_profile`); otherwise the Profiles screen applies them on its
     /// own, as before.
     pub(crate) fn profile_apply_supported(&self) -> bool {
-        matches!(self.backend.status, BackendStatus::Ready(_))
+        self.asks_on_its_own()
+            && matches!(self.backend.status, BackendStatus::Ready(_))
             && self.desktop.profile_apply_supported()
     }
 
@@ -626,6 +636,9 @@ impl SessionView {
         request: ProfileApply,
         cx: &mut Context<Self>,
     ) -> Result<ConfigTicket, ConfigFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ConfigFailure::Dropped);
+        }
         let ticket = self.desktop.config_apply_profile(request)?;
         self.sync_config(cx);
         Ok(ticket)
@@ -681,7 +694,8 @@ impl SessionView {
     /// (`clear_profile_binding`); otherwise the Profiles screen sends
     /// `/gentle:profiles clear` as before.
     pub(crate) fn binding_clear_supported(&self) -> bool {
-        matches!(self.backend.status, BackendStatus::Ready(_))
+        self.asks_on_its_own()
+            && matches!(self.backend.status, BackendStatus::Ready(_))
             && self.desktop.binding_clear_supported()
     }
 
@@ -691,6 +705,9 @@ impl SessionView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<ConfigTicket, ConfigFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ConfigFailure::Dropped);
+        }
         let ticket = self.desktop.config_clear_binding()?;
         self.sync_config(cx);
         Ok(ticket)

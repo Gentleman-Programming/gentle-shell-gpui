@@ -146,6 +146,11 @@ impl SessionView {
         }
         self.asleep = asleep;
         self.waking = None;
+        if asleep {
+            self.desktop.drop_queued();
+        } else {
+            self.sync_config(cx);
+        }
         cx.notify();
     }
 

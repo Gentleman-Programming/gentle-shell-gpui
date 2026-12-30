@@ -48,6 +48,9 @@ impl SessionView {
         request: ReadRequest,
         cx: &mut Context<Self>,
     ) -> Result<ReadTicket, ReadFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ReadFailure::Dropped);
+        }
         let ticket = self.desktop.reads_enqueue(request)?;
         self.sync_config(cx);
         Ok(ticket)

@@ -983,3 +983,46 @@ fn two_profiles_views_on_one_session_both_finish_loading(cx: &mut TestAppContext
         });
     }
 }
+
+/// A sleeping session cannot pump config RPC requests on its own, so opening
+/// Profiles while it sleeps must not enqueue requests that stay stuck loading
+/// forever; once it wakes, Profiles reloads cleanly.
+#[gpui::test]
+fn a_sleeping_session_does_not_leave_profiles_stuck_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, connected(&view));
+
+    view.update(cx, |view, cx| view.set_asleep(true, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.config_support()),
+        ConfigSupport::Legacy
+    );
+    assert!(!view.read_with(cx, |view, _| view.profile_apply_supported()));
+    assert!(!view.read_with(cx, |view, _| view.binding_clear_supported()));
+    assert_eq!(
+        view.update(cx, |view, cx| view
+            .config_get(pi_rpc::desktop_rpc::ConfigStore::Profiles, cx)),
+        Err(crate::features::profiles::ConfigFailure::Dropped)
+    );
+
+    let screen = profiles(&view, cx);
+    cx.run_until_parked();
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading(), "must not spin while session sleeps");
+        assert!(screen.error().is_some());
+    });
+    assert!(
+        played.host.try_recv().is_err(),
+        "must not wake a sleeping session with config reads"
+    );
+
+    // Waking the session lets Profiles decide again and load over RPC.
+    view.update(cx, |view, cx| view.set_asleep(false, cx));
+    played.play(&view, cx, &studio, listing(&screen));
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading());
+        assert_eq!(screen.error(), None);
+    });
+}

@@ -1366,6 +1366,13 @@ pub(in crate::features::session) mod desktop {
             self.config.clear_binding()
         }
 
+        /// Drop any unsent queued config and read tickets (e.g. when the
+        /// session goes to sleep and stops pumping on its own).
+        pub(in crate::features::session) fn drop_queued(&mut self) {
+            self.config.drop_queued();
+            self.reads.drop_queued();
+        }
+
         /// Send the next queued config request once the probe has landed, no
         /// resync is owed and no other request is in flight.
         pub(in crate::features::session) fn config_pump(&mut self) -> config::Applied {
@@ -1804,8 +1811,7 @@ pub(in crate::features::session) mod desktop {
         /// here until the backend is replaced.
         fn unavailable(&mut self, report: Report) -> Applied {
             self.session.abandon();
-            self.config.drop_queued();
-            self.reads.drop_queued();
+            self.drop_queued();
             self.step = Step::Unavailable;
             Applied {
                 sends: Vec::new(),
@@ -1863,8 +1869,7 @@ pub(in crate::features::session) mod desktop {
             self.generation += 1;
             // Nothing pumps the config or read queues until the channel is
             // probed again, so their waiting tickets are answered now.
-            self.config.drop_queued();
-            self.reads.drop_queued();
+            self.drop_queued();
         }
 
         /// One request; the step follows only when the channel really asked.
