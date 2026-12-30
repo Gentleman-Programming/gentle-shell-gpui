@@ -207,18 +207,20 @@ pub enum SessionsEvent {
 
 /// A conversation a tab of this window shows: built (`session`, its agent)
 /// or not yet, running or waiting to resume. A rename goes through the agent
-/// that runs it; a delete waits until no tab shows it.
+/// that runs it; a delete waits until no tab shows it. It doesn't keep the
+/// tab: one closed meanwhile is gone, with its agent.
 pub struct OpenTab {
     pub file: PathBuf,
-    pub session: Option<Entity<SessionView>>,
+    pub session: Option<WeakEntity<SessionView>>,
 }
 
 impl OpenTab {
     /// The tab's file as this computer spells it ([`tab_file_on_host`]),
     /// through the folder its agent works in when the tab is built; a saved
-    /// tab not built yet keeps its file as it is.
+    /// tab not built yet, and one closed meanwhile, keep it as it is.
     pub(crate) fn host_file(&self, cx: &App) -> PathBuf {
-        let cwd = self.session.as_ref().map(|s| s.read(cx).cwd().clone());
+        let tab = self.session.as_ref().and_then(|tab| tab.upgrade());
+        let cwd = tab.map(|tab| tab.read(cx).cwd().clone());
         tab_file_on_host(&self.file, cwd.as_deref())
     }
 }
@@ -328,7 +330,8 @@ pub struct SessionsView {
     open_tabs: Vec<OpenTab>,
     renaming: Option<Renaming>,
     _load: Task<()>,
-    /// The rename or delete in flight.
+    /// The rename or delete in flight, until a rename through a tab is sent:
+    /// its answer is waited for apart, so the next one doesn't cancel it.
     _manage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }

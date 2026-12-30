@@ -19,6 +19,8 @@ use gpui_kit::{
 use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
+#[cfg(unix)]
+use super::OpenTab;
 use super::discovery::{
     SessionStore, find_session, find_session_in, find_session_in_listed, list_project_sessions,
     list_sessions,
@@ -36,7 +38,11 @@ use super::{Scope, SessionsEvent, SessionsView, Source};
 use super::{
     newest_unopened, other_backend_refusal, project_sessions, resolved_open_paths, tab_file_on_host,
 };
+#[cfg(unix)]
+use crate::features::session::SessionView;
 use crate::features::session::{ReadFailure, ReadSupport};
+#[cfg(unix)]
+use gpui_kit::VisualTestContext;
 
 /// `agent` as the home the app reads, this computer's own.
 fn local(agent: &Path) -> (PathBuf, gentle_core::backend::Backend) {
@@ -1749,6 +1755,8 @@ fn a_rename_refuses_an_ambiguous_raw_path_from_two_distros(cx: &mut TestAppConte
     let debian_cwd = PathBuf::from(r"\\wsl.localhost\NoSuchGsDistroDebian\home\me\proj");
     let listed = PathBuf::from(r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\sessions\a.jsonl");
     let raw = PathBuf::from("/home/me/sessions/a.jsonl");
+    // The screen doesn't keep the tabs.
+    let mut tabs = Vec::new();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let ubuntu = cx.new(|cx| {
             crate::features::session::SessionView::new(ubuntu_cwd.clone(), None, window, cx, false)
@@ -1760,13 +1768,14 @@ fn a_rename_refuses_an_ambiguous_raw_path_from_two_distros(cx: &mut TestAppConte
         view.open_tabs = vec![
             super::OpenTab {
                 file: raw.clone(),
-                session: Some(ubuntu),
+                session: Some(ubuntu.downgrade()),
             },
             super::OpenTab {
                 file: raw.clone(),
-                session: Some(debian),
+                session: Some(debian.downgrade()),
             },
         ];
+        tabs = vec![ubuntu, debian];
         view.sessions = vec![SessionSummary {
             path: listed,
             id: "abc".into(),
@@ -1856,6 +1865,376 @@ fn a_file_rows_delete_waits_for_the_gentle_shell_in_the_home_it_was_listed_from(
     });
     assert_eq!(error, Some(format!("\u{201c}Fix\u{201d} {running}")));
     assert!(path.exists());
+}
+
+/// A tab's agent for renames: it writes each name it is given to `names` in
+/// its folder and takes it, but refuses `refused`, exits on `exits`, and
+/// answers `held` once `go` is there (or the test is gone).
+#[cfg(unix)]
+const RENAMED_AGENT: &str = r#"PATH=/usr/bin:/bin
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  ok=true
+  case "$line" in *'"set_session_name"'*)
+    name=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    printf '%s\n' "$name" >> "$1/names"
+    case "$name" in
+      refused) ok=false ;;
+      exits) exit 3 ;;
+      held) while kill -0 $PPID 2>/dev/null && [ -d "$1" ] && [ ! -e "$1/go" ]; do sleep 0.01; done ;;
+    esac ;;
+  esac
+  printf '{"type":"response","id":"%s","success":%s,"error":"name taken","data":{}}\n' "$id" "$ok"
+done"#;
+
+/// A tab whose agent ([`RENAMED_AGENT`], in a folder of its own) runs.
+#[cfg(unix)]
+struct AgentTab {
+    dir: crate::TestDir,
+    session: Entity<SessionView>,
+}
+
+#[cfg(unix)]
+impl AgentTab {
+    /// One that shows session `id`, kept in `file`.
+    fn new(id: &str, file: &Path, cx: &mut VisualTestContext) -> Self {
+        let dir = crate::TestDir::new();
+        let cwd = dir.0.clone();
+        Self::in_folder(dir, cwd, id, file, cx)
+    }
+
+    /// The same for a tab of the folder `cwd`, its agent's own being `dir`.
+    fn in_folder(
+        dir: crate::TestDir,
+        cwd: PathBuf,
+        id: &str,
+        file: &Path,
+        cx: &mut VisualTestContext,
+    ) -> Self {
+        let session =
+            cx.update(|window, cx| cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
+        let tab = Self { dir, session };
+        tab.start(cx);
+        let file = file.to_path_buf();
+        tab.session
+            .update(cx, |view, _| view.shows_for_test(id, file));
+        tab
+    }
+
+    /// Start its agent, in place of the one it runs.
+    fn start(&self, cx: &mut VisualTestContext) {
+        let folder = self.dir.0.to_string_lossy();
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: ["-c", RENAMED_AGENT, "sh", &folder]
+                .map(String::from)
+                .into(),
+            cwd: self.dir.0.clone(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        self.session.update_in(cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx)
+        });
+    }
+
+    /// The names its agent was given, once it read all it was sent.
+    fn names(&self, cx: &mut VisualTestContext) -> Vec<String> {
+        self.session
+            .update(cx, |view, cx| view.rename("last".into(), cx));
+        let mut names = Vec::new();
+        wait_until("the agent reads its commands", cx, |_| {
+            let text = std::fs::read_to_string(self.dir.0.join("names")).unwrap_or_default();
+            names = text.lines().map(String::from).collect();
+            names.pop().as_deref() == Some("last")
+        });
+        names
+    }
+}
+
+#[cfg(unix)]
+fn wait_until(
+    what: &str,
+    cx: &mut VisualTestContext,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The files view of `files`, one session each, none of them named, in a
+/// test that waits for real processes.
+#[cfg(unix)]
+fn unnamed_view<'a>(
+    files: &[&PathBuf],
+    cx: &'a mut TestAppContext,
+) -> (Entity<SessionsView>, &'a mut VisualTestContext) {
+    cx.executor().allow_parking();
+    let listed = files.iter().map(|file| read_summary(file).unwrap());
+    listed_view(Path::new("/none.jsonl"), listed.collect(), cx)
+}
+
+/// Type `name` in the row at `row` and press Enter; nothing it started has
+/// run yet.
+#[cfg(unix)]
+fn enter_name(view: &Entity<SessionsView>, row: usize, name: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let target = view.target(Row::File(&view.sessions[row]));
+            view.start_rename(&target, String::new(), window, cx);
+            let input = view.renaming.as_ref().unwrap().input.clone();
+            input.update(cx, |state, cx| state.set_value(name, window, cx));
+            view.finish_rename(true, window, cx);
+        })
+    });
+}
+
+/// The rows' names and the error the screen shows.
+#[cfg(unix)]
+fn named_rows(
+    view: &Entity<SessionsView>,
+    cx: &mut VisualTestContext,
+) -> (Vec<Option<String>>, Option<String>) {
+    view.read_with(cx, |view, _| {
+        let names = view.sessions.iter().map(|s| s.name.clone()).collect();
+        (names, view.error.clone())
+    })
+}
+
+/// What the screen says of a rename that failed because of `why`.
+#[cfg(unix)]
+fn rename_failure(why: &str, cx: &mut VisualTestContext) -> Option<String> {
+    let failed = cx.update(|_, cx| crate::shared::language::text(cx, "sessions.rename.failed"));
+    Some(format!("{failed}: {why}"))
+}
+
+#[cfg(unix)]
+fn open_tab(tab: &AgentTab, file: &Path) -> OpenTab {
+    OpenTab {
+        file: file.to_path_buf(),
+        session: Some(tab.session.downgrade()),
+    }
+}
+
+/// Issue #1648: a tab (another distro's, say) that comes to report the same
+/// path while the files are compared isn't the one that was matched: the
+/// name goes to the matched one.
+#[cfg(unix)]
+#[gpui::test]
+fn a_rename_reaches_only_the_tab_it_matched(cx: &mut TestAppContext) {
+    let tmp = TempDir::new("rename-matched");
+    let head = header("mine", "/w", "2024-12-03T14:00:00.000Z");
+    let file = write_session(&tmp.0, "a.jsonl", &[head]);
+    let (view, cx) = unnamed_view(&[&file], cx);
+    let elsewhere = tmp.0.join("elsewhere.jsonl");
+    let other = AgentTab::new("theirs", &elsewhere, cx);
+    let mine = AgentTab::new("mine", &file, cx);
+    view.update(cx, |view, _| {
+        view.open_tabs = vec![open_tab(&other, &elsewhere), open_tab(&mine, &file)];
+    });
+
+    enter_name(&view, 0, "Login fixes", cx);
+    other.session.update(cx, |tab, _| {
+        tab.shows_for_test("theirs-2", file.clone());
+    });
+    wait_until("the row takes the name", cx, |cx| {
+        named_rows(&view, cx) == (vec![Some("Login fixes".into())], None)
+    });
+    assert_eq!(other.names(cx), [] as [&str; 0]);
+    assert_eq!(mine.names(cx), ["Login fixes"]);
+}
+
+/// Issue #1648: the matched tab closed, shows (or was asked for) another
+/// conversation, or runs another agent by the time the name would be sent,
+/// or a tab only then runs the session: nothing is named, and the screen
+/// says why.
+#[cfg(unix)]
+#[gpui::test]
+fn a_rename_is_refused_once_its_tab_changed(cx: &mut TestAppContext) {
+    let tmp = TempDir::new("rename-changed");
+    let head = header("mine", "/w", "2024-12-03T14:00:00.000Z");
+    let file = write_session(&tmp.0, "a.jsonl", &[head]);
+    let before = std::fs::read(&file).unwrap();
+    let (view, cx) = unnamed_view(&[&file], cx);
+    let why = cx.update(|_, cx| crate::shared::language::text(cx, "sessions.rename.tab_changed"));
+    let refused = rename_failure(&why, cx);
+    for change in ["closed", "same path", "asked", "restarted", "started"] {
+        let shown = match change {
+            "started" => tmp.0.join("before.jsonl"),
+            _ => file.clone(),
+        };
+        let tab = AgentTab::new("mine", &shown, cx);
+        view.update(cx, |view, _| view.open_tabs = vec![open_tab(&tab, &file)]);
+        enter_name(&view, 0, "Login fixes", cx);
+        let mut tab = Some(tab);
+        match change {
+            "closed" => {
+                let closed = tab.take().unwrap().session;
+                cx.update(|_, _| drop(closed));
+            }
+            "same path" => tab.as_ref().unwrap().session.update(cx, |tab, _| {
+                tab.shows_for_test("another", file.clone());
+            }),
+            "asked" => tab.as_ref().unwrap().session.update(cx, |tab, cx| {
+                tab.open_session("/another.jsonl".into(), cx);
+            }),
+            "restarted" => tab.as_ref().unwrap().start(cx),
+            _ => tab.as_ref().unwrap().session.update(cx, |tab, _| {
+                tab.shows_for_test("mine", file.clone());
+            }),
+        }
+        wait_until(change, cx, |cx| named_rows(&view, cx).1.is_some());
+        let shown = named_rows(&view, cx);
+        assert_eq!(shown, (vec![None], refused.clone()), "{change}");
+        if let Some(tab) = tab {
+            assert_eq!(tab.names(cx), [] as [&str; 0], "{change}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{change}");
+    }
+}
+
+/// Issue #1648: the row changes when the agent confirms the name. One it
+/// refuses, or leaves unanswered as it exits, leaves the row as it was and
+/// says why.
+#[cfg(unix)]
+#[gpui::test]
+fn a_row_takes_its_name_once_the_agent_confirms_it(cx: &mut TestAppContext) {
+    let tmp = TempDir::new("rename-confirmed");
+    let head = header("mine", "/w", "2024-12-03T14:00:00.000Z");
+    let file = write_session(&tmp.0, "a.jsonl", &[head]);
+    let (view, cx) = unnamed_view(&[&file], cx);
+    let tab = AgentTab::new("mine", &file, cx);
+    view.update(cx, |view, _| view.open_tabs = vec![open_tab(&tab, &file)]);
+
+    enter_name(&view, 0, "refused", cx);
+    wait_until("the refusal", cx, |cx| named_rows(&view, cx).1.is_some());
+    let refused = rename_failure("name taken", cx);
+    assert_eq!(named_rows(&view, cx), (vec![None], refused));
+
+    enter_name(&view, 0, "held", cx);
+    wait_until("the agent has the name", cx, |_| {
+        let names = std::fs::read_to_string(tab.dir.0.join("names"));
+        names.is_ok_and(|names| names.ends_with("held\n"))
+    });
+    assert_eq!(named_rows(&view, cx), (vec![None], None));
+    std::fs::write(tab.dir.0.join("go"), "").unwrap();
+    wait_until("the row takes the name", cx, |cx| {
+        named_rows(&view, cx) == (vec![Some("held".into())], None)
+    });
+
+    enter_name(&view, 0, "exits", cx);
+    wait_until("the exit", cx, |cx| named_rows(&view, cx).1.is_some());
+    let why = cx.update(|_, cx| crate::shared::language::text(cx, "sessions.rename.no_answer"));
+    let gone = rename_failure(&why, cx);
+    assert_eq!(named_rows(&view, cx), (vec![Some("held".into())], gone));
+}
+
+/// Issue #1648: while an agent's answer is awaited, other renames and a
+/// reloaded list go on, and the answer still reaches its row, if listed.
+#[cfg(unix)]
+#[gpui::test]
+fn an_awaited_rename_survives_what_happens_meanwhile(cx: &mut TestAppContext) {
+    let tmp = TempDir::new("rename-meanwhile");
+    let session = |id: &str| {
+        let head = header(id, "/w", "2024-12-03T14:00:00.000Z");
+        write_session(&tmp.0, &format!("{id}.jsonl"), &[head])
+    };
+    let (mine, plain) = (session("mine"), session("plain"));
+    let (view, cx) = unnamed_view(&[&mine, &plain], cx);
+    let tab = AgentTab::new("mine", &mine, cx);
+    view.update(cx, |view, _| view.open_tabs = vec![open_tab(&tab, &mine)]);
+    let go = tab.dir.0.join("go");
+    let some = |name: &str| Some(name.to_string());
+
+    // Another row's rename, one more of the same row that is refused, and
+    // the list read again before the first was answered.
+    enter_name(&view, 0, "held", cx);
+    cx.run_until_parked();
+    enter_name(&view, 1, "Plain", cx);
+    wait_until("the file's rename", cx, |cx| {
+        named_rows(&view, cx) == (vec![None, some("Plain")], None)
+    });
+    enter_name(&view, 0, "refused", cx);
+    cx.run_until_parked();
+    let listed = [&plain, &mine].map(|file| read_summary(file).unwrap());
+    view.update(cx, |view, _| view.sessions = listed.into());
+    std::fs::write(&go, "").unwrap();
+    let refused = rename_failure("name taken", cx);
+    wait_until("both answers", cx, |cx| {
+        named_rows(&view, cx) == (vec![some("Plain"), some("held")], refused.clone())
+    });
+
+    // Its row gone, the answer changes no other.
+    enter_name(&view, 1, "Last", cx);
+    let listed = read_summary(&plain).unwrap();
+    view.update(cx, |view, _| view.sessions = vec![listed]);
+    cx.run_until_parked();
+    assert_eq!(tab.names(cx), ["held", "refused", "Last"]);
+    wait_until("the last answer", cx, |cx| {
+        tab.session.read_with(cx, |tab, _| tab.title()) == "last"
+    });
+    assert_eq!(named_rows(&view, cx), (vec![some("Plain")], None));
+}
+
+/// Two running tabs in different distros report the same Linux path: the
+/// name goes to the one in the distro whose share the session was listed
+/// from. Once that one runs no agent, the rename is refused, and the other
+/// distro's tab still isn't named.
+#[cfg(unix)]
+#[gpui::test]
+fn a_rename_reaches_the_tab_of_the_distro_the_session_is_in(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder =
+        |distro: &str| PathBuf::from(format!(r"\\wsl.localhost\NoSuchGs{distro}\home\me\proj"));
+    let raw = Path::new("/home/me/sessions/a.jsonl");
+    let listed = SessionSummary {
+        path: PathBuf::from(r"\\wsl.localhost\NoSuchGsUbuntu\home\me\sessions\a.jsonl"),
+        id: "mine".into(),
+        cwd: folder("Ubuntu"),
+        name: None,
+        first_message: Some("Fix".into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    let (view, cx) = listed_view(Path::new("/none.jsonl"), vec![listed], cx);
+    let mut tab =
+        |distro, id| AgentTab::in_folder(crate::TestDir::new(), folder(distro), id, raw, cx);
+    let (debian, ubuntu) = (tab("Debian", "theirs"), tab("Ubuntu", "mine"));
+    view.update(cx, |view, _| {
+        view.open_tabs = vec![open_tab(&debian, raw), open_tab(&ubuntu, raw)];
+    });
+
+    enter_name(&view, 0, "Login fixes", cx);
+    wait_until("the row takes the name", cx, |cx| {
+        named_rows(&view, cx) == (vec![Some("Login fixes".into())], None)
+    });
+    assert_eq!(ubuntu.names(cx), ["Login fixes"]);
+
+    let asleep = cx.update(|window, cx| {
+        cx.new(|cx| SessionView::new(folder("Ubuntu"), None, window, cx, false))
+    });
+    view.update(cx, |view, _| {
+        view.open_tabs[1].session = Some(asleep.downgrade());
+    });
+    enter_name(&view, 0, "Again", cx);
+    wait_until("the refusal", cx, |cx| named_rows(&view, cx).1.is_some());
+    let why = cx.update(|_, cx| crate::shared::language::text(cx, "sessions.rename.ambiguous"));
+    let refused = rename_failure(&why, cx);
+    assert_eq!(
+        named_rows(&view, cx),
+        (vec![Some("Login fixes".into())], refused)
+    );
+    assert_eq!(debian.names(cx), [] as [&str; 0]);
 }
 
 /// A restored tab without a saved title is named from its session file: its
@@ -2105,6 +2484,8 @@ fn an_open_wsl_tab_blocks_deleting_its_session_listed_by_share_path(cx: &mut Tes
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
+    // The screen doesn't keep the tab.
+    let mut open = None;
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut view = SessionsView::empty(PathBuf::from("/w"), None, None, window, cx);
         let tab = cx.new(|cx| {
@@ -2118,8 +2499,9 @@ fn an_open_wsl_tab_blocks_deleting_its_session_listed_by_share_path(cx: &mut Tes
         });
         view.open_tabs = vec![super::OpenTab {
             file: PathBuf::from("/home/me/sessions/a.jsonl"),
-            session: Some(tab),
+            session: Some(tab.downgrade()),
         }];
+        open = Some(tab);
         view.sessions = vec![session];
         let home = local(&agent);
         view.files_home = Some(SessionHome::new(home.clone(), &home));

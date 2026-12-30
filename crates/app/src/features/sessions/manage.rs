@@ -21,6 +21,7 @@ use gpui_kit::*;
 use super::discovery::find_session;
 use super::view::{Row, Target, same_file};
 use super::{Renaming, RowKey, SessionsEvent, SessionsView, Source};
+use crate::features::session::{RunningConversation, SessionView};
 use crate::shared::language;
 
 /// Why a name could not be written.
@@ -30,8 +31,15 @@ pub(super) enum RenameError {
     NotASession,
     /// Its Gentle Shell kept writing to it while the name was placed.
     Busy,
-    /// Another open tab reports the same raw path for a different file.
+    /// No tab runs it, and one that shows another file reports the same raw
+    /// path as one that shows it.
     Ambiguous,
+    /// The tab that has it open closed or changed before the name was sent.
+    TabChanged,
+    /// The agent that runs it said no, and why.
+    Refused(String),
+    /// The agent that runs it went before it answered.
+    NoAnswer,
     Io(io::Error),
 }
 
@@ -461,82 +469,152 @@ impl SessionsView {
     }
 
     /// Name `target`: through the tab whose backend runs it (it keeps the
-    /// session in memory and its title follows), else in the file.
+    /// session in memory and its title follows), else in the file. The row
+    /// takes the name once it is written or that backend confirms it.
     fn rename(&mut self, target: Target, name: String, cx: &mut Context<Self>) {
         let key = target.key();
         let cwd = self.cwd.clone();
-        let open = self.open_files(cx);
+        // What each tab shows and runs now, which it may not once the files
+        // are compared.
+        let open: Vec<_> = self
+            .open_tabs
+            .iter()
+            .zip(self.open_files(cx))
+            .map(|(tab, files)| Shown {
+                files,
+                running: tab.session.as_ref().and_then(|weak| {
+                    let tab = weak.upgrade()?;
+                    let tab = tab.read(cx);
+                    let running = tab.running_conversation()?;
+                    let host = super::tab_file_on_host(&running.file, Some(tab.cwd()));
+                    Some((weak.clone(), running, host))
+                }),
+            })
+            .collect();
         self._manage = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move {
                     // A file row names its file: nothing to ask the backend.
-                    let session = match target {
-                        Target::File(session, _) => *session,
+                    let path = match target {
+                        Target::File(session, _) => session.path,
                         Target::Shell(entry) => {
                             let app = crate::features::backend::app_agent_home();
-                            find_session(&app, &cwd, &entry.id)?.0
+                            find_session(&app, &cwd, &entry.id)?.0.path
                         }
                     };
-                    let (shown, ambiguous) = shown_tabs(open, &session.path);
-                    Some((session.path, shown, ambiguous))
+                    let files = open.iter().map(|tab| tab.files.clone()).collect();
+                    let (shown, ambiguous) = shown_tabs(files, &path);
+                    let (hosts, running): (Vec<PathBuf>, Vec<_>) = open
+                        .into_iter()
+                        .filter(|tab| same_file(&tab.files.1, &path))
+                        .map(|tab| (tab.files.1, tab.running))
+                        .unzip();
+                    let running = running
+                        .into_iter()
+                        .flatten()
+                        .find(|(_, _, host)| same_file(host, &path))
+                        .map(|(tab, running, _)| (tab, running));
+                    Some((path, shown, hosts, ambiguous, running))
                 })
                 .await;
-            let Some((path, shown, ambiguous)) = found else {
+            let Some((path, shown, hosts, ambiguous, running)) = found else {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(language::text(cx, "sessions.error.missing"));
                     cx.notify();
                 });
                 return;
             };
-            if ambiguous {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(rename_error(&RenameError::Ambiguous, cx));
-                    cx.notify();
-                });
-                return;
-            }
-            let in_tab = this
-                .update(cx, |this, cx| this.rename_in_tab(&shown, &name, cx))
-                .unwrap_or(true);
-            let written = if in_tab {
-                Ok(())
-            } else {
-                let name = name.clone();
-                cx.background_executor()
-                    .spawn(async move { append_name(&path, &name) })
-                    .await
+            let sent = this.update(cx, |this, cx| match &running {
+                Some((tab, running)) => this
+                    .rename_in_tab(tab, running, &key, &name, cx)
+                    .map(|()| true),
+                // Its agent started meanwhile: the file is no longer the
+                // app's to write.
+                None if this.runs_one_of(&hosts, cx) => Err(RenameError::TabChanged),
+                // Its tabs are named by the path they report, which another
+                // conversation's tab reports too.
+                None if ambiguous => Err(RenameError::Ambiguous),
+                None => Ok(false),
+            });
+            let written = match sent {
+                // Its answer settles it, or the screen closed.
+                Ok(Ok(true)) | Err(_) => return,
+                Ok(Ok(false)) => {
+                    let name = name.clone();
+                    cx.background_executor()
+                        .spawn(async move { append_name(&path, &name) })
+                        .await
+                }
+                Ok(Err(error)) => Err(error),
             };
             let _ = this.update(cx, |this, cx| {
-                match written {
-                    Ok(()) => {
-                        this.renamed(&key, &name);
-                        if !in_tab && !shown.is_empty() {
-                            cx.emit(SessionsEvent::Renamed { files: shown, name });
-                        }
-                    }
-                    Err(error) => this.error = Some(rename_error(&error, cx)),
+                let named = written.is_ok();
+                this.rename_ended(&key, &name, written, cx);
+                if named && !shown.is_empty() {
+                    cx.emit(SessionsEvent::Renamed { files: shown, name });
                 }
-                cx.notify();
             });
         });
     }
 
-    /// Rename through the tab whose running backend has one of `shown` open;
-    /// whether one did.
-    fn rename_in_tab(&self, shown: &[PathBuf], name: &str, cx: &mut Context<Self>) -> bool {
-        let live = self.open_tabs.iter().find_map(|tab| {
-            let session = tab.session.as_ref()?;
-            let file = session.read(cx).live_session_file()?;
-            shown.contains(file).then(|| session.clone())
-        });
-        match live {
-            Some(session) => {
-                session.update(cx, |session, cx| session.rename(name.to_string(), cx));
-                true
-            }
-            None => false,
+    /// Whether a tab's running backend has one of `files`, as this computer
+    /// spells them, open now.
+    fn runs_one_of(&self, files: &[PathBuf], cx: &App) -> bool {
+        self.open_tabs.iter().any(|tab| {
+            tab.session
+                .as_ref()
+                .and_then(|tab| tab.upgrade())
+                .is_some_and(|tab| {
+                    let tab = tab.read(cx);
+                    tab.live_session_file().is_some_and(|file| {
+                        files.contains(&super::tab_file_on_host(file, Some(tab.cwd())))
+                    })
+                })
+        })
+    }
+
+    /// Rename through `tab`, as long as its backend still has `running`
+    /// open: the command names whatever that backend shows. The row `key`
+    /// follows its answer.
+    fn rename_in_tab(
+        &self,
+        tab: &WeakEntity<SessionView>,
+        running: &RunningConversation,
+        key: &RowKey,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RenameError> {
+        let tab = tab
+            .upgrade()
+            .filter(|tab| tab.read(cx).still_runs(running))
+            .ok_or(RenameError::TabChanged)?;
+        let answered = tab.update(cx, |tab, cx| tab.rename_answered(name.to_string(), cx));
+        let (key, name) = (key.clone(), name.to_string());
+        cx.spawn(async move |this, cx| {
+            let named = match answered.recv().await {
+                Ok(answer) => answer.map_err(RenameError::Refused),
+                Err(_) => Err(RenameError::NoAnswer),
+            };
+            let _ = this.update(cx, |this, cx| this.rename_ended(&key, &name, named, cx));
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// Show the new name in the row `key`, or why it keeps the one it has.
+    fn rename_ended(
+        &mut self,
+        key: &RowKey,
+        name: &str,
+        named: Result<(), RenameError>,
+        cx: &mut Context<Self>,
+    ) {
+        match named {
+            Ok(()) => self.renamed(key, name),
+            Err(error) => self.error = Some(rename_error(&error, cx)),
         }
+        cx.notify();
     }
 
     /// Show the new name in the row, without reading the list again.
@@ -677,6 +755,15 @@ impl SessionsView {
     }
 }
 
+/// An open tab as a rename compares it.
+struct Shown {
+    /// Its file, as in [`SessionsView::open_files`].
+    files: (PathBuf, PathBuf),
+    /// Its tab and what its agent had open, with that file as this computer
+    /// spells it.
+    running: Option<(WeakEntity<SessionView>, RunningConversation, PathBuf)>,
+}
+
 /// The open tabs' files ([`SessionsView::open_files`]) as this computer
 /// spells them, the way a delete compares them with the session's.
 fn on_host(open: Vec<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
@@ -695,8 +782,9 @@ pub(super) fn tabs_showing(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> Vec<Pa
 }
 
 /// [`tabs_showing`] and whether one of those raw paths is also reported by
-/// another open tab that maps to a different host file: renaming by raw
-/// path would then name the wrong conversation.
+/// another open tab that maps to a different host file: naming the tabs by
+/// raw path ([`SessionsEvent::Renamed`]) would then name the wrong
+/// conversation.
 fn shown_tabs(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> (Vec<PathBuf>, bool) {
     let shown = tabs_showing(open.clone(), path);
     let ambiguous = open
@@ -729,6 +817,9 @@ fn rename_error(error: &RenameError, cx: &App) -> String {
         RenameError::NotASession => language::text(cx, "sessions.rename.not_a_session"),
         RenameError::Busy => language::text(cx, "sessions.rename.busy"),
         RenameError::Ambiguous => language::text(cx, "sessions.rename.ambiguous"),
+        RenameError::TabChanged => language::text(cx, "sessions.rename.tab_changed"),
+        RenameError::Refused(why) => why.clone(),
+        RenameError::NoAnswer => language::text(cx, "sessions.rename.no_answer"),
         RenameError::Io(error) => error.to_string(),
     };
     format!("{}: {why}", language::text(cx, "sessions.rename.failed"))

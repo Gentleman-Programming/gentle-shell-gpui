@@ -392,6 +392,7 @@ impl Workspace {
                     .children(super::expanded_agent_status(
                         working > 0,
                         needs_you && working == 0,
+                        false,
                         cx.reduce_motion(),
                     ))
                     .child(
@@ -569,11 +570,11 @@ impl Workspace {
         }
         .into();
         let indicator = match doing {
-            Doing::Working => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Doing::NeedsYou => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Doing::Starting => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Doing::Working => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
+            Doing::NeedsYou => super::expanded_agent_status(false, true, false, cx.reduce_motion()),
+            Doing::Starting => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
             Doing::Failed => Some(super::failed_agent_status()),
-            _ => None,
+            _ => super::session_status(None, self.finished_unseen(open), cx.reduce_motion()),
         };
         let selector = format!("bot-assignment-{id}");
         let tag = format!("bot-assignment-{id}-{}", doing.tag());
@@ -1183,7 +1184,7 @@ impl Workspace {
             machine.saved.name.clone()
         };
         let recent: Vec<String> = if here {
-            self.recent_folders()
+            workspaces::existing_folders(self.recent_folders.clone())
                 .into_iter()
                 .map(|folder| folder.to_string_lossy().into_owned())
                 .collect()
@@ -1251,7 +1252,7 @@ impl Workspace {
         let target = sheet.read(cx).target().to_owned();
         let view = if target == THIS_MACHINE {
             let dir = start.map_or_else(|| self.active_cwd(cx), PathBuf::from);
-            let recent = self.recent_folders();
+            let recent = self.recent_folders(cx);
             let backend = crate::features::backend::saved();
             cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx).picking())
         } else {
