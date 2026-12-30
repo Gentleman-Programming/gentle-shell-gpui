@@ -57,6 +57,8 @@ pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+#[cfg(test)]
+pub(crate) use machines::set_this_machine;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
@@ -65,7 +67,9 @@ pub(crate) use machines::{
     retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
     submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
-pub(crate) use machines::{CloseOutcome, after_close, ask_session, listed_session, this_computer};
+pub(crate) use machines::{
+    CloseOutcome, activation, after_close, ask_session, listed_session, this_computer,
+};
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
@@ -74,10 +78,10 @@ pub use machines::{
     serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
+#[cfg(all(test, unix))]
+pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
-#[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;

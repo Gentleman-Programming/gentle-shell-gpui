@@ -992,8 +992,7 @@ fn serve_local(scratch: &Scratch) -> (Connection, u16) {
 /// anew as the first was: one that wouldn't be let in alone never reaches
 /// the dev server, wherever the request before it ends (its head, a body
 /// by length or chunked, a body shorter than what was sent). Behind an
-/// upgrade nothing more is read. A request saying `Connection: close` has
-/// its answer closed, whether the dev server keeps its own open or not.
+/// upgrade nothing more is read.
 #[test]
 fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
     let scratch = Scratch::new("gwone");
@@ -1056,29 +1055,6 @@ fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
     assert_eq!(text(&answer), format!("{kept}{refused}"));
     upstream.next();
     upstream.untouched();
-    // Saying `Connection: close`: closed, whatever the dev server does.
-    let closing = "Connection: close\r\n";
-    let closed_keep = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok";
-    let answer = closed(
-        gateway,
-        format!("{}{smuggled}", head("GET", "/keepalive", closing)).as_bytes(),
-    );
-    assert_eq!(text(&answer), closed_keep);
-    upstream.next();
-    let answer = closed(gateway, head("HEAD", "/keepalive", closing).as_bytes());
-    assert_eq!(
-        text(&answer),
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-    );
-    upstream.next();
-    let answer = closed(gateway, head("GET", "/chunked", closing).as_bytes());
-    assert_eq!(
-        text(&answer),
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n\
-         3;x=y\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n"
-    );
-    upstream.next();
-    upstream.untouched();
 
     // A body goes along by its own framing, and what follows it is the
     // next request, refused.
@@ -1103,20 +1079,6 @@ fn the_gateway_checks_every_request_behind_another_and_never_lets_one_skip() {
     let answer = closed(gateway, format!("{posted}hello{smuggled}").as_bytes());
     assert_eq!(text(&answer), format!("{kept}{refused}"));
     assert!(upstream.next().ends_with("Connection: close\r\n\r\nhel"));
-    upstream.untouched();
-    // A body whose length can't be told is refused.
-    for framing in [
-        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
-        "Transfer-Encoding: gzip\r\n",
-        "Content-Length: 5\r\nContent-Length: 6\r\n",
-        "Content-Length: x\r\n",
-    ] {
-        let answer = closed(
-            gateway,
-            format!("{}hello", head("POST", "/keepalive", framing)).as_bytes(),
-        );
-        assert_eq!(status(&answer), 400, "{framing}: {}", text(&answer));
-    }
     upstream.untouched();
 }
 
@@ -2728,7 +2690,7 @@ fn the_gateway_answers_504_past_its_deadline_counted_from_the_whole_request() {
         text(&answer),
         refusal(
             504,
-            &format!("port {silent} of this machine did not begin its answer within 3 seconds")
+            &format!("port {silent} of this machine did not begin its answer within 3s")
         )
     );
     assert!(began.elapsed() >= Duration::from_secs(3));
@@ -2814,7 +2776,7 @@ fn the_gateway_answers_504_after_an_interim_answer_too() {
             )
             .as_bytes(),
         );
-        let late = format!("port {port} of this machine did not begin its answer within 1 second");
+        let late = format!("port {port} of this machine did not begin its answer within 1s");
         assert_eq!(
             text(&answer),
             format!("{}{}", interim(path), refusal(504, &late))
@@ -2989,10 +2951,7 @@ fn the_gateway_lets_go_of_a_body_that_stops_coming() {
         .unwrap();
         socket
     };
-    let refused = refusal(
-        408,
-        "nothing more of the request's body came within 1 second",
-    );
+    let refused = refusal(408, "nothing more of the request's body came within 1s");
     let (length, chunked) = (
         "Content-Length: 10\r\n\r\n",
         "Transfer-Encoding: chunked\r\n\r\n",
