@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
+use gentle_core::tasks_db_path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// The status written with every project and node: nothing is left unset,
@@ -169,8 +170,7 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// A store for tests and headless UI tests.
-    #[cfg(test)]
+    /// A store no file keeps: for tests, and a pane that starts blank.
     pub fn in_memory() -> Result<Self, Error> {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -178,9 +178,12 @@ impl Store {
         Ok(Self { conn })
     }
 
-    pub fn app(dir: Option<PathBuf>) -> Result<Option<Self>, Error> {
-        dir.map(|dir| Self::open(dir.join("projects.db")))
-            .transpose()
+    /// `None` when `path` isn't there, so a look doesn't create a file.
+    pub fn open_existing(path: &Path) -> Result<Option<Self>, Error> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        Self::open(path.to_path_buf()).map(Some)
     }
 
     pub fn tree(&self) -> Result<Vec<Project>, Error> {
@@ -730,6 +733,82 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
     Ok(())
 }
 
+/// Which database a workspace's Project Tasks pane opens, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The workspace's own `project-tasks.db`.
+    Local,
+    /// The one `tasks-db-path.json` remembers, from the Open button.
+    Recorded,
+    /// Neither opens: an empty list until the first change writes the
+    /// local one, at the [`Resolution::path`] given.
+    Blank,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    pub path: PathBuf,
+    pub source: Source,
+}
+
+/// The workspace's own database, under its `.project-tasks` folder.
+pub fn local_db(root: &Path) -> PathBuf {
+    root.join(tasks_db_path::FOLDER)
+        .join(tasks_db_path::LOCAL_DB)
+}
+
+/// The workspace's `tasks-db-path.json`, beside the local database.
+pub fn recorded_file(root: &Path) -> PathBuf {
+    root.join(tasks_db_path::FOLDER).join(tasks_db_path::FILE)
+}
+
+/// Which database the pane of the workspace `root` opens, in order: the
+/// local one, when it is there and opens; else the one recorded, when its
+/// file is there and opens; else blank, at the local path (a record that
+/// can't be read counts as none).
+pub fn resolve(root: &Path) -> Resolution {
+    let local = local_db(root);
+    if let Ok(Some(_)) = Store::open_existing(&local) {
+        return Resolution {
+            path: local,
+            source: Source::Local,
+        };
+    }
+    let recorded = std::fs::read_to_string(recorded_file(root))
+        .ok()
+        .and_then(|text| tasks_db_path::parse(&text).ok().flatten())
+        .filter(|path| matches!(Store::open_existing(path), Ok(Some(_))));
+    match recorded {
+        Some(path) => Resolution {
+            path,
+            source: Source::Recorded,
+        },
+        None => Resolution {
+            path: local,
+            source: Source::Blank,
+        },
+    }
+}
+
+/// Remember `db` as the database the workspace `root` last opened, in its
+/// `tasks-db-path.json` (written atomically; a failure says why).
+pub fn record(root: &Path, db: &Path) -> Result<(), String> {
+    let folder = root.join(tasks_db_path::FOLDER);
+    let file = recorded_file(root);
+    let temp = folder.join(format!(
+        ".{}.{}.tmp",
+        tasks_db_path::FILE,
+        std::process::id()
+    ));
+    let written = std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(&temp, tasks_db_path::to_text(db)))
+        .and_then(|()| std::fs::rename(&temp, &file));
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!("{}: {error}", file.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use image::GenericImageView;
@@ -739,6 +818,126 @@ mod tests {
     use super::*;
 
     static SCRATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    // ── Per workspace ─────────────────────────────────────────────────────
+
+    #[test]
+    fn open_existing_creates_nothing_at_a_missing_path() {
+        let scratch = Scratch::new("existing");
+        let missing = scratch.0.join("nowhere").join("project-tasks.db");
+        assert_eq!(Store::open_existing(&missing).unwrap().map(|_| ()), None);
+        assert!(!missing.exists(), "nothing was created");
+        let there = scratch.db();
+        Store::open(there.clone()).unwrap();
+        assert_eq!(Store::open_existing(&there).unwrap().map(|_| ()), Some(()));
+    }
+
+    #[test]
+    fn the_local_database_wins_over_a_recorded_one() {
+        let scratch = Scratch::new("local-first");
+        let root = &scratch.0;
+        let local = local_db(root);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let there = Store::open(local.clone()).unwrap();
+        there.add_project("Local", None).unwrap();
+        let other = scratch.0.join("other").join("project-tasks.db");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        Store::open(other.clone())
+            .unwrap()
+            .add_project("Other", None)
+            .unwrap();
+        record(root, &other).unwrap();
+        assert_eq!(
+            resolve(root),
+            Resolution {
+                path: local,
+                source: Source::Local
+            }
+        );
+    }
+
+    #[test]
+    fn without_the_local_database_the_recorded_one_opens() {
+        let scratch = Scratch::new("recorded");
+        let root = &scratch.0;
+        let other = scratch.0.join("other").join("project-tasks.db");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        Store::open(other.clone())
+            .unwrap()
+            .add_project("Other", None)
+            .unwrap();
+        record(root, &other).unwrap();
+        assert_eq!(
+            resolve(root),
+            Resolution {
+                path: other,
+                source: Source::Recorded
+            }
+        );
+    }
+
+    #[test]
+    fn a_workspace_without_either_starts_blank_at_the_local_path() {
+        let scratch = Scratch::new("blank");
+        let root = &scratch.0;
+        assert_eq!(
+            resolve(root),
+            Resolution {
+                path: local_db(root),
+                source: Source::Blank
+            }
+        );
+        assert!(
+            !root.join(tasks_db_path::FOLDER).exists(),
+            "nothing was written"
+        );
+    }
+
+    #[test]
+    fn a_recorded_database_that_is_gone_falls_back_to_blank() {
+        let scratch = Scratch::new("gone");
+        let root = &scratch.0;
+        let other = scratch.0.join("other").join("project-tasks.db");
+        record(root, &other).unwrap();
+        assert_eq!(resolve(root).source, Source::Blank);
+    }
+
+    #[test]
+    fn a_malformed_record_counts_as_none() {
+        let scratch = Scratch::new("malformed");
+        let root = &scratch.0;
+        let file = recorded_file(root);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let other = scratch.0.join("other").join("project-tasks.db");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        Store::open(other.clone())
+            .unwrap()
+            .add_project("Other", None)
+            .unwrap();
+        for text in ["{", "[]", "{\"path\": 4}"] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(resolve(root).source, Source::Blank, "{text:?}");
+        }
+        // A file that opens without a record doesn't count either.
+        assert_eq!(resolve(&scratch.0.join("nowhere")).source, Source::Blank);
+    }
+
+    #[test]
+    fn a_record_is_read_back_as_the_path_written() {
+        let scratch = Scratch::new("record");
+        let root = &scratch.0;
+        let other = scratch.0.join("else where").join("project-tasks.db");
+        record(root, &other).unwrap();
+        let text = std::fs::read_to_string(recorded_file(root)).unwrap();
+        assert_eq!(tasks_db_path::parse(&text), Ok(Some(other.clone())));
+        // Writing again replaces it, leaving no temp file behind.
+        record(root, &other).unwrap();
+        let left: Vec<_> = std::fs::read_dir(root.join(tasks_db_path::FOLDER))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(tasks_db_path::FILE)]);
+    }
 
     struct Scratch(PathBuf);
 
@@ -1400,11 +1599,10 @@ mod tests {
     }
 
     #[test]
-    fn app_resolves_none_and_the_database_file() {
-        assert!(Store::app(None).unwrap().is_none());
-        let scratch = Scratch::new("app");
-        let dir = scratch.0.clone();
-        Store::app(Some(dir)).unwrap().unwrap();
+    fn open_creates_the_database_file_when_missing() {
+        let scratch = Scratch::new("create");
+        assert!(!scratch.db().exists());
+        Store::open(scratch.db()).unwrap();
         assert!(scratch.db().is_file());
     }
 

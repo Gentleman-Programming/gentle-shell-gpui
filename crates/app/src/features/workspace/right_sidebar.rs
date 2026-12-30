@@ -63,13 +63,16 @@ impl Workspace {
         }
     }
 
-    /// Build the Projects pane over the app's data directory, once, and
-    /// dock it ([`Self::mount_projects`]).
+    /// Build the Projects pane for the shown workspace's root, once, and
+    /// dock it ([`Self::mount_projects`]). Its list lives in that folder
+    /// (`.gentle-shell/project-tasks.db`); a workspace whose tab works on
+    /// another machine gets the unavailable pane, since its files are there.
     pub(super) fn ensure_sidebar_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_projects.is_some() {
             return;
         }
-        let view = cx.new(|cx| ProjectsView::new(crate::shared::data_dir::app(), cx));
+        let root = self.focused_machine(cx).is_none().then(|| self.root());
+        let view = cx.new(|cx| ProjectsView::new(root, cx));
         self.mount_projects(view, window, cx);
     }
 

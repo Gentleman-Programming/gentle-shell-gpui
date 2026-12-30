@@ -7,6 +7,7 @@ pub mod notes_dialog;
 mod store;
 pub use store::{Status, Store};
 
+use gentle_core::tasks_db_path;
 use notes_dialog::{NotesDialog, SOFT_WHITE};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use store::Source;
 
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
@@ -256,11 +258,16 @@ impl Row {
     }
 }
 
-/// The pane over the app's data directory ([`crate::shared::data_dir::app`]).
+/// The pane of one workspace ([`ProjectsView::new`]).
 pub struct ProjectsView {
-    /// `None` without a data directory or when the database couldn't open:
-    /// the pane then says it is unavailable.
+    /// `None` without a workspace of this computer, or when its database
+    /// couldn't open or be created: the pane then says it is unavailable.
     store: Option<Store>,
+    /// The workspace whose files the pane keeps, under its `.project-tasks`.
+    root: Option<PathBuf>,
+    /// The store is in memory because no database opened for the workspace:
+    /// the first change writes the local one ([`Self::writable`]).
+    blank: bool,
     /// The whole tree, read again from the store after every change.
     tree: Vec<Project>,
     expanded: HashSet<i64>,
@@ -279,16 +286,33 @@ pub struct ProjectsView {
 impl EventEmitter<ProjectsEvent> for ProjectsView {}
 
 impl ProjectsView {
-    /// The pane over the app's data directory ([`crate::shared::data_dir::app`]).
-    pub fn new(data_dir: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let store = Store::app(data_dir).ok().flatten();
-        Self::with_store(store, cx)
+    /// The pane of the workspace whose root folder is `root`: it opens the
+    /// database [`store::resolve`] picks, or starts blank, an empty list in
+    /// memory until the first change writes the workspace's own file. `None`
+    /// without a workspace of this computer: the unavailable pane.
+    pub fn new(root: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let Some(root) = root else {
+            return Self::with_store(None, cx);
+        };
+        let found = store::resolve(&root);
+        let blank = found.source == Source::Blank;
+        let opened = if blank {
+            Store::in_memory()
+        } else {
+            Store::open(found.path)
+        };
+        let mut this = Self::with_store(opened.ok(), cx);
+        this.root = Some(root);
+        this.blank = blank && this.store.is_some();
+        this
     }
 
     /// The pane over a store already open (`None`: the unavailable pane).
     pub fn with_store(store: Option<Store>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             store,
+            root: None,
+            blank: false,
             tree: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
@@ -300,6 +324,29 @@ impl ProjectsView {
         };
         this.reload(cx);
         this
+    }
+
+    /// The store to write through. In blank mode the first change creates
+    /// the workspace's folder and database and continues there; when that
+    /// fails the pane becomes unavailable and gives `None`.
+    fn writable(&mut self, cx: &mut Context<Self>) -> Option<&Store> {
+        if !self.blank {
+            return self.store.as_ref();
+        }
+        self.blank = false;
+        let opened = self.root.as_deref().and_then(|root| {
+            std::fs::create_dir_all(root.join(tasks_db_path::FOLDER))
+                .ok()
+                .and_then(|()| Store::open(store::local_db(root)).ok())
+        });
+        match opened {
+            Some(store) => self.store = Some(store),
+            None => {
+                self.store = None;
+                self.reload(cx);
+            }
+        }
+        self.store.as_ref()
     }
 
     /// Read the tree from the store again and drop what no longer exists.
@@ -512,7 +559,7 @@ impl ProjectsView {
         let Some(name) = projects::valid_name(&typed) else {
             return;
         };
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return;
         };
         let written = match editing.target {
@@ -530,7 +577,7 @@ impl ProjectsView {
 
     /// Delete the node with its subtree (a project with all of it).
     pub fn delete(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return;
         };
         if store.delete(id).is_err() {
@@ -546,7 +593,7 @@ impl ProjectsView {
     /// Set the status of the node `id` (a status dot's click); a failed
     /// write changes nothing.
     pub fn set_status(&mut self, id: i64, status: Status, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return;
         };
         if store.set_status(id, status).is_err() {
@@ -645,8 +692,7 @@ impl ProjectsView {
             .is_some_and(|from| from.parent == parent && from.index == position);
         if !already_there {
             let written = self
-                .store
-                .as_ref()
+                .writable(cx)
                 .map(|store| store.move_node(dragged, parent, position));
             if let Some(Err(error)) = written {
                 let reason =
@@ -754,7 +800,7 @@ impl ProjectsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return false;
         };
         if let Err(error) = store.save_note(id, &text, &images, &files) {
@@ -788,7 +834,7 @@ impl ProjectsView {
 
     /// Delete all without asking.
     pub fn delete_all_now(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return;
         };
         if store.delete_all().is_err() {
@@ -823,7 +869,7 @@ impl ProjectsView {
 
     /// Load the example without asking.
     pub fn load_example_now(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = self.writable(cx) else {
             return;
         };
         if store.load_example().is_err() {
@@ -832,6 +878,72 @@ impl ProjectsView {
         self.expanded.clear();
         self.selected = None;
         self.reload(cx);
+    }
+
+    /// Ask for a `project-tasks.db` to show instead. The workspace's
+    /// `.project-tasks` folder is created first, so there is somewhere to
+    /// look; cancelling changes nothing, and the file chosen goes through
+    /// [`Self::open_db_at`].
+    pub fn open_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(root.join(tasks_db_path::FOLDER));
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(language::text(cx, "projects.open_db").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
+            let Some(picked) = paths.pop() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| this.open_db_at(picked, window, cx));
+        })
+        .detach();
+    }
+
+    /// Show the database at `path` from now on, remembering it in the
+    /// workspace's `tasks-db-path.json`: `true` once both happened. A file
+    /// that isn't a database, or a record that can't be written, says why
+    /// in a notice and changes nothing (`false`).
+    pub fn open_db_at(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let store = match Store::open(path.clone()) {
+            Ok(store) => store,
+            Err(error) => return Self::open_db_failed(&error.to_string(), window, cx),
+        };
+        let recorded = self
+            .root
+            .as_deref()
+            .map_or(Err(String::from("no workspace")), |root| {
+                store::record(root, &path)
+            });
+        if let Err(error) = recorded {
+            return Self::open_db_failed(&error, window, cx);
+        }
+        self.store = Some(store);
+        self.blank = false;
+        self.expanded.clear();
+        self.selected = None;
+        self.reload(cx);
+        true
+    }
+
+    /// Say why an Open project tasks db choice didn't open.
+    fn open_db_failed(error: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let reason = language::text(cx, "projects.open_db_failed").replace("{}", error);
+        window.push_notification(Notification::error(reason), cx);
+        cx.notify();
+        false
     }
 
     /// The app's confirmation dialog (the one deleting a workspace asks
@@ -1373,6 +1485,14 @@ impl Render for ProjectsView {
                     language::text(cx, "projects.delete_all"),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.delete_all(window, cx))),
+            )
+            .child(
+                Self::header_button(
+                    "projects-open-db",
+                    IconName::Database,
+                    language::text(cx, "projects.open_db"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_db(window, cx))),
             )
             .child(
                 Self::header_button(
@@ -2438,16 +2558,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_header_buttons_sit_right_aligned_example_delete_all_new_task(cx: &mut TestAppContext) {
+    fn the_header_buttons_sit_right_aligned_in_order(cx: &mut TestAppContext) {
         let (view, cx) = rooted_seeded(cx);
         let example = bounds(cx, "projects-new-example").expect("Load example is drawn");
         let delete = bounds(cx, "projects-delete-all").expect("Delete all is drawn");
+        let open = bounds(cx, "projects-open-db").expect("Open project tasks db is drawn");
         let new = bounds(cx, "projects-new-project").expect("New main task is drawn");
         assert!(
             example.right() <= delete.left(),
             "{example:?} then {delete:?}"
         );
-        assert!(delete.right() <= new.left(), "{delete:?} then {new:?}");
+        assert!(delete.right() <= open.left(), "{delete:?} then {open:?}");
+        assert!(open.right() <= new.left(), "{open:?} then {new:?}");
         // Right-aligned: the last button ends at the pane's right edge (the
         // window's: the pane fills it), after the header's inner padding.
         let edge = cx.update(|window, _| window.viewport_size().width);
@@ -2465,6 +2587,7 @@ mod tests {
         let keys = [
             "projects.load_example",
             "projects.delete_all",
+            "projects.open_db",
             "projects.new_project",
         ];
         let labels: Vec<String> = keys
@@ -2475,7 +2598,8 @@ mod tests {
             assert!(!label.is_empty(), "{label:?} for {}", keys[i]);
             assert!(!labels[..i].contains(label), "{label:?} twice");
         }
-        assert_eq!(labels[2], "New main task");
+        assert_eq!(labels[2], "Open project tasks db");
+        assert_eq!(labels[3], "New main task");
     }
 
     #[gpui::test]
@@ -2551,5 +2675,133 @@ mod tests {
             rows(&view, cx),
             ["User login and register", "User maintenance (crud)"]
         );
+    }
+
+    // ── Per workspace ─────────────────────────────────────────────────────
+
+    /// A fresh folder under the OS temp directory, removed with `clean`.
+    fn scratch(tag: &str) -> (PathBuf, impl FnOnce()) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gs-projects-pane-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.clone();
+        (dir, move || {
+            let _ = std::fs::remove_dir_all(gone);
+        })
+    }
+
+    /// The pane built for the workspace `root`, under the app's root as
+    /// `ensure_sidebar_projects` builds it.
+    fn workspace_pane<'a>(
+        root: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ProjectsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(|cx| cx.new(|cx| ProjectsView::new(Some(root.to_path_buf()), cx)));
+        let (_, cx) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
+        });
+        (view, cx)
+    }
+
+    /// A database with one main task, `name`.
+    fn database(path: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = Store::open(path.to_path_buf()).unwrap();
+        store.add_project(name, None).unwrap();
+    }
+
+    /// The path the workspace's `tasks-db-path.json` records.
+    fn recorded(root: &std::path::Path) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(
+            root.join(gentle_core::tasks_db_path::FOLDER)
+                .join(gentle_core::tasks_db_path::FILE),
+        )
+        .unwrap();
+        gentle_core::tasks_db_path::parse(&text).unwrap()
+    }
+
+    /// Choose `path` in the prompt "Open project tasks db" asks.
+    fn pick(view: &Entity<ProjectsView>, path: PathBuf, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_db(window, cx)));
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_picked_database_opens_and_its_path_is_recorded(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("picked");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let picked = root.join("elsewhere").join("project-tasks.db");
+        database(&picked, "Other");
+        let (view, cx) = workspace_pane(&root, cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        pick(&view, picked.clone(), cx);
+        assert_eq!(rows(&view, cx), ["Other"]);
+        assert_eq!(recorded(&root), Some(picked));
+        // A new pane over that workspace shows the picked list, through the
+        // recorded path only once the local database is gone.
+        std::fs::remove_file(&local).unwrap();
+        let (reopened, cx) = workspace_pane(&root, cx);
+        assert_eq!(rows(&reopened, cx), ["Other"]);
+        clean();
+    }
+
+    #[gpui::test]
+    fn a_picked_file_that_is_not_a_database_changes_nothing(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("garbage");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let record = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::FILE);
+        std::fs::write(&record, gentle_core::tasks_db_path::to_text(&local)).unwrap();
+        let garbage = root.join("not-a-db.db");
+        std::fs::write(&garbage, b"not a database at all").unwrap();
+        let (view, cx) = workspace_pane(&root, cx);
+        let toasts = cx.update(|window, cx| window.notifications(cx).len());
+        pick(&view, garbage, cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        assert_eq!(recorded(&root), Some(local));
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            toasts + 1,
+            "the failure is said once"
+        );
+        clean();
+    }
+
+    #[gpui::test]
+    fn a_blank_pane_creates_the_local_database_on_its_first_change(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("blank");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        let (view, cx) = workspace_pane(&root, cx);
+        assert!(rows(&view, cx).is_empty());
+        assert!(bounds(cx, "projects-unavailable").is_none());
+        assert!(!local.exists(), "nothing is written before a change");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.start_new(None, window, cx)));
+        assert_eq!(rows(&view, cx), ["<draft>"]);
+        commit(&view, "First", cx);
+        assert_eq!(rows(&view, cx), ["First"]);
+        assert!(
+            local.exists(),
+            "the first change created the local database"
+        );
+        // Reopening the pane from that root reads the file.
+        let (reopened, cx) = workspace_pane(&root, cx);
+        assert_eq!(rows(&reopened, cx), ["First"]);
+        clean();
     }
 }
