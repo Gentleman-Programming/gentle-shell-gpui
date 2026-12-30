@@ -37,6 +37,7 @@ mod activations;
 mod assignments;
 mod bots;
 mod bridge;
+mod earlier;
 mod engram;
 mod exec;
 mod files;
@@ -44,6 +45,7 @@ mod history;
 mod host;
 mod hub;
 mod images;
+mod intercom;
 mod local;
 mod login;
 mod notify;
@@ -59,6 +61,7 @@ mod tailnet;
 #[cfg(unix)]
 mod terminal;
 mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
@@ -110,7 +113,8 @@ Options (run, start, install):
   --web-trusted-proxy=IP|CIDR Serve this proxy besides this machine (repeat);
                               needed with a --web-bind other than loopback
   --web-identity-header=NAME  The header your proxy names the signed-in user
-                              with, instead of Tailscale-User-Login
+                              with, instead of Tailscale-User-Login; another
+                              header or owner changes the <secret> path
   --web-owner=LOGIN           The login that header must carry
   --web-host=NAME             The public host name your proxy serves it as
                               (phone-url prints https://NAME/<secret>/)

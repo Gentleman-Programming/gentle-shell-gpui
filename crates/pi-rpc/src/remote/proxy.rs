@@ -37,6 +37,34 @@ pub struct WebProxy {
     pub socket: Option<PathBuf>,
 }
 
+/// Whom phone access lets in: the login its header must name, or, without
+/// either, this machine's owner as Tailscale says. Two are the same when
+/// they let the same requests in: case and the spaces around don't count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    header: Option<String>,
+    owner: Option<String>,
+}
+
+impl Identity {
+    pub fn to_json(&self) -> Value {
+        json!({"header": self.header, "owner": self.owner})
+    }
+
+    /// The identity `value` keeps ([`Self::to_json`]); none when it isn't one.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let text = |field: &str| match value.get(field)? {
+            Value::Null => Some(None),
+            Value::String(text) => Some(Some(text.clone())),
+            _ => None,
+        };
+        Some(Self {
+            header: text("header")?,
+            owner: text("owner")?,
+        })
+    }
+}
+
 /// An IP address range: an address and how many leading bits count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Net {
@@ -112,7 +140,64 @@ impl fmt::Display for Net {
     }
 }
 
+/// Headers HTTP or this server already give a meaning, and what the names of
+/// more of them start with: the browser or the proxy sends them for that, so
+/// they can't say who is behind the proxy. Lowercase.
+const TAKEN_HEADERS: [&str; 33] = [
+    "authorization",
+    "cache-control",
+    "connection",
+    "cookie",
+    "date",
+    "expect",
+    "forwarded",
+    "from",
+    "host",
+    "keep-alive",
+    "max-forwards",
+    "origin",
+    "pragma",
+    "priority",
+    "proxy-authorization",
+    "proxy-connection",
+    "range",
+    "referer",
+    "set-cookie",
+    "tailscale-headers-info",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-proto",
+    "x-forwarded-server",
+    "x-real-ip",
+];
+const TAKEN_PREFIXES: [&str; 5] = ["accept", "access-control-", "content-", "if-", "sec-"];
+
+fn is_taken(header: &str) -> bool {
+    let header = header.to_ascii_lowercase();
+    TAKEN_HEADERS.contains(&header.as_str())
+        || TAKEN_PREFIXES
+            .iter()
+            .any(|prefix| header.starts_with(prefix))
+}
+
 impl WebProxy {
+    /// Whom these settings let in.
+    pub fn identity(&self) -> Identity {
+        let same = |text: &String| text.trim().to_ascii_lowercase();
+        Identity {
+            header: self.identity_header.as_ref().map(same),
+            owner: self.owner.as_ref().map(same),
+        }
+    }
+
     /// Why these settings can't be used together; none when they can.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(socket) = &self.socket {
@@ -155,6 +240,13 @@ impl WebProxy {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
         {
             return Err("the identity header must be a header name (letters, digits and -)".into());
+        }
+        if let Some(header) = &self.identity_header
+            && is_taken(header)
+        {
+            return Err(format!(
+                "the identity header can't be {header}: it already has a meaning"
+            ));
         }
         if self
             .owner
@@ -481,6 +573,51 @@ mod tests {
             ..WebProxy::default()
         };
         assert_eq!(loopback.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_header_that_already_means_something_names_nobody() {
+        let named = |header: &str| WebProxy {
+            identity_header: Some(header.into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        for header in [
+            "Host",
+            "host",
+            "Origin",
+            "Cookie",
+            "Authorization",
+            "Connection",
+            "Transfer-Encoding",
+            "Content-Type",
+            "content-length",
+            "Sec-Fetch-Site",
+            "Accept-Language",
+            "If-Match",
+            "User-Agent",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Port",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Server",
+            "X-Real-Ip",
+            "Tailscale-Headers-Info",
+        ] {
+            let why = format!("the identity header can't be {header}: it already has a meaning");
+            assert_eq!(named(header).validate(), Err(why.clone()));
+            assert_eq!(WebProxy::from_json(&named(header).to_json()), Err(why));
+        }
+        for header in [
+            "Tailscale-User-Login",
+            "X-Auth-Request-Email",
+            "Cf-Access-Authenticated-User-Email",
+            "X-Forwarded-User",
+            "X-Forwarded-Email",
+            "Remote-User",
+        ] {
+            assert_eq!(named(header).validate(), Ok(()), "{header}");
+        }
     }
 
     #[test]

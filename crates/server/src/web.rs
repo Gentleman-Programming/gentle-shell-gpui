@@ -10,7 +10,8 @@
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
-//!   of the hub (`hub.rs`) on connect and on every change.
+//!   of the hub (`hub.rs`) on connect and on every change, with what the
+//!   Command center draws ([`crate::hub::center`]).
 //! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
 //!   with `cwd` where the root's canonical folder reads otherwise. `owner`
 //!   keeps them: `desktop`, or `server` on a host without the app.
@@ -20,10 +21,20 @@
 //!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
-//! - `POST /api/command` `{machine,session,command}`: the Pi response.
+//!   `resolved` `{id}`, another `snapshot` when the session hibernated and
+//!   woke, and `ended` `{reason}` last. With messages before those, a
+//!   snapshot has `historyBefore`, where to read them from.
+//! - `POST /api/command` `{machine,session,command}`: the Pi response, or
+//!   that machine's own for `{"type":"get_earlier_history","before":…}`:
+//!   `{messages,historyBefore}`, the page before that place, and for
+//!   `{"type":"save_file","name":…,"data":<base64>}`: `{path}`, where it kept
+//!   the file for the agent ([`crate::uploads`]).
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
+//! - `GET /api/session-details?machine=<id>&session=<id>`: the to-do of a
+//!   session at work, what was said about its open question, and the question
+//!   itself when the list has no room for it, `{todo?,question?,dialog?}`
+//!   ([`crate::hub::details`]), or `{error}`; it wakes no agent.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
 //!   `app`, whether the host has the desktop app whose theme it is.
@@ -77,9 +88,10 @@
 //! site asks for ([`same_site`], any method but `GET`): `Sec-Fetch-Site:
 //! cross-site`, or an `Origin` other than this server's own, gets 403, and a
 //! `POST` must be `application/json` (415), which a page elsewhere can't
-//! send without CORS. API answers are never cached. Any process on this
-//! machine can send those headers, so the prefix, which only the owner and
-//! the proxy know, is what keeps another account out.
+//! send without CORS. No page may show an answer in a frame. API answers are
+//! never cached. Any process on this machine can send those headers, so the
+//! prefix, which only the owner and the proxy know, is what keeps another
+//! account out.
 //!
 //! Limits: [`CONNECTIONS`] at once (one more is closed at once), a request's
 //! head and body within [`READ_DEADLINE`] in all, its head read and let in
@@ -95,7 +107,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use pi_rpc::remote::proxy::WebProxy;
+use pi_rpc::remote::proxy::{Identity, WebProxy};
 use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
@@ -125,10 +137,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile, resume a conversation of its
-/// project). Settings, telemetry, other projects' conversations and
-/// credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 15] = [
+/// the subscription usage, save a profile's edits, apply one to the session,
+/// resume a conversation of its project). Settings, telemetry, other
+/// projects' conversations and credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 18] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -140,6 +152,9 @@ const DESKTOP_METHODS: [&str; 15] = [
     "get_changes",
     "get_change_diff",
     "get_config",
+    "list_agent_definitions",
+    "get_profile_binding",
+    "save_profile",
     "apply_profile",
     "get_status",
     "list_sessions",
@@ -166,7 +181,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 14] = [
+const FILES: [(&str, &str, &[u8]); 15] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -191,6 +206,11 @@ const FILES: [(&str, &str, &[u8]); 14] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/profiles.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/profiles.js"),
     ),
     (
         "/sky.js",
@@ -305,20 +325,31 @@ impl Running {
     }
 }
 
+/// Where phone access listens: a TCP address, or the Unix socket
+/// `--web-socket` names. A TCP port closes with its listener, even while a
+/// child being started still holds a copy ([`pi_rpc::remote::close_port`]);
+/// the socket's file is removed once it is dropped, while it is still that
+/// socket.
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, SocketFile),
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Self::Tcp(listener) = self {
+            pi_rpc::remote::close_port(listener);
+        }
+    }
+}
+
 /// Phone access bound to its port, not serving yet.
 pub struct Bound {
     port: u16,
     prefix: String,
     listeners: Vec<Listener>,
     state: std::path::PathBuf,
-}
-
-/// Where phone access listens: a TCP address, or the Unix socket
-/// `--web-socket` names, whose file is removed once it is dropped.
-enum Listener {
-    Tcp(TcpListener),
-    #[cfg(unix)]
-    Unix(std::os::unix::net::UnixListener, SocketFile),
 }
 
 /// The file of a socket phone access listens on, removed once dropped while
@@ -473,6 +504,12 @@ pub fn read_settings(
     (switch, proxy)
 }
 
+/// Whom the settings saved in `state` let in; none when they can't be used.
+pub fn saved_identity(state: &Path) -> Option<Identity> {
+    let (_, proxy) = read_settings(&state.join("web.json"), DEFAULT_PORT);
+    proxy.ok().map(|proxy| proxy.identity())
+}
+
 /// Keep `switch` and `proxy` in `file`, owner only: `{"enabled","port"}`,
 /// and the proxy's fields when it isn't the default; `socket` only when
 /// there is one, so the file is the same for anyone not using a socket.
@@ -489,11 +526,11 @@ pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebPr
     crate::saved::write_private(file, &text.to_string())
 }
 
-/// Take `port` for the phone, with the prefix kept in `state`: on the Unix
-/// socket `proxy` names (no TCP port then), on the one address it names,
-/// else on loopback (`127.0.0.1` and `::1`).
+/// Take `port` for the phone, with the prefix kept in `state` for whom
+/// `proxy` lets in: on the Unix socket `proxy` names (no TCP port then),
+/// on the one address it names, else on loopback (`127.0.0.1` and `::1`).
 pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
-    let prefix = prefix(state)?;
+    let prefix = prefix(state, &proxy.identity())?;
     let mut listeners = Vec::new();
     match (&proxy.socket, proxy.bind) {
         #[cfg(unix)]
@@ -601,7 +638,7 @@ impl Bound {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
-        let push = notifications(&hub, &self.state);
+        let push = notifications(&hub, &self.state, proxy);
         let auth = Arc::new(Auth {
             local,
             proxy: proxy.clone(),
@@ -745,18 +782,48 @@ impl Auth {
     }
 }
 
+/// Whose `<state>/web-prefix` is ([`Identity::to_json`]). Without this file,
+/// as an older server left it, the default identity's: Tailscale's owner;
+/// anything else in it, nobody's.
+const PREFIX_IDENTITY: &str = "web-prefix-identity.json";
+
 /// The secret path prefix, 64 hex digits, owner-only in `<state>/web-prefix`;
-/// made on first use, and again once that file is deleted.
-fn prefix(state: &Path) -> Result<String> {
+/// made on first use, again once that file is deleted, and again when it
+/// was served to another than `identity`: a route left from then (a
+/// `tailscale serve` that sends any header it gets) reaches nothing.
+fn prefix(state: &Path, identity: &Identity) -> Result<String> {
     let file = state.join("web-prefix");
-    if let Ok(saved) = std::fs::read_to_string(&file) {
+    let whose = state.join(PREFIX_IDENTITY);
+    let same = match std::fs::read_to_string(&whose) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            *identity == Identity::default()
+        }
+        Err(_) => false,
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|saved| Identity::from_json(&saved))
+            .is_some_and(|saved| saved == *identity),
+    };
+    if same && let Ok(saved) = std::fs::read_to_string(&file) {
         let saved = saved.trim();
         if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(saved.to_string());
         }
     }
+    let changed = !same && file.exists();
     let prefix = crate::local::token()?;
+    // The prefix first: stopped between the two, it is made again.
     crate::saved::write_private(&file, &prefix).context("could not save the phone prefix")?;
+    if !same {
+        crate::saved::write_private(&whose, &identity.to_json().to_string())
+            .context("could not save whose the phone prefix is")?;
+    }
+    if changed {
+        eprintln!(
+            "phone access: its address changed with who is let in; \
+             run `gentle-shell-server phone-url` for the new one"
+        );
+    }
     Ok(prefix)
 }
 
@@ -1146,6 +1213,12 @@ fn serve(mut stream: Stream, peer: Peer, hub: &Hub, auth: &Auth, stop: &AtomicBo
         Ok(body) => request.body = body,
         Err(error) => return failed(&mut stream, error),
     }
+    // Phone access may have been switched off, or serve others, while the
+    // body arrived.
+    if request.method == "POST" && stop.load(Ordering::SeqCst) {
+        let why = "phone access stopped or changed since this request was let in".to_string();
+        return failed(&mut stream, (403, why));
+    }
     // `/<prefix>` alone: the client's relative URLs need the trailing slash.
     if request.path.len() == auth.prefix.len() + 1 {
         let _ = stream.write_all(
@@ -1169,6 +1242,7 @@ fn serve(mut stream: Stream, peer: Peer, hub: &Hub, auth: &Auth, stop: &AtomicBo
         }
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
+        ("GET", "/api/session-details") => session_details(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
         ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
         ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
@@ -1210,6 +1284,7 @@ fn serve(mut stream: Stream, peer: Peer, hub: &Hub, auth: &Auth, stop: &AtomicBo
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
+        | (_, "/api/session-details")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
@@ -1441,8 +1516,14 @@ static STARTED: Mutex<Started> = Mutex::new(None);
 /// old one are not the new owner's, and hear no more of its sessions. The
 /// error says when the clearing could not be persisted: whoever accepts
 /// the change must refuse it then, so a restart can never load the old
-/// owner's subscriptions again.
+/// owner's subscriptions again. Saved settings that can't be used don't say
+/// who that owner was: the prefix is nobody's then either ([`prefix`]).
 pub fn clear_subscriptions(state: &Path) -> Result<()> {
+    // First: stopped between the two, the prefix is made again.
+    if saved_identity(state).is_none() {
+        crate::saved::write_private(&state.join(PREFIX_IDENTITY), "null")
+            .context("could not save whose the phone prefix is")?;
+    }
     let sender = {
         let started = STARTED.lock().unwrap();
         started.as_ref().map(|(_, sender)| sender.clone())
@@ -1454,8 +1535,33 @@ pub fn clear_subscriptions(state: &Path) -> Result<()> {
     }
 }
 
-/// The hub's notification sender, started with it the first time.
-fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender>> {
+/// The settings that let `identity` in are saved: the sender running, if
+/// any, keeps and hears its phones alone from now on
+/// ([`crate::push::Store::hand_over`]).
+pub fn hand_over_subscriptions(identity: Identity) {
+    if let Some((_, sender)) = STARTED.lock().unwrap().as_ref() {
+        sender.store.hand_over(identity);
+    }
+}
+
+/// `GET /api/session-details?machine=<id>&session=<id>[&subagent=<id>]`.
+fn session_details(hub: &Hub, request: &Request) -> Answer {
+    let asked = |name: &str| {
+        let missing = || (400, format!("{name} is missing"));
+        request.query(name).ok_or_else(missing)
+    };
+    let subagent = request.query("subagent");
+    hub.session_details(asked("machine")?, asked("session")?, subagent)
+        .or_else(failed)
+}
+
+/// The hub's notification sender, started with it the first time, for the
+/// phones of whom `proxy` lets in.
+fn notifications(
+    hub: &Arc<Hub>,
+    state: &Path,
+    proxy: &WebProxy,
+) -> Option<Arc<crate::push::Sender>> {
     let mut started = STARTED.lock().unwrap();
     if let Some((watched, sender)) = started.as_ref()
         && watched
@@ -1465,7 +1571,10 @@ fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender
         return Some(sender.clone());
     }
     let sender = crate::push::Sender::new(state)
-        .map(Arc::new)
+        .map(|mut sender| {
+            sender.store = crate::push::Store::of(state, Some(proxy.identity()));
+            Arc::new(sender)
+        })
         .map_err(|error| eprintln!("phone access: no notifications: {error:#}"))
         .ok()?;
     if let Err(error) = crate::push::start(hub.clone(), sender.clone(), state.to_path_buf()) {
@@ -1513,9 +1622,14 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
     if body["subscribe"].is_object() {
         let subscription = crate::push::Subscription::parse(&body["subscribe"])
             .map_err(|error| (400, format!("{error:#}")))?;
-        push.store
-            .add(subscription)
+        // The owner may have changed since this request was let in.
+        let kept = push
+            .store
+            .add_from(Some(&auth.proxy.identity()), subscription)
             .map_err(|error| (500, format!("{error:#}")))?;
+        if !kept {
+            return Err((403, "phone access lets another owner in now".into()));
+        }
         return Ok(json!({"ok": true}));
     }
     if let Some(endpoint) = body["unsubscribe"].as_str() {
@@ -1567,12 +1681,23 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    // Approving a save refreshes the machine's global routing.
+    if method == "save_profile" && params.get("confirmation").is_some() {
+        return Err((
+            403,
+            "the default profile's routing is refreshed on the computer only".into(),
+        ));
+    }
     let known: &[&str] = match method {
+        // With a `draft`, applying to a session may write profiles.json.
+        "apply_profile" => &["profile", "mode"],
+        "save_profile" => &["profile", "draft", "base"],
+        "list_agent_definitions" | "get_profile_binding" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
     };
-    if params["scope"] != "project" {
+    if matches!(method, "list_sessions" | "switch_session") && params["scope"] != "project" {
         return Err((
             403,
             "the phone resumes only conversations of the session's project".into(),
@@ -1583,6 +1708,10 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
     {
         return Err((400, format!("{method} takes no {other}")));
+    }
+    // Without a saved version (`base: null`) it would create a profile.
+    if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
+        return Err((400, "draft and base must be JSON objects".into()));
     }
     if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
         return Err((400, "id must be text".into()));
@@ -1641,20 +1770,27 @@ fn open(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
-/// `GET /api/events`: the machines now, then again on every change.
+/// `GET /api/events`: the machines now, then again on every change, and each
+/// message told from now on, once, after the machines it is of.
 fn events(mut stream: Stream, hub: &Hub, stop: &AtomicBool) {
     let changes = hub.watch();
     if open_stream(&mut stream).is_err() {
         return;
     }
     let mut sent = Value::Null;
+    let mut told = hub.told();
     loop {
+        let (now, letters) = hub.told_since(told);
+        told = now;
         let machines = hub.machines();
         if machines != sent {
             if event(&mut stream, "machines", &machines).is_err() {
                 return;
             }
             sent = machines;
+        }
+        if !letters.is_empty() && event(&mut stream, "messages", &letters.into()).is_err() {
+            return;
         }
         match changes.recv_timeout(KEEP_ALIVE) {
             Ok(()) => {}
@@ -1702,15 +1838,14 @@ fn session(mut stream: Stream, hub: &Hub, request: &Request, stop: &AtomicBool) 
             return;
         }
     };
-    let snapshot = &watching.snapshot;
-    let first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
-    if event(&mut stream, "snapshot", &first).is_err() {
+    if snapshot(&mut stream, &watching.snapshot).is_err() {
         return;
     }
     loop {
         let sent = match watching.records.recv_timeout(KEEP_ALIVE) {
             Ok(message) => match message["type"].as_str() {
+                // The session hibernated and woke: another agent answers.
+                Some("snapshot") => snapshot(&mut stream, &message),
                 Some("event") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
                 Some("detached") => {
@@ -1747,12 +1882,22 @@ fn session(mut stream: Stream, hub: &Hub, request: &Request, stop: &AtomicBool) 
     }
 }
 
+/// The session's `snapshot` as the phone reads it.
+fn snapshot(stream: &mut Stream, snapshot: &Value) -> std::io::Result<()> {
+    let mut data = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    event(stream, "snapshot", &data)
+}
+
 fn open_stream(stream: &mut Stream) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           Connection: close\r\n\r\n",
     )?;
-    stream.flush()
+    keep_alive(stream)
 }
 
 /// One Server-Sent Event: `name` with `data` as one line of JSON.
@@ -1761,9 +1906,10 @@ fn event(stream: &mut Stream, name: &str, data: &Value) -> std::io::Result<()> {
     stream.flush()
 }
 
+/// Says that the stream is alive: an event, as a page never sees a comment,
+/// and a dead connection looks open to it.
 fn keep_alive(stream: &mut Stream) -> std::io::Result<()> {
-    stream.write_all(b": keep-alive\n\n")?;
-    stream.flush()
+    event(stream, "alive", &json!({}))
 }
 
 /// Answer with `body` as JSON, never cached.
@@ -1808,7 +1954,7 @@ fn send(
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{cache}\
-         Connection: close\r\n\r\n",
+         X-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -2448,6 +2594,20 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_is_nobodys_before_the_subscriptions_are_dropped() {
+        let dir = scratch("nobodys");
+        std::fs::write(dir.join("web.json"), "not json").unwrap();
+        // A directory where the subscriptions are saved: they can't be.
+        std::fs::create_dir_all(dir.join("web-push.json")).unwrap();
+        assert!(clear_subscriptions(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PREFIX_IDENTITY)).unwrap(),
+            "null"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn it_listens_on_the_one_address_the_proxy_names_or_on_loopback() {
         let dir = scratch("bind");
         // A port free a moment ago may be taken by a test running alongside
@@ -2613,6 +2773,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A child of this process holds a copy of every listener until it
+    /// execs: stopping, or never serving, frees the port all the same, and
+    /// a connection already taken is still answered.
+    #[cfg(unix)]
+    #[test]
+    fn its_port_is_free_at_once_while_a_forked_child_waits_to_exec() {
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+        let dir = scratch("forked");
+        let named = WebProxy::default();
+        // Out of the ports the system hands out, so no one takes it between.
+        let port = (0..1000)
+            .map(|step| 30_000 + ((std::process::id() + step) % 2_000) as u16)
+            .find(|port| bind(*port, &dir, &named).is_ok_and(|bound| bound.listeners.len() == 2))
+            .expect("a free port");
+        // Runs `free` between the child's fork and its exec.
+        let while_forked = |free: &mut dyn FnMut()| {
+            let (forked, mut forked_seen) = UnixStream::pair().unwrap();
+            let (mut go, go_seen) = UnixStream::pair().unwrap();
+            let mut command = std::process::Command::new("true");
+            // SAFETY: between fork and exec the closure only writes and
+            // reads its own sockets, which allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    (&forked).write_all(b"f")?;
+                    (&go_seen).read_exact(&mut [0])
+                });
+            }
+            let child = std::thread::spawn(move || command.status());
+            forked_seen.read_exact(&mut [0]).unwrap();
+            free();
+            let again = bind(port, &dir, &named).map(|bound| bound.listeners.len());
+            go.write_all(b"g").unwrap();
+            assert!(child.join().unwrap().unwrap().success());
+            assert_eq!(again.map_err(|error| format!("{error:#}")), Ok(2));
+        };
+
+        let mut bound = Some(bind(port, &dir, &named).unwrap());
+        while_forked(&mut || drop(bound.take()));
+
+        let hub = Hub::start(crate::paths::Paths::in_dir(&dir), "test".into(), &[]);
+        let auth = Arc::new(Auth {
+            local: true,
+            proxy: named.clone(),
+            prefix: "secret".into(),
+            machine: Mutex::default(),
+            push: None,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicUsize::new(0));
+        let bound = bind(port, &dir, &named).unwrap();
+        let threads = bound.listeners.into_iter().map(|listener| {
+            let (hub, auth, stop, open) = (hub.clone(), auth.clone(), stop.clone(), open.clone());
+            std::thread::spawn(move || accept(&listener, &hub, &auth, &stop, &open))
+        });
+        let mut running = Some(Running {
+            port,
+            prefix: bound.prefix,
+            proxy: named.clone(),
+            threads: threads.collect(),
+            stop,
+        });
+        let mut taken = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        while open.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(ACCEPT_PAUSE);
+        }
+        while_forked(&mut || running.take().unwrap().stop());
+        taken.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        taken.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+        hub.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn what_tailscale_says_of_this_machine_is_read_again_after_five_minutes() {
         let auth = Auth {
@@ -2731,7 +2966,7 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        for module in ["dom.js", "rich.js", "surfaces.js", "profiles.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES
@@ -2777,6 +3012,13 @@ mod tests {
                 json!({"profile": "deep", "mode": "default"}),
             ),
             ("apply_profile", json!({"profile": "deep"})),
+            // It would refresh the global routing.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
+            ),
+            ("clear_profile_binding", json!({})),
+            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -2788,6 +3030,57 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_edits_a_profile_and_applies_it_with_only_the_keys_it_needs() {
+        let config = json!({"config": {"worker": {"model": "openai/beta"}}});
+        for (method, params) in [
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config}),
+            ),
+            ("list_agent_definitions", json!({})),
+            ("list_agent_definitions", Value::Null),
+            ("get_profile_binding", json!({})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
+        }
+        for (method, params) in [
+            // A draft applied to a session may be written to profiles.json.
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "draft": config, "base": config}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "save": "draft"}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "confirmation": "3f1c"}),
+            ),
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config, "mode": "default"}),
+            ),
+            // With no saved version it would create a profile.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": null}),
+            ),
+            ("save_profile", json!({"profile": "deep", "draft": config})),
+            ("save_profile", json!({"profile": "deep", "base": config})),
+            ("save_profile", Value::Null),
+            ("list_agent_definitions", json!({"path": "/x"})),
+            ("get_profile_binding", json!({"session": "other"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
     }
 
     #[test]
