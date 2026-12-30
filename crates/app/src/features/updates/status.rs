@@ -161,16 +161,23 @@ fn is_managed(channel: ShellChannel, managed: bool) -> bool {
 /// The rows shown beside the versions, always: the channel, Gentle Shell's
 /// state, the update command Gentle Shell reports,
 /// Pi's state, and when the answer was looked up. An `unknown` state is
-/// never shown as up to date. A managed install says gentle-ai updates it.
-pub fn status_rows(status: &UpdateStatus, managed: bool, words: &Words) -> Vec<(String, String)> {
+/// never shown as up to date. A managed install says gentle-ai updates it,
+/// also without a `status` (no agent tab reported one), which has no other row.
+pub fn status_rows(
+    status: Option<&UpdateStatus>,
+    managed: bool,
+    words: &Words,
+) -> Vec<(String, String)> {
+    let Some(status) = status else {
+        return if managed {
+            managed_rows(words).into()
+        } else {
+            Vec::new()
+        };
+    };
     let shell = &status.gentle_shell;
     let managed = is_managed(shell.channel, managed);
-    let mut rows = vec![(
-        words.channel.clone(),
-        channel_label(shell.channel, managed, words),
-    )];
     let shell_state = match shell.state {
-        _ if managed => words.updated_by_gentle_ai.clone(),
         UpdateState::UpToDate => up_to_date(shell.current.as_deref(), words),
         UpdateState::UpdateAvailable => match (shell.channel, shell.latest.as_deref()) {
             (ShellChannel::Main, Some(latest)) => {
@@ -181,7 +188,14 @@ pub fn status_rows(status: &UpdateStatus, managed: bool, words: &Words) -> Vec<(
         },
         UpdateState::Unknown => not_checked(status.offline, shell.checked_at.as_deref(), words),
     };
-    rows.push((words.gentle_shell.clone(), shell_state));
+    let mut rows = if managed {
+        Vec::from(managed_rows(words))
+    } else {
+        vec![
+            (words.channel.clone(), channel_label(shell.channel, words)),
+            (words.gentle_shell.clone(), shell_state),
+        ]
+    };
     // A launcher the app sees as managed, on a channel that still names
     // `gentle-shell upgrade`: gentle-ai updates it, so no command.
     let foreign = managed && shell.channel != ShellChannel::GentleAiManaged;
@@ -221,11 +235,21 @@ pub fn status_rows(status: &UpdateStatus, managed: bool, words: &Words) -> Vec<(
     rows
 }
 
+/// The channel and Gentle Shell rows of an install gentle-ai manages.
+fn managed_rows(words: &Words) -> [(String, String); 2] {
+    [
+        (words.channel.clone(), words.channel_managed.clone()),
+        (
+            words.gentle_shell.clone(),
+            words.updated_by_gentle_ai.clone(),
+        ),
+    ]
+}
+
 /// The channel's name: the words the app says it in for the states it words
 /// itself, and as Gentle Shell names it otherwise.
-fn channel_label(channel: ShellChannel, managed: bool, words: &Words) -> String {
+fn channel_label(channel: ShellChannel, words: &Words) -> String {
     match channel {
-        _ if managed => words.channel_managed.clone(),
         ShellChannel::Release => words.channel_release.clone(),
         ShellChannel::Main => words.channel_main.clone(),
         ShellChannel::Bundled => words.channel_bundled.clone(),
@@ -440,7 +464,7 @@ mod tests {
     }
 
     fn rows(status: &UpdateStatus, managed: bool) -> Vec<(String, String)> {
-        status_rows(status, managed, &Words::english())
+        status_rows(Some(status), managed, &Words::english())
     }
 
     fn owned(rows: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -566,6 +590,21 @@ mod tests {
                 .iter()
                 .all(|(label, _)| label != "Update command")
         );
+    }
+
+    /// No agent tab reported: the launcher check alone names a managed
+    /// install, and says nothing of any other.
+    #[test]
+    fn a_managed_install_is_named_without_a_status() {
+        let words = Words::english();
+        assert_eq!(
+            status_rows(None, true, &words),
+            owned(&[
+                ("Channel", "managed by gentle-ai"),
+                ("Gentle Shell", "updated by gentle-ai"),
+            ])
+        );
+        assert_eq!(status_rows(None, false, &words), []);
     }
 
     #[test]

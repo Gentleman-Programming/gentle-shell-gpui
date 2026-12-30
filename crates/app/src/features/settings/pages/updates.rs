@@ -61,14 +61,15 @@ pub(super) fn backend_updates_section(
         snapshot.versions.join(" · "),
     ))
     // The rows below come from the active tab's Shell; one that runs in
-    // another environment has none that speak for this one.
+    // another environment has none that speak for this one. Without them, a
+    // managed install is still named: `snapshot.managed` is this
+    // environment's own probe.
     .when_some(view.status_elsewhere(cx), |card, note| {
         card.child(div().pt_2().text_xs().text_color(ui::muted()).child(note))
     })
     .children(
-        status
+        status_rows(status, snapshot.managed, &words)
             .into_iter()
-            .flat_map(|status| status_rows(status, snapshot.managed, &words))
             .map(|(label, text)| row(label, text)),
     )
     .when_some(check, |card, checking| {
