@@ -90,7 +90,6 @@ pub(super) fn read(message: &Value) -> Made {
         Some("own-port") => NoLink::OwnPort,
         Some("no-answer") => NoLink::NoAnswer,
         Some("busy") => NoLink::Busy,
-        Some("late") => NoLink::Late,
         _ => NoLink::Refused(message["message"].as_str().unwrap_or_default().to_string()),
     })
 }
