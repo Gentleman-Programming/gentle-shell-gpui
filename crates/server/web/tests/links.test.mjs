@@ -163,20 +163,22 @@ test('a link of an output opens as those of the markdown, and the rest stays tex
   assert.deepEqual(outputLinks('http://localhost:5173'), ['http://localhost:5173'], 'nobody to open it');
 });
 
-test('a very long output, whatever it says, is read in no time', (t) => {
+test('reading an output costs as much more as it is longer, whatever it says', (t) => {
   withDom(t);
-  const size = 4_000_000;
-  for (const piece of ['x', 'http://', 'http://localhost:', 'https://example.com/a,', 'http://localhost:1/)))).', `http://localhost${ESC}[1m`, 'GET /index.html 200\n']) {
-    const text = piece.repeat(Math.ceil(size / piece.length));
+  const best = (text) => Math.min(...Array.from({ length: 5 }, () => {
     const began = performance.now();
     outputLinks(text, () => {});
-    const took = performance.now() - began;
-    assert.ok(took < 2000, `${JSON.stringify(piece)}: ${took} ms`);
-  }
-  for (const piece of [')', '.', `${ESC}[1m`, 'a.']) {
-    const began = performance.now();
-    outputLinks(`http://localhost:1/${piece.repeat(size / piece.length)}`, () => {});
-    assert.ok(performance.now() - began < 2000, JSON.stringify(piece));
+    return performance.now() - began;
+  }));
+  const [size, times] = [2_000, 16];
+  const alike = ['x', 'http://', 'http://localhost:', 'https://example.com/a,', 'http://localhost:1/)))).', `http://localhost${ESC}[1m`, 'GET /index.html 200\n'].map((piece) => ['', piece]);
+  const after = [')', '.', `${ESC}[1m`, 'a.'].map((piece) => ['http://localhost:1/', piece]);
+  for (const [start, piece] of [...alike, ...after]) {
+    const [short, long] = [size, size * times].map((letters) => best(start + piece.repeat(letters / piece.length)));
+    // In step with the length it is 16 times; with its square, 256. No clock
+    // tells less than 0.05 ms well.
+    const ratio = long / Math.max(short, 0.05);
+    assert.ok(ratio < 100, `${JSON.stringify(start + piece)}: ${ratio} times`);
   }
 });
 
