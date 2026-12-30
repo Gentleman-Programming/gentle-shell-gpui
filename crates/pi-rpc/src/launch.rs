@@ -323,7 +323,11 @@ fn engram_version(bin: &Path) -> Option<[u64; 3]> {
     let (true, output) = output_within(&mut probe, Duration::from_secs(1))? else {
         return None;
     };
-    let word = output.lines().next()?.split_whitespace().last()?;
+    let mut lines = output.lines();
+    let word = lines.next()?.strip_prefix("engram ")?;
+    if lines.next().is_some() {
+        return None;
+    }
     let mut parts = word.strip_prefix('v').unwrap_or(word).split('.');
     let mut version = [0; 3];
     for number in &mut version {
@@ -3354,7 +3358,7 @@ mod managed_tests {
                 std::fs::write(exe.with_extension("probed"), "").unwrap();
                 assert_eq!(std::env::args().nth(1).as_deref(), Some("version"));
                 let version = std::fs::read_to_string(exe.with_extension("version")).unwrap();
-                println!("engram {version}");
+                println!("{version}");
             }"#,
         )
         .unwrap();
@@ -3405,11 +3409,18 @@ mod managed_tests {
         assert!(!managed.with_extension("probed").exists());
 
         for (outside, installed, expected) in [
-            ("3.9.0", "v3.10.0", &managed),
-            ("3.10.0", "3.9.0", &user),
-            ("3.10.0", "v3.10.0", &user),
-            ("dev", "3.10.0", &user),
-            ("3.9.0", "dev", &user),
+            ("engram 3.9.0", "engram v3.10.0", &managed),
+            ("engram 3.10.0", "engram 3.9.0", &user),
+            ("engram 3.10.0", "engram v3.10.0", &user),
+            ("engram dev", "engram 3.10.0", &user),
+            ("engram 3.9.0", "engram dev", &user),
+            (
+                "engram-wrapper 1.0.0\nengram 3.11.0",
+                "engram 3.10.0",
+                &user,
+            ),
+            ("engram 1.0.0\nengram 3.11.0", "engram 3.10.0", &user),
+            ("engram wrapper 1.0.0", "engram 3.10.0", &user),
         ] {
             std::fs::write(user.with_extension("version"), outside).unwrap();
             std::fs::write(managed.with_extension("version"), installed).unwrap();
