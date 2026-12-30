@@ -33,9 +33,9 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::picture::{self, Refused};
 use super::{ImageKind, content_language, file_icon, human_size, image_kind, mermaid};
 use crate::features::git::{self, Folder};
-use crate::features::session::attachments::{sniff, to_png};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
@@ -2074,25 +2074,22 @@ fn text_of(bytes: Vec<u8>) -> Result<(String, u64), Notice> {
 fn read_image(path: &Path, kind: ImageKind, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
     let bytes = read_bytes(path, asked)?;
     let size = bytes.len() as u64;
-    let image = image_of(bytes, kind, size)?;
+    let image = picture::decode(bytes, kind).map_err(|reason| refused(reason, size))?;
     Ok((image, size))
 }
 
-/// The `size` bytes of an image file of its name's `kind` as GPUI shows
-/// them, or the binary notice for bytes that aren't that image.
-fn image_of(bytes: Vec<u8>, kind: ImageKind, size: u64) -> Result<Arc<Image>, Notice> {
-    let (format, bytes) = match kind {
-        ImageKind::Svg => (ImageFormat::Svg, bytes),
-        ImageKind::Raster | ImageKind::Ico => {
-            let bytes = match sniff(&bytes) {
-                Some(_) => bytes,
-                None => to_png(&bytes).unwrap_or(bytes),
-            };
-            let format = sniff(&bytes).ok_or_else(|| binary_notice(size))?;
-            (format, bytes)
-        }
-    };
-    Ok(Arc::new(Image::from_bytes(format, bytes)))
+/// Why an image file's `size` bytes aren't shown, as its notice says: a
+/// file that is no image is a binary one; an SVG that would read files here
+/// says so.
+fn refused(reason: Refused, size: u64) -> Notice {
+    match reason {
+        Refused::NotAnImage => binary_notice(size),
+        Refused::ReadsFiles => Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.image_refused",
+            Detail::Key("files.viewer.notice.image_refused_why"),
+        ),
+    }
 }
 
 /// `path` relative to `root`, with `/` (all of it outside `root`): on
@@ -2128,7 +2125,7 @@ fn read_image_there(
 ) -> Result<(Arc<Image>, u64, Stamp), Notice> {
     let file = fetch_there(root, path, asked)?;
     let stamp = stamp_of_there(&file);
-    let image = image_of(file.data, kind, file.len)?;
+    let image = picture::decode(file.data, kind).map_err(|reason| refused(reason, file.len))?;
     Ok((image, file.len, stamp))
 }
 
@@ -3230,6 +3227,7 @@ Binary files a/logo.png and b/logo.png differ
     /// file with an image's extension among its letters is still text.
     #[gpui::test]
     fn image_files_show_their_picture(cx: &mut gpui_kit::TestAppContext) {
+        use base64::Engine as _;
         use gpui_kit::ImageFormat;
 
         cx.executor().allow_parking();
@@ -3264,6 +3262,62 @@ Binary files a/logo.png and b/logo.png differ
         .unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(svg, window, cx));
         assert_eq!(image(&view, cx), Some(ImageFormat::Svg));
+        // An SVG's reference to a file on this computer is never followed: the
+        // picture isn't shown and the notice says so. A fragment, inline data
+        // or a web address reads nothing here and still shows.
+        let nested = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/svg+xml;base64,{}'/></svg>",
+            super::BASE64.encode(
+                b"<svg xmlns='http://www.w3.org/2000/svg'><image href='/etc/hosts'/></svg>"
+            )
+        );
+        let refused = [
+            (
+                "file.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><image href='/dev/zero'/></svg>",
+            ),
+            (
+                "xlink.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'><image xlink:href='logo.png'/></svg>",
+            ),
+            ("relative.svg", &nested),
+        ];
+        for (name, svg) in refused {
+            let path = dir.join(name);
+            fs::write(&path, svg).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+            assert_eq!(image(&view, cx), None, "{name}");
+            view.read_with(cx, |view, cx| match &view.body {
+                super::Body::Notice { title, .. } => assert_eq!(
+                    title.to_string(),
+                    crate::shared::language::text(cx, "files.viewer.notice.image_refused"),
+                    "{name}"
+                ),
+                _ => panic!("{name} is refused"),
+            });
+        }
+        let shown_svg = [
+            (
+                "fragment.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><use href='#a'/><g id='a'/></svg>",
+            ),
+            (
+                "data.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/png;base64,AAAA'/></svg>",
+            ),
+            (
+                "link.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><a href='https://example.com/'><text>x</text></a></svg>",
+            ),
+        ];
+        for (name, svg) in shown_svg {
+            let path = dir.join(name);
+            fs::write(&path, svg).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path, window, cx));
+            assert_eq!(image(&view, cx), Some(ImageFormat::Svg), "{name}");
+        }
         let icon = dir.join("favicon.ico");
         fs::write(&icon, picture(image::ImageFormat::Ico)).unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(icon, window, cx));
