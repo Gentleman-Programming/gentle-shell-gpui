@@ -261,6 +261,7 @@ const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
 const NOT_OWNER_LINKS: &str = "only this machine's owner may get a link to its pages";
+const NOT_OWNER_PAGES: &str = "only this machine's owner may see its pages";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_INTERCOM: &str = "only this machine's owner may let its agents write to others";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
@@ -573,6 +574,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         tcp: Default::default(),
         intercom: crate::intercom::Intercom::load(&paths.dir),
         pages: Default::default(),
+        pages_told: Default::default(),
         web: Mutex::new(Web {
             switch: web_switch,
             proxy: web_proxy,
@@ -727,8 +729,8 @@ pub fn hello(terminals: bool) -> Value {
 
 /// [`hello`] to a client that came in as `via`, with what only who may run
 /// programs here is told: that it opens this machine's ports to them
-/// (plain::runs_tcp), and that it makes links to the pages of the machines of
-/// its list (plain::links_machines).
+/// and says which pages its projects serve (plain::runs_tcp), and that it makes
+/// links to the pages of the machines of its list (plain::links_machines).
 fn hello_to(via: Via, terminals: bool) -> Value {
     let mut hello = hello(terminals);
     if via.runs_programs() {
@@ -797,8 +799,10 @@ pub(crate) struct Server {
     tcp: crate::tcp::Streams,
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
-    /// The search for its projects' pages, while one is under way.
+    /// The search for its projects' pages, while one is under way: those its
+    /// gateway opens, and those it opens to other machines, by another rule.
     pages: Arc<pages_found::Search>,
+    pages_told: Arc<pages_found::Search>,
     // Drop last: detached client workers and other fields may still write.
     _ownership: Option<Arc<std::fs::File>>,
 }
@@ -2720,31 +2724,86 @@ impl Server {
     /// runs programs and asks ports, once for everyone who asks meanwhile,
     /// with nothing locked.
     pub(crate) fn find_pages(self: &Arc<Self>) -> Found {
-        let gate = {
-            let web = self.web.lock().unwrap();
-            match &web.gateway {
-                Some(on) => on.gate.clone(),
-                None => return Found::none(web.no_links()),
-            }
+        let gate = match self.gate() {
+            Ok(gate) => gate,
+            Err(why) => return Found::none(why),
         };
-        let (server, opening) = (Arc::downgrade(self), gate.clone());
-        let search = move || {
-            let Some(server) = server.upgrade() else {
-                return Found::none("this server is stopping");
-            };
-            let (folders, unread) = server.session_folders();
-            // It may take its time, or never end: the server isn't its to keep.
-            drop(server);
-            let opens = |port| opening.opens(port);
-            pages_found::search(|| folders, paths::home(), opens).and_why(unread)
-        };
-        let mut found = self.pages.shared(search);
+        let opening = gate.clone();
+        let mut found = self.search_pages(&self.pages, move |port| opening.opens(port));
         // The search may be another's, begun when the gateway opened others.
         found.pages.retain(|page| gate.opens(page.port));
         if gate.opens_none() {
             return Found::none(HUB_UNREAD);
         }
         found
+    }
+
+    /// The pages the projects of this machine's sessions serve, as another
+    /// machine is told them: on ports a stream opens
+    /// ([`Self::never_streamed`]), whether this one is host or not; else as
+    /// [`Self::find_pages`].
+    fn pages_here(self: &Arc<Self>) -> Found {
+        let server = Arc::downgrade(self);
+        let mut found = self.search_pages(&self.pages_told, move |port| {
+            let server = server.upgrade();
+            server.is_some_and(|server| server.never_streamed(port).is_none())
+        });
+        // The search may be another's, begun when its own ports were others.
+        let opens = |page: &pages_found::Page| self.never_streamed(page.port).is_none();
+        found.pages.retain(opens);
+        if gateway::opens_none(&self.own_ports()) {
+            return Found::none(HUB_UNREAD);
+        }
+        found
+    }
+
+    /// Look for the pages of the projects of this server's sessions on ports
+    /// that it `opens`, or share the one of `searches` under way.
+    fn search_pages(
+        self: &Arc<Self>,
+        searches: &Arc<pages_found::Search>,
+        opens: impl Fn(u16) -> bool + Send + 'static,
+    ) -> Found {
+        let server = Arc::downgrade(self);
+        searches.shared(move || {
+            let Some(server) = server.upgrade() else {
+                return Found::none("this server is stopping");
+            };
+            let (folders, unread) = server.session_folders();
+            // It may take its time, or never end: the server isn't its to keep.
+            drop(server);
+            pages_found::search(|| folders, paths::home(), opens).and_why(unread)
+        })
+    }
+
+    /// The machines of the list but this one, as [`gateway::Gate::machines`]
+    /// says; none while no link opens.
+    pub(crate) fn page_machines(&self) -> Vec<Value> {
+        let list = self.role.lock().unwrap().list().machines.clone();
+        self.gate().map_or(Vec::new(), |gate| gate.machines(&list))
+    }
+
+    /// The pages `machine`, another of the list, says its projects serve, or
+    /// why there are none, by its name too when it is that machine's
+    /// ([`gateway::Gate::pages_of`]); it isn't asked while no link opens.
+    pub(crate) fn pages_of(&self, machine: &str) -> (Found, Option<&'static str>) {
+        let gate = match self.gate() {
+            Ok(gate) => gate,
+            Err(why) => return (Found::none(why), None),
+        };
+        // Out of the lock: that machine may take its time.
+        match gate.pages_of(machine) {
+            Ok(found) => (found, None),
+            Err((reason, why)) => (Found::none(why), Some(reason.code())),
+        }
+    }
+
+    /// What makes links while the gateway serves; why none opens while it
+    /// doesn't.
+    fn gate(&self) -> Result<Arc<gateway::Gate>, String> {
+        let web = self.web.lock().unwrap();
+        let gate = web.gateway.as_ref().map(|on| on.gate.clone());
+        gate.ok_or_else(|| web.no_links())
     }
 
     /// The folders of this server's sessions: those listed (asleep or
@@ -3794,6 +3853,19 @@ impl Server {
                 // Every local client hears the `hosting` that follows.
                 self.change_web(enabled, port, proxy, links);
                 Ok(None)
+            }
+            // On a thread of its own: it runs programs and asks ports.
+            DeviceMessage::Pages { id } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_PAGES.into());
+                }
+                let server = self.clone();
+                self.answer_apart(number, "pages", move |_| {
+                    let found = server.pages_here();
+                    wire::served_pages(&id, &found.pages, found.why.as_deref())
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not look for pages: {error}")))
             }
             // On a thread of its own: Tailscale is asked where it opens, and
             // another machine whether its page answers.
@@ -6526,6 +6598,7 @@ mod tests {
             tcp: Default::default(),
             intercom: crate::intercom::Intercom::load(&paths.dir),
             pages: Default::default(),
+            pages_told: Default::default(),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 proxy: WebProxy::default(),
@@ -7480,6 +7553,22 @@ mod tests {
             drop(client);
             task.join().unwrap();
         }
+    }
+
+    /// Which pages this machine serves is said to whom may run programs here,
+    /// and to nobody else.
+    #[cfg(unix)]
+    #[test]
+    fn only_who_may_run_programs_is_told_of_the_pages() {
+        let server = test_server("pages-via", None);
+        let (client, _, task) = join(&server, Via::Tailnet { owner: false });
+        client.send(&wire::pages("p1")).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            json!({"type": "error", "id": "p1", "message": NOT_OWNER_PAGES})
+        );
+        drop(client);
+        task.join().unwrap();
     }
 
     /// Phone access's proxy settings are

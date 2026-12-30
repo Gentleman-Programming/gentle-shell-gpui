@@ -44,6 +44,7 @@ pub mod agents;
 pub mod center;
 pub mod details;
 pub mod letters;
+pub mod pages;
 pub mod recent;
 pub mod streams;
 
@@ -274,7 +275,7 @@ pub enum Failure {
 
 struct Peer {
     relay: Connection,
-    /// Its server opens its ports (`plain::runs_tcp`).
+    /// Its server opens its ports, and says its pages (`plain::runs_tcp`).
     tcp: bool,
     bot_definitions: bool,
     bot_assignments: bool,
@@ -379,6 +380,12 @@ impl Link {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "the machine's server is too old to say its theme".into(),
+                    ));
+                }
+                if message["type"] == "pages" && !peer.tcp {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "the machine's server is too old to say its pages".into(),
                     ));
                 }
                 let allowed = match message["type"].as_str() {

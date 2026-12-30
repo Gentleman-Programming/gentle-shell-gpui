@@ -1,5 +1,6 @@
 //! The pages the owner's projects serve on this machine: what
-//! `Server::find_pages` answers, looked for once for everyone who asks
+//! `Server::find_pages` answers phone access, and `Server::pages_here` the
+//! host of another list, each looked for once for everyone who asks
 //! meanwhile. On macOS and Linux they are found by themselves
 //! (`previews.rs`); on Windows nothing is looked for, run nor asked, and the
 //! port is typed by hand, as it can be anywhere.
@@ -28,20 +29,13 @@ const FAILED: &str = "the search for pages failed: try again";
 const HOMELESS: &str = "this account's home folder isn't known (HOME), so its projects' pages \
                         can't be told apart";
 
-/// Why Windows lists none.
+/// Why Windows lists none; how it begins tells the phone, which says it in
+/// its own words.
 #[cfg(not(unix))]
 const BY_HAND: &str = "On Windows your projects' pages aren't looked for: type the port by hand";
 
-/// A web server of one of this machine's projects, as the phone may see it:
-/// no process, folder nor command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    /// Its project's name.
-    pub project: String,
-    /// What it runs, by its short name (`vite`), when that is known.
-    pub command: Option<String>,
-    pub port: u16,
-}
+/// A web server of one of a machine's projects.
+pub use pi_rpc::remote::relay::ServedPage as Page;
 
 /// The pages found, by port, and why some may be missing, or all are: it
 /// names no folder.
@@ -358,5 +352,7 @@ mod tests {
         let folders = || -> Vec<PathBuf> { panic!("asked for the sessions' folders") };
         let opens = |_: u16| -> bool { panic!("looked at a port") };
         assert_eq!(search(folders, None, opens), Found::none(BY_HAND));
+        // The phone's words for it are told by these (`BY_HAND` in app.js).
+        assert!(BY_HAND.starts_with("On Windows"));
     }
 }

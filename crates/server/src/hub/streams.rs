@@ -84,8 +84,9 @@ const LOST: &str = "the connection to that machine was lost";
 const UNANSWERED: &str = "that machine did not open the stream";
 
 /// Why a connection ended when its server said something of a stream that
-/// isn't as the relay says it.
-const MALFORMED: &str = "that machine's answer was malformed";
+/// isn't as the relay says it, or why its pages aren't known
+/// ([`super::pages`]).
+pub(super) const MALFORMED: &str = "that machine's answer was malformed";
 
 /// Why a stream's reader fails once the hub lets its machine go.
 const LET_GO: &str = "the hub no longer follows that machine";
@@ -134,7 +135,7 @@ impl NoStream {
 }
 
 /// `text` as a server said it, cut at [`SAID`] characters.
-fn said(text: &str) -> String {
+pub(super) fn said(text: &str) -> String {
     text.chars().take(SAID).collect()
 }
 
@@ -177,7 +178,7 @@ impl Hub {
         self.other(machine).map(drop)
     }
 
-    fn other(&self, machine: &str) -> Result<Arc<Link>, NoStream> {
+    pub(super) fn other(&self, machine: &str) -> Result<Arc<Link>, NoStream> {
         if machine == THIS {
             return Err(NoStream::Unknown);
         }
@@ -2119,6 +2120,32 @@ mod tests {
         // Every place of the usual ones, besides.
         let mut all = far.take(ALL, port, ANY);
         assert_eq!(round_trip(&mut all[0], b"all"), b"all");
+    }
+
+    /// Several left unanswered at once, before any was let go of, still leave
+    /// only the newest [`BROKEN`]: one look closes every one past them.
+    #[test]
+    fn of_many_connections_unanswered_at_once_only_the_newest_stay() {
+        const OLDER: usize = 3;
+        let (port, _) = stub(echo);
+        let far = Far::new();
+        let mut held = Vec::new();
+        for _ in 0..OLDER + BROKEN {
+            held.push(far.open(port).expect("a stream"));
+            // As its server leaving a `tcp_open` unanswered does; its own look
+            // comes later, here the only one.
+            let newest = far.pools().pop().unwrap();
+            newest.state.lock().unwrap().broken = true;
+        }
+        assert_eq!(far.pools().len(), OLDER + BROKEN);
+        far.pools.shed();
+        assert_eq!(far.pools().len(), BROKEN);
+        for stream in &mut held[..OLDER] {
+            assert_eq!(rest(stream), (Vec::new(), Err(LOST.into())));
+        }
+        for stream in &mut held[OLDER..] {
+            assert_eq!(round_trip(stream, b"held"), b"held");
+        }
     }
 
     /// A connection left unanswered waits for the streams closed on it to end

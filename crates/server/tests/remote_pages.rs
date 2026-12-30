@@ -20,6 +20,9 @@ use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
 use serde_json::{Value, json};
 
+mod project;
+use project::ProjectServer;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A machine's id in the host's list.
@@ -37,7 +40,9 @@ impl Scratch {
         // Short: the socket path must fit in sun_path.
         let dir = std::env::temp_dir().join(format!("grp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("app")).unwrap();
+        for folder in ["app", "home"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
         script(&dir.join("gentle-shell"), "exit 0");
         // No Tailscale unless a test stands one in.
         script(&dir.join("tailscale"), "exit 1");
@@ -50,6 +55,7 @@ impl Scratch {
             .arg(arg)
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
+            .env("HOME", self.0.join("home"))
             // The desktop app's folder: never the real one.
             .env("GENTLE_SHELL_GPUI_DATA_DIR", self.0.join("app"))
             .env("GENTLE_SHELL_TAILSCALE", self.0.join("tailscale"));
@@ -69,6 +75,20 @@ impl Scratch {
     fn stop(&self) {
         let stopped = self.command("stop").output().unwrap();
         assert!(stopped.status.success(), "{stopped:?}");
+    }
+
+    /// A web server of each of `projects`, folders of its home with a saved
+    /// session each.
+    fn serve_projects<const N: usize>(&self, projects: [&str; N]) -> [ProjectServer; N] {
+        let folder = |name: &str| self.0.join("home").join(name);
+        let servers = projects.map(|name| ProjectServer::start(&folder(name), false));
+        let sessions: Vec<Value> = projects
+            .iter()
+            .map(|name| json!({"id": name, "title": name, "cwd": folder(name), "hibernated": true}))
+            .collect();
+        let saved = self.0.join("state/sessions.json");
+        std::fs::write(saved, Value::from(sessions).to_string()).unwrap();
+        servers
     }
 
     /// A client through `stdio`, past `hello`.
@@ -132,7 +152,8 @@ fn over_ssh(name: &str) -> Value {
 /// A host sharing links at its four addresses, `box` in its list with a
 /// server of its own, and what its stand-in `ssh` says of the others:
 /// `legacy`'s server is too old to open ports, `rude`'s refuses every one
-/// with a long reason a terminal would obey, and no other answers.
+/// with a long reason a terminal would obey, `quick`'s says its pages are what
+/// `quick.json` holds, `slow`'s never says them, and no other answers.
 struct Machines {
     host: Scratch,
     other: Scratch,
@@ -157,12 +178,17 @@ impl Machines {
             &format!(
                 r#"for last; do :; done
 case "$*" in
-  *me@legacy*) read -r hello; echo '{hello}}}'; exec cat >/dev/null ;;
+  *me@legacy*) read -r hello; echo '{hello}}}'; cat >/dev/null ;;
   *me@rude*) read -r hello; echo '{hello},"tcp":true}}'
     while read -r line; do case "$line" in *tcp_open*)
       id=${{line#*open-}}; id=open-${{id%%\"*}}
       long=$(printf '%2000s' | tr ' ' x)
       echo "{{\"type\":\"error\",\"id\":\"$id\",\"message\":\"\\u001b[2J<b>$long\"}}" ;;
+    esac; done; exit ;;
+  *me@quick*|*me@slow*) read -r hello; echo '{hello},"tcp":true}}'
+    while read -r line; do case "$*$line" in *me@quick*web-pages-*)
+      id=${{line#*web-pages-}}; id=web-pages-${{id%%\"*}}
+      sed "s/ID/$id/" '{quick}' ;;
     esac; done; exit ;;
   *me@box*) test -e '{reached}' && export GENTLE_SHELL_SERVER_DIR='{other}/state' \
       GENTLE_SHELL_BIN='{other}/gentle-shell' GENTLE_SHELL_GPUI_DATA_DIR='{other}/app' \
@@ -171,6 +197,7 @@ esac
 echo 'ssh: no route to host' >&2
 exit 255"#,
                 reached = host.0.join("reached").display(),
+                quick = host.0.join("quick.json").display(),
                 other = other.0.display(),
             ),
         );
@@ -252,6 +279,28 @@ exit 255"#,
         wait_for("the gateway listens", || {
             TcpStream::connect(("127.0.0.1", self.gateway + 3)).is_ok()
         });
+    }
+
+    /// What the owner's phone, whose prefix is `prefix`, gets for `path`.
+    fn phone_gets(&self, prefix: &str, path: &str) -> Value {
+        let request = format!(
+            "GET /{prefix}/api/{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            self.phone
+        );
+        let answer = text(&closed(self.phone, request.as_bytes()));
+        assert_eq!(status(answer.as_bytes()), 200, "{answer}");
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    /// Phone access's secret prefix.
+    fn prefix(&self) -> String {
+        self.client.send(&json!({"type": "web"})).unwrap();
+        loop {
+            let message = plain::first_message(&self.client, Duration::from_secs(20)).unwrap();
+            if let Some(web) = relay::WebStatus::parse(&message) {
+                return web.prefix;
+            }
+        }
     }
 
     /// What a client on the host that asks for a link gets, whole.
@@ -904,13 +953,7 @@ fn the_link_command_takes_a_machine() {
 fn the_phone_asks_for_a_page_of_another_machine() {
     let machines = Machines::start("phone");
     let dev = Dev::start();
-    machines.client.send(&json!({"type": "web"})).unwrap();
-    let prefix = loop {
-        let message = plain::first_message(&machines.client, Duration::from_secs(20)).unwrap();
-        if let Some(web) = relay::WebStatus::parse(&message) {
-            break web.prefix;
-        }
-    };
+    let prefix = machines.prefix();
     let ask = |sent: Value| {
         let sent = sent.to_string();
         let request = format!(
@@ -936,9 +979,191 @@ fn the_phone_asks_for_a_page_of_another_machine() {
         ask(json!({"port": nobody})),
         json!({"error": format!("nothing answers on port {nobody} of this machine")})
     );
-    machines.publish(1);
-    let full = ask(json!({"port": free_port()}));
-    assert_eq!(full.as_object().unwrap().len(), 1, "{full}");
+    // Every address taken: which pages have them, each with its machine.
+    machines.publish(2);
+    let up = dev.port;
+    let here = machines.open(json!({"port": up}));
+    let address = |at: u16| format!("https://host.tail1234.ts.net:{}", 8444 + at);
+    let full = ask(json!({"port": Dev::start().port}));
+    let why = format!(
+        "every address links open at has a page:\n  port {up} of {BOX} at {}\n  port {up} at {}\n\
+         Say which one gives its address up: --replace={BOX}:{up}, for one",
+        address(0),
+        address(1)
+    );
+    let open = json!([
+        {"machine": BOX, "port": up, "url": address(0)},
+        {"port": up, "url": address(1)},
+    ]);
+    assert_eq!(full, json!({"error": why, "pages": open}));
+    assert!(page.shows() && here.shows());
+}
+
+/// The phone's list is of each machine apart: which there are, in the list's
+/// order, with why one can't open a page; then its projects' pages, found
+/// there and by its own rule, and nothing else of them.
+#[test]
+fn each_machine_says_its_own_pages_to_the_phone() {
+    let machines = Machines::start("lists");
+    let prefix = machines.prefix();
+    let [shop] = machines.host.serve_projects(["shop"]);
+    let [docs, admin] = machines.other.serve_projects(["docs", "admin"]);
+    // Box is followed since before the others, and isn't the first listed.
+    machines.list(&["gone", "box", "legacy"]);
+    let listed = || machines.phone_gets(&prefix, "page-machines");
+    let named = |name: &str, more: Value| {
+        let mut machine = json!({"id": format!("ssh://me@{name}"), "name": name, "os": null});
+        for (field, value) in more.as_object().unwrap() {
+            machine[field] = value.clone();
+        }
+        machine
+    };
+    let all = json!({"machines": [
+        named("gone", json!({"reason": "out-of-reach"})),
+        named("box", json!({"os": std::env::consts::OS})),
+        named("legacy", json!({"reason": "too-old"})),
+        {"id": "SHA256:paired", "name": "mac", "os": null, "reason": "paired"},
+    ]});
+    wait_for("each machine stands as it does", || listed() == all);
+
+    let program = std::env::current_exe().unwrap();
+    let command = program.file_name().unwrap().to_str().unwrap();
+    let page = |project: &str, server: &ProjectServer| json!({"project": project, "command": command, "port": server.port});
+    let pages = |machine: &str| machines.phone_gets(&prefix, &format!("pages?machine={machine}"));
+    let here = json!({"pages": [page("shop", &shop)], "why": null});
+    assert_eq!(machines.phone_gets(&prefix, "pages"), here);
+    assert_eq!(pages("this"), here);
+    let mut both = [page("docs", &docs), page("admin", &admin)];
+    both.sort_by_key(|page| page["port"].as_u64());
+    assert_eq!(pages(BOX), json!({"pages": both, "why": null}));
+
+    // Its own rule, which the host doesn't know: a port one of its services
+    // has, on or off, then every port.
+    let there = machines.other.client();
+    there
+        .send(&json!({"type": "web", "port": admin.port}))
+        .unwrap();
+    let only = json!({"pages": [page("docs", &docs)], "why": null});
+    wait_for("its phone access's port is left out", || pages(BOX) == only);
+    let devices = machines.other.0.join("app/devices");
+    std::fs::create_dir_all(&devices).unwrap();
+    std::fs::write(devices.join("hub.json"), "").unwrap();
+    let none = pages(BOX);
+    assert_eq!(none["pages"], json!([]));
+    assert_eq!(none.get("reason"), None, "{none}");
+    let why = none["why"].as_str().unwrap();
+    assert!(why.contains("(devices/hub.json"), "{why}");
+    assert!(!why.contains(machines.other.0.to_str().unwrap()), "{why}");
+
+    machines.reachable(false);
+    machines.other.stop();
+    for (machine, reason, why) in [
+        (BOX, "out-of-reach", "ssh://me@box can't be reached: "),
+        (
+            "ssh://me@gone",
+            "out-of-reach",
+            "ssh://me@gone can't be reached: ",
+        ),
+        (
+            "ssh://me@legacy",
+            "too-old",
+            "the gentle-shell-server of ssh://me@legacy is too old",
+        ),
+        (
+            "SHA256:paired",
+            "paired",
+            "SHA256:paired was only added with a pairing link",
+        ),
+        (
+            "ssh://me@cot",
+            "machine",
+            "there is no machine ssh://me@cot in this one's list",
+        ),
+    ] {
+        let mut said = Value::Null;
+        wait_for(machine, || {
+            said = pages(machine);
+            said["reason"] == reason
+        });
+        assert_eq!(said["pages"], json!([]), "{said}");
+        assert!(said["why"].as_str().unwrap().starts_with(why), "{said}");
+    }
+    assert_eq!(machines.phone_gets(&prefix, "pages"), here);
+
+    // Nothing opens: none is named nor asked.
+    machines
+        .client
+        .send(&json!({"type": "web", "shareLinks": false}))
+        .unwrap();
+    wait_for("the links off", || listed() == json!({"machines": []}));
+    let off = pages(BOX);
+    let why = off["why"].as_str().unwrap();
+    assert!(why.starts_with("links aren't shared"), "{why}");
+    assert_eq!(off, machines.phone_gets(&prefix, "pages"));
+}
+
+/// What another machine says of its pages is read field by field, bounded, a
+/// bad one left out alone; and one that doesn't answer holds no other back.
+#[test]
+fn another_machines_list_is_bounded_and_a_slow_one_holds_nobody() {
+    let machines = Machines::start("slow");
+    let prefix = machines.prefix();
+    let good = |port: u64| json!({"project": "shop", "command": "vite", "port": port});
+    let mut told = vec![
+        json!({"project": "x".repeat(5000), "command": "é".repeat(5000), "port": 1}),
+        json!({"project": "docs", "port": 2, "pid": 7, "title": "t", "folder": "/Users/me"}),
+        json!({"project": "", "command": null, "port": 3}),
+        json!({"project": "a", "command": 1, "port": 3}),
+        json!({"project": "a", "command": null, "port": 0}),
+        json!({"project": "a", "command": null, "port": 65536}),
+        json!("a"),
+    ];
+    told.extend((3..1000).map(good));
+    let quick = machines.host.0.join("quick.json");
+    let answer = json!({"type": "pages", "id": "ID", "pages": told, "why": "y".repeat(5000),
+        "extra": 1});
+    std::fs::write(&quick, format!("{answer}\n")).unwrap();
+    machines.list(&["quick", "slow"]);
+    wait_for("both are reached", || {
+        let listed = machines.phone_gets(&prefix, "page-machines");
+        let reached = |name: &str| {
+            let id = format!("ssh://me@{name}");
+            let mut all = listed["machines"].as_array().unwrap().iter();
+            all.any(|machine| machine["id"] == id.as_str() && machine.get("reason").is_none())
+        };
+        reached("quick") && reached("slow")
+    });
+    let ask = |name: &str| machines.phone_gets(&prefix, &format!("pages?machine=ssh://me@{name}"));
+    std::thread::scope(|scope| {
+        let (slow, quick) = (machines.phone, &prefix);
+        let request = format!(
+            "GET /{quick}/api/pages?machine=ssh://me@slow HTTP/1.1\r\nHost: 127.0.0.1:{slow}\r\n\r\n"
+        );
+        let slow = scope.spawn(move || text(&closed(slow, request.as_bytes())));
+        let quick = ask("quick");
+        assert!(!slow.is_finished(), "one waited for the other");
+        let mut kept = vec![
+            json!({"project": "x".repeat(200), "command": "é".repeat(200), "port": 1}),
+            json!({"project": "docs", "command": null, "port": 2}),
+        ];
+        kept.extend((3..101).map(good));
+        assert_eq!(quick, json!({"pages": kept, "why": "y".repeat(600)}));
+        let slow = slow.join().unwrap();
+        let slow: Value = serde_json::from_str(slow.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(slow["pages"], json!([]));
+        assert_eq!(slow["reason"], "late", "{slow}");
+        let why = slow["why"].as_str().unwrap();
+        assert!(
+            why.starts_with("ssh://me@slow did not say its pages within 8s"),
+            "{why}"
+        );
+    });
+    // One that says something else has none, and it is said.
+    std::fs::write(&quick, "{\"type\":\"pages\",\"id\":\"ID\",\"pages\":7}\n").unwrap();
+    assert_eq!(
+        ask("quick"),
+        json!({"pages": [], "why": "that machine's answer was malformed"})
+    );
 }
 
 /// The command asks a server from before other machines' pages nothing: it

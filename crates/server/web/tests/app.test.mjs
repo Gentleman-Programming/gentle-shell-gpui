@@ -10074,15 +10074,19 @@ const LINK = 'https://studio.tail.ts.net:8444/__gentle/open?code=c0de';
 // The host's own words while the setting is off (`Web::no_links`).
 const LINKS_OFF = "links aren't shared from this machine: start its server with --web-gateway, or switch on Share links between my devices in Gentle Shell Desktop under Configuration > Remote access";
 
-// The Pages screen of a phone in `language`. `list` answers `GET /api/pages`
-// and `link` each `POST /api/page-link`; `tabs` are those opened, with where
+// The Pages screen of a phone in `language`. `list` answers `GET /api/pages`,
+// `machines` the others the host's list has, `theirs` each one's pages by its
+// id, and `link` each `POST /api/page-link`; `tabs` are those opened, with where
 // each was sent. `blocked`: the browser opens none.
-async function pagesOn(t, language, { list = () => answer({ pages: [vite], why: null }), link = () => answer({ url: LINK }), blocked = false } = {}) {
+async function pagesOn(t, language, { list = () => answer({ pages: [vite], why: null }), link = () => answer({ url: LINK }), blocked = false,
+  machines = () => answer({ machines: [] }), theirs = {} } = {}) {
   const asked = [];
   const v = await phoneViews(t, language, async (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path === 'api/page-machines') return machines();
     asked.push(path);
     if (path === 'api/pages') return list();
+    if (path.startsWith('api/pages?machine=')) return theirs[decodeURIComponent(path.slice('api/pages?machine='.length))]();
     assert.equal(path, 'api/page-link');
     assert.equal(options.method, 'POST');
     asked.push(JSON.parse(options.body));
@@ -10100,9 +10104,14 @@ async function pagesOn(t, language, { list = () => answer({ pages: [vite], why: 
   v.go('#/pages');
   await settled();
   const fields = () => byTag(v.root, 'INPUT');
+  const heads = () => byTag(v.root, 'H2').filter((h2) => hasClass(h2, 'mhead'));
   return { ...v, asked, tabs, searches: () => asked.filter((path) => path === 'api/pages').length,
     rows: () => byTag(v.root, 'BUTTON').filter((b) => hasClass(b, 'opt')),
     sheet: () => ofClass(v.appEl, 'sheet')[0],
+    // Each machine's block: its heading, then what follows it, as text.
+    blocks: () => heads().map((head) => [textOf(head), textOf(ofClass(v.root, 'pages-of')[heads().indexOf(head)]).slice(textOf(head).length)]),
+    picker: () => byTag(v.root, 'SELECT')[0],
+    choices: () => byTag(v.root, 'OPTION').map((option) => [option.getAttribute('value'), textOf(option)]),
     alert: () => all(v.root).filter((n) => n.getAttribute?.('role') === 'alert').map(textOf).filter(Boolean).join('\n'),
     async type(port, path = '') {
       [fields()[0].value, fields()[1].value] = [port, path];
@@ -10295,7 +10304,7 @@ test('with every address taken, the owner chooses which page goes, in the phone�
   assert.equal(v.tabs.length, 3, 'opened in the tap that chooses');
   await settled();
   assert.equal(Boolean(v.sheet()), false);
-  assert.deepEqual(v.asked.at(-1), { port: 5173, path: '/', replace: 8000 });
+  assert.deepEqual(v.asked.at(-1), { port: 5173, path: '/', replace: { machine: 'this', port: 8000 } });
   assert.deepEqual(v.tabs[2].sent, [LINK]);
   // The page chosen went meanwhile: said in the phone's words too.
   gone = true;
@@ -10304,6 +10313,168 @@ test('with every address taken, the owner chooses which page goes, in the phone�
   await settled();
   assert.equal(v.tabs.at(-1).closed, true);
   assert.equal(v.alert(), 'Lo que está abierto cambió mientras tanto y no se reemplazó nada. Abre coffee-shop · vite · :5173 de nuevo.');
+});
+
+// Another machine of the host's list, as `api/page-machines` has it.
+const other = (name, extra = {}) => ({ id: `ssh://me@${name}`, name, os: 'linux', ...extra });
+const BOX = 'ssh://me@box';
+
+test('with only the host in the list, Pages names no machine and offers none', async (t) => {
+  const v = await pagesOn(t, 'en-x-pages-alone', { machines: () => answer({ machines: [] }) });
+  assert.deepEqual(v.blocks(), []);
+  assert.equal(v.rows().length, 1);
+  assert.equal(ofClass(v.root, 'pages-machine')[0].hidden, true);
+  assert.equal(v.alert(), '');
+});
+
+test('Pages lists the host first, then each machine in the list’s order, as each answers', async (t) => {
+  const give = {};
+  const later = (name) => () => new Promise((done) => { give[name] = done; });
+  let error = null;
+  const v = await pagesOn(t, 'en-x-pages-machines', {
+    list: later('host'),
+    machines: () => (error ? answer({ error }, 503) : answer({ machines: [other('slow'), other('box')] })),
+    theirs: { 'ssh://me@slow': later('slow'), [BOX]: later('box') },
+  });
+  const looking = 'Looking for pages…';
+  assert.deepEqual(v.blocks(), [['studio', looking], ['slow', looking], ['box', looking]]);
+  assert.deepEqual(v.asked, ['api/pages', 'api/pages?machine=ssh%3A%2F%2Fme%40slow', 'api/pages?machine=ssh%3A%2F%2Fme%40box'], 'all at once');
+  give.box(answer({ pages: [vite], why: 'a folder there doesn’t answer' }));
+  await settled();
+  assert.deepEqual(v.blocks().map(([, said]) => said), [looking, looking, 'coffee-shopvite · :5173a folder there doesn’t answer'], 'a slow one holds nobody');
+  give.host(answer({ pages: [vite], why: null }));
+  await settled();
+  assert.equal(v.rows().length, 2);
+  give.slow(answer({ error: 'broken' }, 500));
+  await settled();
+  assert.deepEqual(v.blocks()[1], ['slow', 'Couldn’t look for pages: broken']);
+  // The same port of two machines is two pages.
+  assert.deepEqual(v.rows().map((row) => row.getAttribute('aria-label')),
+    ['Open coffee-shop · vite · :5173 in a new tab', 'Open coffee-shop · vite · :5173 · box in a new tab']);
+  assert.equal(new Set(v.rows().map((row) => row.getAttribute('data-key'))).size, 2);
+  await v.rows()[1].click();
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });
+  assert.deepEqual(v.tabs[0].sent, [LINK]);
+  // Those known stay when the list can't be read, and it is said.
+  error = 'this server is stopping';
+  buttonNamed(v.root, 'Search again').click();
+  await settled();
+  assert.deepEqual(v.blocks().map(([name]) => name), ['studio', 'slow', 'box']);
+  assert.match(v.alert(), /Couldn’t look for pages: this server is stopping/);
+});
+
+test('each machine says why it has no pages, in the phone’s words, and one that opens none isn’t asked nor offered', async (t) => {
+  const theirs = (data) => () => answer({ pages: [], why: null, ...data });
+  const v = await pagesOn(t, 'es-x-pages-reasons', {
+    list: () => answer({ pages: [], why: null }),
+    machines: () => answer({ machines: [other('far', { reason: 'out-of-reach' }), other('old', { reason: 'too-old' }), { id: 'SHA256:a', name: '<b>mac</b>', os: null, reason: 'paired' },
+      other('win', { os: 'windows' }), other('none'), other('late'), other('fell'), other('odd'), other('new')] }),
+    theirs: {
+      'ssh://me@win': theirs({ why: 'On Windows your projects\' pages aren\'t looked for: type the port by hand' }),
+      'ssh://me@none': theirs({}),
+      'ssh://me@late': theirs({ reason: 'late', why: 'ssh://me@late did not say its pages within 8s' }),
+      'ssh://me@fell': theirs({ reason: 'out-of-reach', why: 'gone' }),
+      'ssh://me@odd': theirs({ why: '<img src=x> the answer was malformed' }),
+      'ssh://me@new': theirs({ reason: 'from-later', why: 'the host’s own words' }),
+    },
+  });
+  const away = 'No se puede llegar a ella ahora. Comprueba que esté encendida y conectada.';
+  assert.deepEqual(v.blocks(), [
+    ['studio', 'No hay páginas en marcha'],
+    ['far', away],
+    ['old', 'Su servidor de Gentle Shell es demasiado antiguo. Actualízalo allí.'],
+    ['<b>mac</b>', 'Se añadió con un enlace de emparejamiento, y el host no puede llegar a ella así. Añádela por SSH o Tailscale.'],
+    ['win', 'En Windows no se buscan páginas. Escribe el puerto a mano.'],
+    ['none', 'No hay páginas en marcha'],
+    ['late', 'Tardó demasiado en responder. Busca de nuevo o escribe el puerto a mano.'],
+    ['fell', away],
+    ['odd', '<img src=x> the answer was malformed'],
+    ['new', 'the host’s own words'],
+  ]);
+  assert.equal(byTag(v.root, 'IMG').length, 0);
+  assert.equal(v.asked.length, 7, 'the host and the six that may answer');
+  assert.deepEqual(v.choices(), [['', 'studio'], ...['win', 'none', 'late', 'odd'].map((name) => [`ssh://me@${name}`, name])]);
+});
+
+test('a port typed by hand is the host’s, or of the machine chosen, which a new search never changes', async (t) => {
+  let boxed = other('box');
+  let listed = () => [boxed, other('cot')];
+  const v = await pagesOn(t, 'en-x-pages-choose', { machines: () => answer({ machines: listed() }),
+    theirs: { [BOX]: () => answer({ pages: [], why: null }), 'ssh://me@cot': () => answer({ pages: [vite], why: null }) },
+    link: ({ machine }) => (machine === BOX ? answer({ error: 'nothing answers on port 5173 of ssh://me@box', reason: 'no-answer' }) : answer({ url: LINK })) });
+  const field = ofClass(v.root, 'pages-machine')[0];
+  assert.equal(field.hidden, false);
+  assert.equal(textOf(ofClass(field, 'flabel')[0]), 'Machine');
+  assert.deepEqual([v.picker().value, v.choices()], ['', [['', 'studio'], [BOX, 'box'], ['ssh://me@cot', 'cot']]]);
+  await v.type('5173');
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { port: 5173, path: '/' });
+  v.picker().value = BOX;
+  await v.type('5173', '/docs');
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/docs' });
+  assert.equal(v.alert(), 'Couldn’t open :5173/docs · box: Nothing answers on that port.', 'not the page another machine has there');
+  // Out of reach since: what is typed still goes to it, never to the host.
+  boxed = other('box', { reason: 'out-of-reach' });
+  await buttonNamed(v.root, 'Search again').click();
+  await settled();
+  assert.deepEqual([v.picker().value, v.choices().length], [BOX, 3]);
+  await v.type('5173');
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });
+  // Nor once it is out of the list, the last one there: the host says so.
+  listed = () => [];
+  await buttonNamed(v.root, 'Search again').click();
+  await settled();
+  assert.deepEqual([field.hidden, v.picker().value, v.choices()], [false, BOX, [['', 'studio'], [BOX, 'box']]]);
+  await v.type('5173');
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });
+  assert.equal(v.alert(), 'Couldn’t open :5173 · box: Nothing answers on that port.', 'by its name still');
+});
+
+test('a refusal’s reason is said in the phone’s words, else in the host’s', async (t) => {
+  let refusal;
+  const v = await pagesOn(t, 'es-x-pages-refusals', { machines: () => answer({ machines: [other('box')] }), theirs: { [BOX]: () => answer({ pages: [vite], why: null }) }, link: () => answer(refusal) });
+  for (const [reason, said] of [
+    ['machine', 'Esa máquina ya no está en la lista del host.'],
+    ['paired', 'Se añadió con un enlace de emparejamiento, y el host no puede llegar a ella así. Añádela por SSH o Tailscale.'],
+    ['out-of-reach', 'No se puede llegar a ella ahora. Comprueba que esté encendida y conectada.'],
+    ['too-old', 'Su servidor de Gentle Shell es demasiado antiguo. Actualízalo allí.'],
+    ['own-port', 'Ese puerto es de un servicio propio de esa máquina.'],
+    ['no-answer', 'Nada responde en ese puerto.'],
+    ['busy', 'Hay demasiadas conexiones abiertas con esa máquina. Prueba de nuevo en un momento.'],
+    ['from-later', 'the host’s words'],
+    [undefined, 'the host’s words'],
+  ]) {
+    refusal = { error: 'the host’s words', reason };
+    await v.rows()[1].click();
+    await settled();
+    assert.equal(v.alert(), `No se pudo abrir coffee-shop · vite · :5173 · box: ${said}`);
+  }
+});
+
+test('with every address taken, a page of another machine is named with it, and goes by machine and port', async (t) => {
+  const url = 'https://studio.tail.ts.net:844';
+  const taken = [{ port: 5173, url: `${url}4` }, { port: 5173, machine: BOX, url: `${url}5` }, { port: 9, machine: BOX, url: `${url}6` }, { port: 9, machine: 'ssh://me@gone', url: `${url}7` }];
+  const v = await pagesOn(t, 'en-x-pages-both', { machines: () => answer({ machines: [other('box')] }),
+    theirs: { [BOX]: () => answer({ pages: [vite, { project: 'docs', command: null, port: 8000 }], why: null }) },
+    link: ({ replace }) => (replace ? answer({ url: LINK }) : answer({ error: 'every address links open at has a page', pages: taken })) });
+  const choices = () => ofClass(v.sheet(), 'opt');
+  const full = async () => {
+    await v.rows()[2].click();
+    await settled();
+  };
+  await full();
+  assert.match(textOf(v.sheet()), /gives its address to docs · :8000 · box:/);
+  assert.deepEqual(choices().map((b) => b.getAttribute('aria-label')), ['Replace coffee-shop · vite · :5173', 'Replace coffee-shop · vite · :5173 · box', 'Replace Port 9 · box', 'Replace Port 9 · ssh://me@gone']);
+  for (const [at, replace] of [[0, { machine: 'this', port: 5173 }], [1, { machine: BOX, port: 5173 }]]) {
+    if (!v.sheet()) await full();
+    await choices()[at].click();
+    await settled();
+    assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 8000, path: '/', replace });
+  }
 });
 
 test('leaving Pages drops what comes late, and leaves no empty tab nor sheet', async (t) => {

@@ -7,8 +7,8 @@
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
-//! `"tcp": true` (it opens byte streams to its loopback ports for them,
-//! said to no one else, [`runs_tcp`]), `"linkMachines": true` (it makes
+//! `"tcp": true` (it opens byte streams to its loopback ports for them, and
+//! says which pages its projects serve; said to no one else, [`runs_tcp`]), `"linkMachines": true` (it makes
 //! links to pages of the machines of its list, said to them too,
 //! [`links_machines`]), `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
@@ -101,8 +101,9 @@ pub fn runs_login(hello: &Value) -> bool {
 }
 
 /// Whether the server whose `hello` this is opens byte streams to its
-/// machine's loopback ports for this client (`tcp_open`, `"tcp": true`): one
-/// that doesn't say so refuses it.
+/// machine's loopback ports for this client (`tcp_open`, `"tcp": true`), and
+/// says which pages its projects serve (`pages`): one that doesn't say so
+/// refuses both.
 pub fn runs_tcp(hello: &Value) -> bool {
     hello["tcp"] == true
 }
