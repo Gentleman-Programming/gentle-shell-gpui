@@ -170,6 +170,9 @@ impl SettingsView {
                 let pick = pick.clone();
                 div()
                     .id((group.id(), index))
+                    .role(Role::ListBoxOption)
+                    .aria_label(choice.label.clone())
+                    .aria_selected(chosen)
                     .debug_selector(move || format!("{}-{index}", group.id()))
                     .track_focus(&handles[index])
                     .flex()
@@ -223,11 +226,14 @@ impl SettingsView {
                             )
                             .when(chosen, |d| {
                                 d.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .children(choice.trailing),
                     )
+                    .test_support()
             }))
     }
 

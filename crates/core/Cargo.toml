@@ -2,6 +2,7 @@
 name = "gentle-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -12,5 +13,11 @@ name = "gentle_core"
 # A sent message's HTML fragments, found as the Markdown renderer sees them.
 markdown = "1"
 regex.workspace = true
+# The music player's socket handshake (`music::wire`). The versions the app
+# already locks.
+hmac = "0.13"
+sha2 = "0.11"
 serde.workspace = true
 serde_json.workspace = true
+# What a web view may load: WebKit aborts the app on a URL it can't parse.
+url = "2.5"

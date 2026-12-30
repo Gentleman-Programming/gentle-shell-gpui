@@ -48,7 +48,7 @@ impl Workspace {
             });
             if let Some(agent) = agent {
                 let agent = agent.read(cx);
-                let busy = agent.needs_you() || agent.is_running() || agent.is_running_shell();
+                let busy = agent.needs_you() || agent.in_turn() || agent.is_running_shell();
                 if agent.served().is_some() {
                     // It goes on in the server.
                     running.continuing += usize::from(busy);
@@ -97,6 +97,7 @@ impl Workspace {
         cx.set_global(Asking(true));
         window.open_alert_dialog(cx, move |alert, _, cx| {
             alert
+                .bg(ui::popover_bg())
                 .title(language::text(cx, "workspace.quit.title"))
                 .description(description.clone())
                 .ok_text(language::text(cx, ok))

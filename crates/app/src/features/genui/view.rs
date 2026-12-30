@@ -846,7 +846,11 @@ impl DiagramView {
                         .justify_center()
                         .rounded(px(5. * s))
                         .cursor_pointer()
-                        .text_color(if found { ui::accent() } else { ui::faint() })
+                        .text_color(if found {
+                            ui::accent_icon_card()
+                        } else {
+                            ui::faint()
+                        })
                         .hover(|d| d.bg(ui::surface_hover()))
                         .child(
                             Icon::new(if found {
@@ -856,11 +860,14 @@ impl DiagramView {
                             })
                             .size(px(12. * s)),
                         )
+                        .role(Role::Link)
+                        .aria_label(code_ref.text())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(DiagramEvent::OpenRef(code_ref.clone()));
-                        })),
+                        }))
+                        .test_support(),
                 )
             })
             .child(handle(false))
@@ -938,7 +945,7 @@ impl DiagramView {
                         language::text(cx, "genui.diagram.lock")
                     },
                 )
-                .when(self.locked, |b| b.text_color(ui::accent()))
+                .when(self.locked, |b| b.text_color(ui::accent_icon()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_lock(cx))),
             )
     }
@@ -1066,6 +1073,8 @@ impl DiagramView {
                         .cursor_pointer()
                         .text_color(ui::faint())
                         .hover(|d| d.text_color(ui::muted()))
+                        .role(Role::Button)
+                        .aria_label(language::text(cx, "genui.diagram.add_note"))
                         .child(language::text(cx, "genui.diagram.add_note"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.note_input(window, cx);
@@ -1074,6 +1083,7 @@ impl DiagramView {
                             }
                             cx.notify();
                         }))
+                        .test_support()
                         .into_any_element(),
                 })
                 .child(

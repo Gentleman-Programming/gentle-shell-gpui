@@ -21,6 +21,7 @@ mod changelog;
 mod claude;
 mod devices;
 mod diagnostics;
+mod dictation;
 mod events;
 mod fonts;
 mod hydration;
@@ -168,6 +169,8 @@ pub struct SettingsView {
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
+    /// Dictation: the microphone, its test and the words, from Gentle Shell.
+    dictation: dictation::DictationUi,
     /// Appearance › Workspace's miniatures: the measured width, the pointed
     /// tile and the tiles' focus.
     previews: previews::Previews,
@@ -197,6 +200,12 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(crate::shared::language::text(cx, "settings.nav.find"))
         });
+        // The screen takes the keyboard as it opens: typing searches it. A
+        // narrow window draws no search until its category picker opens, so
+        // the workspace keeps the keyboard there (`show_overlay`).
+        if !view::compact(window) {
+            settings_search.update(cx, |state, cx| state.focus(window, cx));
+        }
         let settings_search_subscription = cx.subscribe(
             &settings_search,
             |this, input, event: &InputEvent, cx| match event {
@@ -340,6 +349,7 @@ impl SettingsView {
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
+            dictation: dictation::DictationUi::new(window, cx),
             previews: previews::Previews::default(),
         };
         #[cfg(test)]
@@ -378,6 +388,7 @@ impl SettingsView {
         self.fonts.refresh_placeholder(window, cx);
         self.keymap.refresh_placeholder(window, cx);
         self.bug_report.refresh_placeholder(window, cx);
+        self.dictation.refresh_placeholder(window, cx);
         cx.notify();
     }
 
@@ -433,6 +444,12 @@ impl SettingsView {
         self.files_sidebar
     }
 
+    /// The rail's search field, which takes the keyboard when the screen
+    /// opens wide enough to draw it.
+    pub fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.settings_search.focus_handle(cx)
+    }
+
     #[cfg(test)]
     pub fn sidebar_compact(&self) -> bool {
         self.sidebar_compact
@@ -472,13 +489,14 @@ impl SettingsView {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
             if page == SettingsPage::RemoteAccess {
-                crate::features::remote::refresh_idle_timeouts(cx);
+                crate::features::remote::refresh_sweep_settings(cx);
             }
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
         }
         self.page_opened(page, cx);
+        self.dictation_page_shown(page, cx);
         cx.notify();
     }
 
@@ -486,6 +504,9 @@ impl SettingsView {
     /// the update checks included.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         crate::features::setup::forget_engram_version();
+        if self.page == SettingsPage::DevicesDictation {
+            self.ask_dictation(cx);
+        }
         self.reload_with(true, cx);
     }
 
@@ -502,6 +523,7 @@ impl SettingsView {
         self.background_changed(cx);
         self.sign_ins_changed(cx);
         self.telemetry_changed(cx);
+        self.dictation_changed(cx);
     }
 
     /// Show what the active tab's Gentle Shell reported over what the files
@@ -540,6 +562,7 @@ impl SettingsView {
     /// serve.
     fn reload_with(&mut self, refresh_updates: bool, cx: &mut Context<Self>) {
         self.ask_shell_status(cx);
+        let refresh_updates = self.follow_runs_on(refresh_updates, cx).retry;
         let shell_updates = self.ask_update_status(refresh_updates, cx);
         if !shell_updates {
             self.shell_updates.status = None;

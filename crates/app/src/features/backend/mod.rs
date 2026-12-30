@@ -4,6 +4,8 @@
 //! computer, and what runs through it: `gentle-shell` (agent tabs and its
 //! commands), terminals and `git`.
 
+pub mod engram;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,16 +26,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 
 /// Read the backend's homes, if agents run in one, in the background. That
-/// asks its `gentle-shell --version` through [`launch_spec`], which also
-/// keeps what the first tab there needs (its login PATH, its
-/// `gentle-shell`); a tab starting meanwhile waits for those probes in
-/// flight ([`Probed`]) instead of asking again.
+/// finds its `gentle-shell` and, unless gentle-ai manages it, asks its
+/// `--version` through [`launch_spec`], which also keeps what the first tab
+/// there needs (its login PATH, its `gentle-shell`); a tab starting meanwhile
+/// waits for those probes in flight ([`Probed`]) instead of asking again.
 ///
-/// Lock order, never the reverse: [`SYNCING`] → a [`SHELLS`] key's probe →
-/// a [`PATHS`] key's probe (`own_shell` asks through `run`, which reads
-/// `login_path`). [`SYNCED`], [`HOMES_OF`], each cache's kept answers and
-/// its map of per-key probe locks are only held briefly, with nothing taken
-/// inside them.
+/// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
+/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
+/// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
+/// cache's kept answers and its map of per-key probe locks are only held
+/// briefly, with nothing taken inside them.
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
@@ -95,7 +97,7 @@ pub fn launch_spec(
     files: &[(String, &Path)],
 ) -> Result<pi_rpc::LaunchSpec> {
     let folder = reach(choice, cwd)?;
-    let Some(launch) = choice.launch(&folder) else {
+    let Some(mut launch) = choice.launch(&folder) else {
         let mut spec = pi_rpc::resolve_backend(cwd)?;
         spec.env
             .extend(env.iter().map(|(k, v)| (k.clone(), v.into())));
@@ -106,8 +108,8 @@ pub fn launch_spec(
         );
         // Their commands (`gentle-browser`, …) find this app by its record,
         // not by the data folder an agent home implies (its own `%APPDATA%`
-        // on Windows). Only programs on this computer reach its loopback
-        // port, so backends don't get it.
+        // on Windows). WSL forwards it to Windows programs below;
+        // other backends cannot reach the app's loopback port.
         if let Some(record) = crate::platform::instance::record_path() {
             spec.env.push((
                 crate::platform::instance::AGENT_ENV.into(),
@@ -122,10 +124,18 @@ pub fn launch_spec(
     for (key, file) in files {
         all.push((key.clone(), reach(choice, file)?));
     }
-    let path = login_path(choice);
+    let Shell {
+        path: found,
+        managed,
+    } = shell(choice);
+    // Its own folders are in the PATH both routes below set.
+    let path = login_path(choice).map(|login| match &managed {
+        Some(managed) => managed.path_there(&login),
+        None => login,
+    });
     // WSL appends Windows' PATH: an agent there must not start Windows'
     // install through interop (its packages load over 9P, minutes slower).
-    if let Some(found) = own_shell(choice)
+    if let Some(found) = found
         && backend::is_windows_file(&found)
     {
         return Err(anyhow!(
@@ -134,16 +144,63 @@ pub fn launch_spec(
             choice.label()
         ));
     }
-    pi_rpc::remote_backend(&launch, path.as_deref(), &all, |file| stage(choice, file))
+    let mut path = path.as_deref();
+    if matches!(choice, Backend::Wsl { .. })
+        && let Some(bin) = crate::platform::shims::shim_dir()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(record) = crate::platform::instance::record_path()
+    {
+        crate::platform::shims::wsl_commands(&mut launch, &bin.join("wsl"), &exe, &record, path);
+        // The WSL prefix sets PATH before env starts the agent.
+        path = None;
+    }
+    pi_rpc::remote_backend(&launch, managed.as_ref(), path, &all, |file| {
+        stage(choice, file)
+    })
 }
 
-/// Where `gentle-shell` is in each backend, for tab starts.
-static SHELLS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::new);
+/// A backend's own `gentle-shell`.
+#[derive(Clone)]
+struct Shell {
+    /// Where it is on the login PATH.
+    path: Option<String>,
+    /// gentle-ai's managed install, when it is that one's.
+    managed: Option<pi_rpc::ManagedInstall>,
+}
 
-/// Where `gentle-shell` is in `choice`, asked once per backend for tab
-/// starts and Settings ([`forget_paths`] asks again).
+/// The `gentle-shell` of each backend, for tab starts.
+static SHELLS: LazyLock<Probed<Backend, Shell>> = LazyLock::new(Probed::new);
+
+/// The `gentle-shell` of `choice`, asked once per backend for tab starts and
+/// Settings ([`forget_paths`] asks again).
+fn shell(choice: &Backend) -> Shell {
+    SHELLS.get_or_probe(choice, || {
+        let path = gentle_shell_path(choice);
+        // A Windows install seen through interop isn't the backend's.
+        let managed = path
+            .as_deref()
+            .filter(|path| !backend::is_windows_file(path))
+            .and_then(|path| {
+                pi_rpc::ManagedInstall::in_backend(path, |script, args| {
+                    let args = [&["-c", script, "sh"], args].concat();
+                    run(choice, "sh", &args)
+                        .filter(|(ok, _)| *ok)
+                        .map(|(_, out)| out)
+                })
+            });
+        Shell { path, managed }
+    })
+}
+
+/// Where `gentle-shell` is in `choice` ([`shell`]).
 pub fn own_shell(choice: &Backend) -> Option<String> {
-    SHELLS.get_or_probe(choice, || gentle_shell_path(choice))
+    shell(choice).path
+}
+
+/// gentle-ai's managed install, when it is the `gentle-shell` of `choice`
+/// ([`shell`]).
+pub fn managed_install(choice: &Backend) -> Option<pi_rpc::ManagedInstall> {
+    shell(choice).managed
 }
 
 /// A file the app gives every agent (its instructions, its extensions),
@@ -416,6 +473,29 @@ pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
 /// backend can't reach runs on this computer, the only place that can read
 /// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
+    git_command(cwd, env, None)
+}
+
+/// [`git`] for a run stopped at `deadline` (the git module's bounded
+/// reads). Run through a backend, the deadline also holds inside it: killing
+/// `wsl.exe` or the command on this computer doesn't end the `git` it
+/// started in the distro, so there `timeout` kills git too.
+pub fn git_within(cwd: &Path, env: &[(&str, &str)], deadline: Duration) -> Command {
+    git_command(cwd, env, Some(deadline))
+}
+
+fn git_command(cwd: &Path, env: &[(&str, &str)], deadline: Option<Duration>) -> Command {
+    // The tests build their repositories inside the temp directory; a machine
+    // whose temp directory lives inside a repository (a versioned home) must
+    // not let discovery walk out of it and adopt that outer repository.
+    #[cfg(test)]
+    let ceiling = std::env::temp_dir().to_string_lossy().into_owned();
+    #[cfg(test)]
+    let mut env = env.to_vec();
+    #[cfg(test)]
+    env.push(("GIT_CEILING_DIRECTORIES", ceiling.as_str()));
+    #[cfg(test)]
+    let env = env.as_slice();
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
@@ -423,8 +503,11 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
     let mut command = match launch.as_deref() {
         Some([program, args @ ..]) => {
             let mut command = pi_rpc::command(program);
+            command.args(args);
+            if let Some(deadline) = deadline {
+                command.args(backend::killed_after(deadline));
+            }
             command
-                .args(args)
                 .arg("env")
                 .args(env.iter().map(|(key, value)| format!("{key}={value}")))
                 .arg("git");
@@ -511,7 +594,8 @@ static SYNCING: Mutex<()> = Mutex::new(());
 static HOMES_OF: Mutex<Option<Backend>> = Mutex::new(None);
 
 /// Point the app at the saved backend's Gentle Shell homes ([`use_home`]).
-/// Blocking: it asks `gentle-shell --version` there.
+/// Blocking: it asks `gentle-shell --version` there, unless gentle-ai
+/// manages that install ([`managed_install`]).
 pub fn sync_homes() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     sync_homes_now();
@@ -522,6 +606,8 @@ fn sync_homes_now() {
     let choice = saved();
     let home = match choice {
         Backend::Local => None,
+        // Its homes are known without running it.
+        _ if managed_install(&choice).is_some() => None,
         _ => crate::features::setup::launcher_home(),
     };
     use_home(&choice, home.as_deref());
@@ -566,21 +652,37 @@ pub fn agent_settings(choice: &Backend) -> Option<String> {
     std::fs::read_to_string(pi_rpc::resolve_homes().agent.join("settings.json")).ok()
 }
 
-/// Use `home`, the agent dir `gentle-shell --version` names in `choice`, as
-/// the app's Gentle Shell home when this computer reaches it (a WSL
-/// distro's, through `\\wsl.localhost`), so Configuration, sessions and
-/// usage read the files the agents use; this computer's own otherwise.
+/// Use the Gentle Shell homes of `choice` as the app's when this computer
+/// reaches them (a WSL distro's, through `\\wsl.localhost`), so
+/// Configuration, sessions and usage read the files the agents use; this
+/// computer's own otherwise. They are its managed install's
+/// ([`managed_install`]), else those of `home`, the agent dir `gentle-shell
+/// --version` names there.
 pub fn use_home(choice: &Backend, home: Option<&str>) {
     let homes = matches!(choice, Backend::Wsl { .. })
-        .then_some(home)
+        .then(|| homes_there(choice, managed_install(choice).as_ref(), home))
         .flatten()
-        .map(|dir| PathBuf::from(choice.host_path(dir)))
-        .filter(|dir| dir.is_dir())
-        .map(pi_rpc::backend_homes);
+        .filter(|homes| homes.agent.is_dir());
     if let Ok(mut homes_of) = HOMES_OF.lock() {
         *homes_of = homes.is_some().then(|| choice.clone());
     }
     pi_rpc::use_backend_homes(homes);
+}
+
+/// The homes in `choice` for [`use_home`], as this computer reads them.
+fn homes_there(
+    choice: &Backend,
+    managed: Option<&pi_rpc::ManagedInstall>,
+    home: Option<&str>,
+) -> Option<pi_rpc::Homes> {
+    if let Some(managed) = managed {
+        let here = |dir: String| choice.host_path(&dir).into();
+        return Some(pi_rpc::Homes {
+            agent: here(managed.agent_there()),
+            config: here(managed.config_there()),
+        });
+    }
+    home.map(|dir| pi_rpc::backend_homes(choice.host_path(dir).into()))
 }
 
 /// Each backend's login PATH, asked once and kept.
@@ -793,11 +895,99 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
     }
 }
 
+/// gentle-ai's managed install in a backend, with its root at `root`.
+#[cfg(test)]
+pub(crate) fn managed_at(root: &str) -> pi_rpc::ManagedInstall {
+    pi_rpc::ManagedInstall::in_backend("/bin/gentle-shell", |_, args| {
+        Some(match args {
+            ["/bin/gentle-shell"] => {
+                format!("exec '{root}/supervisor' shell launch '{root}' gentle-shell")
+            }
+            [_] => format!(
+                r#"{root}
+{{"Schema":"gentle-shell-user-install/v1","Destination":"{root}","Mode":"separate"}}"#
+            ),
+            _ => String::new(),
+        })
+    })
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    const ROOT: &str = "/home/ana/.local/share/gentle-shell/install";
+
+    /// The install's own Node starts the launcher, with its folders before
+    /// the login PATH whether `env` sets it or WSL's shims do.
+    #[test]
+    fn a_backends_managed_install_is_launched_with_its_own_node_and_path() {
+        let env = [("K".to_string(), "V".to_string())];
+        for choice in [
+            Backend::Wsl {
+                distro: "managed-launch-test".into(),
+            },
+            Backend::Command {
+                prefix: vec!["managed-launch-test".into()],
+            },
+        ] {
+            // Known answers: nothing is asked of a backend.
+            PATHS.get_or_probe(&choice, || Some("/usr/bin:/bin".into()));
+            SHELLS.get_or_probe(&choice, || Shell {
+                path: Some("/home/ana/.local/bin/gentle-shell".into()),
+                managed: Some(managed_at(ROOT)),
+            });
+            let spec = launch_spec(&choice, Path::new("/"), &env, &[]).unwrap();
+            assert!(spec.managed_by_gentle_ai(), "{choice:?}");
+            let node = format!("{ROOT}/runtime/node/bin/node");
+            let node = spec.args.iter().position(|arg| *arg == node).unwrap();
+            assert_eq!(spec.args[node + 2..][..2], ["--mode", "rpc"]);
+            assert!(spec.args[..node].iter().any(|arg| arg == "K=V"));
+            let path =
+                format!("{ROOT}/runtime/node/bin:{ROOT}/runtime/codegraph/bin:/usr/bin:/bin");
+            assert_eq!(
+                spec.args
+                    .iter()
+                    .filter(|arg| arg.trim_start_matches("PATH=") == path)
+                    .count(),
+                1,
+                "{:?}",
+                spec.args
+            );
+        }
+    }
+
+    /// A managed install's homes are its own whether or not its `--version`
+    /// answered; any other's follow the agent dir it names.
+    #[test]
+    fn a_managed_installs_homes_need_no_version() {
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let share = r"\\wsl.localhost\Ubuntu\home\ana\.local\share\gentle-shell\install";
+        let managed = managed_at(ROOT);
+        for home in [None, Some("/home/ana/.pi/agent")] {
+            assert_eq!(
+                homes_there(&wsl, Some(&managed), home),
+                Some(pi_rpc::Homes {
+                    agent: format!(r"{share}\agent").into(),
+                    config: format!(r"{share}\config").into(),
+                })
+            );
+        }
+        assert_eq!(homes_there(&wsl, None, None), None);
+        // A command's paths are read as they are: no share is looked up here.
+        let command = Backend::Command {
+            prefix: vec!["orb".into()],
+        };
+        assert_eq!(
+            homes_there(&command, None, Some("/home/ana/.pi/agent")).map(|homes| homes.agent),
+            Some("/home/ana/.pi/agent".into())
+        );
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {

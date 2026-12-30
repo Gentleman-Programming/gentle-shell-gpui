@@ -114,6 +114,7 @@ mod stats;
 mod status;
 mod telemetry;
 mod updates;
+mod voice;
 
 pub use auth::{AuthSource, AuthStatus, AuthType, ProviderAuth, ReloadCredentials};
 pub use background::{
@@ -140,10 +141,11 @@ pub use session_state::{
     SessionChangesSummary, SessionCommand, SessionCommands, SessionContext, SessionCost,
     SessionJobs, SessionModel, SessionModelProfile, SessionOrchestratorRoute,
     SessionPendingQuestion, SessionPermission, SessionProfileItem, SessionProfiles, SessionProject,
-    SessionQuestion, SessionQuestionOption, SessionRecentJob, SessionReview, SessionRoleRoute,
-    SessionRunningJob, SessionSection, SessionSections, SessionSnapshotEvent, SessionSpend,
-    SessionStats, SessionStatsModel, SessionTodo, SessionTodoItem, SessionTodoProgress,
-    SessionUsage, SessionUsageEntry, SessionUsageLimit, SessionUsageWindow, SessionWorktree,
+    SessionQuestion, SessionQuestionContext, SessionQuestionOption, SessionRecentJob,
+    SessionReview, SessionRoleRoute, SessionRunningJob, SessionSection, SessionSections,
+    SessionSnapshotEvent, SessionSpend, SessionStats, SessionStatsModel, SessionTodo,
+    SessionTodoItem, SessionTodoProgress, SessionUsage, SessionUsageEntry, SessionUsageLimit,
+    SessionUsageWindow, SessionWorktree,
 };
 pub use sessions::{
     ListSessionsQuery, MAX_SESSION_ID_UNITS, MAX_SESSIONS_LIMIT, SessionEntry, SessionList,
@@ -161,6 +163,11 @@ pub use telemetry::{Telemetry, TelemetryToggle};
 pub use updates::{
     PackageKind, PackageScope, PackageUpdate, PackageUpdateState, PackagesUpdate, PiUpdate,
     ShellChannel, ShellUpdate, UpdateState, UpdateStatus,
+};
+pub use voice::{
+    VoiceDownload, VoiceInstallResult, VoiceMicrophone, VoiceMicrophoneChoice,
+    VoiceMicrophoneUpdate, VoiceOkResult, VoiceSettings, VoiceSettingsChange, VoiceStatus,
+    VoiceTranscript, VoiceUpdate,
 };
 
 /// Schema of the inner request, response and event records.
@@ -205,6 +212,15 @@ pub enum DesktopMethod {
     SetConfig,
     ApplyProfile,
     GetJobOutput,
+    VoiceStatus,
+    VoiceInstall,
+    VoiceStart,
+    VoiceStop,
+    VoiceCancel,
+    VoiceSettings,
+    VoiceSetSettings,
+    VoiceTestStart,
+    VoiceTestStop,
     GetSubagentThread,
     ListSessions,
     SwitchSession,
@@ -229,9 +245,10 @@ pub enum DesktopMethod {
 impl DesktopMethod {
     /// Every method this client knows, in the order `capabilities` lists
     /// them on Gentle Shell 5.0.0 (the telemetry pair is last, as upstream
-    /// main lists it). Which ones a peer offers is only what its
-    /// `capabilities` say: Gentle Shell 4.8.0 offers fourteen of them.
-    pub const ALL: [Self; 34] = [
+    /// main lists it, and the voice slice follows `get_job_output`). Which
+    /// ones a peer offers is only what its `capabilities` say: Gentle Shell
+    /// 4.8.0 offers fourteen of them.
+    pub const ALL: [Self; 43] = [
         Self::Capabilities,
         Self::GetSnapshot,
         Self::GetConfig,
@@ -244,6 +261,15 @@ impl DesktopMethod {
         Self::ListJobs,
         Self::CancelJob,
         Self::GetJobOutput,
+        Self::VoiceStatus,
+        Self::VoiceInstall,
+        Self::VoiceStart,
+        Self::VoiceStop,
+        Self::VoiceCancel,
+        Self::VoiceSettings,
+        Self::VoiceSetSettings,
+        Self::VoiceTestStart,
+        Self::VoiceTestStop,
         Self::ApplyProfile,
         Self::ListSubagents,
         Self::CancelSubagent,
@@ -286,6 +312,15 @@ impl DesktopMethod {
             Self::SetConfig => "set_config",
             Self::ApplyProfile => "apply_profile",
             Self::GetJobOutput => "get_job_output",
+            Self::VoiceStatus => "voice_status",
+            Self::VoiceInstall => "voice_install",
+            Self::VoiceStart => "voice_start",
+            Self::VoiceStop => "voice_stop",
+            Self::VoiceCancel => "voice_cancel",
+            Self::VoiceSettings => "voice_settings",
+            Self::VoiceSetSettings => "voice_set_settings",
+            Self::VoiceTestStart => "voice_test_start",
+            Self::VoiceTestStop => "voice_test_stop",
             Self::GetSubagentThread => "get_subagent_thread",
             Self::ListSessions => "list_sessions",
             Self::SwitchSession => "switch_session",
@@ -312,7 +347,7 @@ impl DesktopMethod {
     /// constructor: the config methods name a store, never a path,
     /// `apply_profile` takes exactly its documented keys, and the methods with
     /// a required param (an id, a root and path, a review or
-    /// background-subagents change, a telemetry write) would only be refused by the server with
+    /// background-subagents change, a telemetry or voice settings write) would only be refused by the server with
     /// `{}`, so the generic `params` path is closed to them.
     fn requires_typed_params(self) -> bool {
         matches!(
@@ -327,6 +362,7 @@ impl DesktopMethod {
                 | Self::SetReviewMode
                 | Self::SetBackgroundSubagents
                 | Self::SetTelemetry
+                | Self::VoiceSetSettings
         )
     }
 
@@ -348,6 +384,15 @@ impl DesktopMethod {
             "set_config" => Ok(Self::SetConfig),
             "apply_profile" => Ok(Self::ApplyProfile),
             "get_job_output" => Ok(Self::GetJobOutput),
+            "voice_status" => Ok(Self::VoiceStatus),
+            "voice_install" => Ok(Self::VoiceInstall),
+            "voice_start" => Ok(Self::VoiceStart),
+            "voice_stop" => Ok(Self::VoiceStop),
+            "voice_cancel" => Ok(Self::VoiceCancel),
+            "voice_settings" => Ok(Self::VoiceSettings),
+            "voice_set_settings" => Ok(Self::VoiceSetSettings),
+            "voice_test_start" => Ok(Self::VoiceTestStart),
+            "voice_test_stop" => Ok(Self::VoiceTestStop),
             "get_subagent_thread" => Ok(Self::GetSubagentThread),
             "list_sessions" => Ok(Self::ListSessions),
             "switch_session" => Ok(Self::SwitchSession),
@@ -1224,6 +1269,46 @@ impl DesktopResponse {
         JobOutput::from_data(self.data()?)
     }
 
+    /// The response to `voice_status`.
+    pub fn voice_status(&self) -> Result<VoiceStatus, DesktopRpcError> {
+        VoiceStatus::from_data(self.data()?)
+    }
+
+    /// The response to `voice_install`: the download started; its progress
+    /// arrives through `voice_update`.
+    pub fn voice_install(&self) -> Result<VoiceInstallResult, DesktopRpcError> {
+        VoiceInstallResult::from_data(self.data()?)
+    }
+
+    /// The response to `voice_start`: the synchronous checks passed; the
+    /// recording state arrives through `voice_update`.
+    pub fn voice_start(&self) -> Result<VoiceOkResult, DesktopRpcError> {
+        VoiceOkResult::from_data(self.data()?)
+    }
+
+    /// The response to `voice_stop`: the worker was told to stop; the
+    /// transcript arrives through `voice_update`.
+    pub fn voice_stop(&self) -> Result<VoiceOkResult, DesktopRpcError> {
+        VoiceOkResult::from_data(self.data()?)
+    }
+
+    /// The response to `voice_cancel`: audio discarded without transcribing.
+    pub fn voice_cancel(&self) -> Result<VoiceOkResult, DesktopRpcError> {
+        VoiceOkResult::from_data(self.data()?)
+    }
+
+    /// The response to `voice_settings`, and to `voice_set_settings`: what
+    /// is saved now.
+    pub fn voice_settings(&self) -> Result<VoiceSettings, DesktopRpcError> {
+        VoiceSettings::from_data(self.data()?)
+    }
+
+    /// The response to `voice_test_start` and `voice_test_stop`; the test
+    /// itself travels in `voice_microphone`.
+    pub fn voice_test(&self) -> Result<VoiceOkResult, DesktopRpcError> {
+        VoiceOkResult::from_data(self.data()?)
+    }
+
     /// The response to `get_subagent_thread`.
     pub fn subagent_thread(&self) -> Result<SubagentThread, DesktopRpcError> {
         SubagentThread::from_data(self.data()?)
@@ -1358,6 +1443,22 @@ impl DesktopEvent {
     pub fn jobs_update(&self) -> Result<JobList, DesktopRpcError> {
         expect_event(self, "jobs_update")?;
         JobList::from_data(&self.data)
+    }
+
+    /// Decode the data of a `voice_update` event, verifying the exact event
+    /// name before the shape, exactly like [`Self::agents_update`]. The
+    /// payload is the `voice_status` shape plus the one-shot transcript when
+    /// a decode finishes.
+    pub fn voice_update(&self) -> Result<VoiceUpdate, DesktopRpcError> {
+        expect_event(self, "voice_update")?;
+        VoiceUpdate::from_data(&self.data)
+    }
+
+    /// Decode the data of a `voice_microphone` event, verifying the exact
+    /// event name before the shape, exactly like [`Self::agents_update`].
+    pub fn voice_microphone(&self) -> Result<VoiceMicrophoneUpdate, DesktopRpcError> {
+        expect_event(self, "voice_microphone")?;
+        VoiceMicrophoneUpdate::from_data(&self.data)
     }
 
     /// Decode the data of a `rate_limit` event, verifying the exact event
@@ -2428,6 +2529,9 @@ impl UsageLimit {
 pub struct UsageWindow {
     pub label: String,
     pub used_percent: f64,
+    /// The window has no ceiling. A usage source projects it as
+    /// `{ unlimited: true }` and omits `usedPercent` entirely.
+    pub unlimited: bool,
     pub window_seconds: f64,
     pub reset_at: UsageResetAt,
     pub used: Option<f64>,
@@ -2439,9 +2543,23 @@ impl UsageWindow {
         // An empty label is valid: NaN Cloud sends `""` for its billing-period
         // allowance, which the UI renders as "period". Missing or non-string
         // labels are still rejected by `string_field`.
+        let unlimited = optional_bool_field(data, "unlimited")?.unwrap_or(false);
+        // The percentage is required unless the window is unlimited: a source
+        // has nothing to report against no ceiling, so the exempt case reads
+        // as zero rather than rejecting the whole record.
+        let used_percent = match optional_finite_number_field(data, "usedPercent")? {
+            Some(percent) => percent,
+            None if unlimited => 0.0,
+            None => {
+                return Err(DesktopRpcError::MalformedPayload(
+                    "usedPercent must be a number".into(),
+                ));
+            }
+        };
         Ok(Self {
             label: string_field(data, "label")?,
-            used_percent: finite_number_field(data, "usedPercent")?,
+            used_percent,
+            unlimited,
             window_seconds: finite_number_field(data, "windowSeconds")?,
             reset_at: usage_reset_at_field(data, "resetAt")?,
             used: optional_finite_number_field(data, "used")?,
@@ -3911,6 +4029,45 @@ impl DesktopSession {
     /// Issue `get_job_output` with exactly `{ id }`.
     pub fn issue_get_job_output(&mut self, id: &str) -> Result<DesktopRequest, DesktopRpcError> {
         self.issue_with(DesktopMethod::GetJobOutput, job_output_params(id)?)
+    }
+
+    /// Issue `voice_status` with its empty params: the on-demand read at
+    /// session attach or reconnect.
+    pub fn issue_voice_status(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceStatus, json!({}))
+    }
+
+    /// Issue `voice_install` with its empty params. The app shows its own
+    /// confirmation first; progress arrives through `voice_update`.
+    pub fn issue_voice_install(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceInstall, json!({}))
+    }
+
+    /// Issue `voice_start` with its empty params. It answers immediately
+    /// after the synchronous checks; the recording state arrives through
+    /// `voice_update`.
+    pub fn issue_voice_start(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceStart, json!({}))
+    }
+
+    /// Issue `voice_stop` with its empty params. It answers immediately;
+    /// the transcript arrives through `voice_update`.
+    pub fn issue_voice_stop(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceStop, json!({}))
+    }
+
+    /// Issue `voice_cancel` with its empty params: discard audio without
+    /// transcribing, ok even when not recording.
+    pub fn issue_voice_cancel(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceCancel, json!({}))
+    }
+
+    /// Issue `voice_set_settings` with exactly the setting that changes.
+    pub fn issue_voice_set_settings(
+        &mut self,
+        change: &VoiceSettingsChange,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceSetSettings, change.params())
     }
 
     /// Issue `get_subagent_thread` with `{ id }` and, when given,

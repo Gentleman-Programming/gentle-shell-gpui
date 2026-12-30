@@ -187,6 +187,7 @@ pub struct Words {
     shell_missing: String,
     shell_no_pi: String,
     shell_no_version: String,
+    shell_source_checkout: String,
     shell_no_npm: String,
     shell_needs_go_prefix: String,
     shell_needs_go_suffix: String,
@@ -252,6 +253,7 @@ pub struct Words {
     music_downloading_soundfont: String,
     music_samples_in_place: String,
     music_stopping: String,
+    music_old_still_running: String,
     music_deleting: String,
     maestro_disconnecting: String,
     maestro_install_shell_first: String,
@@ -419,6 +421,7 @@ impl Words {
             shell_missing: text("setup.shell.missing"),
             shell_no_pi: text("setup.shell.no_pi"),
             shell_no_version: text("setup.shell.no_version"),
+            shell_source_checkout: text("setup.shell.source_checkout"),
             shell_no_npm: text("setup.shell.no_npm"),
             shell_needs_go_prefix: text("setup.shell.needs_go_prefix"),
             shell_needs_go_suffix: text("setup.shell.needs_go_suffix"),
@@ -481,6 +484,7 @@ impl Words {
             music_downloading_soundfont: text("setup.music.downloading_soundfont"),
             music_samples_in_place: text("setup.music.samples_in_place"),
             music_stopping: text("setup.music.stopping"),
+            music_old_still_running: text("setup.music.old_still_running"),
             music_deleting: text("setup.music.deleting"),
             maestro_disconnecting: text("setup.maestro.disconnecting"),
             maestro_install_shell_first: text("setup.maestro.install_shell_first"),
@@ -544,6 +548,7 @@ impl Words {
     fn text(&self, key: &'static str) -> String {
         match key {
             "setup.shell.no_version" => self.shell_no_version.clone(),
+            "setup.shell.source_checkout" => self.shell_source_checkout.clone(),
             "setup.install.no_second_copy" => self.install_no_second_copy.clone(),
             other => unreachable!("`{other}` is not a word the setup results build"),
         }
@@ -739,13 +744,14 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
 
 /// gentle-ai's managed install brings its own Node.js and Gentle AI, and
 /// gentle-ai is what repairs and updates it (its TUI, in a terminal), never
-/// the launcher's `upgrade` or `setup`: they would change files it verifies.
+/// the launcher's `upgrade` or `setup`, nor npm in a backend: they would
+/// change files it verifies, or install a second copy.
 fn for_managed_install(id: CheckId, status: Status, fix: Fix, words: &Words) -> (Status, Fix) {
     let ok = matches!(status, Status::Ok(_));
     match id {
         CheckId::Node if !ok => (Status::Ok(words.managed_node.clone()), Fix::None),
         CheckId::Go if !ok => (Status::Ok(words.managed_go.clone()), Fix::None),
-        CheckId::GentleShell | CheckId::Setup if fix == Fix::Auto => {
+        CheckId::GentleShell | CheckId::Setup if fix != Fix::None => {
             (status, Fix::Terminal("gentle-ai".into()))
         }
         _ => (status, fix),
@@ -849,14 +855,33 @@ pub fn install(
 
 /// Onboarding was never completed on this machine.
 pub fn first_run() -> bool {
-    let Some(path) = crate::shared::themes::store_path() else {
-        return true;
-    };
-    let done = std::fs::read_to_string(&path)
+    crate::shared::themes::store_path().is_none_or(|path| first_run_at(&path))
+}
+
+fn first_run_at(path: &Path) -> bool {
+    let done = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .is_some_and(|settings| settings["onboarding"]["done"] == true);
     !done
+}
+
+/// Who opens the app for the first time starts with its first theme
+/// (`themes::write_first`), not who left workspaces here without finishing
+/// the setup screen. Before `themes::init`, which reads it.
+pub fn choose_first_theme() {
+    if let Some(path) = crate::shared::themes::store_path() {
+        choose_first_theme_at(&path);
+    }
+}
+
+fn choose_first_theme_at(path: &Path) {
+    if first_run_at(path)
+        && !path.with_file_name("workspaces.json").exists()
+        && let Err(err) = crate::shared::themes::write_first(path)
+    {
+        eprintln!("gentle-shell-gpui: could not save the first theme: {err}");
+    }
 }
 
 /// Persist completion in the app's `settings.json` (`onboarding` key).
@@ -900,6 +925,63 @@ mod tests {
         assert_eq!(prefix_bin(prefix, true), prefix.to_path_buf());
     }
 
+    /// The settings file at the start with `before` in it (`None`: no file),
+    /// and after the first theme had its chance.
+    fn started_with(before: Option<&[u8]>) -> Option<Vec<u8>> {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+        }
+        choose_first_theme_at(&path);
+        std::fs::read(&path).ok()
+    }
+
+    #[test]
+    fn who_opens_the_app_for_the_first_time_gets_the_first_theme() {
+        let json = |text: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&text).unwrap();
+        // Only the theme: the sliders keep their defaults.
+        let kept = json(started_with(None).expect("saved at the start"));
+        assert_eq!(kept, json!({ "theme": "Rosefall Pink" }));
+        // Started before and never finished the onboarding: what is kept stays.
+        let kept = json(started_with(Some(br#"{"interfaceScale": 1.25}"#)).unwrap());
+        assert_eq!(
+            kept,
+            json!({ "interfaceScale": 1.25, "theme": "Rosefall Pink" })
+        );
+    }
+
+    #[test]
+    fn who_already_uses_the_app_keeps_what_they_see() {
+        for before in [
+            r#"{"onboarding": {"done": true}}"#,
+            r#"{"onboarding": {"done": true}, "theme": "Nord"}"#,
+            // Chose one without finishing the onboarding.
+            r#"{"theme": "Nord"}"#,
+        ] {
+            let after = started_with(Some(before.as_bytes()));
+            assert_eq!(after.as_deref(), Some(before.as_bytes()), "{before}");
+        }
+    }
+
+    /// S10: the setup screen can be closed without finishing it. Who left
+    /// workspaces from another day keeps the theme they saw.
+    #[test]
+    fn who_has_workspaces_never_gets_the_first_theme() {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        std::fs::write(dir.0.join("workspaces.json"), "{}").unwrap();
+        choose_first_theme_at(&path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_first_theme_leaves_a_settings_file_it_cannot_read() {
+        for before in [&b"{\"interfaceScale\": 1.25,}"[..], b"[]", b"", b"\xff\xfe"] {
+            assert_eq!(started_with(Some(before)).as_deref(), Some(before));
+        }
+    }
+
     /// A Windows machine with only gentle-ai's managed install: no Node or
     /// Go of its own, and gentle-ai, not the launcher, repairs the Shell.
     #[test]
@@ -923,6 +1005,22 @@ mod tests {
                 (missing(), Fix::Terminal("gentle-ai".into()))
             );
         }
+        // A backend's fixes are commands, the launcher's own or npm's.
+        for (id, command) in [
+            (GentleShell, "npm install -g gentle-pi"),
+            (GentleShell, "gentle-shell upgrade"),
+            (Setup, "gentle-shell setup"),
+        ] {
+            assert_eq!(
+                for_managed_install(id, missing(), Fix::Terminal(command.into()), &words),
+                (missing(), Fix::Terminal("gentle-ai".into()))
+            );
+        }
+        let ok = Status::Ok("gentle-shell 5.0.0".into());
+        assert_eq!(
+            for_managed_install(GentleShell, ok.clone(), Fix::None, &words),
+            (ok, Fix::None)
+        );
         assert_eq!(
             for_managed_install(Git, missing(), Fix::Auto, &words),
             (missing(), Fix::Auto)

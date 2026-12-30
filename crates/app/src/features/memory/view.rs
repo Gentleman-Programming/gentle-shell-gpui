@@ -182,6 +182,9 @@ impl Render for MemoryView {
                 let active = self.selected == Some(id);
                 let row = v_flex()
                     .id(("memory", id as u64))
+                    .role(Role::ListBoxOption)
+                    .aria_label(o.title.clone())
+                    .aria_selected(active)
                     .px_3()
                     .py_2()
                     .gap_1()
@@ -229,7 +232,8 @@ impl Render for MemoryView {
                                     .map(|p| format!(" · {p}"))
                                     .unwrap_or_default()
                             )),
-                    );
+                    )
+                    .test_support();
                 ui::appear(("memory-row", i), div().child(row)).into_any_element()
             })
             .collect();
@@ -480,11 +484,12 @@ impl Render for MemoryView {
                         d.child(self.project_picker(cx))
                     })
                     .when(self.loading, |d| {
-                        d.child(Spinner::new().small().color(ui::accent()))
+                        d.child(Spinner::new().small().color(ui::accent_icon()))
                     })
                     .child(
                         ActionButton::new("memory-close")
                             .debug_selector(|| "memory-close".into())
+                            .aria_label(language::text(cx, "ui.close"))
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
@@ -527,6 +532,7 @@ impl Render for MemoryView {
                                 };
                                 ui::segmented(
                                     "memory-scope",
+                                    language::text(cx, "memory.scope"),
                                     &scope,
                                     selected,
                                     cx.listener(|this, index: &usize, _, cx| {

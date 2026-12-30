@@ -20,8 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
+    ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -48,7 +49,13 @@ pub struct Palette {
     pub fg: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    /// Links and accent text: meets 4.5:1.
     pub accent: Hsla,
+    /// The accent on an icon: 3:1 is enough (WCAG 1.4.11), so it stays
+    /// closer to the theme's own color.
+    pub accent_icon: Hsla,
+    pub accent_icon_tinted: Hsla,
+    pub accent_icon_card: Hsla,
     pub accent_active: Hsla,
     pub accent_deep: Hsla,
     pub on_accent: Hsla,
@@ -149,12 +156,46 @@ impl Palette {
         let fg = ink(t.fg, AA_TEXT);
         let muted = ink(t.muted, AA_TEXT);
         let accent = ink(t.accent, AA_TEXT);
+        let accent_icon = ink(t.accent, AA_UI);
         let faint = ink(t.faint, AA_UI);
         let info = ink(t.info, AA_UI);
         let success = ink(t.success, AA_UI);
         let danger = ink(t.danger, AA_UI);
         let warning = ink(t.warning, AA_UI);
         let input = ink(t.border, AA_UI);
+        let (purple, teal) = (with_hue(info, 275.), with_hue(info, 172.));
+
+        // An accent icon also sits on washes that bring its backing closer
+        // to it. Each is its own color, so a deep accent is only lifted
+        // where the wash asks for it. The plain backings stay in: the hover
+        // of a washed control takes the wash away.
+        let wash = |tone: Rgb, amount: f32, below: Rgb| tone.over(f64::from(amount), below);
+        let mut tinted_backings = backings.clone();
+        tinted_backings.extend(
+            backings
+                .iter()
+                .map(|&b| wash(Rgb::hex(accent), ACCENT_WASH, b)),
+        );
+        let accent_icon_tinted = readable(Rgb::hex(t.accent), &tinted_backings, AA_UI).to_hex();
+        let mut card_backings = backings.clone();
+        let tones = [
+            info, success, warning, danger, accent, t.heading, muted, faint,
+        ]
+        .map(Rgb::hex)
+        .into_iter()
+        .chain([purple, teal].map(|c| {
+            let c = gpui_kit::Rgba::from(c);
+            Rgb([c.r, c.g, c.b].map(f64::from))
+        }));
+        for tone in tones {
+            for base in [surface_c, hover_c] {
+                for under in worst {
+                    let card = wash(tone, CARD_WASH, Rgb::hex(base).over(coverage, under));
+                    card_backings.extend([card, wash(tone, CARD_WASH, card)]);
+                }
+            }
+        }
+        let accent_icon_card = readable(Rgb::hex(t.accent), &card_backings, AA_UI).to_hex();
         let on_accent = readable(
             Rgb::hex(if t.light {
                 0xffffff
@@ -214,6 +255,9 @@ impl Palette {
             muted: solid(muted),
             faint: solid(faint),
             accent: solid(accent),
+            accent_icon: solid(accent_icon),
+            accent_icon_tinted: solid(accent_icon_tinted),
+            accent_icon_card: solid(accent_icon_card),
             accent_active: solid(t.accent_active),
             accent_deep: solid(accent_deep),
             on_accent: solid(on_accent),
@@ -224,8 +268,8 @@ impl Palette {
             danger_hover: solid(mix(danger, 0xffffff, 0.2)),
             danger_active: solid(mix(danger, 0x000000, 0.1)),
             warning: solid(warning),
-            purple: with_hue(info, 275.),
-            teal: with_hue(info, 172.),
+            purple,
+            teal,
             selection: color(mix(t.selection, accent_deep, 0.5), 0.6),
             // Menus, the palette and screens float over content: solid, whatever
             // the transparency, so the conversation behind never bleeds through.
@@ -251,6 +295,12 @@ impl Palette {
 /// of a theme (0.85 turned Solarized's blue and Gruvbox's orange pale); 1
 /// only fixes colors that fail on the theme's own background.
 pub const INK_COVERAGE: f64 = 0.92;
+
+/// The strongest wash of the accent an accent icon sits on.
+pub const ACCENT_WASH: f32 = 0.16;
+/// How much of its tone a diagram card's fill takes; a data model's header
+/// takes it twice, over the card.
+pub const CARD_WASH: f32 = 0.14;
 
 /// Panes, sidebars and screens.
 pub fn panel() -> Hsla {
@@ -293,6 +343,20 @@ pub fn faint() -> Hsla {
 /// Interactive accent: links, focus, selected state.
 pub fn accent() -> Hsla {
     themes::palette(|p| p.accent)
+}
+/// The accent on an icon or a spinner, never on text: held to 3:1 instead of
+/// 4.5:1, so a deep accent keeps its own color.
+pub fn accent_icon() -> Hsla {
+    themes::palette(|p| p.accent_icon)
+}
+/// [`accent_icon`] over a wash of the accent (a selected button or row, an
+/// icon's tile), up to [`ACCENT_WASH`].
+pub fn accent_icon_tinted() -> Hsla {
+    themes::palette(|p| p.accent_icon_tinted)
+}
+/// [`accent_icon`] on a diagram card, over [`CARD_WASH`] of any [`tint`].
+pub fn accent_icon_card() -> Hsla {
+    themes::palette(|p| p.accent_icon_card)
 }
 /// The brand color (the theme's accent; Gentle Shell's pink by default).
 pub fn petal() -> Hsla {
@@ -953,11 +1017,15 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
 }
 
 /// A clickable [`kbd`]: same cap, with a pointer and a hover; the caller adds
-/// `.on_click(...)` doing what the key does.
+/// `.on_click(...)` doing what the key does, a better `.aria_label(..)` when
+/// the cap alone ("↵", "esc") doesn't say it, and `.test_support()` last.
 pub fn key_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
-    kbd(text)
+    let text: SharedString = text.into();
+    kbd(text.clone())
         .id(id)
+        .role(Role::Button)
+        .aria_label(text)
         .cursor_pointer()
         .hover(|d| d.text_color(fg()).border_color(petal().opacity(0.6)))
 }
@@ -1126,7 +1194,8 @@ pub fn search_well(search: &gpui_kit::Entity<InputState>) -> Div {
 }
 
 /// An island picker row. Highlight follows the cursor, while the check marks
-/// the applied choice. The caller supplies the row content and click handler.
+/// the applied choice. The caller supplies the row content, its
+/// `.aria_label(..)` and click handler, and adds `.test_support()` last.
 pub fn picker_row(
     id: impl Into<ElementId>,
     highlighted: bool,
@@ -1137,6 +1206,8 @@ pub fn picker_row(
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(chosen)
         .w_full()
         .gap_2()
         .px_3()
@@ -1148,7 +1219,11 @@ pub fn picker_row(
         .children(icon.map(|icon| Icon::new(icon).xsmall().text_color(muted())))
         .child(content)
         .when(chosen, |d| {
-            d.child(Icon::new(IconName::Check).xsmall().text_color(accent()))
+            d.child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(accent_icon()),
+            )
         })
 }
 
@@ -1166,11 +1241,14 @@ pub fn accent_bar() -> Div {
 
 /// A full-width choice row of a dialog list (an extension's select, a
 /// sign-in method): a hover surface, and the [`accent_bar`] on the keyboard
-/// cursor. The caller adds the content and the click handler.
+/// cursor. The caller adds the content, its `.aria_label(..)` and the click
+/// handler, and `.test_support()` last.
 pub fn option_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
         .relative()
         .w_full()
         .gap_3()
@@ -1348,14 +1426,17 @@ impl PopoverKeys {
 /// are drawn as given, so a translated text fits: static ones pass as they
 /// are (`&["Off", "On"]`), owned ones as a slice of the texts (`&[String]`,
 /// `&Vec<String>`).
+/// `label` names the group for screen readers ("Theme, tab 2 of 3").
 pub fn segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &[impl Into<SharedString> + Clone],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         labels.iter().map(|label| (None, label.clone().into())),
         selected,
         on_select,
@@ -1364,14 +1445,17 @@ pub fn segmented(
 
 /// [`segmented`] with an icon before each label ("📁 This project",
 /// "🌐 All").
+/// `label` names the group for screen readers.
 pub fn segmented_icons(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: &[(IconName, impl Into<SharedString> + Clone)],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         options
             .iter()
             .map(|(icon, label)| (Some(*icon), label.clone().into())),
@@ -1382,13 +1466,17 @@ pub fn segmented_icons(
 
 fn segmented_options(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: impl Iterator<Item = (Option<IconName>, SharedString)>,
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
+        .id(id)
+        .role(Role::TabList)
+        .aria_label(label)
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -1404,6 +1492,9 @@ fn segmented_options(
             let on_select = on_select.clone();
             div()
                 .id((id, i))
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1438,13 +1529,23 @@ fn segmented_options(
                 .on_click(move |_, window, cx| on_select(&i, window, cx))
                 .when_some(icon, |d, icon| {
                     d.child(Icon::new(icon).xsmall().text_color(if active {
-                        accent()
+                        accent_icon()
                     } else {
                         faint()
                     }))
                 })
                 .child(label)
+                .test_support()
         }))
+}
+
+/// A control Tab reaches, with the app's keyboard focus: its 1 px border in
+/// [`petal`] while the keyboard is what brought it there. The element draws
+/// a border of its own (an [`ActionButton`] or [`segmented`] does).
+pub fn tab_stop<E: gpui_kit::InteractiveElement>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(petal()))
 }
 
 /// A fixed group of header actions. Flexible text and optional metadata
@@ -1455,8 +1556,11 @@ pub fn header_actions() -> Div {
 
 /// A full segmented selector when space permits, otherwise an icon-only
 /// menu with the same options and current selection.
+/// `label` names the group for screen readers and heads the menu button's
+/// tooltip, which also names that button.
 pub fn adaptive_segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &'static [&'static str],
     selected: Option<usize>,
     compact: bool,
@@ -1464,12 +1568,12 @@ pub fn adaptive_segmented(
 ) -> impl IntoElement {
     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
+    let label: SharedString = label.into();
     if compact {
         let on_select = std::rc::Rc::new(on_select);
-        let tooltip = selected.and_then(|index| labels.get(index)).map_or_else(
-            || "View mode".to_string(),
-            |label| format!("View mode: {label}"),
-        );
+        let tooltip = selected
+            .and_then(|index| labels.get(index))
+            .map_or_else(|| label.to_string(), |choice| format!("{label}: {choice}"));
         ActionButton::new(id)
             .ghost()
             .xsmall()
@@ -1490,7 +1594,7 @@ pub fn adaptive_segmented(
             })
             .into_any_element()
     } else {
-        segmented(id, labels, selected, on_select).into_any_element()
+        segmented(id, label, labels, selected, on_select).into_any_element()
     }
 }
 
@@ -1872,6 +1976,17 @@ pub fn prose_style() -> gpui_kit::component::text::TextViewStyle {
             ..Default::default()
         })
         .code_block(prose_code_block())
+        .table_cell(prose_table_cell())
+}
+
+/// A table cell in Markdown: the reader's own side padding at 100 %, set
+/// in pixels. The reader sizes a column for 12 px a side whatever the
+/// interface size but pads its cells in rems, so past 100 % the padding
+/// takes room from the text and the widest cell of each column wraps.
+/// 12 px is also whole device pixels at every quarter step of display
+/// scale, so rounding takes none either.
+pub fn prose_table_cell() -> gpui_kit::StyleRefinement {
+    gpui_kit::StyleRefinement::default().px(px(12.))
 }
 
 /// The solid backing of the agent's code spans (see [`prose_style`]),
@@ -1959,6 +2074,54 @@ pub fn shimmer(text: impl Into<SharedString>, base: Hsla, highlight: Hsla) -> Di
         .child(frames_every(SLOW_FRAME))
 }
 
+/// A live one-line title that changes in place: for a moment after `before`
+/// gave way to `title`, the old one leaves upward (160 ms) while the new one
+/// rises into its place (240 ms). Both [`shimmer`]; what doesn't fit ends in
+/// an ellipsis. Pass no `before` with reduced motion.
+#[track_caller]
+pub fn relay(
+    title: SharedString,
+    before: Option<(SharedString, std::time::Instant)>,
+    base: Hsla,
+    highlight: Hsla,
+) -> Div {
+    const LEAVE: f32 = 0.16;
+    const ENTER: f32 = 0.24;
+    const FRAME: Duration = Duration::from_millis(16);
+    let line = |text| {
+        shimmer(text, base, highlight)
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+    };
+    let box_ = div().relative().min_w_0().overflow_hidden();
+    let Some((before, since)) = before
+        .map(|(before, at)| (before, at.elapsed().as_secs_f32()))
+        .filter(|(_, since)| *since < ENTER)
+    else {
+        return box_.child(line(title));
+    };
+    let entered = ease_out_quint()(since / ENTER);
+    box_.child(
+        line(title)
+            .relative()
+            .top(px((1. - entered) * 12.))
+            .opacity(entered),
+    )
+    .when(since < LEAVE, |d| {
+        let left = ease_out_quint()(since / LEAVE);
+        d.child(
+            line(before)
+                .absolute()
+                .left_0()
+                .top(px(left * -10.))
+                .opacity(1. - left),
+        )
+    })
+    .child(frames_every(FRAME))
+}
+
 /// A short bright streak orbiting a rounded box clockwise, its tail fading
 /// out, for work in progress (round the composer's action button while the
 /// agent works). It fills its bounds; `radius` is their corner radius,
@@ -1981,7 +2144,8 @@ pub fn orbit(color: Hsla, radius: Rems) -> Div {
         .child(frames_every(SLOW_FRAME))
 }
 
-/// A sidebar section tab: inactive sections are icons, the active one has a label.
+/// A sidebar section tab: inactive sections are icons, the active one has a
+/// label. The caller adds the click handler and `.test_support()` last.
 pub(crate) fn sidebar_section_tab(
     icon: IconName,
     label: impl Into<SharedString>,
@@ -1991,6 +2155,9 @@ pub(crate) fn sidebar_section_tab(
     let label: SharedString = label.into();
     h_flex()
         .id(label.clone())
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
         .h(rems(26. / 16.))
         .min_w(rems(32. / 16.))
         .px_2()
@@ -2261,6 +2428,54 @@ mod tests {
         let unset = RwLock::new(None);
         assert_eq!(chosen_or_default(&unset), default_mono());
         assert!(DEFAULT_MONO_CANDIDATES.contains(&default_mono().as_ref()));
+    }
+
+    /// A table with room to spare keeps every cell on one line, at every
+    /// interface size and on displays of any usual scale.
+    #[gpui_kit::test]
+    fn a_table_cell_that_fits_stays_on_one_line(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::text::TextView;
+        use gpui_kit::{Context, IntoElement, Render, Window};
+
+        struct Tables;
+        impl Render for Tables {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let table = |name: &'static str, text: &'static str| {
+                    div()
+                        .debug_selector(move || name.into())
+                        .w(px(900.))
+                        .text_size(rems(14. / 16.))
+                        .child(TextView::markdown(name, text).style(prose_style()))
+                };
+                div()
+                    .child(table("short", "|a|b|c|\n|-|-|-|\n|a|b|c|\n|a|b|c|"))
+                    .child(table(
+                        "words",
+                        "|Origen|Prendidos|POST|\n|-|-|-|\n|WWWWWWWWW|angostas|2.3260|\n|123456789|anchas|12|",
+                    ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| Tables);
+        for percent in (gentle_core::interface_size::MIN..=gentle_core::interface_size::MAX)
+            .step_by(gentle_core::interface_size::STEP.into())
+        {
+            for scale in [1., 1.25, 1.5, 1.75, 2., 2.25] {
+                cx.simulate_scale_factor_change(scale);
+                cx.update(|window, _| {
+                    window.set_rem_size(px(REM_AT_100 * f32::from(percent) / 100.));
+                    window.refresh();
+                });
+                cx.run_until_parked();
+                let mut height = |name| cx.debug_bounds(name).expect(name).size.height;
+                assert_eq!(
+                    height("words"),
+                    height("short"),
+                    "a cell wrapped at {percent} % on a display at {scale}"
+                );
+            }
+        }
     }
 
     /// A hand-made popover's keys, in a window: a list starting on row 1, a
@@ -2689,6 +2904,7 @@ mod tests {
             ("fg", p.fg, AA_TEXT),
             ("muted", p.muted, AA_TEXT),
             ("accent", p.accent, AA_TEXT),
+            ("accent_icon", p.accent_icon, AA_UI),
             ("faint", p.faint, AA_UI),
             ("info", p.info, AA_UI),
             ("success", p.success, AA_UI),
@@ -2706,6 +2922,49 @@ mod tests {
                 (name, worst, target)
             })
             .collect();
+        // Accent icons over a wash of the accent, on any backing.
+        let icon_on = |icon: Hsla, washed: &[Rgb]| {
+            washed
+                .iter()
+                .map(|&b| ratio(split(icon).0, b))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let washed: Vec<_> = [0., 0.08, 0.12, 0.14, ACCENT_WASH]
+            .iter()
+            .flat_map(|&wash| backings.iter().map(move |&b| (wash, b)))
+            .map(|(wash, b)| over(p.accent.opacity(wash), b))
+            .collect();
+        out.push((
+            "accent_icon_tinted",
+            icon_on(p.accent_icon_tinted, &washed),
+            AA_UI,
+        ));
+        // And on diagram cards: any tone over the surface or its hover, and
+        // once more in a data model's header.
+        let tones = [
+            p.info,
+            p.success,
+            p.warning,
+            p.danger,
+            p.purple,
+            p.teal,
+            p.accent,
+            p.champagne,
+            p.muted,
+            p.faint,
+        ];
+        let mut cards = Vec::new();
+        for tone in tones.map(|tone| tone.opacity(CARD_WASH)) {
+            for base in [p.surface, p.surface_hover] {
+                let card = over(tone, over(base, pane));
+                cards.extend([card, over(tone, card)]);
+            }
+        }
+        out.push((
+            "accent_icon_card",
+            icon_on(p.accent_icon_card, &cards),
+            AA_UI,
+        ));
         // Labels on accent buttons.
         out.push((
             "on_accent",
@@ -2753,6 +3012,44 @@ mod tests {
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let p = Palette::new(cute, Glass::DEFAULT);
         assert_eq!(p.fg, Hsla::from(rgb(cute.fg)));
+    }
+
+    #[test]
+    fn a_deep_accent_keeps_its_color_on_icons_but_not_on_text() {
+        // #ff0036 reads at 3:1 on dark glass but not at 4.5:1: icons take
+        // it as it is, links are lightened.
+        use gentle_core::contrast::{AA_UI, WORST_BACKDROPS};
+        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let mut theme = catalog
+            .iter()
+            .find(|t| t.name == "Gentleman-Cute")
+            .unwrap()
+            .clone();
+        (theme.bg, theme.accent) = (0x0a0a0a, 0xff0036);
+        theme.raised = 0x1a1a1a;
+        let p = Palette::new(&theme, Glass::DEFAULT);
+        assert_eq!(p.accent_icon, Hsla::from(rgb(0xff0036)));
+        assert_ne!(p.accent, p.accent_icon);
+
+        // An accent too dark for an icon is still lifted to 3:1.
+        theme.accent = 0x400010;
+        let p = Palette::new(
+            &theme,
+            Glass {
+                opacity: 1.,
+                ..clear_at(0.6)
+            },
+        );
+        assert_ne!(p.accent_icon, Hsla::from(rgb(0x400010)));
+        for backdrop in WORST_BACKDROPS {
+            // On plain backings, accent washes and diagram cards alike.
+            for icon in contrasts(&p, backdrop, false)
+                .into_iter()
+                .filter(|(role, ..)| role.starts_with("accent_icon"))
+            {
+                assert!(icon.1 >= AA_UI, "{icon:?} over #{backdrop:06x}");
+            }
+        }
     }
 
     #[test]
