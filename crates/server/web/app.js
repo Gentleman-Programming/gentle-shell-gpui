@@ -7295,7 +7295,8 @@ function pagesScreen() {
 
   // The page on port `number` of machine `id`, the host without one.
   const known = (number, id) => {
-    const one = id ? others.find((other) => other.id === id) || { id, name: id } : here;
+    // Out of the list since: by the name it was chosen by.
+    const one = id ? others.find((other) => other.id === id) || { id, name: offered.find(([value]) => value === id)?.[1] || id } : here;
     return one.pages?.find((page) => page.port === number) || pageOf(one, { port: number });
   };
   const pageOf = ({ id, name }, page) => (id ? { ...page, machine: id, on: name } : page);
@@ -7377,16 +7378,16 @@ function pagesScreen() {
 
   // The machines a port typed by hand can be of, and the one chosen whatever
   // became of it: it never turns into the host's by itself.
-  let offered = '';
+  let offered = [];
   function drawChoices() {
     const chosen = where.value || '';
     const open = others.filter(({ id, reason }) => !reason || reason === 'late' || id === chosen);
     const choices = [['', hostName()], ...open.map(({ id, name }) => [id, name])];
     // Out of the list since: the host says so when it is asked for.
-    if (!choices.some(([id]) => id === chosen)) choices.push(JSON.parse(offered).find(([id]) => id === chosen));
+    if (!choices.some(([id]) => id === chosen)) choices.push(offered.find(([id]) => id === chosen));
     // Only when they change: it may be open under a finger.
-    if (JSON.stringify(choices) === offered) return;
-    offered = JSON.stringify(choices);
+    if (JSON.stringify(choices) === JSON.stringify(offered)) return;
+    offered = choices;
     where.replaceChildren(...choices.map(([value, name]) => h('option', { value }, name)));
     where.value = chosen;
     machine.hidden = choices.length === 1;

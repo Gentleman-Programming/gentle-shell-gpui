@@ -10433,6 +10433,7 @@ test('a port typed by hand is the host’s, or of the machine chosen, which a ne
   await v.type('5173');
   await settled();
   assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });
+  assert.equal(v.alert(), 'Couldn’t open :5173 · box: Nothing answers on that port.', 'by its name still');
 });
 
 test('a refusal’s reason is said in the phone’s words, else in the host’s', async (t) => {
