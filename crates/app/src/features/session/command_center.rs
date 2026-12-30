@@ -825,12 +825,12 @@ impl SessionView {
         self.history.marks().iter().chain(live)
     }
 
-    /// Open `resource` where the links of its conversation do. A file or a
-    /// local page of another machine isn't here: its address is copied.
+    /// Open `resource` where the links of its conversation do. A file of
+    /// another machine isn't here: its path is copied.
     pub(crate) fn open_resource(&mut self, resource: &Resource, cx: &mut Context<Self>) {
         let at = resource.at.clone();
         match resource.kind {
-            Kind::File | Kind::Local if self.is_remote() => self.copy_text(at, cx),
+            Kind::File if self.is_remote() => self.copy_text(at, cx),
             Kind::File => {
                 if let Some(found) = self.paths.of_tool(&at) {
                     cx.emit(SessionEvent::OpenFile {
@@ -839,6 +839,7 @@ impl SessionView {
                     });
                 }
             }
+            _ if self.is_its_machines(&at) => cx.emit(SessionEvent::OpenWeb(at)),
             _ if self.is_remote() || external::agent_pages(cx).outside() => {
                 external::open(&at, cx);
             }

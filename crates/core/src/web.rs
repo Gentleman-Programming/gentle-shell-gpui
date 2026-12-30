@@ -148,6 +148,15 @@ pub fn local_address(url: &str) -> Option<LocalAddress> {
     Some(LocalAddress::Closed { why, address })
 }
 
+/// `path` (with its query and fragment) on the server of the web page `url`,
+/// and nothing else of it; `None` when `url` isn't a page's.
+pub fn on_its_server(url: &str, path: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let page = url.join(path).ok()?;
+    let same = matches!(url.scheme(), "http" | "https") && url.origin() == page.origin();
+    same.then(|| page.into())
+}
+
 /// Whether two URLs show the same page, so one browser card serves both: the
 /// same scheme, host and port (any letter case) and the same path, query and
 /// fragment, a trailing `/` aside.
@@ -183,7 +192,8 @@ pub fn loadable_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Closed, LocalAddress, http_url, loadable_url, local_address, loopback_url, same_page,
+        Closed, LocalAddress, http_url, loadable_url, local_address, loopback_url, on_its_server,
+        same_page,
     };
 
     // The cases of `crates/server/web/tests/links.test.mjs`.
@@ -282,6 +292,21 @@ mod tests {
             "",
         ] {
             assert_eq!(local_address(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_path_on_a_pages_server_keeps_nothing_else_of_it() {
+        let once = "https://h.ts.net:8444/__gentle/open?code=secret";
+        for (path, page) in [
+            ("/", "https://h.ts.net:8444/"),
+            ("/docs?a=1#b", "https://h.ts.net:8444/docs?a=1#b"),
+        ] {
+            assert_eq!(on_its_server(once, path).as_deref(), Some(page));
+        }
+        assert_eq!(on_its_server(once, "//elsewhere/"), None);
+        for url in ["", "garbage", "file:///tmp/a", "http://localhost:$"] {
+            assert_eq!(on_its_server(url, "/"), None, "{url}");
         }
     }
 

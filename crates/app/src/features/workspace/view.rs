@@ -1513,6 +1513,7 @@ pub(super) mod tests {
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,
+                    opening_pages: Vec::new(),
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
@@ -4431,6 +4432,7 @@ exec /bin/cat >/dev/null
                         _surge_end: None,
                         stages: Vec::new(),
                         next_stage: 1,
+                        opening_pages: Vec::new(),
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
@@ -4900,7 +4902,6 @@ exec /bin/cat >/dev/null
                         path: ws.root().join("fixture.rs"),
                         line: None,
                     },
-                    SessionEvent::OpenWeb("http://localhost:3000".into()),
                     SessionEvent::OpenMemory(Default::default()),
                     SessionEvent::OpenScreen(Screen::Changes),
                     SessionEvent::OpenScreen(Screen::Tower),
@@ -4962,33 +4963,6 @@ exec /bin/cat >/dev/null
                 assert!(ws.stages[0].shown, "remote: {remote}, shown at once");
                 assert_eq!(ws.stages[0].panel.read(cx).url(), PAGE);
                 assert_eq!(ws.focused_pane(), pane);
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn a_link_to_the_machine_itself_opens_nothing_in_a_remote_tab(cx: &mut TestAppContext) {
-        use crate::features::session::SessionEvent;
-        use gpui_kit::component::WindowExt as _;
-
-        let (workspace, mut cx) = with_remote_tab(cx);
-        let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
-        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
-        for url in [
-            "http://localhost:3000",
-            "http://127.0.0.1:5173/app",
-            "https://[::1]:8443/",
-        ] {
-            let before = cx.update(|window, cx| window.notifications(cx).len());
-            cx.update(|_, cx| {
-                session.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(url.into())))
-            });
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                assert_eq!(window.notifications(cx).len(), before + 1, "{url}");
-                let ws = workspace.read(cx);
-                assert!(ws.stages.is_empty(), "{url}");
-                assert_eq!(ws.panes.len(), panes, "{url}");
             });
         }
     }

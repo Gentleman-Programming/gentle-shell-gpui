@@ -67,6 +67,27 @@ impl SessionView {
         self.backend.pending_prompt = Some(prompt.into());
     }
 
+    /// The person sends `text` from its composer.
+    #[cfg(unix)]
+    pub(crate) fn sends(
+        &mut self,
+        text: &str,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        self.composer
+            .update(cx, |composer, cx| composer.set_value(text, window, cx));
+        self.submit(window, cx);
+    }
+
+    /// Its backend shows another conversation than before.
+    #[cfg(unix)]
+    pub(crate) fn shows_another(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.identity.identified("one");
+        self.identity.identified("another");
+        self.sync_chrome(cx);
+    }
+
     /// What its composer holds.
     #[cfg(unix)]
     pub(crate) fn written(&self, cx: &gpui_kit::App) -> String {

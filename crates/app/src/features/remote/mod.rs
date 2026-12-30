@@ -51,6 +51,7 @@ pub(crate) use agents::{
     turn_on as turn_agents_on,
 };
 pub use gentle_core::remote_machines::Machine as SavedMachine;
+pub(crate) use links::{MachinePage, Made, NoLink, open_page_called, page_link};
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};

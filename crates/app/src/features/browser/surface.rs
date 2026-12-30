@@ -105,6 +105,9 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// The address of one use the page is being opened by; see
+    /// [`Self::open_once`].
+    opening: super::Opening,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
 }
@@ -149,6 +152,7 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            opening: Default::default(),
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
         }
@@ -169,6 +173,41 @@ impl WebSurface {
         if let Some(popups) = &self.popups {
             let _ = popups.try_send(url.to_string());
         }
+    }
+
+    /// Tell `opened` once a page opened with [`Self::open_once`] is at its own
+    /// address, or won't be. Takes effect on the next native view.
+    pub(super) fn follow_opening(&mut self, opened: async_channel::Sender<super::Opened>) {
+        self.opening.opened = Some(opened);
+    }
+
+    /// Open the page at `url` by `once`, an address that opens it one time and
+    /// takes the browser there: whoever has it opens it, so it is forgotten as
+    /// soon as the page left it.
+    pub fn open_once(&mut self, once: &str, url: String, cx: &mut Context<Self>) {
+        self.url = url;
+        let once = gentle_core::web::loadable_url(once);
+        if let (Some(view), Some(once)) = (&self.view, &once) {
+            view.load_url(once);
+        }
+        self.opening.once.replace(once);
+        cx.notify();
+    }
+
+    /// The page is still being opened by an address of one use.
+    pub fn is_opening(&self) -> bool {
+        self.opening.once.borrow().is_some()
+    }
+
+    /// It is `once` that opens the page.
+    pub(super) fn opens_by(&self, once: &str) -> bool {
+        self.opening.once.borrow().as_deref() == Some(once)
+    }
+
+    /// What the native view does when the page goes to `url`, for tests.
+    #[cfg(test)]
+    pub(crate) fn went_to(&self, url: &str) {
+        self.opening.went_to(url);
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -216,6 +255,7 @@ impl WebSurface {
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.profile != profile {
             self.profile = profile;
+            self.opening.forget();
             #[cfg(target_os = "macos")]
             self.release_keyboard(cx);
             self.view = None;
@@ -315,6 +355,7 @@ impl WebSurface {
     /// The page went to `url` by itself (an agent's click, a redirect): a
     /// view built later starts there instead of where it was last sent.
     pub fn follow(&mut self, url: String) {
+        self.opening.forget();
         self.url = url;
     }
 
@@ -322,6 +363,7 @@ impl WebSurface {
     /// can parse keeps the current page.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
         let Some(page) = loadable(&url) else { return };
+        self.opening.forget();
         if let Some(view) = &self.view {
             if url == self.url {
                 view.reload();
@@ -339,6 +381,7 @@ impl WebSurface {
     /// current page.
     pub fn load(&mut self, url: String, cx: &mut Context<Self>) {
         let Some(page) = loadable(&url) else { return };
+        self.opening.forget();
         if let Some(view) = &self.view {
             view.load_url(&page);
         }
@@ -442,6 +485,8 @@ impl WebSurface {
             self.view = None;
             self._pump = None;
             self._parking = None;
+            // Maybe used already: the page opens at its own address.
+            self.opening.forget();
         }
         cx.notify();
     }
@@ -526,14 +571,19 @@ impl WebSurface {
         };
         self.creating = true;
         let url = self.url.clone();
+        let once = self.opening.once.borrow().clone();
         // A page no web view can parse opens blank; its address stays.
-        let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
+        let page = once
+            .clone()
+            .or_else(|| loadable(&url))
+            .unwrap_or_else(|| "about:blank".into());
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            opening: self.opening.clone(),
         };
         let background = page_background();
         let handle = window.window_handle();
@@ -567,9 +617,13 @@ impl WebSurface {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
                             // The page moved on while the view was starting.
-                            if surface.url != url
-                                && let Some(page) = loadable(&surface.url)
-                            {
+                            let next = surface.opening.once.borrow().clone();
+                            let next = match next {
+                                Some(next) => (Some(&next) != once.as_ref()).then_some(next),
+                                None if surface.url != url => loadable(&surface.url),
+                                None => None,
+                            };
+                            if let Some(page) = next {
                                 view.load_url(&page);
                             }
                             // A parked page gets its size right away; a shown

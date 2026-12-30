@@ -49,7 +49,7 @@ pub(super) struct Stage {
     origin: Option<PaneId>,
     /// What the tray last drew for it: title and address. The page's own
     /// redraws only redraw the window when this changes.
-    summary: (String, String),
+    pub(super) summary: (String, String),
     _subscriptions: [Subscription; 2],
 }
 
@@ -99,7 +99,7 @@ impl Stage {
     /// What the tray shows for it: title and address.
     fn summary(panel: &Entity<BrowserPanel>, cx: &App) -> (String, String) {
         let panel = panel.read(cx);
-        (panel.title(cx), address(panel.url()))
+        (panel.title(cx), panel.address(cx))
     }
 }
 
@@ -113,13 +113,6 @@ const OPENED_OUTSIDE: &str = "the in-app browser can't run here: it needs X11 an
      window is on Wayland. The page was sent to the user's own browser instead, where \
      gentle-browser can't read or drive it; don't open it again";
 
-/// A URL without its scheme, for status lines.
-fn address(url: &str) -> String {
-    url.trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .to_string()
-}
-
 impl Workspace {
     // ── Opening ─────────────────────────────────────────────────────────────
 
@@ -132,13 +125,23 @@ impl Workspace {
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
-    /// The card that shows `url` to the user. One in the split of a tab isn't
-    /// on the Command center, which stays: the page gets a card beside it.
+    /// The card that shows `url` to the user ([`Self::stage_that`]).
     fn stage_in_sight(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stage_that(|panel| same_page(panel.url(), url), cx)
+    }
+
+    /// The card whose page `is` the one the user asks for. One in the split of
+    /// a tab isn't on the Command center, which stays: the page gets a card
+    /// beside it.
+    pub(super) fn stage_that(
+        &self,
+        is: impl Fn(&BrowserPanel) -> bool,
+        cx: &App,
+    ) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
             .filter(|stage| self.home.is_none() || stage.panel.read(cx).pane().is_none())
-            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .find(|stage| is(stage.panel.read(cx)))
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
@@ -291,7 +294,7 @@ impl Workspace {
         self.add_stage(panel, None, true, window, cx);
     }
 
-    fn add_stage(
+    pub(super) fn add_stage(
         &mut self,
         panel: Entity<BrowserPanel>,
         origin: Option<PaneId>,
@@ -353,6 +356,10 @@ impl Workspace {
                         BrowserEvent::Promote => this.promote_browser(panel, window, cx),
                         BrowserEvent::Hide => this.set_stage_shown(id, false, window, cx),
                         BrowserEvent::Close => this.remove_stage(id, window, cx),
+                        BrowserEvent::LinkRefused => {
+                            this.remove_stage(id, window, cx);
+                            super::machine_pages::link_refused(panel, window, cx);
+                        }
                         BrowserEvent::ReorderDock(source) => {
                             this.reorder_browser_dock(*source, id, cx)
                         }
@@ -450,7 +457,7 @@ impl Workspace {
         None
     }
 
-    fn set_stage_shown(
+    pub(super) fn set_stage_shown(
         &mut self,
         id: u64,
         shown: bool,
@@ -461,6 +468,11 @@ impl Workspace {
             return;
         };
         let panel = self.stages[index].panel.clone();
+        // Its page never got there, and hidden it can't: the address that
+        // opens it is good once.
+        if !shown && panel.read(cx).is_opening(cx) {
+            return self.remove_stage(id, window, cx);
+        }
         // Its card can't show the page: it opens outside, and the card stays
         // in the tray. A blank card has only its address field to show.
         if shown && external::window_on_wayland(cx) && !panel.read(cx).url().is_empty() {
@@ -491,7 +503,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn hide_all_stages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hide_all_stages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown: Vec<_> = self
             .stages
             .iter()
@@ -523,6 +535,7 @@ impl Workspace {
     /// stage, and ends its agent where a server runs it
     /// (`SessionView::close_agent`).
     pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
+        self.stop_opening(|opening| opening.from.pane == id, cx);
         if let Some(agent) = self.pane_agent(id, cx) {
             agent.update(cx, |agent, cx| agent.close_agent(cx));
         }
@@ -796,7 +809,7 @@ impl Workspace {
             .map_or_else(|| (index + 1).to_string(), str::to_string)
     }
 
-    fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
+    pub(super) fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
         self.stages
             .iter()
             .map(|stage| {
@@ -1830,6 +1843,7 @@ mod tests {
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,
+                    opening_pages: Vec::new(),
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,

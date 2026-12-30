@@ -31,6 +31,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::remote::MachinePage;
 use crate::shared::floating::{self, CardState, DragKind, Mode};
 use crate::shared::language;
 use crate::shared::pane::{PaneId, PaneItem, PaneKind};
@@ -123,10 +124,59 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
+/// Where the host's gateway sends a browser whose address of one use it
+/// refuses, on the server of that address: why follows (`REFUSED` in
+/// `gentle-shell-server`'s `gateway.rs`).
+const REFUSED: &str = "/__gentle/refused/";
+
+/// What came of opening a page by an address of one use.
+enum Opened {
+    /// The page is there.
+    There,
+    /// The gateway refused this one.
+    Refused(String),
+}
+
+/// The address of one use a page is being opened by, until it leaves it, and
+/// who is told then.
+#[derive(Clone, Default)]
+struct Opening {
+    once: Rc<std::cell::RefCell<Option<String>>>,
+    opened: Option<async_channel::Sender<Opened>>,
+}
+
+impl Opening {
+    fn forget(&self) {
+        self.once.take();
+    }
+
+    /// The page is at `url`. Where it went isn't told: a sign-in on the way
+    /// may carry the address in its own.
+    fn went_to(&self, url: &str) {
+        let left = |once: &String| once != url && gentle_core::web_browsers::is_web_url(url);
+        let Some(once) = self.once.borrow().clone().filter(left) else {
+            return;
+        };
+        let (server, path) = gentle_core::web::page_key(url);
+        let refused = server == gentle_core::web::page_key(&once).0 && path.starts_with(REFUSED);
+        let came = if refused {
+            // Still being opened: its card says nothing else until it goes.
+            Opened::Refused(once)
+        } else {
+            self.forget();
+            Opened::There
+        };
+        if let Some(opened) = &self.opened {
+            let _ = opened.try_send(came);
+        }
+    }
+}
+
 /// What a page tells its browser card, when the card listens.
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    opening: Opening,
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -215,6 +265,11 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
             }
             wry::NewWindowResponse::Deny
         }),
+        None => builder,
+    };
+    let opening = relays.opening;
+    let builder = match opening.opened {
+        Some(_) => builder.with_on_page_load_handler(move |_, url| opening.went_to(&url)),
         None => builder,
     };
     match relays.escapes {
@@ -516,6 +571,8 @@ pub enum BrowserEvent {
     ReorderDock(EntityId),
     /// Docked or floated: the window lays its cards out again.
     Layout,
+    /// The address of one use its page was being opened by was refused.
+    LinkRefused,
 }
 
 #[derive(Clone)]
@@ -590,6 +647,9 @@ pub struct BrowserPanel {
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
+    /// The page of another machine it shows, opened from a link of one of its
+    /// sessions.
+    machine_page: Option<MachinePage>,
     /// The name an agent opened it with (`gentle-browser open --name`).
     name: Option<String>,
     /// An agent drives it: the header says so, and the page keeps running
@@ -624,6 +684,8 @@ pub struct BrowserPanel {
     _escapes: Task<()>,
     /// Pages the page opens in a new window: they load here.
     _popups: Task<()>,
+    /// Its page got to its own address ([`Self::open_machine_page`]).
+    _opened: Task<()>,
 }
 
 #[derive(Default)]
@@ -685,9 +747,11 @@ impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
         let (popups, popped) = async_channel::bounded::<String>(8);
+        let (opening, opened) = async_channel::unbounded();
         let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(popups);
+            surface.follow_opening(opening);
             surface.relay_escape(escapes);
             surface
         });
@@ -708,9 +772,26 @@ impl BrowserPanel {
                 }
             }
         });
+        let opened = cx.spawn(async move |this, cx| {
+            while let Ok(came) = opened.recv().await {
+                let told = this.update(cx, |this: &mut Self, cx| match came {
+                    Opened::There => cx.notify(),
+                    Opened::Refused(once) => {
+                        // Unless another one opens it since.
+                        if this.surface.read(cx).opens_by(&once) {
+                            cx.emit(BrowserEvent::LinkRefused);
+                        }
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             url,
             label,
+            machine_page: None,
             name: None,
             driven: false,
             repository: None,
@@ -735,6 +816,7 @@ impl BrowserPanel {
             focus: cx.focus_handle(),
             _escapes: escaped,
             _popups: popped,
+            _opened: opened,
         }
     }
 
@@ -1021,8 +1103,71 @@ impl BrowserPanel {
             self.surface
                 .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
+            self.machine_page = None;
             cx.notify();
         }
+    }
+
+    /// Show `page`, at `address`, opening it by `once`, which opens it one
+    /// time: that one is never shown, copied nor listed. Until the page is at
+    /// its address the card says only which it is.
+    pub(crate) fn open_machine_page(
+        &mut self,
+        page: MachinePage,
+        address: String,
+        once: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.surface.update(cx, |surface, cx| {
+            surface.open_once(once, address.clone(), cx)
+        });
+        self.url = address;
+        self.label = None;
+        self.editing = None;
+        self.address_field = None;
+        self.machine_page = Some(page);
+        cx.notify();
+    }
+
+    pub(crate) fn machine_page(&self) -> Option<&MachinePage> {
+        self.machine_page.as_ref()
+    }
+
+    /// `page` has `address` now: what this card had there is another's, so it
+    /// isn't called by its own any more.
+    pub(crate) fn address_taken(
+        &mut self,
+        page: &MachinePage,
+        address: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let server = |url| gentle_core::web::page_key(url).0;
+        if self
+            .machine_page
+            .as_ref()
+            .is_some_and(|own| !own.beside(page))
+            && server(&self.url) == server(address)
+        {
+            self.machine_page = None;
+            cx.notify();
+        }
+    }
+
+    /// Its page is still being opened by an address of one use.
+    pub(crate) fn is_opening(&self, cx: &App) -> bool {
+        self.surface.read(cx).is_opening()
+    }
+
+    /// Its address without its scheme, as the header and the list of pages
+    /// show it; empty until a page being opened is there.
+    pub(crate) fn address(&self, cx: &App) -> String {
+        if self.is_opening(cx) {
+            return String::new();
+        }
+        self.url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_string()
     }
 
     /// Load what the page opened in a new window in its place; the header
@@ -1057,6 +1202,7 @@ impl BrowserPanel {
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
+        self.machine_page = None;
         self.label = label;
         self.address_field = None;
         cx.notify();
@@ -1150,6 +1296,9 @@ impl BrowserPanel {
     pub fn title(&self, cx: &App) -> String {
         if self.address_field.is_some() {
             return language::text(cx, "browser.new_page");
+        }
+        if let Some(page) = &self.machine_page {
+            return page.called();
         }
         match (&self.label, design_slug(&self.url)) {
             (Some(_), Some(slug)) => format!("Design · {slug}"),
@@ -1269,16 +1418,15 @@ impl BrowserPanel {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title(cx);
+        // Which page of which machine comes before the address, and the
+        // buttons take a row of their own when both don't fit in one.
+        let named = self.machine_page.is_some() && self.editing.is_none();
         let icon = if self.label.is_some() {
             IconName::Palette
         } else {
             IconName::Globe
         };
-        let address = self
-            .url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .to_string();
+        let address = self.address(cx);
         let url = self.url.clone();
         let copied_url = self.url.clone();
         let editable = !self.driven && self.address_field.is_none();
@@ -1295,11 +1443,13 @@ impl BrowserPanel {
             .unwrap_or_else(|| language::text(cx, profile.label_key()));
         h_flex()
             .id("browser-header")
+            .debug_selector(|| "browser-header".into())
             .min_h(rems(floating::HEADER / 16.))
             .flex_shrink_0()
             .px_2()
             .gap_1()
             .items_center()
+            .when(named, |header| header.flex_wrap().py_2().gap_y_2())
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
             // Only a floating card moves freely.
             .when(floating, |header| {
@@ -1345,7 +1495,16 @@ impl BrowserPanel {
             .child(
                 // In a narrow card the title gives way before the buttons.
                 h_flex()
-                    .flex_1()
+                    .map(|text| {
+                        if named {
+                            // As wide as the title, the address in what is
+                            // left; one too long for a row leaves the icon its
+                            // place.
+                            text.flex_auto().max_w(relative(0.85))
+                        } else {
+                            text.flex_1()
+                        }
+                    })
                     .min_w_0()
                     .gap_1()
                     .overflow_hidden()
@@ -1354,7 +1513,8 @@ impl BrowserPanel {
                         // room to be read and clicked.
                         div()
                             .min_w_0()
-                            .max_w(relative(0.5))
+                            .debug_selector(|| "browser-title".into())
+                            .when(!named, |title| title.max_w(relative(0.5)))
                             .text_size(rems(12.5 / 16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::fg())
@@ -1387,6 +1547,9 @@ impl BrowserPanel {
                             .debug_selector(|| "browser-address".into())
                             .min_w_0()
                             .flex_1()
+                            // Zero, not a share of a row still being measured: its own
+                            // width would count, and send the buttons down.
+                            .when(named, |address| address.flex_basis(px(0.)))
                             .truncate()
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(10.5))
@@ -1410,10 +1573,12 @@ impl BrowserPanel {
             .child(
                 // Buttons keep their mouse-down from starting a drag.
                 h_flex()
+                    .debug_selector(|| "browser-buttons".into())
                     .min_w_0()
                     .flex_wrap()
                     .justify_end()
                     .gap_0p5()
+                    .when(named, |buttons| buttons.ml_auto().gap_y_2())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.driven, |row| {
                         row.child(
@@ -1629,6 +1794,7 @@ impl BrowserPanel {
         self.surface
             .update(cx, |surface, _| surface.set_card(vec![card]));
         div()
+            .debug_selector(|| "browser-body".into())
             .flex_1()
             .min_h_0()
             .mx(px(floating::GRIP))
@@ -2106,6 +2272,227 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.url(), "https://example.com/next")
         });
+    }
+
+    /// What another machine's page is called is read whole before any of its
+    /// address, in a card of any width and at any interface size, and no
+    /// button leaves the card. In any other card the title has half at most.
+    #[gpui::test]
+    fn a_machine_pages_name_is_read_before_its_address(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        const ADDRESS: &str = "https://studio.tail1234.ts.net:8444/docs/a/long/path";
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::set_card_layout(
+                gentle_core::browser::CardLayout {
+                    docked: true,
+                    ..Default::default()
+                },
+                false,
+                cx,
+            );
+        });
+        for name in ["box", "the-studio-of-the-second-floor-on-the-left"] {
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new(ADDRESS.into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: name.into(),
+                    port: 5173,
+                    path: "/docs/a/long/path".into(),
+                };
+                panel.open_machine_page(page, ADDRESS.into(), "", cx);
+            });
+            for scale in [1., 1.5] {
+                let mut drawn = |width: f32| {
+                    cx.simulate_resize(size(px(width), px(700.)));
+                    cx.update(|window, cx| {
+                        window.set_rem_size(px(16. * scale));
+                        window.refresh();
+                        let _ = window.draw(cx);
+                    });
+                    let mut bounds = |name| cx.debug_bounds(name).expect(name);
+                    for button in [
+                        "browser-dock-toggle",
+                        "browser-to-pane",
+                        "Close",
+                        "Copy address",
+                    ] {
+                        let at = bounds(button);
+                        assert!(
+                            at.left() >= px(0.) && at.right() <= px(width),
+                            "{button} of {width} at {scale}: {at:?}"
+                        );
+                    }
+                    (bounds("browser-title"), bounds("browser-address"))
+                };
+                let (whole, address) = drawn(2400.);
+                assert!(address.size.width > px(400.), "{address:?}");
+                for width in [320., 400., 700., 1000.] {
+                    let (title, address) = drawn(width);
+                    if name == "box" {
+                        assert_eq!(title.size.width, whole.size.width, "{width} at {scale}");
+                    } else {
+                        assert!(
+                            title.size.width >= whole.size.width.min(px(width * 0.7)),
+                            "{width} at {scale}: {title:?}"
+                        );
+                        assert!(title.right() <= px(width));
+                    }
+                    assert!(address.right() <= px(width) + px(8.), "{address:?}");
+                }
+            }
+        }
+        let long = "a long label ".repeat(20);
+        let (_, cx) = cx.add_window_view(|_, cx| BrowserPanel::new(ADDRESS.into(), Some(long), cx));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let title = cx.debug_bounds("browser-title").unwrap().size.width;
+        let address = cx.debug_bounds("browser-address").unwrap().size.width;
+        assert!(address >= title - px(8.), "{title:?} {address:?}");
+    }
+
+    /// The buttons of another machine's page go to a second row only when
+    /// its title doesn't fit beside them, however long its address: that
+    /// one gets what is left. Two rows keep the header's space around and
+    /// between them, and the page starts below.
+    #[gpui::test]
+    fn a_machine_pages_buttons_wrap_only_for_its_title(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        cx.update(gpui_kit::init);
+        let long = format!("https://127.0.0.1:18445/docs?a=1{}", "&more=1".repeat(40));
+        for (docked, address) in [
+            (true, "https://127.0.0.1:18445/docs?a=1#menu"),
+            (true, &long),
+            (false, "https://127.0.0.1:18445/docs?a=1#menu"),
+            (false, &long),
+        ] {
+            cx.update(|cx| {
+                let layout = gentle_core::browser::CardLayout {
+                    docked,
+                    ..Default::default()
+                };
+                super::set_card_layout(layout, false, cx);
+            });
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new(address.into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: "box".into(),
+                    port: 5173,
+                    path: "/docs?a=1".into(),
+                };
+                panel.open_machine_page(page, address.into(), "", cx);
+                panel.surface.read(cx).went_to(address);
+                assert!(!panel.address(cx).is_empty());
+            });
+            for scale in [1., 1.5] {
+                let mut drawn = |width: f32| {
+                    cx.simulate_resize(size(px(width), px(700.)));
+                    // A floating card's area is known after a first draw.
+                    for _ in 0..2 {
+                        cx.update(|window, cx| {
+                            window.set_rem_size(px(16. * scale));
+                            window.refresh();
+                            let _ = window.draw(cx);
+                        });
+                    }
+                    [
+                        "browser-header",
+                        "browser-title",
+                        "browser-address",
+                        "browser-buttons",
+                        "browser-body",
+                    ]
+                    .map(|name| cx.debug_bounds(name).expect(name))
+                };
+                let (inner, gap) = (px(8. * scale), px(4. * scale));
+                let single = px(crate::shared::floating::HEADER * scale);
+                let whole = drawn(2400.)[3].size.width;
+                for width in [320., 440., 560., 700., 1000.] {
+                    let [header, title, text, buttons, body] = drawn(width);
+                    let at = format!(
+                        "docked {docked}, {width} at {scale}: {header:?} {title:?} {text:?} {buttons:?}"
+                    );
+                    let fits = title.right() + gap + whole + inner <= header.right();
+                    if header.size.width > px(550.) && scale == 1. {
+                        assert!(fits, "{at}");
+                    }
+                    if fits {
+                        assert!(buttons.top() < title.bottom(), "one row: {at}");
+                        assert!(text.right() <= buttons.left(), "{at}");
+                        assert_eq!(header.size.height, single, "{at}");
+                    } else {
+                        assert!(buttons.top() >= title.bottom() + inner, "{at}");
+                    }
+                    assert!(title.top() >= header.top() + inner, "{at}");
+                    assert!(header.bottom() >= buttons.bottom() + inner, "{at}");
+                    assert!(body.top() >= header.bottom(), "{at}: {body:?}");
+                    assert!(body.size.height > px(100.), "{at}: {body:?}");
+                }
+            }
+        }
+    }
+
+    /// The address of one use that opens another machine's page is forgotten
+    /// once the page left it, or the card did: hidden, in another profile or
+    /// on another page, it isn't opened by it again.
+    #[gpui::test]
+    fn an_address_of_one_use_is_forgotten_with_what_it_opened(cx: &mut TestAppContext) {
+        use gentle_core::browser::Profile;
+
+        const ONCE: &str = "https://h:8444/__gentle/open?code=secret";
+        const PAGE: &str = "https://h:8444/docs";
+        type Leave = fn(&mut BrowserPanel, &mut gpui_kit::Context<BrowserPanel>);
+        let left: [(Leave, &str); 5] = [
+            (
+                |panel, cx| {
+                    panel
+                        .surface
+                        .read(cx)
+                        .went_to("https://sign-in.dev/?to=secret")
+                },
+                PAGE,
+            ),
+            (|panel, cx| panel.hide(cx), PAGE),
+            (|panel, cx| panel.set_profile(Profile::Agent, cx), PAGE),
+            (
+                |panel, cx| panel.navigate("http://localhost/".into(), None, cx),
+                "http://localhost/",
+            ),
+            (
+                |panel, cx| panel.follow_popup("http://localhost/".into(), cx),
+                "http://localhost/",
+            ),
+        ];
+        cx.update(gpui_kit::init);
+        for (leave, url) in left {
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: "box".into(),
+                    port: 5173,
+                    path: "/docs".into(),
+                };
+                panel.open_machine_page(page, PAGE.into(), ONCE, cx);
+                assert_eq!((panel.url(), &*panel.address(cx)), (PAGE, ""));
+                assert_eq!(panel.title(cx), ":5173 · box");
+                panel.surface.read(cx).went_to(ONCE);
+                assert!(panel.surface.read(cx).is_opening(), "still on its way");
+                leave(panel, cx);
+                assert!(!panel.surface.read(cx).is_opening());
+                assert_eq!(panel.url(), url);
+                assert_eq!(panel.address(cx), url.split_once("://").unwrap().1);
+            });
+        }
     }
 
     /// An address the web view can't load (a dev command's
