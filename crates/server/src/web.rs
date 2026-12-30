@@ -204,7 +204,7 @@ const FAILED_FOR: Duration = Duration::from_secs(2);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 15] = [
+const FILES: [(&str, &str, &[u8]); 16] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -219,6 +219,11 @@ const FILES: [(&str, &str, &[u8]); 15] = [
         "/dom.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/dom.js"),
+    ),
+    (
+        "/links.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/links.js"),
     ),
     (
         "/rich.js",

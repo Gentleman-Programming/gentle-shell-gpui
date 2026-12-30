@@ -69,11 +69,11 @@ html.keyboard .sheet { max-height: 100%; padding-bottom: 0 }
    top of the page in sight (html.blind, set by fitKeyboard while a field is
    being edited): the composer leads the conversation, a question being
    answered above it and no taller than what every phone keeps in sight there, the other questions, the stop error and the queue right
-   under it; the header, the working strip and the task pill step aside. A
+   under it, with what came of a local link; the header, the working strip and the task pill step aside. A
    sheet opens from the top, so its header and field stay in sight. */
 html.blind .asks:focus-within, html.blind .asks.answering { order: -3; max-height: 110px }
 html.blind .composer { order: -2 }
-html.blind .asks, html.blind .stopwrap, html.blind .queued { order: -1 }
+html.blind .asks, html.blind .stopwrap, html.blind .queued, html.blind .tx ~ .pages-foot { order: -1 }
 html.blind .convhead, html.blind .strip, html.blind .todo-pill { display: none }
 html.blind .thumbs img { width: 2rem; height: 2rem }
 html.blind .sheet-back { align-items: flex-start }
@@ -747,7 +747,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .md h5.md-h, .md h6.md-h { font-size: var(--body-size); color: var(--muted) }
 .md p { white-space: normal }
 .md hr { border: 0; border-top: 1px solid var(--edge); margin: var(--gutter) 0; width: 100% }
-.md a, .surface a { color: var(--petal); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere }
+.md a, .surface a { cursor: pointer; color: var(--petal); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere }
 .md del { color: var(--muted) }
 .md blockquote { margin: 0; padding: 2px 0 2px var(--inset); border-left: 3px solid color-mix(in srgb, var(--petal) 45%, transparent); color: var(--muted); display: grid; gap: var(--gap) }
 .md-list { padding-left: 1.35em; display: grid; gap: 3px; min-width: 0 }
@@ -1060,6 +1060,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .pages-foot { max-height: 50%; overflow-y: auto }
 .pages-foot > * { margin: 0; white-space: pre-line; overflow-wrap: anywhere }
 .pages-foot > p { padding-block: 0 }
+.pages-foot > .ghost { justify-self: start }
 
 /* A wide screen: the same screens with the room used on purpose. The lists
    run in two columns, a conversation keeps its reading column, a folder

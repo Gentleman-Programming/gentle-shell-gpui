@@ -2532,8 +2532,9 @@ export function center(was) {
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
     h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, to, pasteImage, submit)), note, panel, forYou, failed, finding, boxes, air.el);
+  const pages = pageOpener(); // of the local links of the card
   const main = h('main', { class: 'session-page' },
-    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, last, sections.nav);
+    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, pages.foot, last, sections.nav);
   screen.replaceChildren(main);
 
   const keyOf = (target) => (target ? key(target.machine, target.session) + (target.agent ? `\n${target.agent}` : '') : '');
@@ -2761,6 +2762,7 @@ export function center(was) {
     }
     own = null; // its words are still in its draft
     answered = null;
+    pages.drop();
     if (!chosen) before = scroll.scrollTop;
     // Back from one of its subagents, their list is as it was.
     if (target?.machine !== chosen?.machine || target?.session !== chosen?.session) wholeCrew = false;
@@ -3034,6 +3036,7 @@ export function center(was) {
     if (q?.req.id === answered.id) return;
     answered = null;
     if (q || input.value.trim()) return;
+    pages.drop();
     const [next] = needing();
     chosen = next ? { machine: next.machine.id, session: next.session.id } : null;
     openCards(chosen ? [chosen] : []);
@@ -3147,7 +3150,7 @@ export function center(was) {
     } }, ui(whole ? 'center_said_less' : 'center_said_more'))];
   }
   const askedText = (text) => longText('asked', text, h('p', { class: 'center-line said' }, text));
-  const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text)));
+  const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text, pages.linksOf(chosen.machine))));
   const stepList = (steps) => h('ul', { class: 'subagent-steps' }, steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
     state !== 'done' && h('span', {}, ui(`center_step_${state}`)))));
 
@@ -3439,6 +3442,7 @@ export function center(was) {
       left = true;
       if (centerScreen === screenOf) centerScreen = null;
       picker?.close();
+      pages.drop();
       stopTick();
       air.clear();
       document.removeEventListener('visibilitychange', seen);
@@ -3906,7 +3910,7 @@ export function customLook(kind, details) {
 
 // An extension's message, folded like a tool call: its title, badge and
 // first line; a tap shows all of it.
-function customRow(item, expanded, reveal) {
+function customRow(item, expanded, reveal, openLocal) {
   const look = customLook(item.customType, item.details);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -3929,7 +3933,7 @@ function customRow(item, expanded, reveal) {
     button.setAttribute('aria-expanded', String(open));
     detail.hidden = !open;
     if (!open) return detail.replaceChildren();
-    if (look.body === 'markdown') return detail.replaceChildren(h('div', { class: 'md' }, markdown(item.text)));
+    if (look.body === 'markdown') return detail.replaceChildren(h('div', { class: 'md' }, markdown(item.text, openLocal)));
     const lines = String(item.text).replace(/\n+$/, '').split('\n');
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
     detail.replaceChildren(
@@ -3962,7 +3966,8 @@ export function todoProgress(tasks) {
 }
 
 // `ctx.surfaces` holds the surfaces by id, the latest version of each, and
-// `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with.
+// `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with;
+// `ctx.openLocal` opens the page of a local link (links.js).
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user': {
@@ -3977,7 +3982,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
       const say = (error) => {
         const text = texts.join('\n\n').trim();
         texts = [];
-        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
+        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text, ctx.openLocal) : null, error ? h('p', { class: 'fail' }, error) : null));
       };
       const shown = thoughtsShown();
       item.blocks.forEach((b, i) => {
@@ -3998,7 +4003,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
     case 'shell':
       return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'custom':
-      return customRow(item, expanded, ctx.reveal);
+      return customRow(item, expanded, ctx.reveal, ctx.openLocal);
     case 'notice':
       return h('p', { class: `line ${item.tone || ''}` }, item.text);
     case 'worked':
@@ -4471,12 +4476,16 @@ export function conversation(machineId, sessionId) {
   const images = []; // {type, mimeType, data, url} waiting to be sent
   const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
   let sending = []; // those of them on their way
+  const pages = pageOpener(); // of its local links
+  const openLocal = pages.linksOf(machineId);
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
+    openLocal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
+      openLocal,
       send: async (changes, summary, spec) => {
         // The surface on screen may be another conversation's by now.
         if (c.switching || c.replaced) throw new Error(ui('switching'));
@@ -4542,7 +4551,7 @@ export function conversation(machineId, sessionId) {
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
-      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, pages.foot, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -5810,6 +5819,8 @@ export function conversation(machineId, sessionId) {
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        // The session's is another conversation now: what one opens isn't said there.
+        if (c.loaded && c.state?.sessionFile !== snap?.state?.sessionFile) pages.drop();
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -5904,6 +5915,7 @@ export function conversation(machineId, sessionId) {
       stopTick();
       stopPoll();
       sheetOpen?.();
+      pages.drop();
       resized.disconnect();
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);
@@ -7250,11 +7262,22 @@ const pageReason = (reason, why) => {
 };
 const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`].filter(Boolean).join(' · ');
 // With its machine (`on`) when it isn't the host.
-const pageName = (page) => [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
+const pageName = (page) => page.called || [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
+
+// The page on `port` of machine `id` for one of its links, whose label may say
+// another: called by its port and its machine alone, the host too, which its
+// `path` could push out of sight.
+function linkedPage(port, id = HOST, path) {
+  const machine = id === HOST ? hostMachine() : findSession(id).machine;
+  const on = machine?.center?.name || machine?.name || (id === HOST ? hostName() : id);
+  return { port, path, on, machine: id === HOST || machine?.host ? undefined : id, called: `:${port} · ${on}` };
+}
 
 // What opens the pages of a screen and says how it goes in `foot`, which the
 // screen puts where it is in sight. `known(port, machine)`: a page as the
-// screen knows it. `drop` gives up what is under way.
+// screen knows it. Without it, the pages are those of its local links, which
+// `linksOf` a machine opens (links.js), and what is said of them can be closed.
+// `drop` gives up what is under way.
 function pageOpener(known) {
   let asking = null; // while a link is asked for: {tab}, the one waiting for it
   let expiry = 0;
@@ -7264,9 +7287,17 @@ function pageOpener(known) {
   // What came of the last tap.
   function say(...what) {
     clearTimeout(expiry);
-    refill(foot, what);
+    refill(foot, [what, !known && what.length > 0 && !asking && h('button', { class: 'ghost', type: 'button', onclick: () => say() }, ui('workspace_dismiss'))]);
     foot.hidden = !what.length;
   }
+
+  // Say `page` wasn't opened, and why; `more`, what to do about it.
+  const refuse = (page, error, more) => say(h('p', { class: 'err', role: 'alert' }, ui('pages_refused', { page, error })), more && h('p', { class: 'hint' }, more));
+
+  const linksOf = (machine) => ({ port, path, reason, address }) => {
+    if (!reason) open(linkedPage(port, machine, path));
+    else if (!asking) refuse(address, pageReason(reason));
+  };
 
   // Open `page`, in the place of the one at `replace`, {machine, port}, when
   // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
@@ -7289,11 +7320,8 @@ function pageOpener(known) {
       if (failed.pages) {
         say();
         choose(page, failed.pages);
-      } else {
-        const changed = replace && failed.message.includes(REPLACE_GONE);
-        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: pageReason(failed.reason, failed.message) })),
-          failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
-      }
+      } else if (replace && failed.message.includes(REPLACE_GONE)) say(h('p', { class: 'err', role: 'alert' }, ui('pages_changed', { page: name })));
+      else refuse(name, pageReason(failed.reason, failed.message), failed.message.startsWith(LINKS_OFF) && ui('pages_off_body'));
       return;
     }
     if (asking !== ask) return;
@@ -7319,7 +7347,7 @@ function pageOpener(known) {
   // Every address has a page, those in `taken`: which one goes for `page`.
   function choose(page, taken) {
     const choice = ({ machine: id, port: number, url }) => {
-      const old = known(number, id);
+      const old = (known || linkedPage)(number, id);
       const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
       const address = url.replace(/^https?:\/\//, '');
       return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
@@ -7341,7 +7369,7 @@ function pageOpener(known) {
     say();
   }
 
-  return { foot, open, drop };
+  return { foot, open, linksOf, drop };
 }
 
 function pagesScreen() {

@@ -5,6 +5,7 @@
 // http(s) and mailto.
 
 import { h, icon } from './dom.js';
+import { linkTo, localAddress } from './links.js';
 import { mermaidDiagram, diagramView } from './surfaces.js';
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)/;
@@ -48,12 +49,13 @@ function startsBlock(lines, i) {
   return FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || ITEM.test(line) || isTableStart(lines, i);
 }
 
-// The markdown `text` as block nodes.
-export function markdown(text) {
-  return blocks(String(text ?? '').replace(/\r\n?/g, '\n').split('\n'));
+// The markdown `text` as block nodes. `open` opens the page of a local link
+// (links.js); without it those are only text.
+export function markdown(text, open) {
+  return blocks(String(text ?? '').replace(/\r\n?/g, '\n').split('\n'), open);
 }
 
-function blocks(lines) {
+function blocks(lines, open) {
   const out = [];
   let i = 0;
   while (i < lines.length) {
@@ -75,7 +77,7 @@ function blocks(lines) {
     }
     if ((m = HEADING.exec(line))) {
       const level = Math.min(m[1].length + 2, 6); // h1 is the screen's own title
-      out.push(h(`h${level}`, { class: 'md-h' }, inline(m[2])));
+      out.push(h(`h${level}`, { class: 'md-h' }, inline(m[2], open)));
       i++;
       continue;
     }
@@ -90,7 +92,7 @@ function blocks(lines) {
       const rows = [];
       i += 2;
       while (i < lines.length && !blank(lines[i]) && lines[i].includes('|')) rows.push(tableCells(lines[i++]));
-      out.push(table(head, rows, align));
+      out.push(table(head, rows, align, open));
       continue;
     }
     if (QUOTE.test(line)) {
@@ -99,25 +101,25 @@ function blocks(lines) {
         if (!QUOTE.test(lines[i]) && startsBlock(lines, i)) break;
         inner.push(lines[i++].replace(QUOTE, ''));
       }
-      out.push(h('blockquote', {}, blocks(inner)));
+      out.push(h('blockquote', {}, blocks(inner, open)));
       continue;
     }
     if (ITEM.test(line)) {
-      const [node, next] = list(lines, i);
+      const [node, next] = list(lines, i, open);
       out.push(node);
       i = next;
       continue;
     }
     const para = [];
     while (i < lines.length && !blank(lines[i]) && !(para.length && startsBlock(lines, i))) para.push(lines[i++].trim());
-    out.push(h('p', {}, inlineLines(para)));
+    out.push(h('p', {}, inlineLines(para, open)));
   }
   return out;
 }
 
 // A list starting at `lines[start]`, and the line after it. Its items are
 // the lines at its indent; deeper lines belong to the item above them.
-function list(lines, start) {
+function list(lines, start, open) {
   const first = ITEM.exec(lines[start]);
   const base = indentOf(first[1]);
   const ordered = /\d/.test(first[2]);
@@ -153,14 +155,14 @@ function list(lines, start) {
     items.push({ number: parseInt(m[2], 10), lines: body });
   }
   const attrs = ordered && items[0]?.number !== 1 ? { start: items[0].number } : {};
-  const node = h(ordered ? 'ol' : 'ul', { class: 'md-list', ...attrs }, items.map(listItem));
+  const node = h(ordered ? 'ol' : 'ul', { class: 'md-list', ...attrs }, items.map((item) => listItem(item, open)));
   return [node, i];
 }
 
-function listItem({ lines }) {
+function listItem({ lines }, open) {
   const task = /^\[([ xX])\]\s+/.exec(lines[0]);
   const text = task ? [lines[0].slice(task[0].length), ...lines.slice(1)] : lines;
-  const content = blocks(text);
+  const content = blocks(text, open);
   // A tight item reads as a line, not a paragraph.
   const parts = content.length && content[0].tagName === 'P' ? [...content[0].childNodes, ...content.slice(1)] : content;
   if (!task) return h('li', {}, parts);
@@ -170,9 +172,9 @@ function listItem({ lines }) {
     h('span', {}, parts));
 }
 
-function table(head, rows, align) {
+function table(head, rows, align, open) {
   const width = Math.max(head.length, ...rows.map((r) => r.length));
-  const cell = (tag, text, i) => h(tag, align[i] ? { style: `text-align:${align[i]}` } : {}, inline(text ?? ''));
+  const cell = (tag, text, i) => h(tag, align[i] ? { style: `text-align:${align[i]}` } : {}, inline(text ?? '', open));
   return h('div', { class: 'tbl', role: 'region', 'aria-label': 'Table', tabindex: '0' },
     h('table', {},
       h('thead', {}, h('tr', {}, Array.from({ length: width }, (_, i) => cell('th', head[i], i)))),
@@ -222,8 +224,8 @@ function codeBlock(code, lang) {
 }
 
 // Lines of one paragraph: a line break where the agent broke the line.
-function inlineLines(lines) {
-  return lines.flatMap((line, i) => (i ? [h('br', {}), ...inline(line)] : inline(line)));
+function inlineLines(lines, open) {
+  return lines.flatMap((line, i) => (i ? [h('br', {}), ...inline(line, open)] : inline(line, open)));
 }
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
@@ -236,7 +238,7 @@ const INLINE = new RegExp([
   /`([^`\n]+)`/.source, // 1 code
   /!?\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"\n]*")?\)/.source, // 2 text, 3 url
   /<(https?:\/\/[^>\s]+)>/.source, // 4 autolink
-  /(https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"])/.source, // 5 bare url
+  /(https?:\/\/[^\s<]*(?:[^\s<.,;:!?)\]'"]|(?<=\/\/\[::1\])))/.source, // 5 bare url
   /\*\*(?=\S)([^\n]*?\S)\*\*/.source, // 6 bold
   /__(?=\S)([^\n]*?\S)__/.source, // 7 bold
   /~~(?=\S)([^\n]*?\S)~~/.source, // 8 strike
@@ -244,8 +246,9 @@ const INLINE = new RegExp([
   /(?<![\w])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\w])/.source, // 10 italic
 ].join('|'), 'g');
 
-// Inline markdown of one line, as nodes and strings.
-export function inline(text) {
+// Inline markdown of one line, as nodes and strings; `open` as in `markdown`,
+// or false for no links at all.
+export function inline(text, open) {
   const out = [];
   const src = String(text ?? '');
   const re = new RegExp(INLINE.source, 'g'); // its own: the parts recurse
@@ -254,20 +257,21 @@ export function inline(text) {
   while ((m = re.exec(src))) {
     if (m.index > last) out.push(src.slice(last, m.index));
     if (m[1] != null) out.push(h('code', {}, m[1]));
-    else if (m[2] != null) out.push(link(m[3], inline(m[2])));
-    else if (m[4] != null) out.push(link(m[4], m[4]));
-    else if (m[5] != null) out.push(link(m[5], m[5]));
-    else if (m[6] != null || m[7] != null) out.push(h('strong', {}, inline(m[6] ?? m[7])));
-    else if (m[8] != null) out.push(h('del', {}, inline(m[8])));
-    else out.push(h('em', {}, inline(m[9] ?? m[10])));
+    else if (m[2] != null) out.push(link(m[3], inline(m[2], localAddress(m[3]) ? false : null), open)); // its label opens nothing else
+    else if (m[4] != null) out.push(link(m[4], m[4], open));
+    // `http://localhost:<port>` has a port to be filled in: it is no address.
+    else if (m[5] != null) out.push(src.startsWith(':<', re.lastIndex) && localAddress(m[5]) ? m[5] : link(m[5], m[5], open));
+    else if (m[6] != null || m[7] != null) out.push(h('strong', {}, inline(m[6] ?? m[7], open)));
+    else if (m[8] != null) out.push(h('del', {}, inline(m[8], open)));
+    else out.push(h('em', {}, inline(m[9] ?? m[10], open)));
     last = re.lastIndex;
   }
   if (last < src.length) out.push(src.slice(last));
   return out;
 }
 
-function link(url, label) {
+function link(url, label, open) {
   const href = safeUrl(url);
-  if (!href) return h('span', {}, label);
-  return h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label);
+  if (!href || open === false) return h('span', {}, label);
+  return linkTo(href, label, open);
 }
