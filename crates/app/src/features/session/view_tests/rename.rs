@@ -5,12 +5,14 @@
 
 use std::path::PathBuf;
 
+use async_channel::TryRecvError;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
 use super::sleep::{self, Played, SESSION};
+use pi_rpc::Incoming;
 use pi_rpc::remote::relay as wire;
 
 /// What the tab shows of its conversation's name.
@@ -1045,4 +1047,55 @@ fn a_waiting_rename_goes_before_a_waiting_message_to_a_process(cx: &mut TestAppC
     read.retain(|command| matches!(command.as_str(), "set_session_name" | "prompt"));
     assert_eq!(read, ["set_session_name", "prompt"]);
     backend.stop(&view, cx);
+}
+
+/// Whoever waits for the answer gets it whatever the tab shows by then: it is
+/// about the conversation it named.
+#[gpui_kit::test]
+fn an_awaited_rename_is_answered_after_switching_conversations(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan A".into(), cx));
+    played.settle(&view, cx);
+    switch_to(&mut played, &view, cx, "Plan B");
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Empty));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(answered.try_recv(), Ok(Ok(())));
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+}
+
+/// The connection lost the request: whoever waits goes on waiting, and the
+/// request that sends the name again answers them, once.
+#[gpui_kit::test]
+fn an_awaited_rename_the_connection_lost_is_answered_once_sent_again(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan".into(), cx));
+    played.settle(&view, cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Empty), "lost");
+    played.reattach();
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan", "Plan"]);
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Empty), "sent again");
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(answered.try_recv(), Ok(Ok(())));
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "once");
+}
+
+/// The agent exits before the name could be sent: nobody waits for an answer
+/// any more, though the name stays for the next agent.
+#[gpui_kit::test]
+fn an_awaited_rename_not_sent_yet_is_let_go_when_the_agent_exits(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "nothing to send it to");
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Empty));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(vec![Incoming::Exited(Some(1))], window, cx)
+    });
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
 }

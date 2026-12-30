@@ -69,6 +69,12 @@ impl PendingName {
         }
     }
 
+    /// Whether choice `generation` is the one that waits: neither replaced
+    /// by a later one nor forgotten.
+    pub fn is_latest(&self, generation: u64) -> bool {
+        self.name.is_some() && self.generation == generation
+    }
+
     /// Nothing waits any more (the conversation it named is gone). The
     /// choices keep their count, so a late answer to one never clears a
     /// later one.

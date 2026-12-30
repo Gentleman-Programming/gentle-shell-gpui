@@ -62,6 +62,8 @@ use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track}
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::{PathLookup, ToolPath};
+#[cfg(test)]
+pub(super) use transcript_list::APPEAR_WINDOW;
 pub(super) use transcript_list::TranscriptList;
 use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
 
@@ -223,7 +225,12 @@ pub(super) fn shown_markdown<'a>(
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
     pub(crate) fn busy(&self) -> bool {
-        self.transcript.running || self.live.pending.is_some()
+        self.in_turn() || self.live.pending.is_some()
+    }
+
+    /// Pi is in a turn, seen or not told of yet.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.transcript.running || self.live.unseen.is_some()
     }
 
     /// Something the Stop button, ⌘. or Esc can stop: a turn or a `!command`.
@@ -235,6 +242,7 @@ impl SessionView {
     pub(super) fn turn_since(&self) -> Option<Instant> {
         self.live
             .turn
+            .or(self.live.unseen)
             .or_else(|| self.live.pending.as_ref().map(|p| p.since))
     }
 
@@ -804,12 +812,18 @@ impl SessionView {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
-            self.live.turn.get_or_insert(now);
+            // One not seen until now goes on by its clock, and so does a stop
+            // asked for it.
+            let since = self.live.unseen.take().unwrap_or(now);
+            self.live.turn.get_or_insert(since);
         } else {
             self.live.turn = None;
         }
 
         let ready = self.backend.is_ready();
+        if !ready {
+            self.live.unseen = None;
+        }
         let items = &self.transcript.items;
         let dialogs = !self.extension.dialogs.is_empty();
         let live = &mut self.live;
@@ -858,7 +872,7 @@ impl SessionView {
         ticker_needed(
             running,
             self.transcript.shells_running(),
-            self.live.pending.is_some(),
+            self.live.unseen.is_some() || self.live.pending.is_some(),
         )
     }
 
@@ -895,7 +909,7 @@ impl SessionView {
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
-            self.live.turn.map(|t| t.elapsed()),
+            self.live.turn.or(self.live.unseen).map(|t| t.elapsed()),
             self.live.pending.as_ref().map(|p| p.since.elapsed()),
         );
         if self.live.stamp != Some(stamp) || had_pending != self.live.pending.is_some() {
@@ -1196,7 +1210,7 @@ impl SessionView {
                                 .child(
                                     Icon::new(IconName::KeyRound)
                                         .small()
-                                        .text_color(ui::accent()),
+                                        .text_color(ui::accent_icon_tinted()),
                                 ),
                         )
                         .child(
@@ -1287,7 +1301,7 @@ impl SessionView {
                                 .gap_2()
                                 .text_size(rems(13. / 16.))
                                 .text_color(ui::muted())
-                                .child(ui::spinner(Size::Small, ui::accent()))
+                                .child(ui::spinner(Size::Small, ui::accent_icon()))
                                 .child(ui::shimmer(label.clone(), ui::muted(), ui::fg()))
                                 .into_any_element()
                         }))
@@ -3196,6 +3210,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
+            .capture_key_down(cx.listener(Self::on_voice_key_repeat))
             .capture_key_up(cx.listener(Self::on_key_up))
             .relative()
             .size_full()
@@ -3580,7 +3595,7 @@ fn step_tone(icon: IconName) -> Hsla {
         IconName::FileText | IconName::Search | IconName::Folder => ui::info(),
         IconName::FilePen => ui::teal(),
         IconName::Users => ui::purple(),
-        IconName::Globe => ui::accent(),
+        IconName::Globe => ui::accent_icon(),
         _ => ui::muted(),
     }
 }
