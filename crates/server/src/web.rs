@@ -338,8 +338,11 @@ enum Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Self::Tcp(listener) = self {
-            pi_rpc::remote::close_port(listener);
+        match self {
+            Self::Tcp(listener) => pi_rpc::remote::close_port(listener),
+            // The socket's file is removed by its own SocketFile drop.
+            #[cfg(unix)]
+            Self::Unix(_, _) => {}
         }
     }
 }
