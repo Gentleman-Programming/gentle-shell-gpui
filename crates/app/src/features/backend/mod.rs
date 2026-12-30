@@ -323,7 +323,7 @@ pub fn remote_home(choice: &Backend) -> Option<String> {
 /// folder (`install -l`, `upgrade`): [`pi_rpc::LaunchSpec::launcher_command`]
 /// runs them. Blocking, like [`launch_spec`].
 pub fn shell_spec(cwd: &Path) -> Result<pi_rpc::LaunchSpec> {
-    launch_spec(&for_tab(cwd), cwd, &[], &[])
+    commands_spec(&for_tab(cwd), cwd, may_have_wsl_distros)
 }
 
 /// `gentle-shell` where new agent tabs run, for commands about the
@@ -335,8 +335,25 @@ pub fn home_shell_spec() -> Result<pi_rpc::LaunchSpec> {
         Backend::Local => {
             pi_rpc::resolve_backend(&dirs::home_dir().unwrap_or_else(std::env::temp_dir))
         }
-        choice => launch_spec(&choice, Path::new("/"), &[], &[]),
+        choice => commands_spec(&choice, Path::new("/"), may_have_wsl_distros),
     }
+}
+
+/// [`launch_spec`] for `gentle-shell`'s own commands, which screens run
+/// without being asked to (`--version`): an error in WSL when
+/// `may_have_distros` says there is none, so they don't start `wsl.exe`.
+fn commands_spec(
+    choice: &Backend,
+    cwd: &Path,
+    may_have_distros: impl FnOnce() -> bool,
+) -> Result<pi_rpc::LaunchSpec> {
+    if matches!(choice, Backend::Wsl { .. }) && !may_have_distros() {
+        return Err(anyhow!(
+            "{} isn't available: WSL has no distros.",
+            choice.label()
+        ));
+    }
+    launch_spec(choice, cwd, &[], &[])
 }
 
 /// A folder work runs in: one on this computer, run where its agents run
@@ -679,7 +696,7 @@ pub fn installed_shell_version(choice: &Backend, cwd: &Path) -> Option<String> {
             SHELLS.forget_one(choice);
         }
     }
-    let spec = launch_spec(choice, cwd, &[], &[]).ok()?;
+    let spec = commands_spec(choice, cwd, may_have_wsl_distros).ok()?;
     shell_version(choice, &spec)
 }
 
@@ -870,6 +887,24 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn commands_are_not_run_in_wsl_without_a_distro() {
+        let root = Path::new("/");
+        let wsl = Backend::Wsl {
+            distro: "commands-spec-test".into(),
+        };
+        let error = commands_spec(&wsl, root, || false).map(|_| ()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{} isn't available: WSL has no distros.", wsl.label())
+        );
+        let command = Backend::Command {
+            prefix: vec!["commands-spec-test".into()],
+        };
+        let spec = commands_spec(&command, root, || panic!("only WSL is asked about"));
+        assert_eq!(spec.unwrap().program, Path::new("commands-spec-test"));
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {
