@@ -1000,7 +1000,7 @@ fn update_card_body(
                 .child(
                     Icon::new(IconName::ArrowUp)
                         .small()
-                        .text_color(ui::accent()),
+                        .text_color(ui::accent_icon_tinted()),
                 )
                 .child(
                     div()
