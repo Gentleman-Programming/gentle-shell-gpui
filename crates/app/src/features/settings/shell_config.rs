@@ -186,13 +186,24 @@ impl SettingsView {
         let Some(session) = self.session.clone() else {
             return;
         };
-        match session.read(cx).config_support() {
+        let (support, asks) = {
+            let session = session.read(cx);
+            (session.config_support(), session.asks_on_its_own())
+        };
+        match support {
             ConfigSupport::Rpc => {}
             ConfigSupport::NotReady => {
                 self.shell_config.awaiting = true;
                 return;
             }
-            ConfigSupport::Legacy | ConfigSupport::Unavailable => return,
+            ConfigSupport::Legacy if !asks => {
+                self.shell_config.awaiting = true;
+                return;
+            }
+            ConfigSupport::Legacy | ConfigSupport::Unavailable => {
+                self.shell_config.awaiting = false;
+                return;
+            }
         }
         self.shell_config.awaiting = false;
         if self.shell_config.stores.is_empty() && self.shell_config.tickets.is_empty() {
@@ -232,7 +243,11 @@ impl SettingsView {
             return;
         };
         if self.shell_config.awaiting {
-            if session.read(cx).config_support() != ConfigSupport::NotReady {
+            let ready = {
+                let session = session.read(cx);
+                session.asks_on_its_own() && session.config_support() != ConfigSupport::NotReady
+            };
+            if ready {
                 self.ask_shell_config(cx);
             }
             return;

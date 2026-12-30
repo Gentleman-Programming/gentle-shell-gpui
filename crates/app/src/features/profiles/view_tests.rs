@@ -64,7 +64,7 @@ fn screen(file: ProfilesFile, window: &mut Window, cx: &mut Context<ProfilesView
         cwd: std::env::temp_dir(),
         session: None,
         machine: None,
-        backend: Backend::Legacy,
+        backend: Backend::Legacy { from_sleep: false },
         local_loaded: false,
         definitions: None,
         clearing: None,

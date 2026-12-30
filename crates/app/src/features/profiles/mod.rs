@@ -116,8 +116,10 @@ type Then = Box<dyn FnOnce(&mut ProfilesView, &SetConfigResult, &mut Context<Pro
 enum Backend {
     /// The tab's Shell has not said yet whether it serves them.
     Undecided,
-    /// Directly in the files (`env`, `files`, `pins`).
-    Legacy,
+    /// Directly in the files (`env`, `files`, `pins`). `from_sleep` is true
+    /// when this fallback was chosen only because the local session was asleep,
+    /// so the screen re-evaluates RPC support once the session wakes.
+    Legacy { from_sleep: bool },
     /// Through the tab's Desktop RPC session.
     Rpc(Box<Remote<Then>>),
     /// Another machine's Shell isn't serving its config: nothing is read or
@@ -359,7 +361,7 @@ impl ProfilesView {
     /// Whether the screen took this computer's files: the direct-file path,
     /// or the homes resolved here.
     pub(crate) fn on_this_computers_files(&self) -> bool {
-        matches!(self.backend, Backend::Legacy) || self.env.is_some()
+        matches!(self.backend, Backend::Legacy { .. }) || self.env.is_some()
     }
 
     /// The profiles listed, and the one shown.
@@ -610,8 +612,15 @@ impl ProfilesView {
         if self.machine.is_none() {
             self.read_claude_accounts(cx);
         }
+        let asleep = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.read(cx).asks_on_its_own());
         match self.backend {
-            Backend::Legacy => return self.reload_files(cx),
+            Backend::Legacy { from_sleep } if !from_sleep || asleep => {
+                return self.reload_files(cx);
+            }
+            Backend::Legacy { .. } => self.backend = Backend::Undecided,
             Backend::Rpc(_) if self.error.is_none() => return self.reload_rpc(cx),
             // Retry after an error: re-evaluate config_support() in case the
             // session restarted, slept, or its channel changed.
@@ -629,7 +638,7 @@ impl ProfilesView {
         }
         match support {
             ConfigSupport::Legacy => {
-                self.backend = Backend::Legacy;
+                self.backend = Backend::Legacy { from_sleep: asleep };
                 self.reload_files(cx);
             }
             ConfigSupport::Rpc => {
@@ -746,7 +755,13 @@ impl ProfilesView {
             cx.notify();
         }
         match self.backend {
-            Backend::Legacy => {}
+            Backend::Legacy { from_sleep: true } => {
+                if session.read(cx).asks_on_its_own() {
+                    self.backend = Backend::Undecided;
+                    self.reload(cx);
+                }
+            }
+            Backend::Legacy { from_sleep: false } => {}
             Backend::Unserved { support, up } => {
                 if self.session_state(cx) != (support, up) {
                     self.backend = Backend::Undecided;
@@ -1105,7 +1120,11 @@ impl ProfilesView {
         if let Some(machine) = self.machine.clone() {
             return self.remote_unserved(&machine, Some(failure), cx);
         }
-        self.backend = Backend::Legacy;
+        let from_sleep = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.read(cx).asks_on_its_own());
+        self.backend = Backend::Legacy { from_sleep };
         self.say(
             format!(
                 "{} {}",

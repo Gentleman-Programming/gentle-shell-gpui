@@ -991,7 +991,7 @@ fn two_profiles_views_on_one_session_both_finish_loading(cx: &mut TestAppContext
 fn a_sleeping_session_does_not_leave_profiles_stuck_loading(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
     let mut played = Played::attach(&view, cx);
-    played.play(&view, cx, &studio, connected(&view));
+    played.play(&view, cx, &studio, desktop_idle(&view));
 
     view.update(cx, |view, cx| view.set_asleep(true, cx));
     cx.run_until_parked();
