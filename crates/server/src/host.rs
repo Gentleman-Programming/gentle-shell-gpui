@@ -1304,6 +1304,9 @@ struct Attachment {
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
     paging: Option<crate::history::History>,
+    /// Whether the client asked for the latest turns alone: of the agent a
+    /// wake starts too.
+    latest: bool,
     /// What sends this client this session's records, while its agent is
     /// awake. `None` once the session hibernated and until a wake starts the
     /// agent again: the client stays attached, so what it sends next is
@@ -3074,7 +3077,10 @@ impl Server {
             DeviceMessage::Attach {
                 session,
                 history_paging,
-            } => self.attach(number, session, history_paging).map(|()| None),
+                latest,
+            } => self
+                .attach(number, session, history_paging, latest)
+                .map(|()| None),
             DeviceMessage::Detach { session } => {
                 self.detach(number, &session).map_err(Refusal::from)
             }
@@ -3879,6 +3885,7 @@ impl Server {
                     client.connection.clone(),
                     attachment.pending.clone(),
                     attachment.paging.clone(),
+                    attachment.latest,
                     gate.clone(),
                     records.clone(),
                 ));
@@ -3907,7 +3914,7 @@ impl Server {
         self.remember_file_later(id);
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
-        for (number, serial, connection, pending, paging, gate, records) in following {
+        for (number, serial, connection, pending, paging, latest, gate, records) in following {
             let Some((messages, state_id)) = snapshot.clone() else {
                 self.unforwarded(number, serial, id);
                 continue;
@@ -3922,6 +3929,7 @@ impl Server {
                 records,
                 pending,
                 paging,
+                latest,
                 gate,
                 process: Arc::downgrade(&process),
                 server: Arc::downgrade(self),
@@ -5074,6 +5082,7 @@ impl Server {
         number: u64,
         session: String,
         history_paging: bool,
+        latest: bool,
     ) -> Result<(), Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
@@ -5116,6 +5125,7 @@ impl Server {
             records: records.clone(),
             pending: pending.clone(),
             paging: paging.clone(),
+            latest,
             gate: gate.clone(),
             process: Arc::downgrade(&process),
             server: Arc::downgrade(self),
@@ -5125,6 +5135,7 @@ impl Server {
             number: serial,
             pending,
             paging,
+            latest,
             forwarding: Some(Forwarding { gate, records }),
         });
         // Attached again: a close waiting to stop it is undone.
@@ -5313,6 +5324,8 @@ struct Forwarder {
     records: Arc<async_channel::Receiver<Value>>,
     pending: Pending,
     paging: Option<crate::history::History>,
+    /// Whether the client asked for the latest turns alone.
+    latest: bool,
     gate: Gate,
     process: Weak<PiProcess>,
     server: Weak<Server>,
@@ -5479,9 +5492,13 @@ impl Forwarder {
     }
 
     /// `snapshot` as it is sent, with where to read what came before its
-    /// messages (`historyBefore`): what a compaction summarized, or what the
-    /// line limit left out.
+    /// messages (`historyBefore`): what a compaction summarized, what the
+    /// line limit left out, or the turns before the latest ones asked for.
     fn with_earlier(&self, mut snapshot: Value) -> Value {
+        let latest = self
+            .latest
+            .then(|| crate::earlier::keep_latest(&mut snapshot))
+            .flatten();
         let compacted = snapshot["messages"]
             .as_array()
             .is_some_and(|messages| crate::earlier::compacted(messages));
@@ -5493,9 +5510,12 @@ impl Forwarder {
         };
         fields.remove("historyBefore");
         let file = snapshot["state"]["sessionFile"].as_str();
-        if (compacted || snapshot["omittedMessages"].is_number())
+        let cut = snapshot["omittedMessages"].is_number();
+        if (compacted || cut || latest.is_some())
             && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
-            && let Some(before) = crate::earlier::cursor(file, messages)
+            && let Some(before) = latest
+                .filter(|_| !cut)
+                .or_else(|| crate::earlier::cursor(file, messages))
         {
             self.learn_file(file);
             snapshot["historyBefore"] = json!(before);
@@ -6522,6 +6542,65 @@ mod tests {
         session.work.defer_probe();
         assert!(session.work.skip_probe());
         assert!(!session.work.skip_probe());
+    }
+
+    #[test]
+    fn a_snapshot_is_left_to_its_latest_turns_only_for_who_asked() {
+        let messages: Vec<_> = (0..60)
+            .map(|n| json!({"role": "user", "content": "x".repeat(6 * 1024), "timestamp": n}))
+            .collect();
+        let mut text = format!("{}\n", json!({"type": "session", "version": 3, "id": "s1"}));
+        for (n, message) in messages.iter().enumerate() {
+            let parent = n.checked_sub(1).map(|n| format!("m{n}"));
+            let entry = json!({"type": "message", "id": format!("m{n}"), "parentId": parent,
+                "message": message});
+            text += &format!("{entry}\n");
+        }
+        let path = std::env::temp_dir().join(format!("gss-asked-{}", saved::new_id()));
+        std::fs::write(&path, text).unwrap();
+        let answers = [
+            json!({"type": "response", "id": "m", "success": true,
+                "data": {"messages": messages}}),
+            json!({"type": "response", "id": "s", "success": true,
+                "data": {"sessionFile": path}}),
+        ];
+        let snapshot = |latest| {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let client = Connection::plain(Stream::Tcp(peer), "test".into()).unwrap();
+            let accepted =
+                Arc::new(Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap());
+            let (send, records) = async_channel::unbounded();
+            for answer in &answers {
+                send.try_send(answer.clone()).unwrap();
+            }
+            drop(send);
+            let forwarder = Forwarder {
+                session: "s".into(),
+                tag: 1,
+                connection: accepted.clone(),
+                records: Arc::new(records),
+                pending: Pending::default(),
+                paging: None,
+                latest,
+                gate: Gate::default(),
+                process: Weak::new(),
+                server: Weak::new(),
+            };
+            let task = std::thread::spawn(move || forwarder.run("m", "s", 1));
+            let snapshot = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            task.join().unwrap();
+            snapshot
+        };
+        let (asked, not_asked) = (snapshot(true), snapshot(false));
+        std::fs::remove_file(path).unwrap();
+        let kept = asked["messages"].as_array().unwrap();
+        assert!(kept.len() < 60, "all were sent");
+        assert_eq!(kept[..], messages[60 - kept.len()..]);
+        assert_eq!(asked["historyBefore"], format!("m{}", 60 - kept.len()));
+        assert_eq!(not_asked["messages"], json!(messages));
+        assert!(not_asked.get("historyBefore").is_none());
     }
 
     /// A client admitted to `server` as `via`: its connection, the `hello`

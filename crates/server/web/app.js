@@ -4024,7 +4024,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     working: false,
     startedAt: null,
     loaded: false,
-    start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
+    file: '', // the snapshot's conversation
+    start: '', // and where it starts (`historyBefore`)
+    names: new Set(), // of the items with none of their own
     ended: null,
     model: null,
     queue: [],
@@ -4098,18 +4100,26 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
   }
 
-  // Its place in the history names it, the same in every snapshot, counted
-  // from the snapshot's first item: those of earlier pages are below 0.
-  function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+  // A name for an item with none of its own, the same in every snapshot, so
+  // what the reader opened stays so: by when it was said, wherever the snapshot
+  // starts. One without a time goes by its place, counted from the snapshot's
+  // first item (those of earlier pages are below 0), and where that starts.
+  function named(kind, time, place) {
+    let name = `${kind}-${time ?? (c.start ? `${c.start}-${place}` : place)}`;
+    while (c.names.has(name)) name += '+';
+    c.names.add(name);
+    return name;
   }
 
-  // The agent's messages are named too, for the thoughts the reader opens in
-  // them: by the snapshot's conversation and where it starts, so another one
-  // gives other names, and their place among themselves, which a notice only this
-  // page shows doesn't move. Those of earlier pages are below 0.
+  function customItem(m) {
+    return { kind: 'custom', time: m.timestamp, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+  }
+
+  // The agent's messages are named for the thoughts the reader opens in them:
+  // also by their conversation, and their place is the one among themselves,
+  // which a notice only this page shows doesn't move.
   const says = (items) => items.filter((item) => item.kind === 'assistant').length;
-  const sayId = (n = says(c.items.slice(c.prepended))) => `say-${c.start}-${n}`;
+  const sayId = (time, n = says(c.items.slice(c.prepended))) => named(`say-${c.file}`, time, n);
 
   function userText(message) {
     const text = textOf(message.content);
@@ -4147,7 +4157,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4163,7 +4173,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          items.push({ kind: 'shell', time: m.timestamp, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
           if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
@@ -4176,10 +4186,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.results = results;
     const first = at ?? -items.length - c.prepended;
     items.forEach((item, i) => {
-      if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
+      if (item.kind === 'shell' || item.kind === 'custom') item.id = named(item.kind, item.time, first + i);
     });
     let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
-    for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
+    for (const item of items) if (item.kind === 'assistant') item.id = sayId(item.time, say++);
     return items;
   }
 
@@ -4211,7 +4221,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   function loadSnapshot(snap) {
     c.items = [];
-    c.start = `${snap?.state?.sessionFile || ''}-${snap?.historyBefore || ''}`;
+    c.file = snap?.state?.sessionFile || '';
+    c.start = snap?.historyBefore || '';
+    c.names = new Set();
     c.before = snap?.historyBefore || null;
     c.page = null;
     c.older = [];
@@ -4222,7 +4234,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.reset = true;
     c.dirty.clear();
     c.surfaces = new Map();
-    c.todo = null;
+    c.todo = todoTasks({ name: 'todo', details: snap }); // the plan, when its call was left out
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
@@ -4298,7 +4310,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(m.timestamp), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -4307,7 +4319,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(r.message?.timestamp), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];
@@ -4336,7 +4348,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       case 'message_end': {
         const m = r.message || {};
         if (m.role === 'custom') {
-          if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
+          if (m.display !== false && textOf(m.content).trim()) push({ ...customItem(m), id: named('custom', m.timestamp, c.items.length - c.prepended) });
         } else if (m.role === 'assistant' && c.streamIx != null) {
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
@@ -4766,15 +4778,25 @@ export function conversation(machineId, sessionId) {
     if (c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
   }
 
+  let lost = null; // the place that made the stream start over
+
   async function loadEarlier() {
     if (left || c.ended || c.gone || c.switching || c.replaced) return;
     // A new snapshot forgets it, and what it brings then is dropped.
     const page = { error: null };
+    const { before } = c;
     c.page = page;
     schedule();
     try {
-      placeEarlier(page, (await command({ type: 'get_earlier_history', before: c.before }))?.data);
+      placeEarlier(page, (await command({ type: 'get_earlier_history', before }))?.data);
     } catch (error) {
+      // The session was switched to another conversation from elsewhere: a new
+      // snapshot brings it. The server gives no code, only these words.
+      if (c.page === page && !left && lost !== before && /not in this conversation/.test(error.message)) {
+        lost = before;
+        live.reopen();
+        return;
+      }
       page.error = error.message;
       schedule();
     }
@@ -5801,8 +5823,9 @@ export function conversation(machineId, sessionId) {
 
   // -- live stream
 
+  // Each snapshot holds the latest turns; scrolling up reads the ones before.
   const live = stream(
-    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
+    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&latest=1`,
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';

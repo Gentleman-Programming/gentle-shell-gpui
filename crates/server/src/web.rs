@@ -18,11 +18,13 @@
 //!   owner, a running Desktop or this server.
 //! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
 //!   selection `{name,root}`; this server saves only a `{root}`.
-//! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
-//!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, another `snapshot` when the session hibernated and
-//!   woke, and `ended` `{reason}` last. With messages before those, a
-//!   snapshot has `historyBefore`, where to read them from.
+//! - `GET /api/session?machine=<id>&session=<id>[&latest=1]`: Server-Sent
+//!   Events, `snapshot` `{messages,state,questions}`, then `record` per Pi
+//!   record, `resolved` `{id}`, another `snapshot` when the session hibernated
+//!   and woke, and `ended` `{reason}` last. With messages before those, a
+//!   snapshot has `historyBefore`, where to read them from. With `latest=1`, a
+//!   long conversation's holds only its latest turns, and `gentleTodo`, the
+//!   plan, when that was left out.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response, or
 //!   that machine's own for `{"type":"get_earlier_history","before":…}`:
 //!   `{messages,historyBefore}`, the page before that place, and for
@@ -1601,7 +1603,8 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     let ended = |stream: &mut TcpStream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason}));
     };
-    let watching = match hub.view(machine, session) {
+    let latest = request.query("latest") == Some("1");
+    let watching = match hub.view(machine, session, latest) {
         Ok(watching) => watching,
         Err(
             Failure::Unknown(why)
@@ -1663,6 +1666,9 @@ fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
         "questions": snapshot["questions"]});
     if snapshot["historyBefore"].is_string() {
         data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    if snapshot["gentleTodo"].is_object() {
+        data["gentleTodo"] = snapshot["gentleTodo"].clone();
     }
     event(stream, "snapshot", &data)
 }

@@ -177,13 +177,26 @@ test('earlier shell and extension rows never share a name with the ones shown', 
   const note = (content) => ({ role: 'custom', customType: 'note', content });
   loadSnapshot({ messages: [shell('1'), note('2')], historyBefore: 'e5' });
   const shown = c.items.map((i) => i.id);
-  assert.deepEqual(shown, ['shell-0', 'custom-1']);
+  assert.deepEqual(shown, ['shell-e5-0', 'custom-e5-1']);
   prepend({ messages: [shell('0'), note('0')], historyBefore: 'e3' });
   prepend({ messages: [shell('0'), note('0')], historyBefore: null });
   applyRecord({ type: 'message_end', message: note('3') });
   const ids = c.items.map((i) => i.id);
-  assert.deepEqual(ids.slice(4), [...shown, 'custom-2'], 'the shown ones keep theirs');
+  assert.deepEqual(ids.slice(4), [...shown, 'custom-e5-2'], 'the shown ones keep theirs');
   assert.equal(new Set(ids).size, ids.length);
+});
+
+test('the plan left out of a snapshot of the latest turns shows until a newer one', () => {
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  const plan = (title) => ({ tasks: [{ title, status: 'in_progress' }] });
+  const messages = [{ role: 'user', content: 'now' }];
+  loadSnapshot({ messages, historyBefore: 'e5', gentleTodo: plan('then') });
+  assert.equal(c.todo[0].title, 'then');
+  applyRecord({ type: 'tool_execution_start', toolCallId: 't', toolName: 'todo', args: {} });
+  applyRecord({ type: 'tool_execution_end', toolCallId: 't', isError: false, result: { content: '', details: { gentleTodo: plan('now') } } });
+  assert.equal(c.todo[0].title, 'now');
+  loadSnapshot({ messages });
+  assert.equal(c.todo, null);
 });
 
 test('an earlier page changes neither the plan nor the latest state of a surface', () => {
@@ -3010,7 +3023,7 @@ test('phone views: every workspace row opens its canonical conversation and Back
   await follow(open);
   assert.equal(location.hash, '#/s/m/b');
   const stream = sources.at(-1);
-  assert.equal(stream.url, 'api/session?machine=m&session=b');
+  assert.equal(stream.url, 'api/session?machine=m&session=b&latest=1');
   assert.ok(byTag(root, 'TEXTAREA')[0], 'only the conversation has a composer');
   sources[0].fire('machines', [{ ...machines[0], sessions: [a, { ...b, state: 'waiting' }] }, machines[1]]);
   const feedWithoutB = (sessionsKnown) => sources[0].fire('machines', [{ ...machines[0], sessions: [a], sessionsKnown }, machines[1]]);
@@ -3123,7 +3136,7 @@ test('Command center: searches folders and titles of every session, the quiet on
   await ofClass(root, 'center-row')[0].click();
   await follow(byTag(ofClass(root, 'center-panel')[0], 'A')[0]);
   assert.equal(location.hash, '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F');
-  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F&latest=1');
 });
 
 test('phone views: old addresses of the Command center and the Command center open the Command center', async (t) => {
@@ -3826,7 +3839,7 @@ test('two agents opened before the next machine list both remain openable until 
   assert.deepEqual(hrefs(), expected, 'both successful opens are visible before either is listed');
   assert.equal(currentAgent(root)?.getAttribute('href'), secondHref);
   await follow(linkByHref(root, firstHref));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent&latest=1');
   await follow(ofClass(root, 'back')[0]);
   await nextTurn();
   assert.deepEqual(hrefs(), expected, 'both provisional rows survive an Open and Back');
@@ -5107,6 +5120,25 @@ test('a page that fails says so and is asked for again only by the reader', asyn
   assert.equal(place(), 'kept1+20');
 });
 
+test('a place left behind by a switch elsewhere asks for the conversation again, once', async (t) => {
+  const gone = () => answer({ type: 'response', success: false, error: 'that place is not in this conversation' });
+  const { root, tx, asked, scrollTo, rest, sources } = await compacted(t, { pages: [gone, gone] });
+  const streams = () => sources.filter((s) => s.url.startsWith('api/session?'));
+  assert.equal(streams().length, 1);
+  await scrollTo(0);
+  await rest();
+  assert.equal(streams().length, 2, 'the stream starts over, for what the session has now');
+  // It is no better there: say so, and don't start over for ever.
+  streams()[1].fire('snapshot', { messages: [{ role: 'user', content: 'still' }], state: {}, questions: [], historyBefore: 'e90' });
+  await settle();
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, ['e90', 'e90']);
+  assert.equal(streams().length, 2);
+  assert.match(tx.textContent, /not in this conversation/);
+  assert.ok(buttonNamed(root, 'Try again'));
+});
+
 test('a page a new snapshot overtakes is dropped', async (t) => {
   let arrive;
   const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf([{ role: 'user', content: 'stale' }], 'e10'))); });
@@ -5146,6 +5178,51 @@ test('a folded run of calls stays folded when its first ones come from an earlie
   assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [true, true, true, true]);
   await ofClass(root, 'steps')[0].click();
   assert.deepEqual(ofClass(tx, 'tool').map((row) => hasClass(row, 'collapsed')), [false, false, false, false]);
+});
+
+test('a row opened stays open in a snapshot that starts at the same place, and opens no other in one that does not', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const note = (text) => [{ role: 'user', content: 'ask' }, { role: 'custom', customType: 'note', content: text }];
+  const shows = async (messages, historyBefore) => {
+    stream.fire('snapshot', { messages, state: {}, questions: [], historyBefore });
+    await settle();
+    return classed(root, 'custom').map((row) => byTag(row, 'BUTTON')[0].getAttribute('aria-expanded'));
+  };
+  assert.deepEqual(await shows([...note('one'), ...note('two')], 'e5'), ['false', 'false']);
+  await byTag(classed(root, 'custom')[0], 'BUTTON')[0].click();
+  assert.deepEqual(await shows([...note('one'), ...note('two')], 'e5'), ['true', 'false']);
+  assert.deepEqual(await shows([...note('two'), ...note('three')], 'e7'), ['false', 'false']);
+});
+
+test('what was opened stays open in a snapshot that starts at a later turn', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  // A note, a command and a thought of each turn, stamped as the agent does.
+  const turn = (at) => [
+    { role: 'user', content: 'ask', timestamp: at },
+    { role: 'custom', customType: 'note', content: `note ${at}`, timestamp: at + 1 },
+    { role: 'bashExecution', command: `ls ${at}`, output: 'a', timestamp: at + 2 },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: `why ${at}` }, { type: 'text', text: 'ok' }], timestamp: at + 3 },
+  ];
+  const rows = () => [...classed(root, 'custom'), ...classed(root, 'tool').filter((row) => !hasClass(row, 'custom'))].map((row) => byTag(row, 'BUTTON')[0]).concat(classed(root, 'thought'));
+  const shows = async (messages, historyBefore) => {
+    stream.fire('snapshot', { messages, state: { sessionFile: '/a b.jsonl' }, questions: [], historyBefore });
+    await settle();
+    return rows().map((row) => row.getAttribute('aria-expanded') === 'true');
+  };
+  await shows([...turn(10), ...turn(20)], 'e5');
+  // The second of each: the ones of the turn the next snapshot starts at.
+  for (const at of [1, 3, 5]) await rows()[at].click();
+  assert.deepEqual(await shows([...turn(10), ...turn(20)], 'e5'), [false, true, false, true, false, true]);
+  assert.deepEqual(await shows([...turn(20), ...turn(30)], 'e7'), [true, false, true, false, true, false]);
+  for (const row of rows()) assert.doesNotMatch(row.getAttribute('aria-controls') ?? '', /\s/, 'one id, not several');
+});
+
+test('two notes of the same moment are two rows', () => {
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  const note = (content) => ({ role: 'custom', customType: 'note', content, timestamp: 7 });
+  loadSnapshot({ messages: [note('a'), note('b')] });
+  applyRecord({ type: 'message_end', message: note('c') });
+  assert.equal(new Set(c.items.map((i) => i.id)).size, 3);
 });
 
 test('the images of an earlier page take their room before they load', () => {
@@ -7180,6 +7257,7 @@ test('back in the foreground, a stream still reconnecting starts over and an ope
   view.revive();
   assert.equal(streams().length, 2);
   assert.equal(streams()[0].readyState, 2, 'the hung one is closed');
+  assert.match(streams()[1].url, /&latest=1$/, 'the latest turns again');
 });
 
 test('a stream that hangs while connecting gives way to a new one, until one opens', (t) => {
