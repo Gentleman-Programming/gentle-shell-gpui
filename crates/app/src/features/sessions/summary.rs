@@ -2,7 +2,7 @@
 //! `buildSessionInfo`, capped at `MAX_SCAN_BYTES` and cached by mtime and
 //! length.
 
-use std::fs::File;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -62,6 +62,24 @@ fn content_text(content: &Value) -> String {
     }
 }
 
+/// `path` opened for reading, with what the opened file is; `Ok(None)` for
+/// anything but a regular file, except a folder, which is the error reading
+/// it gives. The opened file is asked, since it may have replaced the one
+/// listed there, and a named pipe is opened without waiting for a writer.
+/// Blocking.
+pub(super) fn open_regular(path: &Path) -> std::io::Result<Option<(File, Metadata)>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    Ok(meta.is_file().then_some((file, meta)))
+}
+
 /// Summaries by file, so reopening the browser only parses new or changed
 /// sessions. Holds non-session files too, as `None`.
 static SUMMARIES: FileCache<Option<SessionSummary>> = FileCache::new(8_192);
@@ -74,10 +92,7 @@ pub(super) fn cached_summary_in(
     cache: &FileCache<Option<SessionSummary>>,
     path: &Path,
 ) -> Option<SessionSummary> {
-    let file = File::open(path).ok()?;
-    let Ok(meta) = file.metadata() else {
-        return summarize(file, path).ok().flatten();
-    };
+    let (file, meta) = open_regular(path).ok()??;
     let stamp = Stamp::from_metadata(&meta);
     if let Some(summary) = cache.get(path, stamp) {
         return summary;
@@ -113,9 +128,12 @@ fn header_of(entry: &LightEntry) -> Option<Header> {
 
 /// The session id `path`'s header holds right now, read fresh from disk and
 /// stopping at that header (never through the summary cache); `Ok(None)`
-/// when the file no longer reads as a session. Blocking.
+/// when the file no longer reads as a session, or is no regular file.
+/// Blocking.
 pub(super) fn session_id(path: &Path) -> std::io::Result<Option<String>> {
-    let file = File::open(path)?;
+    let Some((file, _)) = open_regular(path)? else {
+        return Ok(None);
+    };
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     loop {

@@ -19,6 +19,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::discovery::find_session;
+use super::summary::open_regular;
 use super::view::{Row, Target, same_file};
 use super::{Renaming, RowKey, SessionsEvent, SessionsView, Source};
 use crate::features::session::{RunningConversation, SessionView};
@@ -124,6 +125,15 @@ fn process_exists(pid: u32) -> bool {
     system.process(pid).is_some()
 }
 
+/// The text of the desktop snapshot at `path`, an error when what is there by
+/// now is no regular file ([`open_regular`]).
+pub(super) fn read_snapshot(path: &Path) -> io::Result<String> {
+    let (mut file, _) = open_regular(path)?.ok_or(io::ErrorKind::InvalidData)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// The publishers of the live Gentle Shell desktop snapshots for session
 /// `id` under the agent home: one per Gentle Shell that runs it, in a
 /// terminal or in an app (`<agent>/desktop/sessions/*.json`). No snapshot
@@ -170,7 +180,7 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
                 found.extend(may_be_ours(&path).then_some(Publisher::Unknown));
                 continue;
             }
-            Ok(_) => std::fs::read_to_string(&path),
+            Ok(_) => read_snapshot(&path),
             Err(error) => Err(error),
         };
         let publisher = match text {

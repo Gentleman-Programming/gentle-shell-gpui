@@ -27,7 +27,7 @@ use super::discovery::{
 };
 use super::manage::{
     ConfirmedFile, DeleteError, RenameError, SessionHome, append_name, blocked, changed_refusal,
-    confirmed_file, delete_blocker, locate_with, tabs_showing, trash_session,
+    confirmed_file, delete_blocker, locate_with, read_snapshot, tabs_showing, trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -2986,4 +2986,46 @@ fn a_changed_delete_says_the_file_holds_another_conversation(cx: &mut TestAppCon
             format!("\u{201c}Fix\u{201d} {changed}")
         );
     });
+}
+
+/// What `read` says of a named pipe no one writes to, on a thread of its own:
+/// one that waits for the writer fails the test instead of holding it.
+#[cfg(unix)]
+fn of_a_pipe<T: Send + 'static>(read: impl FnOnce(&Path) -> T + Send + 'static) -> T {
+    use std::os::unix::ffi::OsStrExt as _;
+    let tmp = TempDir::new("pipe");
+    let pipe = tmp.0.join("abc.jsonl");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (said, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || said.send(read(&pipe)));
+    answer
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("it waits for a writer")
+}
+
+/// A session file replaced by a named pipe is no longer that session: the
+/// last check of a delete says so without waiting for a writer.
+#[cfg(unix)]
+#[test]
+fn a_delete_never_waits_for_a_pipe_in_its_files_place() {
+    let confirmed = of_a_pipe(|pipe| confirmed_file(pipe, "abc"));
+    assert_eq!(confirmed, ConfirmedFile::Changed);
+}
+
+/// Listing, which a delete by id also searches, passes over a named pipe.
+#[cfg(unix)]
+#[test]
+fn a_pipe_among_the_sessions_is_no_session() {
+    let summary = of_a_pipe(|pipe| cached_summary_in(&FileCache::new(8), pipe));
+    assert_eq!(summary.map(|summary| summary.id), None);
+}
+
+/// A snapshot replaced by a named pipe since it was listed can't be read, and
+/// isn't waited for.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_a_snapshots_place_cannot_be_read() {
+    assert!(of_a_pipe(|pipe| read_snapshot(pipe).is_err()));
 }
