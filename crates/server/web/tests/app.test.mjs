@@ -2519,18 +2519,18 @@ test('images in user messages and tool results are kept, live and from a snapsho
   const { c, loadSnapshot, applyRecord } = transcriptModel();
   loadSnapshot({
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
+      { role: 'user', content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')], timestamp: 5 },
       { role: 'assistant', content: [{ type: 'toolCall', id: 'r1', name: 'read', arguments: { path: 'shot.png' } }] },
       { role: 'toolResult', toolCallId: 'r1', content: [{ type: 'text', text: 'Read image file [image/png]' }, pic('image/webp')] },
     ],
     state: { isStreaming: true },
   });
-  assert.deepEqual(c.items[0], { kind: 'user', text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
+  assert.deepEqual(c.items[0], { kind: 'user', time: 5, text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
   assert.deepEqual(c.tools.get('r1').images, [{ mimeType: 'image/webp', data: PNG }]);
   assert.equal(c.tools.get('r1').output, 'Read image file [image/png]');
 
-  applyRecord({ type: 'message_start', message: { role: 'user', content: [pic('image/gif')] } });
-  assert.deepEqual(c.items.at(-1), { kind: 'user', text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
+  applyRecord({ type: 'message_start', message: { role: 'user', content: [pic('image/gif')], timestamp: 6 } });
+  assert.deepEqual(c.items.at(-1), { kind: 'user', time: 6, text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
   applyRecord({ type: 'tool_execution_start', toolCallId: 'r2', toolName: 'read', args: { path: 'b.jpg' } });
   assert.deepEqual(c.tools.get('r2').images, []);
   applyRecord({ type: 'tool_execution_end', toolCallId: 'r2', isError: false, result: { content: [pic('image/jpeg')] } });
@@ -5155,6 +5155,608 @@ test('the images of an earlier page take their room before they load', () => {
   loadSnapshot({ messages: [{ role: 'user', content: [image] }], historyBefore: 'e2' });
   prepend({ messages: [{ role: 'user', content: [image] }], historyBefore: null });
   assert.deepEqual(c.items.map((i) => Boolean(i.held)), [true, false]);
+});
+
+// A phone that comes back from another app reconnects, and the new snapshot
+// redraws it all: the reader stays on the line they were on. Rows here wrap to
+// the box's width: 10 px a character in lines of 20 px, 16 px of padding, 12 px
+// apart. `pages` answers the reads of earlier messages, in order (its last one
+// again and again); `at()` is the row the box's bottom edge cuts and how far
+// into it, as `m12+30`.
+const said = (n, { chars = 400, name = `m${n}`, role = n % 2 ? 'assistant' : 'user', time = 1000 + n, content = '' } = {}) => (
+  { role, content: [{ type: 'text', text: `${name} `.padEnd(chars, 'x') + content }], timestamp: time });
+const talk = (from, to, extra) => Array.from({ length: to - from }, (_, i) => said(from + i, extra));
+const ROW = 228; // from one row of 400 characters to the next
+const FIRST_FILE = '/s/first.jsonl';
+async function readingPhone(t, { messages, pages = [], before, streaming } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+  const asked = [];
+  const sent = [];
+  const env = page(t, [studio([{ id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' }])], async (path, request) => {
+    const body = request?.body ? JSON.parse(request.body) : {};
+    if (body.method === 'list_sessions') return answer(listing(past('b')));
+    if (body.method === 'switch_session') return answer({ ok: true, data: { id: 'b', changed: true } });
+    if (body.command?.type === 'prompt') sent.push(body.command.message);
+    if (body.command?.type === 'clear_queue') return answer({ type: 'response', success: true, data: { steering: ['go on'], followUp: [] } });
+    if (body.command?.type !== 'get_earlier_history') return answer({ ok: true, success: true, data: {} });
+    asked.push(body.command.before);
+    const next = pages.length > 1 ? pages.shift() : pages[0];
+    return typeof next === 'function' ? next() : answer(next);
+  });
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const size = { width: 400, box: 700 };
+  let top = 0;
+  let tx = null;
+  const heightOf = (el) => {
+    if (el.hidden || (hasClass(el, 'tool') && hasClass(el, 'collapsed'))) return 0;
+    if (classed(el, 'thought')[0]?.getAttribute('aria-expanded') === 'false') return 5 * 20 + 16;
+    if (hasClass(el, 'earlier')) return el.childNodes.length ? 30 : 0;
+    if (hasClass(el, 'tool')) return 44;
+    if (hasClass(el, 'steps') || hasClass(el, 'worked')) return 30;
+    return Math.ceil((el.textContent.length * 10) / size.width) * 20 + 16;
+  };
+  const layout = () => {
+    const at = new Map();
+    let y = 16;
+    for (const el of tx.children) {
+      const height = heightOf(el);
+      at.set(el, { top: y, bottom: y + height });
+      y += height ? height + 12 : 0;
+    }
+    return { at, content: y + 4 };
+  };
+  const create = document.createElement;
+  document.createElement = (tag) => {
+    const el = create(tag);
+    el.getBoundingClientRect = () => {
+      const p = tx && el.parent === tx && layout().at.get(el);
+      return p ? { top: 50 + p.top - tx.scrollTop, bottom: 50 + p.bottom - tx.scrollTop } : { top: 0, bottom: 0 };
+    };
+    return el;
+  };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  tx = ofClass(env.root, 'tx')[0];
+  tx.getBoundingClientRect = () => ({ top: 50, bottom: 50 + size.box });
+  Object.defineProperty(tx, 'clientHeight', { get: () => size.box });
+  Object.defineProperty(tx, 'clientWidth', { get: () => size.width });
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(size.box, layout().content) });
+  const clamp = (v) => Math.max(0, Math.min(v, tx.scrollHeight - size.box));
+  Object.defineProperty(tx, 'scrollTop', { get: () => (top = clamp(top)), set: (v) => { top = clamp(v); } });
+  // What a browser does next: it draws, and says so if the page scrolled.
+  let told = 0;
+  const drawn = async () => {
+    await settle();
+    if (tx.scrollTop === told) return;
+    told = tx.scrollTop;
+    await tx.fire('scroll');
+    await settle();
+  };
+  const rest = async (turns = 1) => {
+    for (let i = 0; i < turns; i++) {
+      t.mock.timers.tick(1000);
+      await drawn();
+    }
+  };
+  const stream = () => env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  const send = (list, historyBefore, { file = FIRST_FILE, streaming = false } = {}) => stream().fire('snapshot', {
+    messages: list, state: { isStreaming: streaming, sessionFile: file }, questions: [], ...(historyBefore ? { historyBefore } : {}) });
+  const snapshot = async (...args) => {
+    send(...args);
+    await drawn();
+  };
+  const touch = async () => {
+    await tx.fire('touchstart');
+    await tx.fire('touchend');
+  };
+  const scrollTo = async (y) => {
+    await touch();
+    tx.scrollTop = y;
+    await rest();
+  };
+  const at = () => {
+    const edge = tx.scrollTop + size.box;
+    const [el, p] = [...layout().at].filter(([, q]) => q.top < edge && q.bottom > q.top).at(-1);
+    return `${el.textContent.trim().split(/\s/)[0]}+${edge - p.top}`;
+  };
+  const end = () => tx.scrollHeight - size.box;
+  const submit = async (text) => {
+    byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer').value = text;
+    await classed(env.root, 'composer')[0].fire('submit');
+    await settle();
+  };
+  resize();
+  await snapshot(messages, before, { streaming });
+  await rest();
+  return { ...env, tx, size, asked, sent, stream, send, snapshot, resize: () => resize(), drawn, rest, touch, scrollTo, at, end, submit };
+}
+const failure = (error) => ({ type: 'response', success: false, error });
+
+test('a conversation opens at its end, and a reconnection leaves a reader there at the end', async (t) => {
+  const { tx, snapshot, rest, end, asked } = await readingPhone(t, { messages: talk(0, 30) });
+  assert.equal(tx.scrollTop, end());
+  assert.ok(end() > 1000);
+  await snapshot(talk(0, 34));
+  await rest();
+  assert.equal(tx.scrollTop, end());
+  assert.deepEqual(asked, []);
+});
+
+test('a reconnection leaves the reader on the line they were on', async (t) => {
+  const messages = talk(0, 40);
+  const shot = { role: 'user', timestamp: 1003.5, content: [{ type: 'text', text: 'shot' }, { type: 'image', mimeType: 'image/png', ref: 'r' }] };
+  messages.splice(4, 0, shot);
+  const { tx, send, snapshot, rest, scrollTo, at, asked } = await readingPhone(t, { messages });
+  await scrollTo(2000);
+  const was = at();
+  assert.match(was, /^m\d+\+\d+$/);
+  send(messages); // and another before that one is drawn
+  await snapshot(messages);
+  assert.deepEqual([at(), tx.scrollTop], [was, 2000]);
+  assert.equal(ofClass(tx, 'held').length, 1, 'an image above takes its room before it loads, as in earlier pages');
+  // Meanwhile the message they are on grew at its end, and more came below.
+  const on = messages.findIndex((m) => m.content[0].text.startsWith(`${was.split('+')[0]} `));
+  const grown = messages.map((m, i) => (i === on ? { ...m, content: [{ type: 'text', text: m.content[0].text.padEnd(1400, 'x') }] } : m));
+  await snapshot([...grown, ...talk(40, 50)]);
+  await rest();
+  assert.deepEqual([at(), tx.scrollTop], [was, 2000]);
+  assert.deepEqual(asked, []);
+});
+
+test('the reader stays on a live message once the snapshot holds it', async (t) => {
+  const { tx, stream, snapshot, rest, scrollTo, at } = await readingPhone(t, { messages: talk(0, 20) });
+  const live = [said(20, { chars: 1600 }), said(21, { chars: 6000 })];
+  stream().fire('record', { type: 'message_start', message: live[0] });
+  stream().fire('record', { type: 'message_start', message: { ...live[1], content: [] } });
+  stream().fire('record', { type: 'message_end', message: live[1] });
+  await rest();
+  await scrollTo(tx.scrollTop - 600);
+  const was = at();
+  assert.match(was, /^m21\+/);
+  // This page's own rows (a notice) are not in the snapshot.
+  await snapshot([...talk(0, 20), ...live]);
+  assert.equal(at(), was);
+  await scrollTo(tx.scrollTop - 2600);
+  const asked = at();
+  assert.match(asked, /^m20\+/);
+  await snapshot([...talk(0, 20), ...live]);
+  assert.equal(at(), asked);
+});
+
+test('messages said at the same time are told apart by their order', async (t) => {
+  const same = (n) => said(n, { role: 'assistant', time: 5000 });
+  const messages = [...talk(0, 10), same(10), same(11), same(12), ...talk(5001, 5021)];
+  const { snapshot, scrollTo, at, tx } = await readingPhone(t, { messages });
+  await scrollTo(16 + 11 * ROW + 100 - 700);
+  assert.equal(at(), 'm11+100');
+  await snapshot(messages);
+  assert.equal(at(), 'm11+100');
+  // The same ones, with less said before them.
+  await snapshot(messages.slice(11));
+  assert.equal(tx.scrollTop, 0, 'as near as it goes');
+  await scrollTo(1000);
+  const was = at();
+  await snapshot(messages);
+  assert.equal(at(), was);
+});
+
+test('a reader on a row that is no message stays by the nearest one', async (t) => {
+  const calls = (...ids) => ({ role: 'assistant', timestamp: 1500, content: ids.map((id) => ({ type: 'toolCall', id, name: 'read', arguments: { path: id } })) });
+  const messages = [...talk(0, 10), calls('a', 'b', 'c'), ...talk(600, 620)];
+  const { tx, stream, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages });
+  const top = 16 + 10 * ROW;
+  for (const [y, on] of [[top + 20, '3+20'], [top + 42 + 10, null]]) {
+    await scrollTo(y - 700);
+    if (on) assert.equal(at(), on, 'the line that counts the steps');
+    await snapshot(messages);
+    assert.equal(tx.scrollTop, y - 700);
+  }
+  // How long a turn took is said only by the page that saw it.
+  stream().fire('record', { type: 'agent_start' });
+  stream().fire('record', { type: 'agent_settled' });
+  stream().fire('record', { type: 'message_start', message: said(700, { chars: 4000 }) });
+  await rest();
+  const all = 16 + 10 * ROW + 42 + 3 * 56 + 20 * ROW;
+  await scrollTo(all + 10 - 700);
+  assert.equal(at(), 'Worked+10');
+  await snapshot([...messages, said(700, { chars: 4000 })]);
+  assert.equal(tx.scrollTop, all + 10 - 700);
+});
+
+test('the reconnecting banner that goes as the snapshot comes doesn’t move the reader’s line', async (t) => {
+  const { size, resize, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 40) });
+  await scrollTo(3000);
+  const was = at();
+  size.box = 640;
+  resize();
+  await rest();
+  assert.equal(at(), was);
+  size.box = 700; // not observed yet
+  await snapshot(talk(0, 42));
+  resize();
+  await rest();
+  assert.equal(at(), was);
+});
+
+test('a phone turned as it reconnects keeps the same share of the message', async (t) => {
+  const { size, send, resize, drawn, rest, scrollTo, at } = await readingPhone(t, { messages: talk(0, 40, { chars: 1200 }) });
+  await scrollTo(16 + 10 * 628 + 154 - 700);
+  assert.equal(at(), 'm10+154', 'a quarter of its 616 px');
+  send(talk(0, 40, { chars: 1200 }));
+  Object.assign(size, { width: 800, box: 300 });
+  await drawn();
+  assert.equal(at(), 'm10+79', 'a quarter of its 316 px');
+  resize();
+  await rest();
+  assert.equal(at(), 'm10+79');
+});
+
+test('a reader on a message older than the snapshot is taken back to it, page by page', async (t) => {
+  const pages = [pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40'), pageOf(talk(20, 40), 'e20'), pageOf(talk(0, 20), null)];
+  const { tx, asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  assert.equal(at(), 'm50+100');
+  await snapshot(talk(80, 100), 'e80');
+  assert.equal(tx.scrollTop, 0, 'by the oldest one meanwhile');
+  assert.match(tx.textContent, /Loading earlier messages…/);
+  await rest(8);
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, ['e80', 'e60']);
+});
+
+test('a message that waited in the queue doesn’t end the search: its time is when it was written', async (t) => {
+  const queued = said(80, { time: 1030 });
+  const { asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: [...talk(0, 80), queued, ...talk(81, 100)], pages: [pageOf(talk(40, 80), 'e40')] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  await snapshot([queued, ...talk(81, 100)], 'e80');
+  await rest(6);
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, ['e80']);
+});
+
+test('a call older than the snapshot is found by its id', async (t) => {
+  const call = { role: 'assistant', timestamp: 1010.5, content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a' } }] };
+  const early = [...talk(0, 11), call, ...talk(11, 20)];
+  const { asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: [...early, ...talk(20, 60)], pages: [pageOf(talk(20, 40), 'e20'), pageOf(early, null)] });
+  await scrollTo(16 + 11 * ROW + 30 - 700);
+  const was = at();
+  assert.match(was, /\+30$/);
+  assert.doesNotMatch(was, /^m/);
+  await snapshot(talk(40, 60), 'e40');
+  await rest(8);
+  assert.equal(at(), was);
+  assert.deepEqual(asked, ['e40', 'e20']);
+});
+
+test('an extension’s message is found though it was stamped again when it was saved', async (t) => {
+  const note = (time) => ({ role: 'custom', customType: 'note', content: 'noted '.padEnd(400, 'x'), timestamp: time });
+  const saved = [...talk(40, 50), note(1050.5), ...talk(51, 80)];
+  // Another that says the same, later, isn't the one they were on.
+  for (const [name, latest] of [['alone', talk(80, 100)], ['with one like it', [...talk(80, 90), note(1090), ...talk(91, 100)]]]) {
+    await t.test(name, async (t) => {
+      const { asked, snapshot, scrollTo, tx, at, rest } = await readingPhone(t, { messages: [...talk(0, 50), note(1050), ...talk(51, 80), ...latest], pages: [pageOf(saved, 'e40'), pageOf(talk(0, 40), null)] });
+      await scrollTo(16 + 50 * ROW + 30 - 700);
+      const was = at();
+      assert.doesNotMatch(was, /^m\d/);
+      await snapshot(latest, 'e80');
+      await rest(8);
+      assert.equal(at(), was);
+      assert.deepEqual(asked, ['e80']);
+      tx.scrollTop += 44 + 12; // its row and the gap
+      assert.equal(at(), 'm51+30', 'the one before m51');
+    });
+  }
+});
+
+test('a message ten pages back isn’t looked for further: the reader is left at the oldest one read', async (t) => {
+  let from = 480;
+  const next = () => {
+    from -= 20;
+    return answer(pageOf(talk(from, from + 20), `e${from}`));
+  };
+  const { tx, asked, snapshot, scrollTo, at, rest, touch } = await readingPhone(t, { messages: talk(0, 500), pages: [next] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  await snapshot(talk(480, 500), 'e480');
+  await rest(40);
+  assert.equal(asked.length, 10);
+  assert.equal(tx.scrollTop, 0);
+  assert.match(at(), /^m282\+/, 'm280 is the first row of the box');
+  assert.match(tx.textContent, /^m280 /);
+  await touch();
+  await rest(4);
+  assert.equal(asked.length, 11, 'from there they read on as ever');
+  assert.match(at(), /^m282\+/);
+});
+
+test('a message that is gone isn’t looked for past its time, nor past the first one', async (t) => {
+  for (const [pages, reads] of [
+    [[pageOf(talk(60, 80), 'e60'), pageOf([...talk(40, 50), ...talk(51, 60)], 'e40'), pageOf(talk(20, 40), 'e20')], ['e80', 'e60']],
+    [[pageOf(talk(60, 80), null)], ['e80']],
+  ]) {
+    await t.test(`${reads.length} read`, async (t) => {
+      const { tx, asked, snapshot, scrollTo, rest } = await readingPhone(t, { messages: talk(0, 100), pages });
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      await snapshot(talk(80, 100), 'e80');
+      await rest(20);
+      assert.deepEqual(asked, reads);
+      assert.equal(tx.scrollTop, 0, 'at the oldest one read');
+    });
+  }
+});
+
+test('a message gone from a snapshot that goes further back leaves the reader by the one before it', async (t) => {
+  const messages = talk(0, 40);
+  const { asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages, before: 'e1', pages: [pageOf([], null)] });
+  await scrollTo(16 + 20 * ROW + 100 - 700);
+  assert.equal(at(), 'm20+100');
+  await snapshot(messages.filter((_, i) => i !== 20), 'e1');
+  await rest(4);
+  assert.equal(at(), 'm19+216');
+  assert.deepEqual(asked, []);
+});
+
+test('a page that fails while looking for the reader’s message leaves them at the oldest one, with Try again', async (t) => {
+  const { tx, asked, snapshot, scrollTo, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [failure('could not read it'), pageOf(talk(60, 80), 'e60')] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  await snapshot(talk(80, 100), 'e80');
+  await rest(6);
+  assert.deepEqual(asked, ['e80']);
+  assert.equal(tx.scrollTop, 0);
+  assert.match(tx.textContent, /Couldn’t load the earlier messages: could not read it/);
+  await buttonNamed(tx, 'Try again').click();
+  await rest(6);
+  assert.deepEqual(asked, ['e80', 'e80'], 'a page as ever, with no more looking');
+  assert.equal(tx.scrollTop, 20 * ROW - 42, 'the reader stays where they were');
+});
+
+test('the reader or a message they send ends the search, and nothing moves them', async (t) => {
+  const acts = {
+    'Send now': async ({ root, stream }) => {
+      stream().fire('record', { type: 'agent_start' });
+      stream().fire('record', { type: 'queue_update', steering: ['go on'], followUp: [] });
+      await settle();
+      await buttonNamed(root, 'Send now').click();
+      await settle();
+    },
+    'a touch': ({ touch }) => touch(),
+    'a wheel': ({ tx }) => tx.fire('wheel'),
+    'a scroll no finger made': async ({ tx, drawn }) => {
+      tx.scrollTop = 900;
+      await drawn();
+    },
+    'a message': ({ submit }) => submit('go on'),
+  };
+  for (const [name, act] of Object.entries(acts)) {
+    await t.test(name, async (t) => {
+      let arrive;
+      const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(60, 80), 'e60'))); });
+      const env = await readingPhone(t, { messages: talk(0, 100), pages: [() => late, pageOf(talk(40, 60), 'e40')] });
+      const { tx, asked, sent, snapshot, scrollTo, at, rest } = env;
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      await snapshot(talk(80, 100), 'e80');
+      await rest();
+      assert.deepEqual(asked, ['e80']);
+      await act(env);
+      const was = at();
+      arrive();
+      await rest(6);
+      assert.match(tx.textContent, /m60 .*m80 /s, 'the page that was on its way comes in above');
+      // The line that said it loads was above them too.
+      assert.equal(at(), was);
+      assert.deepEqual(asked, ['e80'], 'no page more');
+      assert.deepEqual(sent, /message|Send/.test(name) ? ['go on'] : []);
+    });
+  }
+});
+
+test('another conversation opens at its end wherever the reader was in the one before', async (t) => {
+  const { tx, asked, snapshot, scrollTo, end, rest, submit, root, appEl, stream, sources } = await readingPhone(t, { messages: talk(0, 40) });
+  await scrollTo(2000);
+  await snapshot(talk(0, 50), 'e1', { file: '/s/second.jsonl' });
+  await rest();
+  assert.equal(tx.scrollTop, end());
+  // Switched from here, whatever its file is called.
+  await scrollTo(2000);
+  await submit('/resume');
+  await byTag(sheetBodyOf({ root, appEl }), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  assert.equal(stream(), sources.at(-1));
+  await snapshot(talk(0, 50), 'e1', { file: '/s/second.jsonl' });
+  await rest();
+  assert.equal(tx.scrollTop, end());
+  assert.deepEqual(asked, []);
+});
+
+test('a second reconnection while the reader’s message is looked for still finds it', async (t) => {
+  const first = {
+    'a page on its way': () => new Promise(() => {}),
+    'a page lost with the connection': failure('no answer'),
+  };
+  for (const [name, page] of Object.entries(first)) {
+    await t.test(name, async (t) => {
+      const { asked, send, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [page, pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40')] });
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      await snapshot(talk(80, 100), 'e80');
+      await rest();
+      assert.deepEqual(asked, ['e80']);
+      // Two at once: the first is never drawn.
+      send(talk(80, 100), 'e80');
+      await snapshot(talk(80, 102), 'e80');
+      await rest(8);
+      assert.equal(at(), 'm50+100');
+      assert.deepEqual(asked, ['e80', 'e80', 'e60']);
+    });
+  }
+});
+
+test('a message among the first of the snapshot is back at its height once the page above it comes', async (t) => {
+  const { tx, asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(79, 80, { chars: 40 }), 'e79'), pageOf(talk(60, 79), 'e60')] });
+  await scrollTo(16 + 82 * ROW + 100 - 700);
+  assert.equal(at(), 'm82+100');
+  await snapshot(talk(80, 100), 'e80');
+  assert.equal(tx.scrollTop, 0, 'as near as it goes meanwhile');
+  await rest(6);
+  assert.equal(at(), 'm82+100');
+  assert.deepEqual(asked, ['e80', 'e79']);
+});
+
+test('the banner or the working line coming or going while the reader’s message is looked for doesn’t end the search', async (t) => {
+  for (const [name, boxes] of Object.entries({ 'one comes': [656], 'both come and one goes': [656, 616, 660] })) {
+    await t.test(name, async (t) => {
+      let arrive;
+      const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(60, 80), 'e60'))); });
+      const { tx, size, resize, asked, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [() => late, pageOf(talk(40, 60), 'e40')] });
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      await snapshot(talk(80, 100), 'e80');
+      await rest();
+      for (const box of boxes) {
+        size.box = box;
+        resize();
+        assert.equal(tx.scrollTop, 0, 'by the oldest one still');
+        await rest(); // a busy phone tells of a scroll late
+      }
+      arrive();
+      await rest(6);
+      assert.equal(at(), 'm50+100');
+      assert.deepEqual(asked, ['e80', 'e60']);
+    });
+  }
+});
+
+test('a snapshot barely taller than the screen doesn’t take the reader for one at its end', async (t) => {
+  let arrive;
+  const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(40, 97), 'e40'))); });
+  const { tx, size, resize, stream, end, snapshot, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [() => late] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  size.box = 670;
+  resize();
+  await rest();
+  const was = at();
+  await snapshot(talk(97, 100), 'e97');
+  assert.ok(end() > 0 && end() < 80);
+  await rest();
+  stream().fire('resolved', { id: 'q1' }); // draws what is around the transcript
+  await drawn();
+  assert.equal(tx.scrollTop, 0, 'by the oldest one still');
+  arrive();
+  await rest(4);
+  assert.equal(at(), was);
+});
+
+test('a thought the reader is in the middle of stays whole, though the snapshot has it written', async (t) => {
+  const thought = { role: 'assistant', timestamp: 1500, content: [{ type: 'thinking', thinking: 'mull '.repeat(400) }] };
+  const { tx, stream, snapshot, rest, scrollTo, at } = await readingPhone(t, { messages: talk(0, 10), streaming: true });
+  stream().fire('record', { type: 'message_start', message: { ...thought, content: [] } });
+  stream().fire('record', { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: thought.content[0].thinking } });
+  await rest();
+  await scrollTo(16 + 10 * ROW + 500 - 700);
+  assert.match(at(), /^Thinking.*\+500$/);
+  await snapshot([...talk(0, 10), thought, ...talk(600, 620)]);
+  await rest();
+  assert.match(at(), /^Thought.*\+500$/);
+});
+
+test('a touch, a wheel, a key or a message sent before the new snapshot is drawn ends the search too', async (t) => {
+  const acts = {
+    'Send now': ({ root }) => buttonNamed(root, 'Send now').click(),
+    'a touch': ({ touch }) => touch(),
+    'a wheel': ({ tx }) => tx.fire('wheel'),
+    'a key': ({ tx }) => tx.fire('keydown'),
+    'a message': ({ submit }) => submit('go on'),
+    'a touch between two snapshots': async ({ touch, send }) => {
+      await touch();
+      send(talk(80, 100), 'e80');
+    },
+  };
+  for (const [name, act] of Object.entries(acts)) {
+    await t.test(name, async (t) => {
+      const env = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40')] });
+      const { asked, sent, stream, send, scrollTo, at, drawn, rest } = env;
+      if (name === 'Send now') {
+        stream().fire('record', { type: 'agent_start' });
+        stream().fire('record', { type: 'queue_update', steering: ['go on'], followUp: [] });
+        await rest();
+      }
+      await scrollTo(16 + 50 * ROW + 100 - 700);
+      send(talk(80, 100), 'e80');
+      await act(env);
+      await drawn();
+      const oldest = `m82+${ROW}`; // three rows from the top
+      assert.equal(at(), oldest, 'by the oldest one, not at the end');
+      await rest(8);
+      assert.equal(at(), oldest);
+      assert.deepEqual(asked, ['e80'], 'the page a reader near the top reads, and no more');
+      assert.deepEqual(sent, /message|Send/.test(name) ? ['go on'] : []);
+    });
+  }
+});
+
+test('a touch before a snapshot with the reader’s message is drawn leaves them on their line', async (t) => {
+  const { asked, touch, send, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100) });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  send(talk(0, 102));
+  await touch();
+  await drawn();
+  await rest();
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, []);
+});
+
+test('Try again as a new snapshot comes doesn’t take the reader to its end', async (t) => {
+  let arrive;
+  const late = new Promise((resolve) => { arrive = () => resolve(answer(pageOf(talk(60, 80), 'e60'))); });
+  const { tx, asked, send, snapshot, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [failure('could not read it'), () => late] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  await snapshot(talk(80, 100), 'e80');
+  await rest(6);
+  send(talk(80, 100), 'e80');
+  await buttonNamed(tx, 'Try again').click();
+  await drawn();
+  const was = at();
+  assert.match(was, /^m82/, 'by the oldest one still');
+  arrive();
+  await rest(6);
+  assert.equal(at(), was);
+  assert.deepEqual(asked, ['e80', 'e80']);
+});
+
+test('the scroll the banner made as the snapshot came doesn’t end the search', async (t) => {
+  const { tx, size, resize, asked, send, scrollTo, at, drawn, rest } = await readingPhone(t, { messages: talk(0, 100), pages: [pageOf(talk(60, 80), 'e60'), pageOf(talk(40, 60), 'e40')] });
+  await scrollTo(16 + 50 * ROW + 100 - 700);
+  size.box = 640;
+  resize();
+  await rest();
+  size.box = 700; // it goes, not observed yet
+  send(talk(80, 100), 'e80');
+  await tx.fire('scroll');
+  await drawn();
+  await rest(8);
+  assert.equal(at(), 'm50+100');
+  assert.deepEqual(asked, ['e80', 'e60']);
+});
+
+test('what the reader opened in their message stays open though the snapshot starts at another place', async (t) => {
+  const mulled = { role: 'assistant', timestamp: 1500, content: [{ type: 'text', text: 'first' }, { type: 'thinking', thinking: 'mull '.repeat(400) }] };
+  const ran = { role: 'bashExecution', timestamp: 1500, command: 'ls', output: 'one\ntwo', exitCode: 0 };
+  for (const [name, message, opened, into] of [['a thought', mulled, 'thought', 500], ['a command', ran, 'tool-line', 30]]) {
+    for (const [where, from, before] of [['in it', 5, 'e5'], ['in an earlier page', 11, 'e600']]) {
+      await t.test(`${name} ${where}`, async (t) => {
+        const messages = [...talk(0, 10), message, ...talk(600, 620)];
+        const { tx, snapshot, scrollTo, at, rest } = await readingPhone(t, { messages, pages: [pageOf(messages.slice(0, from), null)] });
+        const row = () => classed(tx, opened)[0];
+        assert.equal(row().getAttribute('aria-expanded'), 'false');
+        await row().click();
+        await scrollTo(16 + 10 * ROW + into - 700);
+        const was = at();
+        assert.ok(was.endsWith(`+${into}`));
+        await snapshot(messages.slice(from), before);
+        await rest(4);
+        assert.equal(row().getAttribute('aria-expanded'), 'true');
+        assert.equal(at(), was);
+      });
+    }
+  }
 });
 
 // What the agent thinks, and what it says between its tools (providers send
