@@ -439,6 +439,14 @@ impl SessionView {
     /// Ask the backend to stop, without waiting for it; whether one was
     /// running. The app quits with this, before any tab is released.
     pub fn shutdown_backend(&self) -> bool {
+        // A remote tab's dictation helper on this computer stops with it.
+        let helper = self.shutdown_local_voice();
+        self.shutdown_link() || helper
+    }
+
+    /// Stop the tab's own backend only: a restart or reconnect keeps the
+    /// dictation helper, which talks to this computer, not to that backend.
+    fn shutdown_link(&self) -> bool {
         let BackendStatus::Ready(link) = &self.backend.status else {
             return false;
         };
@@ -458,7 +466,7 @@ impl SessionView {
         self.waking = None;
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
-        self.shutdown_backend();
+        self.shutdown_link();
         // A process of the tab's own ends here; a server's session is
         // attached again, and its snapshot tells what it got.
         if self.process().is_some() {

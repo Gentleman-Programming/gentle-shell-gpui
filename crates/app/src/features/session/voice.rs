@@ -162,12 +162,12 @@ impl SessionView {
         {
             return;
         }
-        let was_idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
+        let was_idle = self.voice_desktop().voice().machine().phase() == VoicePhase::Idle;
         self.toggle_voice(cx);
         self.voice_keys = Some(VoiceKeys {
             key: None,
             down: cx.background_executor().now(),
-            started: was_idle && self.dictating(),
+            started: was_idle && (self.dictating() || self.voice_press_waits()),
         });
     }
 
@@ -211,10 +211,14 @@ impl SessionView {
         if !keys.started || cx.background_executor().now().duration_since(keys.down) < HOLD {
             return;
         }
-        match self.desktop.voice().machine().phase() {
+        match self.voice_desktop().voice().machine().phase() {
             VoicePhase::Recording => self.toggle_voice(cx),
             VoicePhase::Starting => self.cancel_voice(cx),
-            VoicePhase::Idle | VoicePhase::Transcribing => {}
+            // On a remote tab, the press may still wait for this computer.
+            VoicePhase::Idle => {
+                self.local_voice_drop_press(cx);
+            }
+            VoicePhase::Transcribing => {}
         }
     }
 
@@ -228,11 +232,18 @@ impl SessionView {
             }
             self.voice_goes(false);
         }
+        // A remote tab records on this computer, whose dictation starts on
+        // the first press (`local_voice`).
+        if self.voice_waits_here() {
+            self.local_voice_press(cx);
+            cx.notify();
+            return;
+        }
         self.press_voice(cx);
     }
 
     fn press_voice(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_toggle() {
+        if self.voice_desktop_mut().voice_toggle() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -240,7 +251,7 @@ impl SessionView {
 
     /// The human approved the ~670 MB local download.
     pub(crate) fn confirm_voice_install(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_confirm_install() {
+        if self.voice_desktop_mut().voice_confirm_install() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -248,13 +259,13 @@ impl SessionView {
 
     /// The human declined the download: nothing is sent.
     pub(crate) fn dismiss_voice_install(&mut self, cx: &mut Context<Self>) {
-        self.desktop.voice_dismiss_install();
+        self.voice_desktop_mut().voice_dismiss_install();
         cx.notify();
     }
 
     /// Discard the recording without transcribing.
     pub(crate) fn cancel_voice(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_cancel() {
+        if self.voice_desktop_mut().voice_cancel() {
             self.sync_voice(cx);
         }
         cx.notify();
@@ -262,7 +273,7 @@ impl SessionView {
 
     /// Whether the mic is opening or open for this composer.
     pub(super) fn dictating(&self) -> bool {
-        !self.voice_lent && self.desktop.voice().recording()
+        !self.voice_lent && self.voice_desktop().voice().recording()
     }
 
     /// Esc while the mic is opening or open: the recording closes before
@@ -277,7 +288,7 @@ impl SessionView {
             self.cancel_voice(cx);
             true
         } else {
-            false
+            self.local_voice_drop_press(cx)
         }
     }
 
@@ -285,7 +296,7 @@ impl SessionView {
     /// commits over the provisional region and submits once. A second send
     /// while the cut is awaiting its transcript starts nothing.
     pub(super) fn voice_send_cut(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.voice_stop() {
+        if self.voice_desktop_mut().voice_stop() {
             self.voice_send_pending = true;
             self.sync_voice(cx);
         }
