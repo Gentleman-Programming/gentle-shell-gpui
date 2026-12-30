@@ -265,9 +265,6 @@ pub struct ProjectsView {
     store: Option<Store>,
     /// The workspace whose files the pane keeps, under its `.project-tasks`.
     root: Option<PathBuf>,
-    /// The store is in memory because no database opened for the workspace:
-    /// the first change writes the local one ([`Self::writable`]).
-    blank: bool,
     /// The list comes from a database picked with Open project tasks db
     /// (or recorded from one), not the workspace's own: an empty list then
     /// says the selected database holds nothing for this project.
@@ -291,9 +288,9 @@ impl EventEmitter<ProjectsEvent> for ProjectsView {}
 
 impl ProjectsView {
     /// The pane of the workspace whose root folder is `root`: it opens the
-    /// database [`store::resolve`] picks, or starts blank, an empty list in
-    /// memory until the first change writes the workspace's own file. `None`
-    /// without a workspace of this computer: the unavailable pane.
+    /// database `store::resolve` picks, an empty local one created at once
+    /// when the workspace has none. `None` without a workspace of this
+    /// computer: the unavailable pane.
     pub fn new(root: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut this = Self::with_store(None, cx);
         this.reroot(root, cx);
@@ -301,21 +298,24 @@ impl ProjectsView {
     }
 
     /// Keep the files of another workspace: the pane opens the database
-    /// [`store::resolve`] picks for `root` (or starts blank), as [`Self::new`]
-    /// does, dropping the list, expansion and selection of the last one.
+    /// `store::resolve` picks for `root`, as `Self::new` does, dropping
+    /// the list, expansion and selection of the last one.
     pub fn reroot(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
         let found = root.as_deref().map(store::resolve);
-        let blank = found
-            .as_ref()
-            .is_some_and(|found| found.source == Source::Blank);
         let picked = matches!(&found, Some(found) if found.source == Source::Recorded);
         self.store = match found {
-            Some(_) if blank => Store::in_memory().ok(),
+            // The workspace has no database yet: its own, empty one is created
+            // now, so every change lands in that file.
+            Some(found) if found.source == Source::Blank => root.as_deref().and_then(|root| {
+                std::fs::create_dir_all(root.join(tasks_db_path::FOLDER))
+                    .ok()
+                    .and_then(|()| Store::open(found.path).ok())
+            }),
             Some(found) => Store::open(found.path).ok(),
             None => None,
         };
         self.root = root;
-        self.blank = blank && self.store.is_some();
+        self.picked = picked;
         self.picked = picked;
         self.expanded.clear();
         self.selected = None;
@@ -344,7 +344,6 @@ impl ProjectsView {
         let mut this = Self {
             store,
             root: None,
-            blank: false,
             picked: false,
             tree: Vec::new(),
             expanded: HashSet::new(),
@@ -357,29 +356,6 @@ impl ProjectsView {
         };
         this.reload(cx);
         this
-    }
-
-    /// The store to write through. In blank mode the first change creates
-    /// the workspace's folder and database and continues there; when that
-    /// fails the pane becomes unavailable and gives `None`.
-    fn writable(&mut self, cx: &mut Context<Self>) -> Option<&Store> {
-        if !self.blank {
-            return self.store.as_ref();
-        }
-        self.blank = false;
-        let opened = self.root.as_deref().and_then(|root| {
-            std::fs::create_dir_all(root.join(tasks_db_path::FOLDER))
-                .ok()
-                .and_then(|()| Store::open(store::local_db(root)).ok())
-        });
-        match opened {
-            Some(store) => self.store = Some(store),
-            None => {
-                self.store = None;
-                self.reload(cx);
-            }
-        }
-        self.store.as_ref()
     }
 
     /// Read the tree from the store again and drop what no longer exists.
@@ -592,7 +568,7 @@ impl ProjectsView {
         let Some(name) = projects::valid_name(&typed) else {
             return;
         };
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         let written = match editing.target {
@@ -610,7 +586,7 @@ impl ProjectsView {
 
     /// Delete the node with its subtree (a project with all of it).
     pub fn delete(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         if store.delete(id).is_err() {
@@ -626,7 +602,7 @@ impl ProjectsView {
     /// Set the status of the node `id` (a status dot's click); a failed
     /// write changes nothing.
     pub fn set_status(&mut self, id: i64, status: Status, cx: &mut Context<Self>) {
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         if store.set_status(id, status).is_err() {
@@ -725,7 +701,8 @@ impl ProjectsView {
             .is_some_and(|from| from.parent == parent && from.index == position);
         if !already_there {
             let written = self
-                .writable(cx)
+                .store
+                .as_ref()
                 .map(|store| store.move_node(dragged, parent, position));
             if let Some(Err(error)) = written {
                 let reason =
@@ -833,7 +810,7 @@ impl ProjectsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return false;
         };
         if let Err(error) = store.save_note(id, &text, &images, &files) {
@@ -867,7 +844,7 @@ impl ProjectsView {
 
     /// Delete all without asking.
     pub fn delete_all_now(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         if store.delete_all().is_err() {
@@ -902,7 +879,7 @@ impl ProjectsView {
 
     /// Load the example without asking.
     pub fn load_example_now(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.writable(cx) else {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
         if store.load_example().is_err() {
@@ -970,7 +947,6 @@ impl ProjectsView {
             return Self::open_db_failed(&error, window, cx);
         }
         self.store = Some(store);
-        self.blank = false;
         self.picked = true;
         self.expanded.clear();
         self.selected = None;
@@ -2793,11 +2769,42 @@ mod tests {
         pick(&view, picked.clone(), cx);
         assert_eq!(rows(&view, cx), ["Other"]);
         assert_eq!(recorded(&root), Some(picked));
-        // A new pane over that workspace shows the picked list, through the
-        // recorded path only once the local database is gone.
+        // A new pane over that workspace shows the picked list, the recorded
+        // path, even once the local database is gone.
         std::fs::remove_file(&local).unwrap();
         let (reopened, cx) = workspace_pane(&root, cx);
         assert_eq!(rows(&reopened, cx), ["Other"]);
+        clean();
+    }
+    /// The pick wins from then on: with the local database still there, a
+    /// re-resolve (the same pane rerooted on that workspace) and a new pane
+    /// over it both show the picked database.
+    #[gpui::test]
+    fn a_picked_database_is_the_one_the_workspace_opens_next_time(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("picked-again");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let picked = root.join("elsewhere").join("project-tasks.db");
+        database(&picked, "Other");
+        let (view, cx) = workspace_pane(&root, cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        pick(&view, picked, cx);
+        assert_eq!(rows(&view, cx), ["Other"]);
+        let same = root.clone();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(same), cx)));
+        assert_eq!(rows(&view, cx), ["Other"], "the same pane, resolved again");
+        let (reopened, cx) = workspace_pane(&root, cx);
+        assert_eq!(
+            rows(&reopened, cx),
+            ["Other"],
+            "a new pane over the workspace"
+        );
+        assert!(
+            local.exists(),
+            "the local database is still there, not shown"
+        );
         clean();
     }
 
@@ -2893,7 +2900,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_blank_pane_creates_the_local_database_on_its_first_change(cx: &mut TestAppContext) {
+    fn a_workspace_without_a_database_gets_an_empty_one_at_once(cx: &mut TestAppContext) {
         let (root, clean) = scratch("blank");
         let local = root
             .join(gentle_core::tasks_db_path::FOLDER)
@@ -2901,16 +2908,18 @@ mod tests {
         let (view, cx) = workspace_pane(&root, cx);
         assert!(rows(&view, cx).is_empty());
         assert!(bounds(cx, "projects-unavailable").is_none());
-        assert!(!local.exists(), "nothing is written before a change");
+        assert!(
+            matches!(Store::open_existing(&local), Ok(Some(_))),
+            "the empty local database is created at once"
+        );
+        let created = Store::open(local.clone()).unwrap().tree().unwrap();
+        assert!(created.is_empty(), "and it holds nothing");
         cx.update(|window, cx| view.update(cx, |view, cx| view.start_new(None, window, cx)));
         assert_eq!(rows(&view, cx), ["<draft>"]);
         commit(&view, "First", cx);
         assert_eq!(rows(&view, cx), ["First"]);
-        assert!(
-            local.exists(),
-            "the first change created the local database"
-        );
-        // Reopening the pane from that root reads the file.
+        // The change landed in that same file: a pane built over the root
+        // again reads it.
         let (reopened, cx) = workspace_pane(&root, cx);
         assert_eq!(rows(&reopened, cx), ["First"]);
         clean();

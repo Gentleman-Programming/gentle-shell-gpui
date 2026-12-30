@@ -170,7 +170,8 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// A store no file keeps: for tests, and a pane that starts blank.
+    /// A store no file keeps: for tests.
+    #[cfg(test)]
     pub fn in_memory() -> Result<Self, Error> {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -764,8 +765,8 @@ pub enum Source {
     Local,
     /// The one `tasks-db-path.json` remembers, from the Open button.
     Recorded,
-    /// Neither opens: an empty list until the first change writes the
-    /// local one, at the [`Resolution::path`] given.
+    /// Neither opens: the local one, empty, at the `Resolution::path` given;
+    /// the pane creates the database there when it opens.
     Blank,
 }
 
@@ -786,11 +787,22 @@ pub fn recorded_file(root: &Path) -> PathBuf {
     root.join(tasks_db_path::FOLDER).join(tasks_db_path::FILE)
 }
 
-/// Which database the pane of the workspace `root` opens, in order: the
-/// local one, when it is there and opens; else the one recorded, when its
-/// file is there and opens; else blank, at the local path (a record that
-/// can't be read counts as none).
+/// Which database the pane of the workspace `root` opens, in order: the one
+/// recorded, when its file is there and opens (a record that can't be read
+/// counts as none); else the local one, when it is there and opens; else
+/// blank, at the local path, which the pane then creates empty. Looking
+/// writes nothing.
 pub fn resolve(root: &Path) -> Resolution {
+    let recorded = std::fs::read_to_string(recorded_file(root))
+        .ok()
+        .and_then(|text| tasks_db_path::parse(&text).ok().flatten())
+        .filter(|path| matches!(Store::open_existing(path), Ok(Some(_))));
+    if let Some(path) = recorded {
+        return Resolution {
+            path,
+            source: Source::Recorded,
+        };
+    }
     let local = local_db(root);
     if let Ok(Some(_)) = Store::open_existing(&local) {
         return Resolution {
@@ -798,19 +810,9 @@ pub fn resolve(root: &Path) -> Resolution {
             source: Source::Local,
         };
     }
-    let recorded = std::fs::read_to_string(recorded_file(root))
-        .ok()
-        .and_then(|text| tasks_db_path::parse(&text).ok().flatten())
-        .filter(|path| matches!(Store::open_existing(path), Ok(Some(_))));
-    match recorded {
-        Some(path) => Resolution {
-            path,
-            source: Source::Recorded,
-        },
-        None => Resolution {
-            path: local,
-            source: Source::Blank,
-        },
+    Resolution {
+        path: local,
+        source: Source::Blank,
     }
 }
 
@@ -867,8 +869,8 @@ mod tests {
     }
 
     #[test]
-    fn the_local_database_wins_over_a_recorded_one() {
-        let scratch = Scratch::new("local-first");
+    fn a_recorded_database_wins_over_the_local_one() {
+        let scratch = Scratch::new("recorded-first");
         let root = &scratch.0;
         let local = local_db(root);
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
@@ -884,8 +886,8 @@ mod tests {
         assert_eq!(
             resolve(root),
             Resolution {
-                path: local,
-                source: Source::Local
+                path: other,
+                source: Source::Recorded
             }
         );
     }
@@ -910,8 +912,11 @@ mod tests {
         );
     }
 
+    /// Nothing is there to open yet: the resolution is the local path, an
+    /// empty list, and the look writes nothing (the pane creates the empty
+    /// database there when it opens).
     #[test]
-    fn a_workspace_without_either_starts_blank_at_the_local_path() {
+    fn a_workspace_without_a_database_starts_with_an_empty_local_one() {
         let scratch = Scratch::new("blank");
         let root = &scratch.0;
         assert_eq!(
@@ -1000,7 +1005,7 @@ mod tests {
 
     /// A local file that is there but doesn't carry the app's schema (here
     /// empty) doesn't count as the local database: the recorded one opens,
-    /// and the empty file stays as it was for the first change to create.
+    /// and the empty file stays as it was while it is only looked at.
     #[test]
     fn a_local_file_that_does_not_open_falls_to_the_recorded_one() {
         let scratch = Scratch::new("local-foreign");
