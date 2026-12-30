@@ -2427,6 +2427,17 @@ mod tests {
     /// descendant holds without draining, still ends the run at the
     /// deadline (the writer is cancelled and given a bounded moment to
     /// finish, never joined unboundedly).
+    ///
+    /// The descendant must explicitly inherit the pipe (`<&0`): a shell
+    /// run without job control redirects a background job's stdin from
+    /// `/dev/null` unless the redirection is explicit (POSIX), so a
+    /// plain `sleep 30 &` holds no read end and the writer would wake
+    /// with a broken pipe when the shell is killed at the deadline —
+    /// the run would end promptly without ever exercising the blocked
+    /// writer. The descendant records that its stdin is a pipe before
+    /// `exec sleep 30`, so this test fails if it ever stops retaining
+    /// the pipe; the test kills the descendant it records and verifies
+    /// it is gone, so no `sleep 30` outlives the run.
     #[test]
     fn a_stdin_prompt_run_deadline_does_not_hang_on_a_blocked_writer() {
         let spec = LaunchSpec {
@@ -2437,11 +2448,24 @@ mod tests {
             launcher: "/bin/sh".into(),
             bundled: None,
         };
+        let dir = login_dir("blocked-writer");
+        let pid_file = dir.join("descendant.pid");
+        let marker_file = dir.join("descendant.stdin");
+        let script = concat!(
+            "(if [ -p /dev/stdin ] || [ -p /dev/fd/0 ]; then echo pipe >\"$2\"; ",
+            "else echo not-pipe >\"$2\"; fi; exec sleep 30) <&0 & ",
+            "echo $! >\"$1\"; wait"
+        );
         let prompt = "prompt line\n".repeat(20_000);
         let started = std::time::Instant::now();
         let out = spec
             .run_print_with_stdin_prompt(
-                ["sleep 30 & wait"],
+                [
+                    script.to_string(),
+                    "sh".to_string(),
+                    pid_file.to_string_lossy().into_owned(),
+                    marker_file.to_string_lossy().into_owned(),
+                ],
                 &prompt,
                 Some(Duration::from_millis(300)),
                 false,
@@ -2449,6 +2473,59 @@ mod tests {
             .unwrap();
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_secs(5));
+        // The descendant outlives its killed shell by design; clean it
+        // up here, before asserting on its marker, so a failed marker
+        // never leaves it sleeping.
+        let read_when_ready = |path: &Path| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(contents) = std::fs::read_to_string(path)
+                    && !contents.trim().is_empty()
+                {
+                    return Some(contents);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // Wait for the marker while the descendant is still alive, so
+        // it cannot be killed before it records its stdin; a missing
+        // marker is asserted on below, after the cleanup.
+        let marker = read_when_ready(&marker_file);
+        let pid = read_when_ready(&pid_file)
+            .unwrap_or_else(|| panic!("descendant wrote no pid file at {}", pid_file.display()));
+        let pid = pid.trim();
+        let killed = std::process::Command::new("kill")
+            .arg(pid)
+            .status()
+            .expect("spawning kill for the descendant");
+        let gone = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if !alive {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(killed.success(), "killing descendant {pid}");
+        assert!(gone, "descendant {pid} still alive after kill");
+        assert_eq!(
+            marker.as_deref().map(str::trim),
+            Some("pipe"),
+            "descendant stdin was not the retained pipe"
+        );
     }
 
     /// The tab's variables (the design canvas's browser switch among them)
