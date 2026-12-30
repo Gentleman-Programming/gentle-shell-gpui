@@ -192,8 +192,10 @@ fn named(machine: &str, host: &str, machines: &Machines) -> Result<Option<String
     if machine != THIS_MACHINE {
         return Ok(Some(machine.to_string()));
     }
-    let mut list = machines.list.iter();
-    let listed = list.find(|it| it.is_this_computer() && !it.saved.is_this_machine());
+    let list = machines.list.iter();
+    let listed = list.filter(|it| it.is_this_computer() && !it.saved.is_this_machine());
+    // The host can't reach it by a pairing link's.
+    let listed = listed.min_by_key(|it| !it.saved.is_server());
     let listed = listed.ok_or(NoLink::Machine)?;
     Ok(Some(listed.saved.fingerprint.clone()))
 }

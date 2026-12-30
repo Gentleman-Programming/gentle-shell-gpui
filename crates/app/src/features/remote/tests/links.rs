@@ -33,7 +33,14 @@ fn saved(key: &str) -> Saved {
     if key == THIS_MACHINE {
         return Saved::this_machine();
     }
-    let address = key.strip_prefix("ssh://").unwrap();
+    let Some(address) = key.strip_prefix("ssh://") else {
+        return Saved {
+            name: "paired".into(),
+            host: "here".into(),
+            port: 47470,
+            fingerprint: key.into(),
+        };
+    };
     Saved::over_ssh(&SshAddress::parse(address).unwrap())
 }
 
@@ -145,9 +152,14 @@ fn this_computers_pages_are_asked_by_its_key_in_the_list(cx: &mut TestAppContext
     let _here = connect(THIS_MACHINE, &hello("here"), cx);
     let alone = ask(THIS_MACHINE, 5173, None, cx);
     assert_eq!(told(alone, cx).unwrap_err(), NoLink::Machine);
+    // Paired by a link first: the host can't reach it by that one.
+    let paired = connect("SHA256:paired", &hello("here"), cx);
+    let _asking = ask(THIS_MACHINE, 5173, None, cx);
+    assert_eq!(asked(&server, cx)["machine"], "SHA256:paired");
     let _listed = connect(BOX, &hello("here"), cx);
     let _asking = ask(THIS_MACHINE, 5173, None, cx);
     assert_eq!(asked(&server, cx)["machine"], BOX);
+    drop(paired);
 }
 
 /// Each refusal by its name, the pages that have every address, whose
