@@ -568,13 +568,11 @@ fn insert_project(conn: &Connection, name: &str, folder: Option<&str>) -> Result
     let position: i64 = conn.query_row(NEXT_PROJECT_POSITION, [], |row| row.get(0))?;
     // Projects and nodes share one id space, as `insert_node` does.
     let id: i64 = conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
-    debug_assert_eq!(
-        conn.execute(
-            "INSERT INTO projects (id, name, folder, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, name, folder, position, DEFAULT_STATUS],
-        )?,
-        1
-    );
+    let changed = conn.execute(
+        "INSERT INTO projects (id, name, folder, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, name, folder, position, DEFAULT_STATUS],
+    )?;
+    debug_assert_eq!(changed, 1);
     Ok(id)
 }
 

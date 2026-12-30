@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn a_path_round_trips() {
-        let path = PathBuf::from("/work/app/project-tasks.db");
+        let path = std::env::temp_dir().join("project-tasks.db");
         assert_eq!(parse(&to_text(&path)), Ok(Some(path)));
     }
 
