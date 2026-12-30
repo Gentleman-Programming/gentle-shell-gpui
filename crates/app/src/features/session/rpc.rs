@@ -1532,6 +1532,7 @@ impl SessionView {
         }
         self.seed_prompt_history();
         self.markdown.clear();
+        self.slices.clear();
         self.sync_todo_from_history();
     }
 

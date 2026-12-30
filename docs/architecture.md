@@ -156,6 +156,7 @@ session/
 session/
 ├── view.rs                   # Render, conversation rows and shared pieces
 └── view/
+    ├── kept_rows.rs          # rows drawn past the list's edges for a selection
     ├── live.rs               # timers and transient visual state
     ├── transcript_list.rs    # rows, measurements and caches of the virtualized list
     ├── cards.rs              # extension custom message cards
@@ -172,7 +173,7 @@ session/
     └── todo_island.rs        # todo island over the conversation
 ```
 
-`transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
+`transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. A finished answer too long to lay out in one row takes several: `gentle_core::markdown::slice_source` says where its text can be cut without changing how it reads, and only the slices near the screen get Markdown state. Convert between items and rows with `item_row` and `item_at`, never with `ix + 1`. The Kit drops a selection whose ends are no longer drawn, so `kept_rows.rs` keeps drawing the rows of a cut answer it was made over. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
 
 Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; live partials and the one-shot transcript arrive in events, and `shared/dictation.rs` writes them as text over the region of the input voice owns, spaced from the words around it. Words the user edits become theirs and only what is said next is added. In the composer, holding the keys for half a second or more talks until they are released, or the window loses the keyboard; a shorter press toggles. The halo behind the open mic follows the `level` of `voice_update`, and breathes on a Shell that sends none. Nothing is auto-sent, and a failed decode keeps the text already shown. Esc cancels; the local model install (~670 MB) asks for confirmation first. The microphone and the vocabulary are chosen in Configuration › Devices › Dictation (`settings/dictation.rs`), through the `reads` slice; a chosen microphone that is not connected fails with `microphone_missing` and never falls back to another one. The Command center borrows the voice of a session on this computer (`command_center/voice.rs`): while lent, that session tells what it hears in `SessionEvent::Dictated` instead of writing it in its composer. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 
