@@ -66,7 +66,7 @@ impl Workspace {
             tabs: self.palette_tabs(cx),
             commands,
             workspaces,
-            recent: self.recent_folders_without_workspace(),
+            recent: self.recent_folders_without_workspace(cx),
             root: self.root(),
             category,
             tab_layout: self.tab_layout,
@@ -87,8 +87,11 @@ impl Workspace {
                     this.forget_folder(folder, cx);
                 }
                 PaletteEvent::Run(action) => {
+                    let picks = this.takes_pick(cx);
                     this.close_overlay(window, cx);
-                    this.run_palette_action(action.clone(), window, cx);
+                    if !(picks && this.pick(action, window, cx)) {
+                        this.run_palette_action(action.clone(), window, cx);
+                    }
                 }
             },
         );
@@ -421,13 +424,18 @@ impl Workspace {
             return;
         }
         let dir = self.active_cwd(cx);
-        let recent = self.recent_folders();
+        let recent = self.recent_folders(cx);
         let backend = crate::features::backend::saved();
         let view = cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
             |this, _, event: &ExplorerEvent, window, cx| {
+                if this.takes_pick(cx) {
+                    this.close_overlay(window, cx);
+                    this.pick_in_explorer(event, window, cx);
+                    return;
+                }
                 // The Command center's message that waited for this folder.
                 let message = match event {
                     ExplorerEvent::OpenAgent(_) | ExplorerEvent::OpenTerminal(_) => {
@@ -529,6 +537,7 @@ impl Workspace {
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
+                        let picks = this.takes_pick(cx);
                         // The Command center's message that waited for this folder.
                         let message = match event {
                             ExplorerEvent::OpenAgent(_) => this.message_for_the_folder(cx),
@@ -538,7 +547,9 @@ impl Workspace {
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Some(message) = message {
+                                if picks {
+                                    this.pick_folder_there(&fingerprint, &folder, window, cx);
+                                } else if let Some(message) = message {
                                     this.start_there(&fingerprint, &folder, message, window, cx);
                                 } else if let Err(why) =
                                     crate::features::remote::open_session(&fingerprint, &folder, cx)
@@ -1150,7 +1161,7 @@ impl Workspace {
                             .or_else(|| agent.launching_session().cloned())
                     };
                     file.map(|file| {
-                        let session = Some(session.clone());
+                        let session = Some(session.downgrade());
                         (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
