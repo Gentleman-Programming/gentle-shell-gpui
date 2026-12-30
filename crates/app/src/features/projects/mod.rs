@@ -268,6 +268,10 @@ pub struct ProjectsView {
     /// The store is in memory because no database opened for the workspace:
     /// the first change writes the local one ([`Self::writable`]).
     blank: bool,
+    /// The list comes from a database picked with Open project tasks db
+    /// (or recorded from one), not the workspace's own: an empty list then
+    /// says the selected database holds nothing for this project.
+    picked: bool,
     /// The whole tree, read again from the store after every change.
     tree: Vec<Project>,
     expanded: HashSet<i64>,
@@ -304,6 +308,7 @@ impl ProjectsView {
         let blank = found
             .as_ref()
             .is_some_and(|found| found.source == Source::Blank);
+        let picked = matches!(&found, Some(found) if found.source == Source::Recorded);
         self.store = match found {
             Some(_) if blank => Store::in_memory().ok(),
             Some(found) => Store::open(found.path).ok(),
@@ -311,6 +316,7 @@ impl ProjectsView {
         };
         self.root = root;
         self.blank = blank && self.store.is_some();
+        self.picked = picked;
         self.expanded.clear();
         self.selected = None;
         self.editing = None;
@@ -339,6 +345,7 @@ impl ProjectsView {
             store,
             root: None,
             blank: false,
+            picked: false,
             tree: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
@@ -908,18 +915,24 @@ impl ProjectsView {
 
     /// Ask for a `project-tasks.db` to show instead. The workspace's
     /// `.project-tasks` folder is created first, so there is somewhere to
-    /// look; cancelling changes nothing, and the file chosen goes through
-    /// [`Self::open_db_at`].
+    /// look, and the prompt names the default file (the system dialog
+    /// opens where it wants); cancelling changes nothing, and the file
+    /// chosen goes through [`Self::open_db_at`].
     pub fn open_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else {
             return;
         };
+        let default = root
+            .join(tasks_db_path::FOLDER)
+            .join(tasks_db_path::LOCAL_DB);
         let _ = std::fs::create_dir_all(root.join(tasks_db_path::FOLDER));
+        let prompt =
+            language::text(cx, "projects.open_db_prompt").replace("{}", &default.to_string_lossy());
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(language::text(cx, "projects.open_db").into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut paths))) = paths.await else {
@@ -958,6 +971,7 @@ impl ProjectsView {
         }
         self.store = Some(store);
         self.blank = false;
+        self.picked = true;
         self.expanded.clear();
         self.selected = None;
         self.reload(cx);
@@ -1398,7 +1412,13 @@ impl ProjectsView {
 
     fn render_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let body = if self.rows.is_empty() {
-            empty_state(IconName::FolderOpen, language::text(cx, "projects.empty"))
+            let (key, selector) = if self.picked {
+                ("projects.empty_picked", "projects-empty-picked")
+            } else {
+                ("projects.empty", "projects-empty")
+            };
+            empty_state(IconName::FolderOpen, language::text(cx, key))
+                .debug_selector(move || selector.into())
                 .into_any_element()
         } else {
             uniform_list(
@@ -2778,6 +2798,25 @@ mod tests {
         std::fs::remove_file(&local).unwrap();
         let (reopened, cx) = workspace_pane(&root, cx);
         assert_eq!(rows(&reopened, cx), ["Other"]);
+        clean();
+    }
+
+    #[gpui::test]
+    fn a_picked_database_without_data_says_so(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("picked-empty");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let picked = root.join("elsewhere").join("project-tasks.db");
+        std::fs::create_dir_all(picked.parent().unwrap()).unwrap();
+        Store::open(picked.clone()).unwrap();
+        let (view, cx) = workspace_pane(&root, cx);
+        pick(&view, picked, cx);
+        // Nothing of the previous list stays, and the pane says why it's empty.
+        assert!(rows(&view, cx).is_empty());
+        assert!(bounds(cx, "projects-empty-picked").is_some());
+        assert!(bounds(cx, "projects-empty").is_none());
         clean();
     }
 
