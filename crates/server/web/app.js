@@ -7252,6 +7252,98 @@ const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`
 // With its machine (`on`) when it isn't the host.
 const pageName = (page) => [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
 
+// What opens the pages of a screen and says how it goes in `foot`, which the
+// screen puts where it is in sight. `known(port, machine)`: a page as the
+// screen knows it. `drop` gives up what is under way.
+function pageOpener(known) {
+  let asking = null; // while a link is asked for: {tab}, the one waiting for it
+  let expiry = 0;
+  let sheet = null;
+  const foot = h('div', { class: 'foot pages-foot', hidden: true });
+
+  // What came of the last tap.
+  function say(...what) {
+    clearTimeout(expiry);
+    refill(foot, what);
+    foot.hidden = !what.length;
+  }
+
+  // Open `page`, in the place of the one at `replace`, {machine, port}, when
+  // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
+  async function open(page, replace) {
+    if (asking) return;
+    const tab = window.open('', '_blank');
+    // The page never gets a way back to this one.
+    if (tab) tab.opener = null;
+    const ask = { tab };
+    asking = ask;
+    const name = pageName(page);
+    say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
+    let url;
+    try {
+      ({ url } = await request('api/page-link', { machine: page.machine, port: page.port, path: page.path || '/', replace }));
+    } catch (failed) {
+      if (asking !== ask) return;
+      asking = null;
+      tab?.close();
+      if (failed.pages) {
+        say();
+        choose(page, failed.pages);
+      } else {
+        const changed = replace && failed.message.includes(REPLACE_GONE);
+        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: pageReason(failed.reason, failed.message) })),
+          failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
+      }
+      return;
+    }
+    if (asking !== ask) return;
+    asking = null;
+    if (tab && !tab.closed) {
+      tab.location.replace(url);
+      say();
+    } else offer(page, url);
+  }
+
+  // The link to `page` for the owner's own tap, while it opens it.
+  function offer(page, url) {
+    const name = pageName(page);
+    const another = () => h('button', { class: 'btn sec', type: 'button', 'data-key': 'page-another', onclick: () => open(page) }, ui('pages_link_another'));
+    const over = () => say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_over', { page: name })), another());
+    say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_ready')),
+      // After the tap, which still needs it.
+      h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer', onclick: () => setTimeout(over, 0) }, ui('pages_link_open', { page: name })),
+      another());
+    expiry = setTimeout(over, LINK_LASTS);
+  }
+
+  // Every address has a page, those in `taken`: which one goes for `page`.
+  function choose(page, taken) {
+    const choice = ({ machine: id, port: number, url }) => {
+      const old = known(number, id);
+      const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
+      const address = url.replace(/^https?:\/\//, '');
+      return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
+        open(page, { machine: id || HOST, port: number });
+        sheet.close();
+      } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
+    };
+    sheet = openSheet(ui('pages_full_title'), [
+      h('p', { class: 'msg' }, ui('pages_full_body', { page: pageName(page) })),
+      h('ul', { class: 'opts' }, taken.map(choice)),
+    ], { closeLabel: ui('workspace_dismiss'), lang: botLang });
+  }
+
+  function drop() {
+    clearTimeout(expiry);
+    asking?.tab?.close();
+    asking = null;
+    sheet?.close();
+    say();
+  }
+
+  return { foot, open, drop };
+}
+
 function pagesScreen() {
   let left = false; // the screen was left: ignore what still comes back
   // What each machine serves, as last read: {pages, why, reason, error, looking}.
@@ -7259,11 +7351,8 @@ function pagesScreen() {
   let others = []; // those with their {id, name, os}, in the list's order
   let unlisted = ''; // why those couldn't be read
   let looking = false;
-  let asking = null; // while a link is asked for: {tab}, the one waiting for it
-  let expiry = 0;
-  let sheet = null;
   const list = h('div', {});
-  const foot = h('div', { class: 'foot pages-foot', hidden: true });
+  const { foot, open, drop } = pageOpener((port, id) => known(port, id));
   const wrong = h('p', { class: 'err', id: 'pages-port-wrong', role: 'alert' });
   const text = { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' };
   const port = h('input', { ...text, inputmode: 'numeric', 'aria-describedby': 'pages-port-wrong' });
@@ -7393,84 +7482,11 @@ function pagesScreen() {
     machine.hidden = choices.length === 1;
   }
 
-  // What came of the last tap, in sight wherever the list is.
-  function say(...what) {
-    clearTimeout(expiry);
-    refill(foot, what);
-    foot.hidden = !what.length;
-  }
-
-  // Open `page`, in the place of the one at `replace`, {machine, port}, when
-  // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
-  async function open(page, replace) {
-    if (asking) return;
-    const tab = window.open('', '_blank');
-    // The page never gets a way back to this one.
-    if (tab) tab.opener = null;
-    asking = { tab };
-    const name = pageName(page);
-    say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
-    let url;
-    try {
-      ({ url } = await request('api/page-link', { machine: page.machine, port: page.port, path: page.path || '/', replace }));
-    } catch (failed) {
-      if (left) return;
-      asking = null;
-      tab?.close();
-      if (failed.pages) {
-        say();
-        choose(page, failed.pages);
-      } else {
-        const changed = replace && failed.message.includes(REPLACE_GONE);
-        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: pageReason(failed.reason, failed.message) })),
-          failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
-      }
-      return;
-    }
-    if (left) return;
-    asking = null;
-    if (tab && !tab.closed) {
-      tab.location.replace(url);
-      say();
-    } else offer(page, url);
-  }
-
-  // The link to `page` for the owner's own tap, while it opens it.
-  function offer(page, url) {
-    const name = pageName(page);
-    const another = () => h('button', { class: 'btn sec', type: 'button', 'data-key': 'page-another', onclick: () => open(page) }, ui('pages_link_another'));
-    const over = () => say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_over', { page: name })), another());
-    say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_ready')),
-      // After the tap, which still needs it.
-      h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer', onclick: () => setTimeout(over, 0) }, ui('pages_link_open', { page: name })),
-      another());
-    expiry = setTimeout(over, LINK_LASTS);
-  }
-
-  // Every address has a page, those in `taken`: which one goes for `page`.
-  function choose(page, taken) {
-    const choice = ({ machine: id, port: number, url }) => {
-      const old = known(number, id);
-      const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
-      const address = url.replace(/^https?:\/\//, '');
-      return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
-        open(page, { machine: id || HOST, port: number });
-        sheet.close();
-      } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
-    };
-    sheet = openSheet(ui('pages_full_title'), [
-      h('p', { class: 'msg' }, ui('pages_full_body', { page: pageName(page) })),
-      h('ul', { class: 'opts' }, taken.map(choice)),
-    ], { closeLabel: ui('workspace_dismiss'), lang: botLang });
-  }
-
   look();
   return {
     leave() {
       left = true;
-      clearTimeout(expiry);
-      asking?.tab?.close();
-      sheet?.close();
+      drop();
     },
   };
 }
