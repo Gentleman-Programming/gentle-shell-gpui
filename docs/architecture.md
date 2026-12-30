@@ -200,6 +200,7 @@ workspace/
 ├── actions.rs      # shortcut handlers
 ├── overlays.rs     # overlay screens, palette and max animation
 ├── stages.rs       # web and device cards, tiling, the title bar's instance tray
+├── machine_pages.rs # pages of other machines, opened from their tabs by a link the owner's host makes
 ├── view.rs         # title bar, tabs and panes
 └── render.rs       # impl Render
 
