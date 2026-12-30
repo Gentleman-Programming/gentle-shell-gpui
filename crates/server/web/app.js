@@ -7296,8 +7296,8 @@ function pageOpener(known) {
   // Say `page` wasn't opened, and why; `more`, what to do about it.
   const refuse = (page, error, more) => say(h('p', { class: 'err', role: 'alert' }, ui('pages_refused', { page, error })), more && h('p', { class: 'hint' }, more));
 
-  const linksOf = (machine) => ({ port, path, reason, address }) => {
-    if (!reason) open({ ...linkedPage(port, machine, path), local: `http://localhost:${port}${path}` });
+  const linksOf = (machine) => ({ port, path, url, reason, address }) => {
+    if (!reason) open({ ...linkedPage(port, machine, path), local: url });
     else if (!asking) refuse(address, pageReason(reason));
   };
 

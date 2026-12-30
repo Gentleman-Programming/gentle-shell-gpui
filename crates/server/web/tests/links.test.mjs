@@ -47,7 +47,7 @@ test('a page of a loopback address is its port, 80 without one, its path, query 
     ['http://2130706433:5173/', 5173, '/'],
     ['http:///localhost:5173/ñ', 5173, '/%C3%B1'],
     ['http://local\thost:5173/a/../b', 5173, '/b'],
-  ]) assert.deepEqual(localAddress(address), { port, path }, address);
+  ]) assert.deepEqual(localAddress(address), { port, path, url: new URL(address).href }, address);
 });
 
 test('the other addresses that reach the device itself are told apart, with why they don’t open', () => {
@@ -120,7 +120,7 @@ test('a table the agent draws has its local addresses open alike', (t) => {
   const root = surface({ id: 't', kind: 'table', spec }, { openLocal: (local) => opened.push(local) });
   assert.deepEqual(links(root).map((a) => a.getAttribute('href')), [null, 'https://example.com']);
   links(root)[0].fire('click');
-  assert.deepEqual(opened, [{ port: 5173, path: '/a' }]);
+  assert.deepEqual(opened.map(({ port, path }) => ({ port, path })), [{ port: 5173, path: '/a' }]);
 });
 
 const ESC = '\u001b';
@@ -159,7 +159,7 @@ test('a link of an output opens as those of the markdown, and the rest stays tex
   assert.deepEqual(all(root).filter((n) => n.tagName).map((n) => n.tagName), ['DIV', 'A']);
   assert.deepEqual([...links(root)[0].attrs], [['role', 'link'], ['tabindex', '0']]);
   links(root)[0].fire('click');
-  assert.deepEqual(opened, [{ port: 5173, path: '/x' }]);
+  assert.deepEqual(opened.map(({ port, path }) => ({ port, path })), [{ port: 5173, path: '/x' }]);
   assert.deepEqual(outputLinks('http://localhost:5173'), ['http://localhost:5173'], 'nobody to open it');
 });
 
@@ -192,7 +192,7 @@ test('inline code that is all one local address opens as a link, still as code',
     assert.deepEqual([...a.attrs], [['role', 'link'], ['tabindex', '0']]);
     a.fire('click');
   }
-  assert.deepEqual(opened, [{ port: 5173, path: '/a?b=1#c' }, { port: 2, path: '/' }, { port: 3, path: '/' }, { port: 80, path: '/' }]);
+  assert.deepEqual(opened.map(({ port, path }) => ({ port, path })), [{ port: 5173, path: '/a?b=1#c' }, { port: 2, path: '/' }, { port: 3, path: '/' }, { port: 80, path: '/' }]);
 });
 
 test('any other code stays code, and in a link’s label it is no second link', (t) => {

@@ -8,7 +8,7 @@ import { h } from './dom.js';
 const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]|\[::\]|.+\.localhost)$/;
 const PAGES = ['localhost', '127.0.0.1', '[::1]', '0.0.0.0'];
 
-// The loopback address `text` as the browser reads it: {port, path}, its page;
+// The loopback address `text` as the browser reads it: {port, path, url}, its page;
 // or {reason, address}, why it has none to open and which it is. Null when it
 // is any other address, or none.
 export function localAddress(text) {
@@ -23,7 +23,7 @@ export function localAddress(text) {
   if (!/^https?:$/.test(url.protocol) || !(page || LOOPBACK.test(host))) return null;
   const reason = url.username || url.password ? 'user' : url.protocol === 'https:' ? 'https' : page ? null : 'host';
   if (reason) return { reason, address: url.origin };
-  return { port: Number(url.port || 80), path: url.pathname + url.search + url.hash };
+  return { port: Number(url.port || 80), path: url.pathname + url.search + url.hash, url: url.href };
 }
 
 // The link to `local` (localAddress). With no `href`, neither its menu, a

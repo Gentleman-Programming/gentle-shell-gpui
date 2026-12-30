@@ -10737,7 +10737,8 @@ test('a notice opened in the conversation says only its own words, and how much 
 
 // On the host's own computer `localhost` is right as it is: the way it always
 // opened stays while links are off, and only then.
-for (const [what, { machine, at = 'http://127.0.0.1:47472/', error }, direct] of [
+for (const [what, { machine, at = 'http://127.0.0.1:47472/', error, link = 'http://localhost:5173/a?b#c' }, direct] of [
+  ['links off, on the host itself, by its number', { error: LINKS_OFF, link: 'http://127.0.0.1:5173/a?b#c' }, true],
   ['links off, on the host itself', { error: LINKS_OFF }, true],
   ['links off, on another device', { at: 'https://studio.example.ts.net/', error: LINKS_OFF }, false],
   ['links off, a session of another machine', { machine: remote(), error: LINKS_OFF }, false],
@@ -10747,11 +10748,11 @@ for (const [what, { machine, at = 'http://127.0.0.1:47472/', error }, direct] of
     const v = await linksOf(t, { machine, link: () => answer({ error }) });
     globalThis.location = { href: at };
     t.after(() => { delete globalThis.location; });
-    await v.say('[app](http://localhost:5173/a?b#c)');
+    await v.say(`[app](${link})`);
     await v.links()[0].click();
     await settled();
     const [tab] = v.tabs;
-    assert.deepEqual([tab.sent, tab.closed], direct ? [['http://localhost:5173/a?b#c'], false] : [[], true]);
+    assert.deepEqual([tab.sent, tab.closed], direct ? [[link], false] : [[], true]);
     assert.equal(v.foot() === '', direct, v.foot());
   });
 }
