@@ -2544,7 +2544,7 @@ export function center(was) {
     filePicker.click();
   } }, icon('clip'));
   const pasteImage = pasteButton(take, (why) => say(why, true), () => draftKey());
-  const submit = h('button', { class: 'btn primary small', type: 'button', onclick: () => fresh() && send() });
+  const submit = h('button', { class: 'act', type: 'button', onclick: () => fresh() && send() }, icon('up'));
   const note = h('p', { class: 'center-note', id: 'center-note', role: 'status' });
   const panel = h('section', { class: 'center-panel', hidden: true });
   const forYou = h('section', { class: 'center-you' });
@@ -2567,7 +2567,7 @@ export function center(was) {
   } });
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
-    h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, to, h('div', { class: 'center-acts' }, attachButton, pasteImage, submit))), note, panel, forYou, failed, finding, boxes, air.el, filePicker);
+    h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, attachButton, pasteImage, to, submit)), note, panel, forYou, failed, finding, boxes, air.el, filePicker);
   const main = h('main', { class: 'session-page' },
     h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, last, sections.nav);
   screen.replaceChildren(main);
@@ -3119,7 +3119,7 @@ export function center(was) {
     const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
     input.placeholder = ui(what === 'message' && chosen.agent ? 'center_subagent_write' : hint);
     input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
-    submit.textContent = ui(centerSending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
+    submit.setAttribute('aria-label', ui(centerSending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send'));
     const attached = attachedTo(draftKey());
     // An answer takes none: they wait for the next message.
     submit.disabled = !(input.value.trim() || (what !== 'answer' && attached.length)) || !what || centerSending || Boolean(own);
@@ -3138,8 +3138,8 @@ export function center(was) {
     show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
         h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
-      : h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
-        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))));
+      : h('button', { class: 'chip-btn center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', 'aria-label': at && ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }), onclick: pickPlace },
+        h('span', { class: 'pill' }, icon('plus'), h('span', {}, at ? `${basename(at.root)} · ${machineName(at.machine)}` : ui('center_pick')), icon('down')))));
   }
 
   const reason = (session) => session.failed || (session.error ? firstLine(session.error, 200) : '');
