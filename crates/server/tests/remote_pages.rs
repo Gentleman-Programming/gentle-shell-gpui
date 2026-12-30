@@ -185,7 +185,7 @@ case "$*" in
       long=$(printf '%2000s' | tr ' ' x)
       echo "{{\"type\":\"error\",\"id\":\"$id\",\"message\":\"\\u001b[2J<b>$long\"}}" ;;
     esac; done; exit ;;
-  *me@quick*|*me@slow*) read -r hello; echo '{hello},"tcp":true,"pages":true}}'
+  *me@quick*|*me@slow*) read -r hello; echo '{hello},"tcp":true}}'
     while read -r line; do case "$*$line" in *me@quick*web-pages-*)
       id=${{line#*web-pages-}}; id=web-pages-${{id%%\"*}}
       sed "s/ID/$id/" '{quick}' ;;

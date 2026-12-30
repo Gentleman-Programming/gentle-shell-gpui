@@ -729,15 +729,13 @@ pub fn hello(terminals: bool) -> Value {
 
 /// [`hello`] to a client that came in as `via`, with what only who may run
 /// programs here is told: that it opens this machine's ports to them
-/// (plain::runs_tcp), that it makes links to the pages of the machines of its
-/// list (plain::links_machines), and that it says which pages this one's
-/// projects serve (plain::lists_pages).
+/// and says which pages its projects serve (plain::runs_tcp), and that it makes
+/// links to the pages of the machines of its list (plain::links_machines).
 fn hello_to(via: Via, terminals: bool) -> Value {
     let mut hello = hello(terminals);
     if via.runs_programs() {
         hello["tcp"] = json!(true);
         hello["linkMachines"] = json!(true);
-        hello["pages"] = json!(true);
     }
     hello
 }
@@ -7558,18 +7556,10 @@ mod tests {
     }
 
     /// Which pages this machine serves is said to whom may run programs here,
-    /// who are told it is, and to nobody else.
+    /// and to nobody else.
     #[cfg(unix)]
     #[test]
     fn only_who_may_run_programs_is_told_of_the_pages() {
-        for (via, told) in [
-            (Via::Local, true),
-            (Via::Paired, true),
-            (Via::Tailnet { owner: true }, true),
-            (Via::Tailnet { owner: false }, false),
-        ] {
-            assert_eq!(plain::lists_pages(&hello_to(via, false)), told, "{via:?}");
-        }
         let server = test_server("pages-via", None);
         let (client, _, task) = join(&server, Via::Tailnet { owner: false });
         client.send(&wire::pages("p1")).unwrap();

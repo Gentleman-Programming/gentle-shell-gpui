@@ -7330,8 +7330,7 @@ function pagesScreen() {
       others = machines.map((one) => ({ pages: one.reason ? [] : others.find(({ id }) => id === one.id)?.pages, ...one }));
       unlisted = '';
     } catch (failed) {
-      // A host from before them has none.
-      unlisted = failed.status === 404 ? '' : failed.message;
+      unlisted = failed.message;
     }
     if (left) return;
     draw();

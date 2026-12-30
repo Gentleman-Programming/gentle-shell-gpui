@@ -195,8 +195,8 @@
 //!   `{"type":"tcp_close","stream":"…"}` closes it. Each of these accepts
 //!   no other field. Every stream of a client closes when its connection
 //!   does.
-//! - To a server whose `hello` says `"pages": true`
-//!   ([`super::plain::lists_pages`]), from the same clients, refused alike:
+//! - To a server whose `hello` says `"tcp": true` too, from the same clients,
+//!   refused alike:
 //!   `{"type":"pages","id":"…"}`, and no other field, asks which pages its
 //!   machine's projects serve, answered `pages`.
 //! - To a server, from a client on its own machine only, its pairing host
