@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use pi_rpc::remote::phone_serve::{
     GATEWAY_LISTENERS, GatewayRoute, gateway_ports, gateway_routes, https_ports_to,
+    serve_publishes_gateway,
 };
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::{Connection, plain, relay};
@@ -696,12 +697,7 @@ fn proxied_links(proxy: &WebProxy, listeners: &[u16]) -> Option<String> {
     let address = crate::gateway::address(proxy);
     let hosts = hosts_of(proxy, listeners);
     if hosts.is_empty() {
-        let served = address.is_none()
-            && proxy
-                .identity_header
-                .as_ref()
-                .is_none_or(|header| header.eq_ignore_ascii_case("Tailscale-User-Login"));
-        return (!served).then(|| {
+        return (!serve_publishes_gateway(proxy)).then(|| {
             "Links to this machine's pages need a public host of their own on your reverse \
              proxy: give it with the other proxy settings, as --web-gateway-host or in Desktop."
                 .to_string()

@@ -72,6 +72,7 @@ pub mod remote_machines;
 pub mod remote_path;
 pub mod remote_tab_close;
 pub mod resources;
+pub mod rose;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;
@@ -94,6 +95,9 @@ pub mod usage;
 pub mod version;
 pub mod vim_keys;
 pub mod voice;
+// The Linux Vulkan loader's paths and lists (`:`-separated).
+#[cfg(target_os = "linux")]
+pub mod vulkan_drivers;
 pub mod web;
 pub mod web_browsers;
 pub mod workspace_commands;
