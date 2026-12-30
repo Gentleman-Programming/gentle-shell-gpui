@@ -269,10 +269,29 @@ impl SettingsView {
         let mut adopted = false;
         let mut reread = Vec::new();
         for (ticket, outcome) in outcomes {
-            let persona_write =
-                self.shell_config.tickets.get(&ticket) == Some(&Asked::Write(ConfigStore::Persona));
+            let asked = self.shell_config.tickets.get(&ticket).copied();
+            let dropped_read = match (asked, &outcome) {
+                (Some(Asked::Read(store)), ConfigOutcome::Failed(ConfigFailure::Dropped)) => {
+                    Some(store)
+                }
+                _ => None,
+            };
+            let persona_write = asked == Some(Asked::Write(ConfigStore::Persona));
             match land(&mut self.shell_config, ticket, outcome) {
-                Landed::Ignored | Landed::ReadFailed => {}
+                Landed::Ignored => {}
+                Landed::ReadFailed => {
+                    if let Some(store) = dropped_read {
+                        let (asks, support) = {
+                            let session = session.read(cx);
+                            (session.asks_on_its_own(), session.config_support())
+                        };
+                        if !asks {
+                            self.shell_config.awaiting = true;
+                        } else if support == ConfigSupport::Rpc && !reread.contains(&store) {
+                            reread.push(store);
+                        }
+                    }
+                }
                 Landed::Adopted => {
                     adopted = true;
                     if persona_write {
