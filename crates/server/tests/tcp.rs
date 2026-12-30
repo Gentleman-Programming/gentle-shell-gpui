@@ -1041,10 +1041,12 @@ fn only_the_owner_opens_ports_and_is_told_so() {
 }
 
 /// A port that closes while its answer still waits for the client, and
-/// so stops taking what the client sends it, gets its answer to the
-/// client whole; what the client sent is acknowledged all the same (and
-/// dropped), and the stream's end says the port closed before taking it
-/// all: a clean end, not a failure.
+/// so stops taking what the client sends it, still gets to the client what
+/// this machine had of its answer. The reset drops what didn't fit in the
+/// socket's receive buffer yet, as on a direct connection, and how much that
+/// is depends on the system. What the client sent is acknowledged all the
+/// same (and dropped), and the stream's end says the port closed before
+/// taking it all: a clean end, not a failure.
 #[test]
 fn a_port_that_closes_before_taking_everything_says_so_after_its_answer() {
     let scratch = Scratch::new("eclose");
@@ -1080,7 +1082,12 @@ fn a_port_that_closes_before_taking_everything_says_so_after_its_answer() {
             None => break message,
         }
     };
-    assert!(got == pattern(0, LONG_ANSWER), "{} bytes", got.len());
+    assert!(
+        got.len() > WINDOW && got.len() <= LONG_ANSWER,
+        "{} bytes",
+        got.len()
+    );
+    assert!(got == pattern(0, got.len()), "in order, nothing missing");
     assert_eq!(
         closed,
         json!({"type": "tcp_closed", "stream": stream, "reason": relay::TCP_PORT_CLOSED_EARLY})

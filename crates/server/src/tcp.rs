@@ -32,8 +32,9 @@
 //!   whole within [`WRITE_DEADLINE`] ends its stream ("the port is not
 //!   reading"). A port that stopped taking data (a write to it fails) gets
 //!   nothing more, what the client still sends dropped (and acknowledged),
-//!   and its answer still goes: an answer before the whole request was
-//!   read (a 413) is never lost to the rest of the request. Its stream
+//!   and what came of its answer still goes, as for an answer before the
+//!   whole request was read (a 413); its reset drops only what hadn't
+//!   reached this side yet, as on a direct connection. Its stream
 //!   then ends once the port closes, saying it closed before taking all it
 //!   was sent ([`wire::TCP_PORT_CLOSED_EARLY`]), or, if the port neither
 //!   closes nor sends anything for [`LINGER`], saying why the write failed.
