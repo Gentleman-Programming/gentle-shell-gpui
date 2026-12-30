@@ -124,7 +124,7 @@ impl NoStream {
     /// Why that machine refused a port, from its `error`.
     fn refused(error: &Value) -> Self {
         let why = said(error["message"].as_str().unwrap_or("refused"));
-        if error["ownPort"] == true {
+        if !error["ownPort"].is_null() {
             Self::OwnPort { why }
         } else if error["noAnswer"] == true {
             Self::NoAnswer
@@ -257,7 +257,7 @@ impl Pools {
         port: u16,
         address: u16,
         gone: &dyn Fn() -> bool,
-        reach: impl FnOnce() -> Result<(Connection, Value), NoStream> + Send + 'static,
+        reach: impl Fn() -> Result<(Connection, Value), NoStream> + Send + 'static,
     ) -> Result<RemoteStream, NoStream> {
         let (pool, new) = self.place(address, gone)?;
         if new {
@@ -481,7 +481,7 @@ impl Pool {
     /// idle for `idle`, on threads of its own: whoever waits for it can leave.
     fn connect(
         self: &Arc<Self>,
-        reach: impl FnOnce() -> Result<(Connection, Value), NoStream> + Send + 'static,
+        reach: impl Fn() -> Result<(Connection, Value), NoStream> + Send + 'static,
         idle: Duration,
     ) {
         let pool = self.clone();
@@ -495,10 +495,17 @@ impl Pool {
 
     fn run(
         self: &Arc<Self>,
-        reach: impl FnOnce() -> Result<(Connection, Value), NoStream>,
+        reach: impl Fn() -> Result<(Connection, Value), NoStream>,
         idle: Duration,
     ) {
-        let connection = match reach() {
+        let let_go = || matches!(self.state.lock().unwrap().phase, Phase::Closed(_));
+        let reached = match reach() {
+            // Once more, for an SSH connection reset: all who wait for it
+            // would fail together.
+            Err(NoStream::OutOfReach(_)) if !let_go() => reach(),
+            reached => reached,
+        };
+        let connection = match reached {
             Ok((connection, hello)) if plain::runs_tcp(&hello) => connection,
             Ok(_) => {
                 self.shut(NoStream::TooOld, None);
@@ -1769,7 +1776,7 @@ mod tests {
     }
 
     /// A server too old to open ports is asked nothing and keeps no
-    /// connection; a machine that can't be reached is tried once, and says
+    /// connection; a machine that can't be reached is tried twice, and says
     /// why; one that comes back opens again.
     #[test]
     fn a_server_too_old_and_a_machine_out_of_reach_are_told_apart() {
@@ -1796,12 +1803,49 @@ mod tests {
             Err(why())
         });
         assert_eq!(refused.err(), Some(why()));
-        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
 
         let (port, _) = stub(echo);
         let reach = || Ok((far_end(None).0, tcp_hello()));
         let mut back = pools.open(port, ANY, &|| false, reach).expect("a stream");
         assert_eq!(round_trip(&mut back, b"back"), b"back");
+    }
+
+    /// Reaching a machine's server that fails once is tried again before
+    /// any stream waiting for that connection fails: all of them open.
+    #[test]
+    fn a_failed_reach_is_tried_again_before_its_streams_fail() {
+        let (port, _) = stub(echo);
+        let pools = Arc::new(Pools::new());
+        let tries = Arc::new(AtomicU64::new(0));
+        let (fail, failing) = mpsc::channel::<()>();
+        let failing = Arc::new(Mutex::new(failing));
+        let openings: Vec<_> = (0..3)
+            .map(|_| {
+                let (pools, tries, failing) = (pools.clone(), tries.clone(), failing.clone());
+                std::thread::spawn(move || {
+                    pools.open(port, ANY, &|| false, move || {
+                        if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let _ = failing.lock().unwrap().recv();
+                            return Err(NoStream::OutOfReach("ssh: connection reset".into()));
+                        }
+                        Ok((far_end(None).0, tcp_hello()))
+                    })
+                })
+            })
+            .collect();
+        wait_for("all three wait for it", || {
+            let turns = pools.turns.lock().unwrap();
+            let pools = turns.pools.as_ref().unwrap();
+            let places = |pool: &Arc<Pool>| pool.state.lock().unwrap().places.len();
+            pools.iter().map(places).sum::<usize>() == 3
+        });
+        fail.send(()).unwrap();
+        for opening in openings {
+            let mut stream = opening.join().unwrap().expect("a stream");
+            assert_eq!(round_trip(&mut stream, b"again"), b"again");
+        }
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
 
     /// A stream whose reader stops reading only waits for it, a window at
@@ -1925,12 +1969,12 @@ mod tests {
         let endless = "é".repeat(1024 * 1024);
         let cut = "é".repeat(SAID);
         let played = Played::new();
-        let refused = |own: bool| {
+        let refused = |own: Option<bool>| {
             played.open(|id| json!({"type": "error", "id": id, "ownPort": own, "message": endless}))
         };
-        assert!(refused(false).err() == Some(NoStream::Refused(cut.clone())));
+        assert!(refused(None).err() == Some(NoStream::Refused(cut.clone())));
         let own = NoStream::OwnPort { why: cut.clone() };
-        assert!(refused(true).err() == Some(own));
+        assert!(refused(Some(true)).err() == Some(own));
         let mut stream = played.stream("s1");
         played.say(&wire::tcp_closed("s1", &endless));
         assert!(rest(&mut stream) == (Vec::new(), Err(cut)));
