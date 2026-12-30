@@ -2,7 +2,7 @@
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
 // POSTs out (api/command, api/answer, api/open, api/restart, api/workspaces/create,
-// api/workspaces/rename, api/bot-create, api/page-link), plus api/browse and api/pages.
+// api/workspaces/rename, api/bot-create, api/page-link), plus api/browse, api/pages and api/page-machines.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -360,6 +360,7 @@ async function request(url, body) {
     error.code = data?.error?.code;
     error.refused = response.ok && typeof data?.error === 'string';
     error.pages = data?.pages; // those that have every address (api/page-link)
+    error.reason = data?.reason; // why, by its name (api/page-link)
     throw error;
   }
   return data;
@@ -7221,8 +7222,10 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Pages: the web servers the host's projects have running (api/pages), each
-// opened in a tab of its own by a link asked for on the tap (api/page-link).
+// Pages: the web servers the projects of each machine have running, the host's
+// (api/pages) and the others of its list (api/page-machines), each of those
+// asked for apart, so a slow one holds nobody (api/pages?machine=). Each opens
+// in a tab of its own by a link asked for on the tap (api/page-link).
 // Until it is used, or its minute ends, that link opens the page for whoever
 // is let in: it goes to its tab, or to the screen when there is none, and is
 // kept, logged and written in this app's history nowhere.
@@ -7233,14 +7236,28 @@ const LINKS_OFF = "links aren't shared from this machine";
 // What the host says to leave out when `replace` no longer fits, as its own
 // tests pin it: the one chosen gave its address up, or the page got one.
 const REPLACE_GONE = 'leave --replace out';
+// How a Windows machine says that it looks for no page, alike.
+const BY_HAND = 'On Windows';
+// The host among the machines a page is of; elsewhere it goes unnamed.
+const HOST = 'this';
 
+// Why a page of a machine, or the machine, isn't there: by the `reason` the
+// host gives in the phone's words, else in its own.
+const pageReason = (reason, why) => {
+  const name = `pages_reason_${String(reason).replaceAll('-', '_')}`;
+  const said = ui(name);
+  return said === name ? why : said;
+};
 const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`].filter(Boolean).join(' · ');
-const pageName = (page) => [page.project, pageDetail(page)].filter(Boolean).join(' · ');
+// With its machine (`on`) when it isn't the host.
+const pageName = (page) => [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
 
 function pagesScreen() {
   let left = false; // the screen was left: ignore what still comes back
-  let found = null; // {pages, why}, as last read
-  let error = '';
+  // What each machine serves, as last read: {pages, why, reason, error, looking}.
+  const here = {};
+  let others = []; // those with their {id, name, os}, in the list's order
+  let unlisted = ''; // why those couldn't be read
   let looking = false;
   let asking = null; // while a link is asked for: {tab}, the one waiting for it
   let expiry = 0;
@@ -7251,6 +7268,8 @@ function pagesScreen() {
   const text = { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' };
   const port = h('input', { ...text, inputmode: 'numeric', 'aria-describedby': 'pages-port-wrong' });
   const path = h('input', { ...text, placeholder: '/' });
+  const where = h('select', {});
+  const machine = h('label', { class: 'field pages-machine', hidden: true }, h('span', { class: 'flabel' }, ui('details_machine')), where);
   const byHand = h('form', { class: 'gform pages-port', novalidate: true, 'aria-labelledby': 'pages-by-hand', onsubmit: (event) => {
     event.preventDefault();
     const typed = port.value.trim();
@@ -7263,8 +7282,9 @@ function pagesScreen() {
       return;
     }
     const at = path.value.trim();
-    open({ ...known(number), path: at && !at.startsWith('/') ? `/${at}` : at });
+    open({ ...known(number, where.value), path: at && !at.startsWith('/') ? `/${at}` : at });
   } },
+  machine,
   h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('pages_port')), port),
   h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('pages_path')), path),
   wrong,
@@ -7273,23 +7293,48 @@ function pagesScreen() {
     h('div', { class: 'scroll' }, list, h('h2', { class: 'label eyebrow', id: 'pages-by-hand' }, ui('pages_by_hand')), byHand),
     foot));
 
-  const known = (number) => found?.pages.find((page) => page.port === number) || { port: number };
+  // The page on port `number` of machine `id`, the host without one.
+  const known = (number, id) => {
+    const one = id ? others.find((other) => other.id === id) || { id, name: id } : here;
+    return one.pages?.find((page) => page.port === number) || pageOf(one, { port: number });
+  };
+  const pageOf = ({ id, name }, page) => (id ? { ...page, machine: id, on: name } : page);
 
-  // Each search runs programs on the host: only on opening the screen and
+  // Each search runs programs on its machine: only on opening the screen and
   // when asked again.
   async function look() {
     if (looking) return;
     looking = true;
+    await Promise.all([search(here), searchOthers()]);
+    looking = false;
+  }
+
+  async function search(one) {
+    one.looking = true;
     draw();
     try {
-      const { pages, why } = await request('api/pages');
-      found = { pages, why };
-      error = '';
+      const { pages, why, reason } = await request(one.id ? `api/pages?machine=${encodeURIComponent(one.id)}` : 'api/pages');
+      Object.assign(one, { pages: pages.map((page) => pageOf(one, page)), why, reason, error: '' });
     } catch (failed) {
-      error = failed.message;
+      one.error = failed.message;
     }
-    looking = false;
+    one.looking = false;
     if (!left) draw();
+  }
+
+  async function searchOthers() {
+    try {
+      const { machines } = await request('api/page-machines');
+      // One that opens none has none; the rest keep theirs meanwhile.
+      others = machines.map((one) => ({ pages: one.reason ? [] : others.find(({ id }) => id === one.id)?.pages, ...one }));
+      unlisted = '';
+    } catch (failed) {
+      // A host from before them has none.
+      unlisted = failed.status === 404 ? '' : failed.message;
+    }
+    if (left) return;
+    draw();
+    await Promise.all(others.filter((one) => !one.reason).map(search));
   }
 
   function nothing(why) {
@@ -7301,18 +7346,48 @@ function pagesScreen() {
 
   function row(page) {
     return h('li', {}, h('button', {
-      class: 'opt', type: 'button', 'aria-label': ui('pages_open_page', { page: pageName(page) }), 'data-key': `page-${page.port}`, onclick: () => open(page),
+      class: 'opt', type: 'button', 'aria-label': ui('pages_open_page', { page: pageName(page) }), 'data-key': `page-${page.machine || HOST}-${page.port}`, onclick: () => open(page),
     }, h('span', { class: 'oi' }, icon('desk')), h('span', { class: 'ol' }, h('b', {}, page.project), h('span', {}, pageDetail(page))), icon('chev', 'go')));
   }
 
+  const failure = (error) => h('p', { class: 'err', role: 'alert' }, ui('pages_failed', { error }));
+
+  // The pages of `one`, else what `none` says of it.
+  const served = (one, none) => [
+    one.looking ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_looking')) : null,
+    one.error && !one.looking ? failure(one.error) : null,
+    one.pages?.length ? [h('ul', { class: 'opts' }, one.pages.map(row)), one.why ? h('p', { class: 'hint' }, one.why) : null]
+      : one.pages && !one.looking && !one.error ? none(one) : null,
+  ];
+
+  // One of several machines, under its name.
+  const block = (one) => h('section', { class: 'pages-of' },
+    h('h2', { class: 'label eyebrow mhead' }, icon(osIcon(one.os)), one.name),
+    served(one, ({ reason, why }) => h('p', { class: 'hint' },
+      pageReason(reason, why?.startsWith(BY_HAND) ? ui('pages_windows') : why || ui('pages_empty_title')))));
+
   function draw() {
     refill(list, [
-      looking ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_looking')) : null,
-      error && !looking ? h('p', { class: 'err', role: 'alert' }, ui('pages_failed', { error })) : null,
-      found?.pages.length ? [h('ul', { class: 'opts' }, found.pages.map(row)), found.why ? h('p', { class: 'hint' }, found.why) : null]
-        : found && !looking && !error ? nothing(found.why) : null,
-      found || error ? h('button', { class: 'btn sec small pages-again', type: 'button', 'data-key': 'pages-again', onclick: look }, ui('pages_again')) : null,
+      others.length ? [{ ...here, name: hostName(), os: hostMachine()?.os }, ...others].map(block) : served(here, ({ why }) => nothing(why)),
+      unlisted && unlisted !== here.error ? failure(unlisted) : null,
+      here.pages || here.error ? h('button', { class: 'btn sec small pages-again', type: 'button', 'data-key': 'pages-again', onclick: look }, ui('pages_again')) : null,
     ]);
+    drawChoices();
+  }
+
+  // The machines a port typed by hand can be of, and the one chosen whatever
+  // became of it: it never turns into the host's by itself.
+  let offered = '';
+  function drawChoices() {
+    const chosen = where.value || '';
+    const open = others.filter(({ id, reason }) => !reason || reason === 'late' || id === chosen);
+    const choices = [['', hostName()], ...open.map(({ id, name }) => [id, name])];
+    // Only when they change: it may be open under a finger.
+    if (JSON.stringify(choices) === offered) return;
+    offered = JSON.stringify(choices);
+    where.replaceChildren(...choices.map(([value, name]) => h('option', { value }, name)));
+    where.value = choices.some(([value]) => value === chosen) ? chosen : '';
+    machine.hidden = !open.length;
   }
 
   // What came of the last tap, in sight wherever the list is.
@@ -7322,8 +7397,8 @@ function pagesScreen() {
     foot.hidden = !what.length;
   }
 
-  // Open `page`, in the place of the one on port `replace` when the owner
-  // chose it. Called in the tap itself: Safari opens no tab after a wait.
+  // Open `page`, in the place of the one at `replace`, {machine, port}, when
+  // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
   async function open(page, replace) {
     if (asking) return;
     const tab = window.open('', '_blank');
@@ -7334,7 +7409,7 @@ function pagesScreen() {
     say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
     let url;
     try {
-      ({ url } = await request('api/page-link', { port: page.port, path: page.path || '/', replace }));
+      ({ url } = await request('api/page-link', { machine: page.machine, port: page.port, path: page.path || '/', replace }));
     } catch (failed) {
       if (left) return;
       asking = null;
@@ -7344,7 +7419,7 @@ function pagesScreen() {
         choose(page, failed.pages);
       } else {
         const changed = replace && failed.message.includes(REPLACE_GONE);
-        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: failed.message })),
+        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: pageReason(failed.reason, failed.message) })),
           failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
       }
       return;
@@ -7371,12 +7446,12 @@ function pagesScreen() {
 
   // Every address has a page, those in `taken`: which one goes for `page`.
   function choose(page, taken) {
-    const choice = ({ port: number, url }) => {
-      const old = known(number);
-      const name = old.project ? pageName(old) : ui('pages_port_named', { port: number });
+    const choice = ({ machine: id, port: number, url }) => {
+      const old = known(number, id);
+      const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
       const address = url.replace(/^https?:\/\//, '');
       return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
-        open(page, number);
+        open(page, { machine: id || HOST, port: number });
         sheet.close();
       } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
     };
