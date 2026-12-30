@@ -75,11 +75,13 @@
 //!   ([`crate::pages_found`]), `{pages:[{project,command,port}],why}`:
 //!   `command` `null` when it isn't known, `why` some may be missing or all
 //!   are, else `null`. It may take up to 30 s.
-//! - `POST /api/page-link` `{port,path,replace}` (`path` `/` without it,
-//!   `replace` optional): `{url}`, which opens that page once and within a
+//! - `POST /api/page-link` `{machine,port,path,replace}` (`machine` this one
+//!   without it, `path` `/`, `replace` optional), as `page_link`: `{url}`, which opens that page once and within a
 //!   minute through the gateway ([`crate::gateway::Gate::link`]), a secret
-//!   until then; or `{error}`, with `pages` (`[{port,url}]`), those open,
-//!   when they have every address: one's port as `replace` has it go.
+//!   until then; or `{error}`, with its `reason` for another machine's page,
+//!   and `pages` (`[{machine,port,url}]`, `machine` but this one's), those
+//!   open, when they have every address: one's port, or `{machine,port}`, as
+//!   `replace` has it go.
 //!
 //! Who gets in ([`admit`]): only connections from this machine or, behind
 //! the owner's own proxy, from its trusted proxies (`--web-trusted-proxy`),
@@ -1733,8 +1735,8 @@ fn pages(auth: &Auth) -> Answer {
     Ok(json!({"pages": pages, "why": found.why}))
 }
 
-/// `POST /api/page-link` `{port, path, replace}`: a link to that page of this
-/// machine, asked for and refused as `page_link` is by a client here; and
+/// `POST /api/page-link` `{machine, port, path, replace}`: a link to that page,
+/// asked for and refused as `page_link` is by a client here; and
 /// refused while nothing answers there, so a mistyped port takes no address.
 fn page_link(auth: &Auth, request: &Request) -> Answer {
     let mut ask = body(request)?;
@@ -1742,6 +1744,7 @@ fn page_link(auth: &Auth, request: &Request) -> Answer {
     ask["id"] = "phone".into();
     let ask = wire::DeviceMessage::parse(&ask).map_err(|why| (400, why))?;
     let wire::DeviceMessage::PageLink {
+        machine,
         port,
         path,
         replace,
@@ -1750,18 +1753,21 @@ fn page_link(auth: &Auth, request: &Request) -> Answer {
     else {
         return Err((400, "expected port, path and replace".into()));
     };
-    let link = server(auth)?.page_link(port, &path, replace, crate::gateway::answers);
-    Ok(match link {
-        Ok(url) => json!({"url": url}),
-        Err(no) if no.pages.is_empty() => json!({"error": no.why}),
-        Err(no) => {
-            let pages = no.pages.iter();
-            let pages: Vec<Value> = pages
-                .map(|page| json!({"port": page.port, "url": page.url}))
-                .collect();
-            json!({"error": no.why, "pages": pages})
-        }
-    })
+    let (machine, replace) = (machine.as_deref(), replace.as_ref());
+    let answers = crate::gateway::answers;
+    let link = server(auth)?.page_link(machine, port, &path, replace, answers);
+    let no = match link {
+        Ok(url) => return Ok(json!({"url": url})),
+        Err(no) => no,
+    };
+    let mut refused = json!({"error": no.why});
+    if let Some(reason) = no.reason {
+        refused["reason"] = json!(reason);
+    }
+    if !no.pages.is_empty() {
+        refused["pages"] = no.pages.iter().map(wire::OpenPage::to_json).collect();
+    }
+    Ok(refused)
 }
 
 fn browse(hub: &Hub, request: &Request) -> Answer {

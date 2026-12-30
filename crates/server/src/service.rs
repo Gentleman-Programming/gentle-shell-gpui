@@ -587,20 +587,35 @@ fn links_text(proxy: &WebProxy, listeners: &[u16]) -> String {
     text
 }
 
-/// `link`: the address that opens `path` on what this machine serves on
-/// `port`, on another device of its owner's, once and within a minute, in the
-/// place of the page on `replace` when given; or
+/// `link`: the address that opens `path` on what `machine` of its list, or
+/// this one, serves on `port`, on another device of its owner's, once and
+/// within a minute, in the place of the page at `replace` when given; or
 /// why there is none. It fails when no server answers, and never starts one.
-pub fn link(paths: &Paths, port: u16, path: &str, replace: Option<u16>) -> Result<()> {
-    let connection = connect(paths).map_err(|error| {
+pub fn link(
+    paths: &Paths,
+    machine: Option<&str>,
+    port: u16,
+    path: &str,
+    replace: Option<&relay::PageAt>,
+) -> Result<()> {
+    let socket = local::connect(paths).map_err(Into::into);
+    let (connection, hello) = socket.and_then(greeted).map_err(|error| {
         anyhow!(
             "no server runs here ({error:#}); `gentle-shell-server start --web --web-gateway` \
              starts one that shares links"
         )
     })?;
+    // It would open its own port instead.
+    if machine.is_some() && !plain::links_machines(&hello) {
+        bail!(
+            "the server running here is from before links to other machines' pages: start it \
+             again (`gentle-shell-server stop`, then `start`)"
+        );
+    }
     let id = "link";
-    connection.send(&relay::page_link(id, port, path, replace))?;
-    let message = answer_to(&connection, id, LINK_DEADLINE)
+    connection.send(&relay::page_link(id, machine, port, path, replace))?;
+    let there = machine.map_or(Duration::ZERO, |_| crate::gateway::CHECK_DEADLINE);
+    let message = answer_to(&connection, id, LINK_DEADLINE + there)
         .ok_or_else(|| anyhow!("the server did not make a link"))?;
     let Some(url) = message["url"].as_str() else {
         bail!("{}", message["message"].as_str().unwrap_or("no link"));
@@ -942,10 +957,15 @@ fn connect(paths: &Paths) -> Result<Connection> {
 
 /// A client connection over `socket`, the server's endpoint, past `hello`.
 pub fn join(socket: local::LocalStream) -> Result<Connection> {
+    greeted(socket).map(|(connection, _)| connection)
+}
+
+/// [`join`], with the server's `hello`.
+fn greeted(socket: local::LocalStream) -> Result<(Connection, serde_json::Value)> {
     let connection = Connection::plain(local::relay_stream(socket), "local".into())?;
-    plain::greet(&connection, ANSWER_DEADLINE)?
+    let hello = plain::greet(&connection, ANSWER_DEADLINE)?
         .ok_or_else(|| anyhow!("the server did not answer"))?;
-    Ok(connection)
+    Ok((connection, hello))
 }
 
 /// Start the server with `options` with the machine or the session, and

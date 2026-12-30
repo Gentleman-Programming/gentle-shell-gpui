@@ -4732,7 +4732,7 @@ fn a_link_of_a_gateway_stopped_meanwhile_is_not_given() {
     )
     .unwrap();
     client
-        .send(&relay::page_link("late", up, "/", None))
+        .send(&relay::page_link("late", None, up, "/", None))
         .unwrap();
     wait_for("asking Tailscale", Duration::from_secs(8), || {
         asked.exists()
@@ -4772,7 +4772,7 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
         assert!(said.contains(why), "{said}");
     };
     refused(&["5173"], "no server runs here");
-    let usage = "usage: gentle-shell-server link PORT [PATH] [--replace=PORT]";
+    let usage = "usage: gentle-shell-server link PORT [PATH] [--machine=ID] [--replace=[ID:]PORT]";
     for bad in [
         &[][..],
         &["x"],

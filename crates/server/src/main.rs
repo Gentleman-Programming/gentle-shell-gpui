@@ -27,8 +27,9 @@
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
 //! gentle-shell-server phone-url          how the phone reaches this machine and its pages
-//! gentle-shell-server link PORT [PATH] [--replace=PORT]
-//!                                        a link to a page this machine serves
+//! gentle-shell-server link PORT [PATH] [--machine=ID] [--replace=[ID:]PORT]
+//!                                        a link to a page this machine serves, or
+//!                                        another of its list
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -75,6 +76,8 @@ mod web;
 
 use std::process::ExitCode;
 
+use pi_rpc::remote::relay::PageAt;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
@@ -93,14 +96,19 @@ Commands:
              this machine's pages open, or what to do to publish them, or
              why they aren't available; or why the phone can't reach this
              machine
-  link PORT [PATH] [--replace=PORT]
+  link PORT [PATH] [--machine=ID] [--replace=[ID:]PORT]
              Print a link that opens, on another device of yours, what this
              machine serves on PORT (at PATH, / by default); it opens once,
              within a minute; or why there is none: links aren't shared or
              published, or the port is one of this machine's own services.
+             With --machine, what another machine of this host's list
+             serves there, reached by SSH or Tailscale: ID as you added it
+             (ssh://me@box, tailscale://box.tailnet.ts.net:47471)
              Each address you published (phone-url) keeps one page open;
              with only one, the new page takes its place; with more, all
-             taken, it lists them, and --replace says which gives its up
+             taken, it lists them, and --replace says which gives its up:
+             its PORT, or ID:PORT when two machines have that port open
+             (ID is `this` for this machine)
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -169,7 +177,8 @@ Desktop under Configuration > Remote access > Machines with ssh://user@host,
 or tailscale://host with --tailnet.
 ";
 
-const LINK_USAGE: &str = "usage: gentle-shell-server link PORT [PATH] [--replace=PORT]";
+const LINK_USAGE: &str = "usage: gentle-shell-server link PORT [PATH] [--machine=ID] \
+                          [--replace=[ID:]PORT]";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
@@ -222,23 +231,28 @@ fn run(command: &str) -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
             let (options, given): (Vec<String>, Vec<String>) =
                 given.into_iter().partition(|given| given.starts_with("--"));
-            let replace = match options.as_slice() {
-                [] => None,
-                [option] => Some(
-                    option
-                        .strip_prefix("--replace=")
-                        .and_then(|port| port.parse().ok())
-                        .ok_or_else(|| anyhow::anyhow!(LINK_USAGE))?,
-                ),
-                _ => anyhow::bail!(LINK_USAGE),
-            };
+            let (mut machine, mut replace) = (None, None);
+            for option in &options {
+                if let Some(id) = option.strip_prefix("--machine=")
+                    && !id.is_empty()
+                    && machine.is_none()
+                {
+                    machine = Some(id);
+                } else if let Some(page) = option.strip_prefix("--replace=").and_then(page_at)
+                    && replace.is_none()
+                {
+                    replace = Some(page);
+                } else {
+                    anyhow::bail!(LINK_USAGE);
+                }
+            }
             let (port, path) = match given.as_slice() {
                 [port] => (port, "/"),
                 [port, path] => (port, path.as_str()),
                 _ => anyhow::bail!(LINK_USAGE),
             };
             let port = port.parse().map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
-            service::link(&paths, port, path, replace)
+            service::link(&paths, machine, port, path, replace.as_ref())
         }
         "stdio" => bridge::stdio(&paths),
         "list" => match arguments().as_slice() {
@@ -254,6 +268,18 @@ fn run(command: &str) -> anyhow::Result<()> {
         "uninstall" => service::uninstall(&paths),
         other => anyhow::bail!("unknown command {other:?}; see gentle-shell-server help"),
     }
+}
+
+/// The page `--replace` names: `PORT`, or `ID:PORT`, the machine's id holding
+/// any `:` before the last.
+fn page_at(given: &str) -> Option<PageAt> {
+    let (machine, port) = match given.rsplit_once(':') {
+        Some(("", _)) => return None,
+        Some((machine, port)) => (Some(machine.to_string()), port),
+        None => (None, given),
+    };
+    let port = port.parse().ok()?;
+    Some(PageAt { machine, port })
 }
 
 /// The options after the command.

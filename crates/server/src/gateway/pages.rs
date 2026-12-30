@@ -79,6 +79,15 @@ impl Pages {
         true
     }
 
+    /// Keep only the pages `kept` takes.
+    pub(super) fn retain(&mut self, kept: impl Fn(&Target) -> bool) {
+        let before = self.on.len();
+        self.on.retain(|_, page| kept(page));
+        if self.on.len() != before {
+            self.save();
+        }
+    }
+
     /// Not saved, the pages of before are there after a restart: the cookies
     /// of those opened since don't agree with them, so they open nothing.
     fn save(&self) {
