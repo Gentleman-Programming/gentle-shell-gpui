@@ -146,7 +146,7 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  unfolded: new Set(), // the machines whose quiet sessions the Command center shows
+  unfolded: new Set(), // the machines whose folded sessions the Command center shows
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
   unsentImages: new Map(), // the same, of the images pasted for a session before it was there
@@ -3118,12 +3118,12 @@ export function center(was) {
     more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
       onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, crewMore(more))));
 
-  // `total` of them in the panel, `all` that were read: a few of a long list,
-  // the ones at work and then the last launched, and the rest when asked.
+  // `total` of them in the panel, `all` that were read, the last launched first:
+  // a few of a long list, the ones at work before, and the rest when asked.
   function crewPanel(x, all, total) {
     if (all.length <= CREW_MOST) return crewList(x, all, total - all.length);
     const active = ({ state }) => ['running', 'waiting'].includes(state);
-    const listed = [...all].reverse().sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
+    const listed = [...all].sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
     return h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, listed.slice(0, CREW_MOST),
       h('li', {}, h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(wholeCrew), 'data-key': 'agents-more', onclick: () => {
         wholeCrew = !wholeCrew;
@@ -3250,10 +3250,12 @@ export function center(was) {
     // What was read of them holds under the list it was read with: another one
     // says that they changed, or that their session rests or works again.
     const same = crew && details?.of?.crew === JSON.stringify(crew);
-    const all = (same && details.data?.subagents?.length && details.data.subagents) || crew?.shown;
+    // They are read as launched, and the list says the last ones first.
+    const crewRead = details?.data?.subagents && [...details.data.subagents].reverse();
+    const all = (same && crewRead?.length && crewRead) || crew?.shown;
     // The list says its state; of one it only counts, what was read does.
     const rests = session && !crew && details?.of?.crew === 'null' && ['idle', 'asleep', 'failed'].includes(said);
-    const ended = rests && details.data?.subagents;
+    const ended = rests && crewRead;
     const told = (crew || rests) && chosen.agent ? details?.data?.subagent : null;
     const entry = crew?.shown.find(({ id }) => id === chosen.agent);
     // One it only counts keeps what was read until it is read again, unless it
@@ -3875,11 +3877,15 @@ function imageStrip(images, fetchImage, held = false) {
   }));
 }
 
+// The name of a sent file, without the ` (on machine)` the desktop marks one it
+// copied to another machine with: those paths are absolute.
+const sentName = (path) => basename(/^([\\/]|.:\\)/.test(path) ? path.replace(/ \(on (?:(?! \(on ).)*\)$/, '') : path);
+
 // The names of the files a message was sent with; a tap shows one's whole path.
 function sentFiles(paths) {
   return paths.length ? h('ul', { class: 'sent-files', 'aria-label': ui('sent_files') }, paths.map((path) => h('li', {},
-    h('button', { class: 'sent-file', type: 'button', title: path, onclick: () => openSheet(basename(path), h('p', { class: 'file-path' }, path)) },
-      icon('file'), h('span', {}, basename(path)))))) : null;
+    h('button', { class: 'sent-file', type: 'button', title: path, onclick: () => openSheet(sentName(path), h('p', { class: 'file-path' }, path)) },
+      icon('file'), h('span', {}, sentName(path)))))) : null;
 }
 
 // How the desktop shows an extension's message (`customType`, `details`):
@@ -4659,7 +4665,10 @@ export function conversation(machineId, sessionId) {
     h('main', {},
       tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
-  tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // At the transcript's end while its conversation is on its way: the first
+  // one, or the one `/resume` chose.
+  const loading = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…');
+  tx.append(loading);
   // Where the reader left the transcript: at its end (c.stick) or `gap` px
   // above it, measured while it was `height` px tall and `width` px wide.
   // That px distance holds while only the box's height changes (the
@@ -5092,6 +5101,8 @@ export function conversation(machineId, sessionId) {
     c.dirty.clear();
     c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
+    if (!c.replaced) loading.remove();
+    else if (tx.children[tx.children.length - 1] !== loading) tx.insertBefore(loading, null);
     drawRuns(held);
     // A line put back, or in another place, keeps the keyboard's focus.
     if (held !== document.activeElement && [...lines.values()].some((line) => line.el === held)) held.focus({ preventScroll: true });
@@ -5217,7 +5228,7 @@ export function conversation(machineId, sessionId) {
       can && c.queuedPhotos ? h('p', { class: 'hint' }, ui('queue_photos')) : null,
       h('ul', {}, shown.map(({ text }, at) => {
         const sent = splitFiles(text);
-        const says = firstLine(sent.text || sent.files.map(basename).join(', '), 120);
+        const says = firstLine(sent.text || sent.files.map(sentName).join(', '), 120);
         const line = h('span', { class: 'qt' }, says);
         return h('li', {}, can
           ? h('button', { type: 'button', 'data-key': `queue-${at}`, 'aria-label': ui('queue_edit_label', { text: says }), onclick: () => editQueued(shown, at) }, line, h('span', { class: 'qe' }, ui('queue_edit')))
@@ -5500,11 +5511,14 @@ export function conversation(machineId, sessionId) {
     // Only a fresh snapshot shows the conversation the session has now, and
     // nothing is sent to it before it is drawn.
     const replaced = () => {
+      if (c.ended) return; // its stream is closed: no snapshot will come
       c.replaced = 'waiting';
+      c.stick = true;
+      schedule();
       live.reopen();
     };
 
-    async function choose(entry) {
+    async function choose(entry, button) {
       if (c.switching) return;
       problem.textContent = '';
       if (!entry.current) {
@@ -5513,6 +5527,9 @@ export function conversation(machineId, sessionId) {
           return;
         }
         c.switching = true;
+        const spin = icon('spin', 'spin');
+        button.append(spin);
+        button.setAttribute('aria-busy', 'true');
         drawChrome();
         try {
           const result = await ask('switch_session', { scope: 'project', id: entry.id });
@@ -5537,6 +5554,8 @@ export function conversation(machineId, sessionId) {
           return;
         } finally {
           c.switching = false;
+          spin.remove();
+          button.removeAttribute('aria-busy');
           drawChrome();
         }
       }
@@ -5547,7 +5566,7 @@ export function conversation(machineId, sessionId) {
 
     const row = (entry) => h('li', {}, h('button', {
       class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
-      onclick: () => choose(entry),
+      onclick: (e) => choose(entry, e.currentTarget),
     }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
       h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
         entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
