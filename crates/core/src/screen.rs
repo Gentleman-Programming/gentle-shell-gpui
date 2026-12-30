@@ -468,6 +468,38 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
     false
 }
 
+/// Whether new window `w` is from the app (`app` names it) that a launch's
+/// command handed off to (`open -a`). Not when its process was already
+/// `running` before: that copy, and its unsaved work, is the user's.
+pub fn handed_off(w: &Window, app: Option<&str>, running: &[u32]) -> bool {
+    app.is_some() && matches(w, app, None) && !running.contains(&w.pid)
+}
+
+/// The one of `waiting` (what the launches running at the same time started)
+/// that a new window of `pid` comes from, unless it comes from `started`,
+/// this launch's own. That other launch is to answer it, not this one.
+pub fn other_launch(
+    pid: u32,
+    started: u32,
+    waiting: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
+    let from = |launch| may_drive(pid, &[launch], &parent);
+    let other = waiting.iter().copied().find(|launch| from(*launch))?;
+    (!from(started)).then_some(other)
+}
+
+/// The process to quit an app by, when starting `started` showed a window of
+/// `window`: the one started, or the window's when the command only handed
+/// off to it (`open -a`) and ends by itself.
+pub fn app_pid(started: u32, window: u32, parent: impl Fn(u32) -> Option<u32>) -> u32 {
+    if may_drive(window, &[started], parent) {
+        started
+    } else {
+        window
+    }
+}
+
 /// Window `id` from `windows` (frontmost first) once input at `point`
 /// (window-relative) would reach it: no window of another process listed
 /// before it covers that point. An app the OS already calls active still
@@ -1466,6 +1498,66 @@ mod tests {
         let own = w(4, 10, 0., 0., 400., 400.);
         assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
         assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn a_launch_never_takes_an_app_that_was_already_running() {
+        let w = Window {
+            id: 1,
+            pid: 300,
+            app: "TextEdit".into(),
+            title: "Untitled".into(),
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        assert!(handed_off(&w, Some("textedit"), &[100, 200]));
+        assert!(!handed_off(&w, Some("textedit"), &[100, 300]));
+        assert!(!handed_off(&w, Some("Calculator"), &[]));
+        assert!(!handed_off(&w, None, &[]));
+    }
+
+    #[test]
+    fn launches_at_once_each_answer_their_own_window() {
+        // 100 and 200 were started at once; 110 and 210 are their children.
+        let parent = |pid| match pid {
+            110 => Some(100),
+            210 => Some(200),
+            _ => Some(1),
+        };
+        // A launch may note itself among the ones waiting.
+        let waiting = [100, 200];
+        for (started, own, other) in [(100, 110, 210), (200, 210, 110)] {
+            for pid in [started, own] {
+                assert_eq!(other_launch(pid, started, &waiting, parent), None);
+            }
+            assert_eq!(
+                other_launch(other, started, &waiting, parent),
+                parent(other)
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_answers_apps_launched_before_and_the_ones_it_hands_off_to() {
+        let parent = |_| Some(1);
+        // 100 already answered its window; 200 only told it to open another.
+        for waiting in [[].as_slice(), &[200], &[200, 300]] {
+            assert_eq!(other_launch(100, 200, waiting, parent), None);
+        }
+        // 200 handed off to 400, which isn't its child, while 300 waits.
+        assert_eq!(other_launch(400, 200, &[200, 300], parent), None);
+    }
+
+    #[test]
+    fn a_launch_answers_the_process_that_quits_the_app() {
+        // 200 is a child of 100, which was started: quitting 100 ends both.
+        let parent = |pid| (pid == 200).then_some(100);
+        assert_eq!(app_pid(100, 100, parent), 100);
+        assert_eq!(app_pid(100, 200, parent), 100);
+        // `open -a` handed off to an app that isn't its child.
+        assert_eq!(app_pid(100, 300, parent), 300);
     }
 
     #[test]

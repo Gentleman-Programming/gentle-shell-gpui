@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, on_top, parse_args,
-    parse_keys, pick, picture_size, run_steps,
+    Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, handed_off, matches, may_drive, ok,
+    on_top, other_launch, parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
 
 use super::elements::{self, Place};
-use super::{NO_ELEMENTS, native, numbers};
+use super::{NO_ELEMENTS, native, numbers, waiting};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -87,17 +87,7 @@ fn answer(op: Op) -> Result<Value, Value> {
         Op::Elements { window } => {
             let w = drivable(&launched, window)?;
             native::input_ready().map_err(|e| error("permission", e))?;
-            let last = numbers(&w).unwrap_or_else(|| Numbering::new(w.pid));
-            let read = number(&w, last)?;
-            let mut text = outline(&read.listed, &read.numbers);
-            if is_bare(&read.listed) {
-                text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
-            }
-            let mut answer = json!({ "window": w.id, "elements": text.trim_start() });
-            if read.truncated {
-                answer["truncated"] = true.into();
-            }
-            Ok(ok(answer))
+            with_elements(json!({ "window": w.id }), &w).map(ok)
         }
         Op::Quit { pid } => {
             if !launched.pids.contains(&pid) {
@@ -196,6 +186,72 @@ fn number(w: &Window, mut last: Numbering) -> Result<Numbered, Value> {
         changes,
         truncated,
     })
+}
+
+/// `answer` with window `w`'s elements as numbered text.
+fn with_elements(mut answer: Value, w: &Window) -> Result<Value, Value> {
+    let last = numbers(w).unwrap_or_else(|| Numbering::new(w.pid));
+    let read = number(w, last)?;
+    let mut text = outline(&read.listed, &read.numbers);
+    if is_bare(&read.listed) {
+        text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
+    }
+    answer["elements"] = text.trim_start().into();
+    if read.truncated {
+        answer["truncated"] = true.into();
+    }
+    Ok(answer)
+}
+
+/// After this long a new window's elements are answered as they are: VS Code
+/// takes about 3 s to have them.
+const FILL: Duration = Duration::from_secs(4);
+
+/// `launch`'s answer: the new window `w`, and its elements once it has some
+/// and their count holds. The app did start: what fails here says so beside
+/// the window. `None` when the window went away meanwhile (a splash).
+fn opened(launched: &Launched, started: u32, mut w: Window) -> Option<Value> {
+    // The pid as of the answer: a script that started the app may have ended.
+    let answer = |w: &Window| {
+        json!({
+            "pid": app_pid(started, w.pid, native::parent),
+            "window": describe(w, launched),
+        })
+    };
+    if !cfg!(target_os = "macos") {
+        return Some(answer(&w));
+    }
+    let unread = |w: &Window, e: Value| {
+        let mut answer = answer(w);
+        answer["elements_error"] = e["error"].clone();
+        answer
+    };
+    if let Err(e) = native::input_ready() {
+        return Some(unread(&w, error("permission", e)));
+    }
+    let until = Instant::now() + FILL;
+    let mut last = None;
+    loop {
+        // It may move while it opens.
+        match find(w.id) {
+            Ok(now) => w = now?,
+            Err(e) => return Some(unread(&w, e)),
+        }
+        let count = elements::read(&w)
+            .map(|reading| list(&reading.nodes).0)
+            .ok()
+            .filter(|listed| !is_bare(listed))
+            .map(|listed| listed.len());
+        if (count.is_some() && count == last) || Instant::now() >= until {
+            return match with_elements(answer(&w), &w) {
+                Ok(answer) => Some(answer),
+                Err(_) if matches!(find(w.id), Ok(None)) => None,
+                Err(e) => Some(unread(&w, e)),
+            };
+        }
+        last = count;
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// `answer` with what changed in window `id` since its last answer, when
@@ -493,7 +549,21 @@ fn launch(
     app: Option<&str>,
     wait: f64,
 ) -> Result<Value, Value> {
+    let dir = numbers::dir();
+    let mut others = Vec::new();
+    let note = |others: &mut Vec<u32>| {
+        if let Some(dir) = &dir {
+            waiting::note(dir, others);
+        }
+    };
+    // First: the window of one that no longer waits is in `before`.
+    note(&mut others);
+    if let Some(dir) = &dir {
+        waiting::forget(dir);
+    }
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
+    let running = app.map(|_| running()).unwrap_or_default();
+    let mut theirs = false;
     let mut process = std::process::Command::new(&command[0]);
     process
         .args(&command[1..])
@@ -504,9 +574,14 @@ fn launch(
         process.current_dir(cwd);
     }
     detach(&mut process);
-    let child = process
+    let mut child = process
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
+    // Before it is on the list, where another launch would take it for an
+    // app launched earlier.
+    let mut waiting = dir
+        .as_deref()
+        .and_then(|dir| waiting::Waiting::start(dir, child.id()).ok());
     let pid = child.id();
     launched.pids.push(pid);
     launched.save();
@@ -515,30 +590,67 @@ fn launch(
         // Checked every 50 ms: a new window shows up within a frame or two
         // of the check that first can see it.
         std::thread::sleep(Duration::from_millis(50));
+        // Later launches aren't on this one's list, but can match `app`.
+        if app.is_some() {
+            note(&mut others);
+        }
         let Ok(list) = native::windows() else {
             continue;
         };
         // The app's first new window: from the process started or a child
         // of it, or (when the command hands off, `open -a`) from `app`.
-        let found = list.into_iter().find(|w| {
-            !before.contains(&w.id)
-                && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
+        let mut new = list.into_iter().filter(|w| !before.contains(&w.id));
+        let found = new.find(|w| {
+            // Another launch's app opened it: this one's only when its
+            // command ended, handing off to that app, and the other launch
+            // has its own.
+            if let Some(other) = other_launch(w.pid, pid, &others, native::parent)
+                && !(matches(w, app, None)
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                    && dir
+                        .as_deref()
+                        .is_some_and(|dir| waiting::leaves(dir, other, w.id)))
+            {
+                return false;
+            }
+            let ours = launched.allows(w.pid) || handed_off(w, app, &running);
+            theirs |= !ours && app.is_some() && matches(w, app, None);
+            ours
         });
         if let Some(w) = found {
-            if !launched.allows(w.pid) {
+            if let Some(waiting) = &mut waiting {
+                let _ = waiting.answer(w.id);
+            }
+            // Even a child of the process started, which may end before it.
+            if !launched.pids.contains(&w.pid) {
                 launched.pids.push(w.pid);
                 launched.save();
             }
-            return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
+            if let Some(answer) = opened(launched, pid, w) {
+                return Ok(ok(answer));
+            }
         }
     }
+    let why = if theirs {
+        "; its window opened in a copy that was already running, which may be the user's and stays out of reach: start a separate one (`open -n` on macOS)"
+    } else {
+        "; `gentle-screen windows` lists them"
+    };
     Err(error(
         "timeout",
         format!(
-            "{} started (pid {pid}) but showed no window in {wait} s; `gentle-screen windows` lists them",
+            "{} started (pid {pid}) but showed no window of its own in {wait} s{why}",
             command[0]
         ),
     ))
+}
+
+/// Every process there is now.
+fn running() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+    system.processes().keys().map(|pid| pid.as_u32()).collect()
 }
 
 #[cfg(unix)]
