@@ -12,8 +12,8 @@ use crate::shared::ui::ScrollArea as _;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WhichKey {
     title: String,
-    /// Keys as displayed, and what they do.
-    entries: Vec<(String, String)>,
+    /// Keys as displayed, and the action they run; `panel` words it.
+    entries: Vec<(String, &'static str)>,
     footer: &'static str,
 }
 
@@ -24,7 +24,7 @@ fn next_keys(
     contexts: &[KeyContext],
     map: &Keymap,
     keep: impl Fn(&KeyBinding) -> bool,
-) -> Vec<(String, String)> {
+) -> Vec<(String, &'static str)> {
     // GPUI lists the winners, highest precedence (last bound) first.
     let mut seen = Vec::new();
     map.possible_next_bindings_for_input(input, contexts)
@@ -41,9 +41,19 @@ fn next_keys(
                 .iter()
                 .map(|key| Kbd::format(key.as_keystroke()))
                 .collect();
-            Some((keys.join(" "), gentle_core::keymap::action_label(action)))
+            Some((keys.join(" "), action))
         })
         .collect()
+}
+
+/// What an action does, in the interface language: its title on the Keyboard
+/// page, or its name in words when no language has one.
+fn action_title(action: &str, cx: &App) -> String {
+    language::text_or(
+        cx,
+        &gentle_core::keymap::action_text_key(action),
+        &gentle_core::keymap::action_label(action),
+    )
 }
 
 /// The panel for the keys pressed so far, if something continues them.
@@ -146,19 +156,21 @@ pub(super) fn panel(hint: &WhichKey, cx: &App) -> Div {
                         .flex_wrap()
                         .gap_x_4()
                         .gap_y_1()
-                        .children(hint.entries.iter().map(|(keys, label)| {
+                        .children(hint.entries.iter().map(|(keys, action)| {
                             h_flex()
                                 .w(rems(156. / 16.))
                                 .min_w_0()
                                 .gap_2()
                                 .child(ui::kbd(keys.clone()).flex_none())
+                                // Wraps: some titles differ only in their
+                                // last word ("… hacia la izquierda").
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
                                         .text_xs()
                                         .text_color(ui::muted())
-                                        .child(label.clone()),
+                                        .child(action_title(action, cx)),
                                 )
                         })),
                 ),
@@ -167,8 +179,9 @@ pub(super) fn panel(hint: &WhichKey, cx: &App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{pane_mode_hint, sequence_hint};
+    use super::{action_title, pane_mode_hint, sequence_hint};
     use crate::features::workspace::{ExitPaneMode, FocusPaneLeft, OpenPalette, ResizePaneLeft};
+    use crate::shared::language;
     use gpui_kit::component::kbd::Kbd;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, NoAction};
 
@@ -197,8 +210,8 @@ mod tests {
         assert_eq!(
             hint.entries,
             [
-                (keys("h"), "Focus pane left".to_string()),
-                (keys(":"), "Open palette".to_string()),
+                (keys("h"), "gentle::FocusPaneLeft"),
+                (keys(":"), "gentle::OpenPalette"),
             ]
         );
         let done = ["ctrl-space", "h"].map(|k| Keystroke::parse(k).unwrap());
@@ -224,11 +237,39 @@ mod tests {
         assert_eq!(
             hint.entries,
             [
-                (keys("h"), "Focus pane left".to_string()),
-                (keys("shift-h"), "Resize pane left".to_string()),
-                (keys("escape"), "Exit pane mode".to_string()),
+                (keys("h"), "gentle::FocusPaneLeft"),
+                (keys("shift-h"), "gentle::ResizePaneLeft"),
+                (keys("escape"), "gentle::ExitPaneMode"),
             ]
         );
+    }
+
+    /// The panel names an action as the Keyboard page does, in the interface
+    /// language, and one without a title by its name in words.
+    #[gpui::test]
+    fn the_panel_names_actions_in_the_interface_language(cx: &mut gpui_kit::TestAppContext) {
+        let map = Keymap::new(vec![
+            KeyBinding::new("ctrl-space h", FocusPaneLeft, None),
+            KeyBinding::new("ctrl-space p", OpenPalette, None),
+        ]);
+        let contexts = [KeyContext::parse("GentleWorkspace").unwrap()];
+        let input = [Keystroke::parse("ctrl-space").unwrap()];
+        let hint = sequence_hint(&input, &contexts, &map).expect("keys follow the leader");
+        cx.update(|cx| {
+            let titles = |cx: &gpui_kit::App| -> Vec<String> {
+                hint.entries
+                    .iter()
+                    .map(|(_, action)| action_title(action, cx))
+                    .collect()
+            };
+            assert_eq!(titles(cx), ["Focus pane left", "Open palette"]);
+            language::use_for_test("es", cx);
+            assert_eq!(
+                titles(cx),
+                ["Foco al panel de la izquierda", "Paleta de comandos"]
+            );
+            assert_eq!(action_title("other::DoThing", cx), "Do thing");
+        });
     }
 
     /// The workspace shows the leader's keys, then pane mode's, and nothing
@@ -246,10 +287,7 @@ mod tests {
             assert!(ws.which_key_hint(cx).is_none());
             ws.leader_key(&Keystroke::parse("ctrl-space").unwrap(), window, cx);
             let hint = ws.which_key_hint(cx).expect("the leader waits");
-            assert!(
-                hint.entries
-                    .contains(&(keys("h"), "Focus pane left".into()))
-            );
+            assert!(hint.entries.contains(&(keys("h"), "gentle::FocusPaneLeft")));
             ws.cancel_leader(window, cx);
             assert!(ws.which_key_hint(cx).is_none());
             ws.on_toggle_pane_mode(&TogglePaneMode, window, cx);
@@ -281,7 +319,7 @@ mod tests {
         let hint = super::WhichKey {
             title: "Leader".into(),
             entries: (0..40)
-                .map(|i| (format!("K{i}"), "Compact or expand the sidebar".into()))
+                .map(|i| (format!("K{i}"), "gentle::ToggleCompactSidebar"))
                 .collect(),
             footer: "Esc cancels",
         };
