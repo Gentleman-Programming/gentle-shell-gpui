@@ -10064,3 +10064,14 @@ test('Command center: what was written for a new session waits, unsent, in the o
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
 });
+
+test('a long word in an answer never widens it, so a table beside it scrolls on its own', () => {
+  const css = readFileSync(new URL('../app.css', import.meta.url), 'utf8');
+  // A grid without columns is as wide as its longest word: the table then fits, and nothing scrolls.
+  for (const selector of ['.say > div', '.md', '.md blockquote', '.md-list']) {
+    const at = css.split('\n').find((line) => line.startsWith(`${selector} { `) && line.includes('display: grid'));
+    assert.match(at, /grid-template-columns: minmax\(0, 1fr\)/, selector);
+  }
+  assert.match(css, /\.md-list li\.task > span:last-child \{ min-width: 0 \}/);
+  assert.match(css, /\.tbl \{[^}]*overflow-x: auto/);
+});
