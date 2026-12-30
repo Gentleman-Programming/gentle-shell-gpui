@@ -445,6 +445,34 @@ fn apply_open_path(
     }
 }
 
+/// Dispatch a network place's click-time revalidation to the
+/// background executor and apply its routing afterwards, on the UI
+/// thread. The recheck is the seam: production passes
+/// [`system_open_still_safe`], and a test can pass a prober it controls
+/// (one that blocks until released, as a stalled share would) to prove
+/// dispatch returns without waiting and the open/fallback lands only
+/// once the prober answers.
+fn spawn_network_recheck<F>(
+    found: &Found,
+    with_system: bool,
+    view: &WeakEntity<SessionView>,
+    cx: &mut App,
+    recheck: F,
+) where
+    F: FnOnce(&Found) -> bool + Send + 'static,
+{
+    let (found_recheck, found_apply) = (found.clone(), found.clone());
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        let safe = cx
+            .background_executor()
+            .spawn(async move { recheck(&found_recheck) })
+            .await;
+        cx.update(|cx| apply_open_path(&found_apply, with_system, safe, &view, cx));
+    })
+    .detach();
+}
+
 /// A click on a path: a file opens in the file viewer (at its line) or,
 /// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
 /// app; a folder in the file manager. A path its default app might run
@@ -465,16 +493,7 @@ pub(super) fn open_path(
     // click thread nor the UI thread it returns to may wait it out.
     // The open or fallback lands afterwards, on the UI thread.
     if needs_network_recheck(found, with_system) {
-        let (found_recheck, found_apply) = (found.clone(), found.clone());
-        let view = view.clone();
-        cx.spawn(async move |cx| {
-            let safe = cx
-                .background_executor()
-                .spawn(async move { system_open_still_safe(&found_recheck) })
-                .await;
-            cx.update(|cx| apply_open_path(&found_apply, with_system, safe, &view, cx));
-        })
-        .detach();
+        spawn_network_recheck(found, with_system, view, cx, system_open_still_safe);
         return;
     }
     let safe = found.system_open && (found.dir || with_system) && system_open_still_safe(found);
@@ -792,5 +811,118 @@ mod tests {
             assert!(!super::system_open_still_safe(&found));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stalled share cannot stall the click: the network recheck runs
+    /// behind the background executor, so dispatch returns while the
+    /// prober is still blocked, and the open/fallback is applied only
+    /// after the prober answers. The prober is channel-gated: it signals
+    /// entry and waits for a releaser thread, which first records that
+    /// dispatch had already returned and that nothing had been applied
+    /// yet, then releases it. The bounded timeouts are failure guards
+    /// only, never ordering. A prober answering `false` falls back to
+    /// the viewer (an `OpenFile` on the real view); one answering `true`
+    /// goes to the system opener.
+    #[gpui::test]
+    fn a_stalled_network_recheck_neither_blocks_dispatch_nor_applies_early(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        use super::super::SessionView;
+        use super::{Found, spawn_network_recheck};
+
+        const GUARD: Duration = Duration::from_secs(10);
+        let network = PathBuf::from(r"\\server\share\notes.md");
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SessionView::new(std::env::temp_dir(), None, window, cx, false)
+        });
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let seen = shown.clone();
+        let applied = Arc::new(AtomicUsize::new(0));
+        let applied_seen = applied.clone();
+        let _subscription = cx.cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+                if let super::SessionEvent::OpenFile { path, .. } = event {
+                    seen.borrow_mut().push(path.clone());
+                    applied_seen.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        let dispatch_returned = Arc::new(AtomicBool::new(false));
+        let run_phase = |verdict: bool| -> (bool, bool, usize) {
+            dispatch_returned.store(false, Ordering::SeqCst);
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (dr, ap) = (dispatch_returned.clone(), applied.clone());
+            let releaser = std::thread::spawn(move || {
+                let entered = entered_rx.recv_timeout(GUARD).is_ok();
+                let seen = (
+                    entered,
+                    dr.load(Ordering::SeqCst),
+                    ap.load(Ordering::SeqCst),
+                );
+                let _ = release_tx.send(());
+                seen
+            });
+            let found = Found {
+                path: network.clone(),
+                line: None,
+                dir: false,
+                system_open: true,
+            };
+            let weak = view.downgrade();
+            cx.cx.update(|cx| {
+                spawn_network_recheck(&found, true, &weak, cx, move |_: &Found| {
+                    let _ = entered_tx.send(());
+                    match release_rx.recv_timeout(GUARD) {
+                        Ok(()) => verdict,
+                        Err(_) => false,
+                    }
+                });
+            });
+            dispatch_returned.store(true, Ordering::SeqCst);
+            cx.run_until_parked();
+            releaser.join().expect("releaser thread")
+        };
+
+        let (entered, returned, applied_at_entry) = run_phase(false);
+        assert!(entered, "the recheck prober ran");
+        assert!(
+            returned,
+            "dispatch returned while the revalidation was still blocked"
+        );
+        assert_eq!(applied_at_entry, 0, "nothing applied before the answer");
+        assert_eq!(
+            shown.borrow().len(),
+            1,
+            "after release, a refused recheck falls back to the viewer"
+        );
+        assert_eq!(shown.borrow()[0], network);
+        assert_eq!(cx.opened_path(), None);
+
+        let (entered, returned, applied_at_entry) = run_phase(true);
+        assert!(entered, "the recheck prober ran");
+        assert!(
+            returned,
+            "dispatch returned while the revalidation was still blocked"
+        );
+        assert_eq!(
+            applied_at_entry, 1,
+            "the second dispatch applied nothing before its answer"
+        );
+        assert_eq!(
+            cx.opened_path(),
+            Some(network.clone()),
+            "after release, a passing recheck opens with the system"
+        );
+        assert_eq!(shown.borrow().len(), 1, "no second viewer open");
     }
 }
