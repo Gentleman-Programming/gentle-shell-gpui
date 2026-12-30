@@ -1027,6 +1027,20 @@ fn a_sleeping_session_does_not_leave_profiles_stuck_loading(cx: &mut TestAppCont
     });
 }
 
+/// The tab is connected, its Desktop channel has finished `get_snapshot`
+/// (`Step::Ready`), and no follow-up request is currently in flight.
+fn desktop_idle(view: &Entity<SessionView>) -> impl Fn(&Played, &mut VisualTestContext) -> bool {
+    let view = view.clone();
+    move |_, cx| {
+        view.update(cx, |view, _| {
+            view.config_support() == ConfigSupport::Rpc
+                && !view.model_choices().is_empty()
+                && view.desktop.step() == crate::features::session::state::desktop::Step::Ready
+                && view.desktop.session().pending().is_none()
+        })
+    }
+}
+
 /// If the Desktop channel was abandoned back to Idle after capabilities
 /// arrived, opening Profiles surfaces the unavailable channel instead of
 /// queueing requests that will never pump.
@@ -1034,7 +1048,7 @@ fn a_sleeping_session_does_not_leave_profiles_stuck_loading(cx: &mut TestAppCont
 fn an_abandoned_channel_does_not_leave_profiles_stuck_loading(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
     let mut played = Played::attach(&view, cx);
-    played.play(&view, cx, &studio, connected(&view));
+    played.play(&view, cx, &studio, desktop_idle(&view));
 
     // Force a resync and expire it so Desktop::abandon() moves the channel to Step::Idle.
     view.update(cx, |view, cx| {
@@ -1066,13 +1080,16 @@ fn an_abandoned_channel_does_not_leave_profiles_stuck_loading(cx: &mut TestAppCo
 fn deferred_resync_does_not_deadlock_profiles_loading(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
     let mut played = Played::attach(&view, cx);
-    played.play(&view, cx, &studio, connected(&view));
+    played.play(&view, cx, &studio, desktop_idle(&view));
 
     view.update(cx, |view, cx| {
-        let _ = view
-            .desktop
-            .session()
-            .issue(pi_rpc::desktop_rpc::DesktopMethod::ListJobs);
+        assert!(
+            view.desktop
+                .session()
+                .issue(pi_rpc::desktop_rpc::DesktopMethod::ListJobs)
+                .is_ok(),
+            "channel must be idle before simulating an in-flight request"
+        );
         assert!(
             view.desktop.resync().is_empty(),
             "resync deferred while busy"
