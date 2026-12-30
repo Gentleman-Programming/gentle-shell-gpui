@@ -39,6 +39,7 @@ mod history_picker;
 mod links;
 mod live;
 mod model_picker;
+mod pasted_preview;
 mod path_menu;
 mod paths;
 mod permissions;

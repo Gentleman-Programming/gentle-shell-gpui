@@ -7035,6 +7035,137 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
     );
 }
 
+/// A long paste's card opens its whole text over the composer, so it can
+/// be read before it is sent; clicking the card again keeps it open, and
+/// its × or a click elsewhere closes it.
+#[gpui::test]
+fn a_long_paste_card_shows_its_whole_text(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let pasted = "fn main() {}\n".repeat(8);
+    let item = gpui_kit::ClipboardItem::new_string(pasted.clone());
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    assert!(!drawn(cx, "pasted-preview"), "nothing shows before a click");
+    click(cx, "composer-pasted-0");
+    assert!(drawn(cx, "pasted-preview"), "the card opens its text");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.previewed_paste().map(|(ix, _)| ix)),
+        Some(0)
+    );
+    click(cx, "composer-pasted-0");
+    assert!(drawn(cx, "pasted-preview"), "a second click keeps it open");
+    click(cx, "pasted-preview-close");
+    assert!(!drawn(cx, "pasted-preview"), "its × closes it");
+    click(cx, "composer-pasted-0");
+    // The window's top-left corner, far from the panel and the card.
+    let away = point(px(4.), px(4.));
+    cx.simulate_click(away, Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        !drawn(cx, "pasted-preview"),
+        "and so does a click elsewhere"
+    );
+    assert_eq!(
+        composer_text(&view, cx),
+        "[Pasted text #1] ",
+        "nothing changed"
+    );
+}
+
+/// Expanding a paste puts its text back in the composer where its chip was,
+/// as plain text, and its card goes.
+#[gpui::test]
+fn expanding_a_paste_puts_its_text_in_the_composer(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let pasted = "line\n".repeat(7);
+    let item = gpui_kit::ClipboardItem::new_string(pasted.clone());
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, "composer-pasted-0");
+    click(cx, "pasted-preview-expand");
+    assert_eq!(composer_text(&view, cx), format!("{pasted} "));
+    assert!(composer_tokens(&view, cx).is_empty(), "no chip is left");
+    assert!(!drawn(cx, "composer-pasted-0"), "nor its card");
+    assert!(!drawn(cx, "pasted-preview"));
+}
+
+/// A paste holding a token of the composer's own stays a card: expanding it
+/// would change what is sent, so the button does nothing.
+#[gpui::test]
+fn a_paste_holding_a_token_is_not_expanded(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let pasted = format!("{}see [Pasted text #1]\n", "line\n".repeat(6));
+    let item = gpui_kit::ClipboardItem::new_string(pasted);
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, "composer-pasted-0");
+    click(cx, "pasted-preview-expand");
+    assert_eq!(
+        composer_text(&view, cx),
+        "[Pasted text #1] ",
+        "the chip stays"
+    );
+    assert!(drawn(cx, "composer-pasted-0"), "and so does its card");
+}
+
+/// The × on a paste's card drops it without opening it, nor the paste that
+/// takes its place.
+#[gpui::test]
+fn removing_a_paste_does_not_open_it(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    for text in ["x\n".repeat(9), "y\n".repeat(9)] {
+        let item = gpui_kit::ClipboardItem::new_string(text);
+        view.update_in(cx, |view, window, cx| {
+            view.paste_clipboard(&item, window, cx)
+        });
+        cx.run_until_parked();
+    }
+    click(cx, "pasted-remove-0");
+    assert!(
+        drawn(cx, "composer-pasted-0"),
+        "the other card stays, first now"
+    );
+    assert!(!drawn(cx, "composer-pasted-1"));
+    assert!(!drawn(cx, "pasted-preview"), "and nothing opens");
+    assert!(view.read_with(cx, |view, _| view.live.pasted_preview.is_none()));
+    assert_eq!(composer_text(&view, cx), "[Pasted text #1] ");
+}
+
+/// A list of pastes that changed under the panel (sent, a draft put back
+/// ahead) shows nothing: the next long paste doesn't open by itself.
+#[gpui::test]
+fn a_changed_paste_list_closes_the_panel(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let item = gpui_kit::ClipboardItem::new_string("x\n".repeat(9));
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, "composer-pasted-0");
+    assert!(drawn(cx, "pasted-preview"));
+    view.update_in(cx, |view, _, cx| {
+        view.pasted.clear();
+        cx.notify();
+    });
+    assert!(
+        !drawn(cx, "pasted-preview"),
+        "a list that changed shows nothing"
+    );
+    let item = gpui_kit::ClipboardItem::new_string("y\n".repeat(9));
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    assert!(
+        !drawn(cx, "pasted-preview"),
+        "nor the paste that takes its place"
+    );
+}
+
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message,

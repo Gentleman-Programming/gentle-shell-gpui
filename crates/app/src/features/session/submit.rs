@@ -294,6 +294,7 @@ impl SessionView {
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prompt_history.record(&text);
+        self.live.pasted_preview = None;
         let pasted = std::mem::take(&mut self.pasted);
         self.list.scroll_to_end();
 
@@ -569,6 +570,7 @@ impl SessionView {
         });
         // The whole text was replaced: no paste's token is left in it.
         self.pasted.clear();
+        self.live.pasted_preview = None;
     }
 
     /// A `/` menu row with a native screen, picked: the screen opens on this
@@ -586,6 +588,7 @@ impl SessionView {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prompt_history.record(&text);
         self.pasted.clear();
+        self.live.pasted_preview = None;
         self.intercept(&text, cx);
         cx.notify();
     }
@@ -931,6 +934,8 @@ impl SessionView {
     }
 
     fn remove_with_token(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        // The pastes may be renumbered: the one shown may not be there.
+        self.live.pasted_preview = None;
         if let Some(text) = self.beside().remove(tile, cx) {
             let end = text.len();
             self.set_composer_text(text, end, window, cx);
@@ -938,9 +943,50 @@ impl SessionView {
         }
     }
 
+    /// Show pasted text `index` (0-based) whole over the composer. Always
+    /// opens: pressing the card already closed the panel as a click outside
+    /// it, so toggling would only make it blink.
+    pub(super) fn open_pasted_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(paste) = self.pasted.get(index) {
+            if self.previewed_paste().map(|(ix, _)| ix) != Some(index) {
+                self.live.pasted_scroll = ScrollHandle::default();
+            }
+            self.live.pasted_preview = Some((index, paste.text.clone()));
+            cx.notify();
+        }
+    }
+
+    /// The paste the panel shows, while it is still the one opened: same
+    /// place, same text.
+    pub(super) fn previewed_paste(&self) -> Option<(usize, &attachments::PastedText)> {
+        let (index, text) = self.live.pasted_preview.as_ref()?;
+        let paste = self
+            .pasted
+            .get(*index)
+            .filter(|paste| &paste.text == text)?;
+        Some((*index, paste))
+    }
+
+    /// Put pasted text `index` (0-based) back in the composer as plain text,
+    /// where its chip was, and drop its card ([`Beside::expand_pasted`]).
+    pub(super) fn expand_pasted(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live.pasted_preview = None;
+        if let Some(text) = self.beside().expand_pasted(index, cx) {
+            let end = text.len();
+            self.set_composer_text(text, end, window, cx);
+        }
+        cx.notify();
+    }
+
     /// After an edit: what lost its token goes ([`Beside::sync`]).
     pub(super) fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((text, cursor)) = self.beside().sync(cx) {
+            self.live.pasted_preview = None;
             self.set_composer_text(text, cursor, window, cx);
             cx.notify();
         }

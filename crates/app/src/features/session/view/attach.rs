@@ -20,12 +20,17 @@ pub(crate) const DROP_VEIL: &str = "drop-veil";
 /// Asked to drop a tile.
 pub(crate) type Remove = Rc<dyn Fn(Tile, &mut Window, &mut App)>;
 
+/// Asked to show long paste `ix` (0-based) whole.
+pub(crate) type Open = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
 /// The strip's tiles: numbered image thumbnails, then the files in the same
 /// tile, then the long pastes, each with its ×, which asks to `remove` it,
+/// when it can be. A paste's card asks to `open` it (show its whole text),
 /// when it can be. None with nothing to show.
 pub(crate) fn attach_strip(
     (images, files, pasted): (&[Attachment], &[AttachedFile], &[PastedText]),
     remove: Option<Remove>,
+    open: Option<Open>,
     cx: &App,
 ) -> Option<Div> {
     if images.is_empty() && files.is_empty() && pasted.is_empty() {
@@ -75,16 +80,35 @@ pub(crate) fn attach_strip(
         } else {
             language::text(cx, "session.composer.pasted_lines.other")
         };
-        pasted_card(ix + 1, paste, &unit).children(
-            cross(("pasted-remove", ix), Tile::Pasted(ix)).map(|cross| {
-                cross
-                    .aria_label(
-                        language::text(cx, "session.composer.remove_pasted")
-                            .replace("{}", &(ix + 1).to_string()),
-                    )
-                    .test_support()
-            }),
-        )
+        let card = pasted_card(ix + 1, paste, &unit)
+            .id(("pasted-card", ix))
+            .debug_selector(move || format!("composer-pasted-{ix}"));
+        let card = match open.clone() {
+            // Tab reaches it; Enter or Space opens it, as a click does.
+            Some(open) => ui::tab_stop(card.role(Role::Button))
+                .aria_label(
+                    language::text(cx, "session.composer.open_pasted")
+                        .replace("{}", &(ix + 1).to_string()),
+                )
+                .cursor_pointer()
+                .hover(|s| s.border_color(ui::petal()))
+                .tooltip({
+                    let tip = language::text(cx, "session.composer.open_pasted")
+                        .replace("{}", &(ix + 1).to_string());
+                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(move |_, window, cx| open(ix, window, cx)),
+            None => card,
+        };
+        card.children(cross(("pasted-remove", ix), Tile::Pasted(ix)).map(|cross| {
+            cross
+                .debug_selector(move || format!("pasted-remove-{ix}"))
+                .aria_label(
+                    language::text(cx, "session.composer.remove_pasted")
+                        .replace("{}", &(ix + 1).to_string()),
+                )
+                .test_support()
+        }))
     });
     Some(
         h_flex()
@@ -185,7 +209,11 @@ fn remove_button(
         .tooltip(|window, cx| {
             Tooltip::new(language::text(cx, "session.composer.remove")).build(window, cx)
         })
-        .on_click(on_click)
+        .on_click(move |event, window, cx| {
+            // The tile under it may open on a click (a long paste's card).
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
         .child(Icon::new(IconName::X).xsmall().text_color(ui::fg()))
 }
 

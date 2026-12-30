@@ -733,9 +733,171 @@ pub fn expand(text: &str, pasted: &[PastedText]) -> String {
     out
 }
 
+/// Whether pasted `text` can go back into the composer as plain text: not
+/// when it holds a `[Pasted text #N]` or `[Image #N]` token, which the
+/// composer would then read as one of its own and send something else.
+pub fn expandable(text: &str) -> bool {
+    find_tokens(text, Kind::Pasted).is_empty() && find_tokens(text, Kind::Image).is_empty()
+}
+
+/// What the composer's `text` becomes with paste `n` (1-based) of `pasted`
+/// put back into it as plain text ([`expand_token`]), or `None` when that
+/// would change what is sent: the paste holds a token of its own
+/// ([`expandable`]), its text joins what is around its chip into a token,
+/// or the message would start with `!` or `/`, which could make it a
+/// command.
+/// Expanding is only ever a change of how the composer shows the message.
+pub fn expansion(text: &str, n: usize, pasted: &[PastedText]) -> Option<String> {
+    let ix = n.checked_sub(1)?;
+    let paste = pasted.get(ix)?;
+    if !expandable(&paste.text) {
+        return None;
+    }
+    let out = expand_token(text, n, &paste.text, pasted.len());
+    let rest: Vec<PastedText> = pasted
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != ix)
+        .map(|(_, p)| p.clone())
+        .collect();
+    let command = |t: &str| {
+        let t = t.trim_start();
+        t.starts_with('!') || t.starts_with('/')
+    };
+    // As sending reads them: trimmed, then expanded. Whitespace at the ends
+    // of the whole message is left out of the comparison: sending trims it
+    // from anything typed, and copied text nearly always ends in a newline.
+    let same = expand(text.trim(), pasted).trim() == expand(out.trim(), &rest).trim();
+    // No token appears where the paste meets its chip's neighbours, not even
+    // one that names no paste yet (the next one attached would fill it):
+    // only the paste's own tokens go.
+    let count = |t: &str, kind| find_tokens(t, kind).len();
+    let own = find_tokens(text, Kind::Pasted)
+        .iter()
+        .filter(|&&(_, number)| number == n)
+        .count();
+    let tokens_kept = count(&out, Kind::Pasted) + own == count(text, Kind::Pasted)
+        && count(&out, Kind::Image) == count(text, Kind::Image);
+    // Never a message that starts with `!` or `/`: once its last paste is
+    // gone, sending would run it as a command (`/exit` closes the tab) where
+    // the paste kept it a prompt. Refused even when the composer already
+    // started that way.
+    (same && tokens_kept && !command(&out)).then_some(out)
+}
+
+/// `text` with every token of paste `n` (of `count` attached) replaced by
+/// `paste`, verbatim, and the tokens of the later attached pastes
+/// renumbered down, as the paste leaves the strip. A token past `count`
+/// names no paste: it stays as typed. `paste` goes in as it is (see
+/// [`expansion`], which checks what is sent stays the same).
+pub fn expand_token(text: &str, n: usize, paste: &str, count: usize) -> String {
+    let mut out = String::with_capacity(text.len() + paste.len());
+    let mut last = 0;
+    for (range, number) in find_tokens(text, Kind::Pasted) {
+        out.push_str(&text[last..range.start]);
+        last = range.end;
+        if number == n {
+            out.push_str(paste);
+        } else if number > n && number <= count {
+            out.push_str(&token(Kind::Pasted, number - 1));
+        } else {
+            out.push_str(&text[range]);
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expanding paste 2 puts its text where its chip was, verbatim, and
+    /// the paste after it becomes #2; the one before keeps its number.
+    #[test]
+    fn expanding_a_paste_puts_its_text_back_and_renumbers_the_rest() {
+        let text = "see [Pasted text #1] and [Pasted text #2] then [Pasted text #3] ";
+        assert_eq!(
+            expand_token(text, 2, "a\nb", 3),
+            "see [Pasted text #1] and a\nb then [Pasted text #2] "
+        );
+        assert_eq!(
+            expand_token(
+                "[Pasted text #1] [Pasted text #1] [Pasted text #2]",
+                1,
+                "alpha",
+                2
+            ),
+            "alpha alpha [Pasted text #1]",
+            "every reference to the paste gets its text"
+        );
+        assert_eq!(expand_token("[Pasted text #1] ", 1, "x", 1), "x ");
+        assert_eq!(
+            expand_token("[Pasted text #1] literal [Pasted text #9]", 1, "x", 1),
+            "x literal [Pasted text #9]",
+            "a token that names no attached paste stays as typed"
+        );
+        assert_eq!(
+            expand_token("no chip here", 1, "x", 1),
+            "no chip here",
+            "a paste whose chip is gone puts nothing back"
+        );
+    }
+
+    /// A paste holding a composer token can't go back as plain text: the
+    /// composer would read it as one of its own.
+    #[test]
+    fn a_paste_holding_a_token_is_not_expandable() {
+        assert!(expandable("fn main() {}\n".repeat(7).as_str()));
+        assert!(!expandable("a [Pasted text #1] b"));
+        assert!(!expandable("see [Image #2]"));
+        assert!(expandable("a [Pasted text] b"), "not a token");
+    }
+
+    /// A paste goes back into the composer only when what is sent stays the
+    /// same: not when its text would join what is around its chip into a
+    /// token, nor when it would start the message with `!` or `/`.
+    #[test]
+    fn an_expansion_never_changes_what_is_sent() {
+        let lines = "line\n".repeat(6);
+        let paste = |text: &str| PastedText::new(text.to_string());
+        let pasted = [paste(&lines), paste("beta\n".repeat(6).as_str())];
+        let text = "see [Pasted text #1] and [Pasted text #2]";
+        assert_eq!(
+            expansion(text, 1, &pasted).as_deref(),
+            Some(format!("see {lines} and [Pasted text #1]").as_str())
+        );
+        let joins = [paste(&format!("{lines}[Pasted text #")), pasted[1].clone()];
+        assert_eq!(
+            expansion("[Pasted text #1]1] [Pasted text #2]", 1, &joins),
+            None,
+            "its end and the text after the chip would make a token"
+        );
+        assert_eq!(
+            expansion("/[Pasted text #1]", 1, &[paste(&format!("exit{lines}"))]),
+            None,
+            "a slash before the chip would make /exit a command once the paste is gone"
+        );
+        for start in ["!echo ", "/exit"] {
+            let command = [paste(&format!("{start}{lines}"))];
+            assert_eq!(
+                expansion("[Pasted text #1] ", 1, &command),
+                None,
+                "{start} would turn the message into a command"
+            );
+        }
+        assert_eq!(
+            expansion("[Pasted text #1] literal [Pasted text #9]", 1, &pasted[..1]).as_deref(),
+            Some(format!("{lines} literal [Pasted text #9]").as_str())
+        );
+        let ahead = [paste(&format!("{lines}x[Pasted text #")), pasted[1].clone()];
+        assert_eq!(
+            expansion("[Pasted text #1]2] [Pasted text #2]", 1, &ahead),
+            None,
+            "a token that names no paste yet is still a new token"
+        );
+        assert_eq!(expansion(text, 3, &pasted), None, "no such paste");
+    }
 
     /// A file as a prompt names it; only its path matters to the block.
     fn file(path: &str) -> AttachedFile {
