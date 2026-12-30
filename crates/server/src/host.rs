@@ -2668,15 +2668,13 @@ impl Server {
     /// The public address that opens `path` on what `machine` of the list, or
     /// this one, serves on `port`, once and within a minute, in the place of
     /// the page at `replace` when given ([`gateway::Gate::link`]); why there is
-    /// none. `ready` may still refuse a port of this one that may be opened,
-    /// before the page takes an address.
+    /// none.
     pub(crate) fn page_link(
         &self,
         machine: Option<&str>,
         port: u16,
         path: &str,
         replace: Option<&wire::PageAt>,
-        ready: impl FnOnce(u16) -> Result<(), String>,
     ) -> Result<String, gateway::NoLink> {
         let (gate, listeners, proxy) = {
             let web = self.web.lock().unwrap();
@@ -2688,9 +2686,6 @@ impl Server {
         let machine = machine.unwrap_or(THIS);
         // Out of the lock: Tailscale, or that machine, may take its time.
         let link = gate.link(machine, port, path, replace, || {
-            if machine == THIS {
-                ready(port)?;
-            }
             crate::service::links_addresses(&proxy, &listeners)
         });
         // Its links died with it if it was stopped meanwhile.
@@ -3857,7 +3852,7 @@ impl Server {
                 .map_err(|error| Refusal::from(format!("could not look for pages: {error}")))
             }
             // On a thread of its own: Tailscale is asked where it opens, and
-            // another machine whether its page answers.
+            // its port, maybe another machine's, whether it answers.
             DeviceMessage::PageLink {
                 id,
                 machine,
@@ -3871,7 +3866,7 @@ impl Server {
                 let server = self.clone();
                 self.answer_apart(number, "page-link", move |_| {
                     let (machine, replace) = (machine.as_deref(), replace.as_ref());
-                    match server.page_link(machine, port, &path, replace, |_| Ok(())) {
+                    match server.page_link(machine, port, &path, replace) {
                         Ok(url) => wire::page_link_made(&id, &url),
                         Err(no) => wire::page_link_refused(&id, &no.why, no.reason, &no.pages),
                     }

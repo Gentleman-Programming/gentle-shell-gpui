@@ -1789,8 +1789,7 @@ fn pages(auth: &Auth, request: &Request) -> Answer {
 }
 
 /// `POST /api/page-link` `{machine, port, path, replace}`: a link to that page,
-/// asked for and refused as `page_link` is by a client here; and
-/// refused while nothing answers there, so a mistyped port takes no address.
+/// asked for and refused as `page_link` is by a client here.
 fn page_link(auth: &Auth, request: &Request) -> Answer {
     let mut ask = body(request)?;
     ask["type"] = "page_link".into();
@@ -1807,8 +1806,7 @@ fn page_link(auth: &Auth, request: &Request) -> Answer {
         return Err((400, "expected port, path and replace".into()));
     };
     let (machine, replace) = (machine.as_deref(), replace.as_ref());
-    let answers = crate::gateway::answers;
-    let link = server(auth)?.page_link(machine, port, &path, replace, answers);
+    let link = server(auth)?.page_link(machine, port, &path, replace);
     let no = match link {
         Ok(url) => return Ok(json!({"url": url})),
         Err(no) => no,

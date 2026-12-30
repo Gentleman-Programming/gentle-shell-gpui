@@ -1072,8 +1072,9 @@ impl Book {
     }
 }
 
-/// Why there is no link, by its name too for another machine's page, and the
-/// pages that have every address, when that is why.
+/// Why there is no link, by its name too for another machine's page or when
+/// nothing answers there, and the pages that have every address, when that is
+/// why.
 pub struct NoLink {
     pub why: String,
     pub reason: Option<&'static str>,
@@ -1146,8 +1147,8 @@ impl Gate {
     /// another of the list, once ([`Links`]), at one of the public addresses
     /// `published` says the listeners have (`https://<host>[:<port>]`), asked
     /// only when it can be opened, `replace` as [`Book::place`] says; why there
-    /// is none. Another machine's must answer there: only it knows which of its
-    /// ports are its own.
+    /// is none. Something must answer there, so a mistyped port takes no
+    /// address, and only another machine knows which of its ports are its own.
     pub fn link(
         &self,
         machine: &str,
@@ -1165,17 +1166,15 @@ impl Gate {
             port,
         };
         let refused = |(reason, why): Refused| NoLink {
-            reason: (!target.is_here()).then(|| reason.code()),
+            reason: (!target.is_here() || reason == Reason::NoAnswer).then(|| reason.code()),
             ..why.into()
         };
         self.previewable(&target).map_err(refused)?;
-        if !target.is_here() {
-            let until = Instant::now() + CHECK_DEADLINE;
-            let reached = self.reach(&target, &|| Instant::now() >= until);
-            reached
-                .map_err(|why| refused(no_stream(&target, why)))?
-                .end();
-        }
+        let until = Instant::now() + CHECK_DEADLINE;
+        let reached = self.reach(&target, &|| Instant::now() >= until);
+        reached
+            .map_err(|why| refused(no_stream(&target, why)))?
+            .end();
         let published = published()?;
         let mut book = self.book.lock().unwrap();
         let (listener, address) = &published[book.place(&target, &published, replace, now())?];
@@ -3072,11 +3071,6 @@ fn here(port: u16) -> Target {
     }
 }
 
-/// Whether something answers on this machine's `port`; why not.
-pub fn answers(port: u16) -> Result<(), String> {
-    connect(port).map(drop).ok_or_else(|| no_answer(port))
-}
-
 /// Whether `request` asks to switch protocols (a WebSocket): an `Upgrade`,
 /// and `upgrade` among its `Connection` options.
 fn upgrades(request: &Request) -> bool {
@@ -3663,6 +3657,8 @@ mod tests {
     /// no link made meanwhile.
     #[test]
     fn an_address_is_given_to_no_other_page_while_its_link_opens() {
+        let page = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = page.local_addr().unwrap().port();
         let (looked, looking) = mpsc::channel();
         let (go, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
@@ -3694,7 +3690,7 @@ mod tests {
             });
             looking.recv().unwrap();
             let making = scope.spawn(|| {
-                gate.link(THIS, 3000, "/", None, || Ok(published))
+                gate.link(THIS, other, "/", None, || Ok(published))
                     .ok()
                     .unwrap()
             });

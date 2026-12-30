@@ -974,10 +974,10 @@ fn the_phone_asks_for_a_page_of_another_machine() {
         json!({"error": format!("nothing answers on port {nobody} of {BOX}"),
             "reason": "no-answer"})
     );
-    // As it always was for this machine.
     assert_eq!(
         ask(json!({"port": nobody})),
-        json!({"error": format!("nothing answers on port {nobody} of this machine")})
+        json!({"error": format!("nothing answers on port {nobody} of this machine"),
+            "reason": "no-answer"})
     );
     // Every address taken: which pages have them, each with its machine.
     machines.publish(2);
