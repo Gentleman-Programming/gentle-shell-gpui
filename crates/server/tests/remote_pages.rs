@@ -979,9 +979,24 @@ fn the_phone_asks_for_a_page_of_another_machine() {
         ask(json!({"port": nobody})),
         json!({"error": format!("nothing answers on port {nobody} of this machine")})
     );
-    machines.publish(1);
-    let full = ask(json!({"port": free_port()}));
-    assert_eq!(full.as_object().unwrap().len(), 1, "{full}");
+    // Every address taken: which pages have them, each with its machine.
+    machines.publish(2);
+    let up = dev.port;
+    let here = machines.open(json!({"port": up}));
+    let address = |at: u16| format!("https://host.tail1234.ts.net:{}", 8444 + at);
+    let full = ask(json!({"port": Dev::start().port}));
+    let why = format!(
+        "every address links open at has a page:\n  port {up} of {BOX} at {}\n  port {up} at {}\n\
+         Say which one gives its address up: --replace={BOX}:{up}, for one",
+        address(0),
+        address(1)
+    );
+    let open = json!([
+        {"machine": BOX, "port": up, "url": address(0)},
+        {"port": up, "url": address(1)},
+    ]);
+    assert_eq!(full, json!({"error": why, "pages": open}));
+    assert!(page.shows() && here.shows());
 }
 
 /// The phone's list is of each machine apart: which there are, in the list's

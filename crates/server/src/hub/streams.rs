@@ -2187,6 +2187,32 @@ mod tests {
         assert_eq!(round_trip(&mut all[0], b"all"), b"all");
     }
 
+    /// Several left unanswered at once, before any was let go of, still leave
+    /// only the newest [`BROKEN`]: one look closes every one past them.
+    #[test]
+    fn of_many_connections_unanswered_at_once_only_the_newest_stay() {
+        const OLDER: usize = 3;
+        let (port, _) = stub(echo);
+        let far = Far::new();
+        let mut held = Vec::new();
+        for _ in 0..OLDER + BROKEN {
+            held.push(far.open(port).expect("a stream"));
+            // As its server leaving a `tcp_open` unanswered does; its own look
+            // comes later, here the only one.
+            let newest = far.pools().pop().unwrap();
+            newest.state.lock().unwrap().broken = true;
+        }
+        assert_eq!(far.pools().len(), OLDER + BROKEN);
+        far.pools.shed();
+        assert_eq!(far.pools().len(), BROKEN);
+        for stream in &mut held[..OLDER] {
+            assert_eq!(rest(stream), (Vec::new(), Err(LOST.into())));
+        }
+        for stream in &mut held[OLDER..] {
+            assert_eq!(round_trip(stream, b"held"), b"held");
+        }
+    }
+
     /// A connection left unanswered waits for the streams closed on it to end
     /// at its server, which still has what they were sent.
     #[test]
