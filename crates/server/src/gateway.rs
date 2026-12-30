@@ -493,21 +493,6 @@ fn limit(name: &str, usual: Duration) -> Duration {
     usual
 }
 
-/// `span` as an error says it: in minutes when whole ones, else seconds,
-/// else milliseconds.
-fn said_span(span: Duration) -> String {
-    let plural =
-        |count: u128, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
-    let millis = span.as_millis();
-    if millis > 0 && millis.is_multiple_of(60_000) {
-        plural(millis / 60_000, "minute")
-    } else if millis.is_multiple_of(1000) {
-        plural(millis / 1000, "second")
-    } else {
-        plural(millis, "millisecond")
-    }
-}
-
 /// How long a dev server has to finish with a spliced connection (a
 /// WebSocket) whose client is gone, or sends no more: then it is cut, so one
 /// that never closes doesn't hold its place.
@@ -1708,7 +1693,6 @@ fn next_request(
 ) -> Result<Asked, Option<(u16, String)>> {
     let mut idle = !first && came.is_empty();
     let mut deadline = Instant::now() + if idle { KEEP_IDLE } else { web::READ_DEADLINE };
-    let late = || (408, "the request took too long".to_string());
     let mut chunk = [0u8; 4096];
     loop {
         if !came.is_empty()
@@ -1722,35 +1706,12 @@ fn next_request(
                 persistent,
             });
         }
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return Err((!idle).then(late));
-        };
-        if client.set_read_timeout(Some(left)).is_err() {
-            return Err((!idle).then(late));
-        }
-        match client.read(&mut chunk) {
-            Ok(0) => return Err((!idle).then(|| (400, "the request ended early".to_string()))),
-            Ok(read) => {
-                came.extend_from_slice(&chunk[..read]);
-                if idle {
-                    idle = false;
-                    deadline = Instant::now() + web::READ_DEADLINE;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err((!idle).then(late));
-            }
-            Err(_) => {
-                return Err((!idle).then(|| (400, "the request did not arrive".to_string())));
-            }
+        let read =
+            web::receive(client, &mut chunk, deadline).map_err(|error| (!idle).then_some(error))?;
+        came.extend_from_slice(&chunk[..read]);
+        if idle {
+            idle = false;
+            deadline = Instant::now() + web::READ_DEADLINE;
         }
     }
 }
@@ -2226,9 +2187,8 @@ fn proxy(
                 Some(Cutoff::Left) => {}
                 Some(Cutoff::Late) => {
                     let why = format!(
-                        "port {} of this machine did not begin its answer within {}",
-                        target.port,
-                        said_span(gate.answer_deadline)
+                        "port {} of this machine did not begin its answer within {:?}",
+                        target.port, gate.answer_deadline
                     );
                     failed(client, (504, why));
                 }
@@ -2238,8 +2198,8 @@ fn proxy(
                 }
                 Some(Cutoff::Stalled) => {
                     let why = format!(
-                        "nothing more of the request's body came within {}",
-                        said_span(gate.body_idle)
+                        "nothing more of the request's body came within {:?}",
+                        gate.body_idle
                     );
                     failed(client, (408, why));
                 }
@@ -3553,21 +3513,6 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(location)
             );
-        }
-    }
-
-    /// The 504's deadline in its own unit: "5 minutes" as it ships.
-    #[test]
-    fn a_deadline_is_said_in_its_own_unit() {
-        for (span, said) in [
-            (ANSWER_DEADLINE, "5 minutes"),
-            (Duration::from_secs(60), "1 minute"),
-            (Duration::from_secs(90), "90 seconds"),
-            (Duration::from_secs(3), "3 seconds"),
-            (Duration::from_secs(1), "1 second"),
-            (Duration::from_millis(1500), "1500 milliseconds"),
-        ] {
-            assert_eq!(said_span(span), said);
         }
     }
 

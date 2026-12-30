@@ -111,7 +111,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -622,33 +622,10 @@ struct Auth {
     server: Weak<Server>,
 }
 
-/// What Tailscale said of this machine, and when it was read: one read at
-/// a time, which whoever asks meanwhile waits for.
-#[derive(Default)]
-struct Seen {
-    state: Mutex<Said>,
-    /// A read ended.
-    read: Condvar,
-}
-
-/// What [`Seen`] keeps.
-#[derive(Default)]
-struct Said {
-    /// The last read: when, and what it said (why not, failed).
-    last: Option<(Instant, Result<Machine, String>)>,
-    /// Whether a read is under way.
-    reading: bool,
-}
-
-/// A read under way in [`Seen`], until dropped (a panicking read too).
-struct Reading<'a>(&'a Seen);
-
-impl Drop for Reading<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().reading = false;
-        self.0.read.notify_all();
-    }
-}
+/// What Tailscale last said of this machine (why not, failed), and when it
+/// was read. Locked while it is read: one read at a time, which whoever asks
+/// meanwhile waits for.
+type Seen = Mutex<Option<(Instant, Result<Machine, String>)>>;
 
 /// This machine as Tailscale says it, read again after [`MACHINE_FOR`],
 /// or [`FAILED_FOR`] after a failed read (`seen` keeps the last read).
@@ -673,31 +650,21 @@ fn seen_at(
     now: Instant,
     read: impl FnOnce() -> Result<Machine, String>,
 ) -> Result<Machine, String> {
-    let mut state = seen.state.lock().unwrap();
-    loop {
-        if let Some((at, said)) = &state.last {
-            let kept = if said.is_ok() {
-                MACHINE_FOR
-            } else {
-                FAILED_FOR
-            };
-            if now.saturating_duration_since(*at) < kept {
-                return said.clone();
-            }
+    // A read that panicked left what was kept as it was.
+    let mut last = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, said)) = &*last {
+        let kept = if said.is_ok() {
+            MACHINE_FOR
+        } else {
+            FAILED_FOR
+        };
+        if now.saturating_duration_since(*at) < kept {
+            return said.clone();
         }
-        if !state.reading {
-            break;
-        }
-        state = seen.read.wait(state).unwrap();
     }
-    state.reading = true;
-    drop(state);
-    let reading = Reading(seen);
     let said = read();
     // Kept from when it ended: who waited for a slow read gets it.
-    let ended = Instant::now().max(now);
-    seen.state.lock().unwrap().last = Some((ended, said.clone()));
-    drop(reading);
+    *last = Some((Instant::now().max(now), said.clone()));
     said
 }
 
@@ -998,7 +965,7 @@ pub(crate) fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16
 }
 
 /// Read what comes next on `stream` into `chunk`, by `deadline`.
-fn receive(
+pub(crate) fn receive(
     stream: &mut TcpStream,
     chunk: &mut [u8],
     deadline: Instant,
@@ -1026,7 +993,7 @@ fn receive(
 
 /// Read one request's head from `stream` by `deadline`: the request, and
 /// what came after its head; the status and why, when it can't be.
-pub(crate) fn read_head(
+fn read_head(
     stream: &mut TcpStream,
     deadline: Instant,
 ) -> Result<(Request, Vec<u8>), (u16, String)> {
@@ -2769,6 +2736,10 @@ mod tests {
         let soon = stale + Duration::from_secs(2) - Duration::from_millis(1);
         assert_eq!(seen_at(&seen, soon, unread), Err("down".to_string()));
         let after = stale + Duration::from_secs(2);
+        // A read that panics doesn't lock the others out.
+        let asked = seen.clone();
+        let panicked = std::thread::spawn(move || seen_at(&asked, after, || panic!("a bad read")));
+        assert!(panicked.join().is_err());
         for got in burst(after, machine("b@x")) {
             assert_eq!(got.unwrap().owner, "b@x");
         }
