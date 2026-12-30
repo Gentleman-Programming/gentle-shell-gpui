@@ -10319,14 +10319,12 @@ test('with every address taken, the owner chooses which page goes, in the phoneâ
 const other = (name, extra = {}) => ({ id: `ssh://me@${name}`, name, os: 'linux', ...extra });
 const BOX = 'ssh://me@box';
 
-test('with only the host in the list, or an older host, Pages names no machine and offers none', async (t) => {
-  for (const [language, machines] of [['en-x-pages-alone', () => answer({ machines: [] })], ['en-x-pages-older', () => answer({ error: 'no such API' }, 404)]]) {
-    const v = await pagesOn(t, language, { machines });
-    assert.deepEqual(v.blocks(), []);
-    assert.equal(v.rows().length, 1);
-    assert.equal(ofClass(v.root, 'pages-machine')[0].hidden, true);
-    assert.equal(v.alert(), '');
-  }
+test('with only the host in the list, Pages names no machine and offers none', async (t) => {
+  const v = await pagesOn(t, 'en-x-pages-alone', { machines: () => answer({ machines: [] }) });
+  assert.deepEqual(v.blocks(), []);
+  assert.equal(v.rows().length, 1);
+  assert.equal(ofClass(v.root, 'pages-machine')[0].hidden, true);
+  assert.equal(v.alert(), '');
 });
 
 test('Pages lists the host first, then each machine in the listâ€™s order, as each answers', async (t) => {

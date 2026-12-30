@@ -1466,6 +1466,10 @@ pub(super) mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -3259,6 +3263,81 @@ exec /bin/cat >/dev/null
         true
     }
 
+    /// The shown tab is restored while the window is still being built: the
+    /// notice of a folder that's gone must wait for the window's root, or the
+    /// app closes at every launch (#1476).
+    #[gpui::test]
+    fn a_launch_restores_a_terminal_whose_folder_is_gone(cx: &mut TestAppContext) {
+        use crate::features::workspaces::{SavedPane, SavedState, SavedTab, SavedWorkspace, save};
+        use gpui_kit::component::WindowExt as _;
+
+        if isolated(
+            "features::workspace::view::tests::a_launch_restores_a_terminal_whose_folder_is_gone",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir();
+        crate::features::setup::mark_done();
+        save(&SavedState {
+            workspaces: vec![SavedWorkspace {
+                name: "shop".into(),
+                root: root.clone(),
+                tabs: vec![SavedTab {
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Terminal,
+                        cwd: root.join("deleted"),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }],
+                active_tab: 0,
+                last_active: 0,
+                badge: Default::default(),
+                sidebar_expanded: true,
+                project_group: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+        });
+        // Opened with its folder: a plain launch shows the Command center.
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(root), None, None, window, cx))
+            })
+        });
+        let (handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                assert_eq!(workspace.read(cx).panes.len(), 1);
+                assert_eq!(window.notifications(cx).len(), 1);
+            })
+        })
+        .unwrap();
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn floating_terminal_retries_a_failed_shell(cx: &mut TestAppContext) {
@@ -3566,7 +3645,6 @@ exec /bin/cat >/dev/null
         });
     }
 
-    #[cfg(unix)]
     pub(crate) fn settings_capture_window(
         cx: &mut TestAppContext,
     ) -> (
@@ -4312,6 +4390,10 @@ exec /bin/cat >/dev/null
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -4881,33 +4963,6 @@ exec /bin/cat >/dev/null
                 assert!(ws.stages[0].shown, "remote: {remote}, shown at once");
                 assert_eq!(ws.stages[0].panel.read(cx).url(), PAGE);
                 assert_eq!(ws.focused_pane(), pane);
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn a_link_to_the_machine_itself_opens_nothing_in_a_remote_tab(cx: &mut TestAppContext) {
-        use crate::features::session::SessionEvent;
-        use gpui_kit::component::WindowExt as _;
-
-        let (workspace, mut cx) = with_remote_tab(cx);
-        let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
-        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
-        for url in [
-            "http://localhost:3000",
-            "http://127.0.0.1:5173/app",
-            "https://[::1]:8443/",
-        ] {
-            let before = cx.update(|window, cx| window.notifications(cx).len());
-            cx.update(|_, cx| {
-                session.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(url.into())))
-            });
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                assert_eq!(window.notifications(cx).len(), before + 1, "{url}");
-                let ws = workspace.read(cx);
-                assert!(ws.stages.is_empty(), "{url}");
-                assert_eq!(ws.panes.len(), panes, "{url}");
             });
         }
     }

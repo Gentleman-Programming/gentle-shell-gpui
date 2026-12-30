@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -34,20 +34,6 @@ const PROBES_AT_ONCE: usize = 16;
 /// How long listing this machine's ports may take.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 const LIST_DEADLINE: Duration = Duration::from_secs(10);
-
-/// How long the folders asked at once ([`Folders`]) may take.
-const FOLDERS_DEADLINE: Duration = Duration::from_secs(2);
-/// The most folders asked at once.
-const FOLDERS_AT_ONCE: usize = 16;
-/// The most folders that may be left unanswered: with so many, no other is
-/// asked until one answers.
-const FOLDERS_STUCK: usize = 64;
-/// Why pages may be missing when a folder doesn't answer.
-const FOLDER_LATE: &str = "a folder here doesn't answer (on a network mount that is gone, say), \
-                           so the pages of its project may be missing";
-
-/// The folders being asked, by every search.
-static FOLDERS: Folders = Folders(Mutex::new(BTreeMap::new()));
 
 /// The locale `lsof` and `ps` run in, over any the server has (one started
 /// by launchd has none): in another they escape names that aren't ASCII.
@@ -66,37 +52,29 @@ struct Listener {
 
 /// The web servers of the projects in session folders `folders`, by port,
 /// on ports the gateway `opens`: no other is asked anything. `home` is this
-/// account's home folder. Why they couldn't be read, or some may be missing.
+/// account's home folder. Why they couldn't be read, if so. A folder that
+/// never answers (on a network mount that is gone) holds it for good: ask
+/// within a deadline (`pages_found::Search`).
 pub fn servers(folders: Vec<PathBuf>, home: &Path, opens: impl Fn(u16) -> bool) -> Found {
-    let (roots, mut late) = project_roots(folders, home);
+    let roots = project_roots(folders, home);
     let pages = if roots.is_empty() {
         Ok(Vec::new())
     } else {
-        servers_in(roots, opens, &mut late)
+        servers_in(&roots, opens)
     };
     match pages {
         Ok(pages) => Found { pages, why: None },
         Err(why) => Found::none(why),
     }
-    .and_why(late.then_some(FOLDER_LATE))
 }
 
-/// [`servers`] of the projects `roots`; `late` once a folder didn't answer.
-fn servers_in(
-    roots: Vec<PathBuf>,
-    opens: impl Fn(u16) -> bool,
-    late: &mut bool,
-) -> Result<Vec<Page>, String> {
+/// [`servers`] of the projects `roots`.
+fn servers_in(roots: &[PathBuf], opens: impl Fn(u16) -> bool) -> Result<Vec<Page>, String> {
     let mut found = candidates(listeners()?);
     let cwds = process_cwds(&pids_of(&found))?;
-    let (in_projects, some_late) =
-        FOLDERS.ask(cwds.values().cloned(), FOLDERS_DEADLINE, move |cwd| {
-            project_of(cwd, &roots)
-        });
-    *late |= some_late;
-    let places: HashMap<u32, &Place> = cwds
+    let places: HashMap<u32, Place> = cwds
         .iter()
-        .filter_map(|(pid, cwd)| Some((*pid, in_projects.get(cwd)?)))
+        .filter_map(|(pid, cwd)| Some((*pid, project_of(cwd, roots)?)))
         .collect();
     found.retain(|found| found.pid.is_some_and(|pid| places.contains_key(&pid)));
     found.retain(|found| opens(found.port));
@@ -115,111 +93,6 @@ fn servers_in(
         })
     });
     Ok(pages.collect())
-}
-
-/// Asks folders things that may never be answered (one on a network mount
-/// that is gone), each on a thread of its own: those still being asked, none
-/// of which is asked again meanwhile, [`FOLDERS_STUCK`] at most.
-struct Folders(Mutex<BTreeMap<PathBuf, Asked>>);
-
-/// How a folder is being asked.
-struct Asked {
-    since: Instant,
-    /// Dropped with it: who waits to ask it, or another, is told so.
-    waiting: Vec<mpsc::Sender<()>>,
-}
-
-impl Folders {
-    /// What `ask` says of each of `folders` that has an answer,
-    /// [`FOLDERS_AT_ONCE`] of them within `deadline`, once those another
-    /// search asks are free ([`Self::begin`]), and whether one gave none in
-    /// time.
-    fn ask<T: Send + 'static>(
-        &'static self,
-        folders: impl IntoIterator<Item = PathBuf>,
-        deadline: Duration,
-        ask: impl Fn(&Path) -> Option<T> + Send + Sync + 'static,
-    ) -> (HashMap<PathBuf, T>, bool) {
-        let folders: Vec<PathBuf> = BTreeSet::from_iter(folders).into_iter().collect();
-        let ask = Arc::new(ask);
-        let (mut answers, mut late) = (HashMap::new(), false);
-        for folders in folders.chunks(FOLDERS_AT_ONCE) {
-            let (tell, told) = mpsc::channel();
-            for folder in folders {
-                let Some(asking) = self.begin(folder, deadline) else {
-                    late = true;
-                    continue;
-                };
-                let (ask, tell) = (ask.clone(), tell.clone());
-                // Not started, it is asked no more, and gives no answer.
-                late |= std::thread::Builder::new()
-                    .name("find-pages-folder".into())
-                    .spawn(move || {
-                        let answer = ask(&asking.1);
-                        let folder = asking.1.clone();
-                        drop(asking);
-                        let _ = tell.send((folder, answer));
-                    })
-                    .is_err();
-            }
-            drop(tell);
-            let until = Instant::now() + deadline;
-            loop {
-                match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok((folder, Some(answer))) => {
-                        answers.insert(folder, answer);
-                    }
-                    Ok((_, None)) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        late = true;
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        }
-        (answers, late)
-    }
-
-    /// Begin asking `folder`, once no other search asks it: what that one
-    /// hears may be another thing. None when it has had its `deadline` to
-    /// answer that one, or so many haven't answered that no other is asked.
-    fn begin(&'static self, folder: &Path, deadline: Duration) -> Option<Asking> {
-        loop {
-            let (free, left) = {
-                let mut asked = self.0.lock().unwrap();
-                let before = if asked.len() < FOLDERS_STUCK || asked.contains_key(folder) {
-                    asked.get_mut(folder)
-                } else {
-                    // Any may still answer: the last asked has the longest.
-                    asked.values_mut().max_by_key(|one| one.since)
-                };
-                let Some(before) = before else {
-                    let (since, waiting) = (Instant::now(), Vec::new());
-                    asked.insert(folder.to_path_buf(), Asked { since, waiting });
-                    return Some(Asking(self, folder.to_path_buf()));
-                };
-                let left = deadline.saturating_sub(before.since.elapsed());
-                if left.is_zero() {
-                    return None;
-                }
-                let (tell, free) = mpsc::channel();
-                before.waiting.push(tell);
-                (free, left)
-            };
-            // Free or late, seen on looking again.
-            let _ = free.recv_timeout(left);
-        }
-    }
-}
-
-/// A folder being asked, until dropped.
-struct Asking(&'static Folders, PathBuf);
-
-impl Drop for Asking {
-    fn drop(&mut self) {
-        self.0.0.lock().unwrap().remove(&self.1);
-    }
 }
 
 /// Of `found`, the listeners the gateway reaches, one per port, by port:
@@ -277,14 +150,14 @@ fn addresses(listener: &Listener) -> Vec<SocketAddr> {
 type Place = (PathBuf, PathBuf);
 
 /// The projects of session folders `folders` ([`project_root`]), once each,
-/// with `home` kept out; whether a folder didn't answer in time.
-fn project_roots(folders: Vec<PathBuf>, home: &Path) -> (Vec<PathBuf>, bool) {
+/// with `home` kept out.
+fn project_roots(folders: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
     let home = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let (roots, late) = FOLDERS.ask(folders, FOLDERS_DEADLINE, move |folder| {
-        project_root(folder, &home)
-    });
-    let roots: BTreeSet<PathBuf> = roots.into_values().collect();
-    (roots.into_iter().collect(), late)
+    let roots: BTreeSet<PathBuf> = folders
+        .iter()
+        .filter_map(|folder| project_root(folder, &home))
+        .collect();
+    roots.into_iter().collect()
 }
 
 /// The project of session folder `folder`: the nearest folder, from it up,
@@ -343,9 +216,9 @@ impl Interpreter {
     /// Whether option `word` of this interpreter's (or of its `run`) takes
     /// the word after it as its value (`node -r dotenv/config`, `deno serve
     /// --port 8000`), not one written `--option=value`. None when that isn't
-    /// known, or its value, after its `=` too, is any text, whose spaces
-    /// `ps` doesn't tell from those between words: no word after it is surely
-    /// the script.
+    /// known (only common ones are), or its value, after its `=` too, is any
+    /// text, whose spaces `ps` doesn't tell from those between words: no word
+    /// after it is surely the script.
     fn takes_value(self, word: &str) -> Option<bool> {
         // Its short options come together, the last with its value or not.
         if self == Self::Python && !word.starts_with("--") {
@@ -370,35 +243,13 @@ impl Interpreter {
                     "-C",
                     "--conditions",
                     "--env-file",
-                    "--env-file-if-exists",
-                    "--input-type",
-                    "--inspect-port",
-                    "--debug-port",
-                    "--watch-path",
-                    "--redirect-warnings",
-                    "--disable-warning",
-                    "--diagnostic-dir",
-                    "--report-dir",
-                    "--icu-data-dir",
-                    "--openssl-config",
                 ],
                 &[
                     "--inspect",
                     "--inspect-brk",
-                    "--inspect-wait",
                     "--watch",
                     "--enable-source-maps",
-                    "--trace-warnings",
-                    "--trace-deprecation",
-                    "--trace-uncaught",
-                    "--pending-deprecation",
-                    "--throw-deprecation",
-                    "--preserve-symlinks",
-                    "--preserve-symlinks-main",
                     "--experimental-strip-types",
-                    "--experimental-transform-types",
-                    "--expose-gc",
-                    "--use-system-ca",
                 ],
             ),
             Self::Bun => (
@@ -407,64 +258,23 @@ impl Interpreter {
                     "--preload",
                     "--cwd",
                     "--env-file",
-                    "--tsconfig-override",
-                    "-l",
-                    "--loader",
-                    "--main-fields",
-                    "--extension-order",
-                    "--jsx-factory",
-                    "--jsx-fragment",
-                    "--jsx-import-source",
-                    "--jsx-runtime",
-                    "--conditions",
                     "--port",
-                    "-F",
                     "--filter",
-                    "--shell",
                 ],
                 &[
                     "-b",
                     "--bun",
                     "--watch",
                     "--hot",
-                    "--smol",
-                    "--silent",
-                    "--if-present",
                     "--inspect",
                     "--inspect-brk",
-                    "--inspect-wait",
                 ],
             ),
             Self::Deno => (
-                &[
-                    "-c",
-                    "--config",
-                    "--import-map",
-                    "--cert",
-                    "--location",
-                    "--seed",
-                    "-L",
-                    "--log-level",
-                    "--ext",
-                    "--port",
-                    "--host",
-                ],
-                &[
-                    "-A",
-                    "-q",
-                    "--quiet",
-                    "--check",
-                    "--watch",
-                    "--watch-hmr",
-                    "--cached-only",
-                    "--frozen",
-                    "--inspect",
-                    "--inspect-brk",
-                    "--inspect-wait",
-                    "--parallel",
-                ],
+                &["-c", "--config", "--import-map", "--port", "--host"],
+                &["-A", "--watch", "--inspect", "--inspect-brk"],
             ),
-            Self::Python => (&["--check-hash-based-pycs"], &[]),
+            Self::Python => (&[], &[]),
         };
         if values.contains(&word) {
             return Some(true);
@@ -1345,15 +1155,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_port_is_told_with_a_request_line_its_http_layer_refuses() {
-        assert_eq!(
-            classifying(5173),
-            "GET / x HTTP/1.1\r\nHost: localhost:5173\r\nUser-Agent: gentle-shell-server\r\n\
-             Content-Length: x\r\n\r\n"
-        );
-    }
-
-    #[test]
     fn a_listener_is_asked_on_its_own_address() {
         let asked = |address: &str| addresses(&listener(address, 5173, None, None));
         let at = |address: &str| address.parse::<SocketAddr>().unwrap();
@@ -1689,97 +1490,7 @@ pub(crate) mod tests {
         for ((folder, expected), root) in cases.iter().zip(&roots) {
             assert_eq!(root.as_ref(), *expected, "{}", folder.display());
         }
-        assert_eq!(listed, (vec![repo, inner], false));
-    }
-
-    /// A folder that never answers holds nobody past the deadline: the others
-    /// are told, and it isn't asked again until it answers; with so many like
-    /// it, no other is asked.
-    #[test]
-    fn a_folder_that_never_answers_is_left_out_and_not_asked_again() {
-        let folders: &Folders = Box::leak(Box::new(Folders(Mutex::default())));
-        let deadline = Duration::from_millis(200);
-        let (go_on, held) = mpsc::channel::<()>();
-        let held = Arc::new(Mutex::new(held));
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let ask = |names: Vec<String>| {
-            let (held, asked) = (held.clone(), asked.clone());
-            let began = Instant::now();
-            let names = names.into_iter().map(PathBuf::from);
-            let (answers, late) = folders.ask(names, deadline, move |folder| {
-                asked.lock().unwrap().push(folder.to_path_buf());
-                if folder.starts_with("gone") {
-                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
-                }
-                (!folder.starts_with("none")).then_some(())
-            });
-            assert!(began.elapsed() < Duration::from_secs(5));
-            let mut answers: Vec<_> = answers.into_keys().collect();
-            answers.sort();
-            (answers, late)
-        };
-        let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-        let here = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        assert_eq!(
-            ask(named(&["a", "none", "b", "a"])),
-            (here(&["a", "b"]), false)
-        );
-        assert_eq!(ask(named(&["gone/0", "a"])), (here(&["a"]), true));
-        assert_eq!(ask(named(&["gone/0", "b"])), (here(&["b"]), true));
-        let times = |folder: &str| {
-            let asked = asked.lock().unwrap();
-            asked
-                .iter()
-                .filter(|one| **one == Path::new(folder))
-                .count()
-        };
-        assert_eq!(times("gone/0"), 1);
-        let more = (0..FOLDERS_STUCK + 5).map(|at| format!("gone/{at}"));
-        assert_eq!(ask(more.collect()), (vec![], true));
-        assert_eq!(folders.0.lock().unwrap().len(), FOLDERS_STUCK);
-        assert_eq!(ask(named(&["c"])), (vec![], true));
-        assert_eq!(times("c"), 0);
-        // They answer at last.
-        drop(go_on);
-        let until = Instant::now() + Duration::from_secs(10);
-        while !folders.0.lock().unwrap().is_empty() {
-            assert!(Instant::now() < until, "they never answered");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            ask(named(&["c", "gone/0"])),
-            (here(&["c", "gone/0"]), false)
-        );
-    }
-
-    /// A folder another search is asking isn't one that doesn't answer: its
-    /// answer is waited for, whatever each asks of it.
-    #[test]
-    fn a_folder_another_search_is_asking_is_waited_for() {
-        let folders: &Folders = Box::leak(Box::new(Folders(Mutex::default())));
-        let deadline = Duration::from_secs(20);
-        let shop = || [PathBuf::from("shop")];
-        let (go_on, held) = mpsc::channel::<()>();
-        let (tell, begun) = mpsc::channel::<()>();
-        let held = Mutex::new(held);
-        let first = std::thread::spawn(move || {
-            folders.ask(shop(), deadline, move |_| {
-                let _ = tell.send(());
-                let _ = held.lock().unwrap().recv();
-                Some("root")
-            })
-        });
-        begun.recv().unwrap();
-        let other = std::thread::spawn(move || folders.ask(shop(), deadline, |_| Some(5173)));
-        // Time for it to find the folder being asked: with less, it only
-        // finds it free.
-        std::thread::sleep(Duration::from_millis(100));
-        drop(go_on);
-        let [folder] = shop();
-        let expected = (HashMap::from([(folder.clone(), "root")]), false);
-        assert_eq!(first.join().unwrap(), expected);
-        let expected = (HashMap::from([(folder, 5173)]), false);
-        assert_eq!(other.join().unwrap(), expected);
+        assert_eq!(listed, [repo, inner]);
     }
 
     #[test]

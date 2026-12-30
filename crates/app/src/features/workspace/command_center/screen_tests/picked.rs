@@ -128,7 +128,7 @@ fn a_workspace_is_where_the_new_session_goes(cx: &mut TestAppContext) {
 fn the_keyboard_goes_to_the_message(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.types("fix");
-    home.keys("tab tab tab tab tab tab");
+    home.keys("tab tab tab tab tab tab tab");
     home.runs_there(PaletteAction::SwitchWorkspace(1));
     home.writes_on("fix", "New session in B");
 }
@@ -156,10 +156,11 @@ fn a_workspace_it_creates_is_where_the_new_session_goes(cx: &mut TestAppContext)
     assert_eq!(home.started.get(), 0);
 }
 
-/// The first workspace too, with none open.
+/// The first workspace too, with none open, before the welcome is known.
 #[gpui::test]
 fn the_first_workspace_is_created_behind(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    home.says_nothing_yet();
     act(&home.workspace, &mut home.cx, |ws, _, cx| {
         ws.spaces.clear();
         ws.current = 0;

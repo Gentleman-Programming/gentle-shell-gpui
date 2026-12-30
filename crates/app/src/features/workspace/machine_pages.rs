@@ -183,7 +183,7 @@ impl Workspace {
         if !opens {
             return;
         }
-        if external::agent_pages(cx).outside() {
+        if external::agent_pages(cx).outside() || external::window_on_wayland(cx) {
             return external::open(&once, cx);
         }
         // As a web page already open: its card shows, and loads it again. What

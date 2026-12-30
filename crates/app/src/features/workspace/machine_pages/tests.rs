@@ -329,6 +329,19 @@ fn a_local_link_opens_the_page_of_its_machine_in_a_card(cx: &mut TestAppContext)
 fn a_local_link_opens_outside_when_pages_do(cx: &mut TestAppContext) {
     let mut desk = Desk::new(cx);
     desk.outside();
+    opens_outside(desk);
+}
+
+/// So it does where no card can show a page, whatever "Open pages" says.
+#[gpui::test]
+fn on_wayland_a_local_link_opens_outside(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.cx
+        .update(|_, cx| external::set_test_window_on_wayland(cx));
+    opens_outside(desk);
+}
+
+fn opens_outside(mut desk: Desk) {
     desk.click(LINK);
     let asked = desk.one();
     assert_eq!(desk.cx.opened_url(), None);
@@ -393,7 +406,6 @@ fn a_page_that_doesnt_open_says_why(cx: &mut TestAppContext) {
         (Some("own-port"), "x", "own services"),
         (Some("no-answer"), "x", "Nothing answers on that port"),
         (Some("busy"), "x", "Try again in a moment"),
-        (Some("late"), "x", "took too long to answer"),
         (None, "the sky is falling", "the sky is falling"),
         (
             None,

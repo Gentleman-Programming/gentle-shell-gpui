@@ -183,7 +183,6 @@ fn a_refusal_says_which_it_is(cx: &mut TestAppContext) {
         ("own-port", NoLink::OwnPort),
         ("no-answer", NoLink::NoAnswer),
         ("busy", NoLink::Busy),
-        ("late", NoLink::Late),
         ("no-port", NoLink::Refused("why not".into())),
     ] {
         assert_eq!(refused(Some(reason), &[]), no, "{reason}");
