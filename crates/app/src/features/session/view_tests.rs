@@ -8960,6 +8960,69 @@ fn a_link_in_an_answer_copies_its_address(cx: &mut TestAppContext) {
     );
 }
 
+/// With "Open pages" on the browser outside the app, a link to another
+/// machine itself doesn't open this computer's port: the window is asked, and
+/// refuses it. Any other page still opens outside, and so does this
+/// computer's own.
+#[gpui::test]
+fn a_link_to_another_machine_itself_stays_out_of_this_browser(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    const LOCAL: &str = "http://localhost:5173/docs";
+    const WEB: &str = "https://example.com/guide";
+    for (remote, url, outside) in [
+        (true, LOCAL, false),
+        (true, WEB, true),
+        (false, LOCAL, true),
+    ] {
+        let (view, cx) = rooted_tab(cx);
+        cx.update(|_, cx| {
+            crate::features::browser::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+        });
+        view.update_in(cx, |view, _, cx| {
+            view.remote = remote.then(|| crate::features::remote::SessionRef {
+                machine: "SHA256:studio".into(),
+                machine_name: "studio".into(),
+                session: "7".into(),
+                title: "agent".into(),
+            });
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(format!("[Read the guide]({url}) first"))],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let _subscription = cx.cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+                if let super::SessionEvent::OpenWeb(url) = event {
+                    seen.borrow_mut().push(url.clone());
+                }
+            })
+        });
+        let before = cx.opened_url();
+        let answer = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+        let link = point(answer.left() + px(12.), answer.top() + px(8.));
+        cx.simulate_click(link, Modifiers::none());
+        if outside {
+            assert_eq!(cx.opened_url().as_deref(), Some(url), "remote: {remote}");
+            assert!(asked.borrow().is_empty(), "remote: {remote}, {url}");
+        } else {
+            assert_eq!(cx.opened_url(), before, "nothing opens outside");
+            assert_eq!(*asked.borrow(), [url]);
+        }
+    }
+}
+
 /// A link that isn't a web page (an address to write to) opens as the
 /// system does, whatever "Open pages" says.
 #[gpui::test]
