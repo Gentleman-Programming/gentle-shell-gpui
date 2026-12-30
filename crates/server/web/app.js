@@ -6,6 +6,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
+import { outputLinks } from './links.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 import * as rules from './profiles.js';
@@ -3716,7 +3717,7 @@ function diffList(rows, label) {
     rows.map((r) => h('li', { class: r.kind }, h('span', { class: 'ln' }, r.num), h('span', { class: 'sg' }, r.sign), h('span', {}, r.text))));
 }
 
-function outputBlock(output) {
+function outputBlock(output, openLocal) {
   if (!output || !output.trim()) return null;
   let lines = output.replace(/\n+$/, '').split('\n');
   const total = lines.length;
@@ -3725,22 +3726,22 @@ function outputBlock(output) {
     lines = lines.slice(-OUTPUT_LINES);
     note = h('p', { class: 'line' }, `Showing the last ${OUTPUT_LINES} of ${total.toLocaleString()} lines`);
   }
-  return [note, h('pre', { 'aria-label': 'Output' }, lines.join('\n'))];
+  return [note, h('pre', { 'aria-label': 'Output' }, outputLinks(lines.join('\n'), openLocal))];
 }
 
 // The full arguments and output of an expanded tool call.
-function toolDetail(item) {
+function toolDetail(item, openLocal) {
   const diff = item.name === 'edit' && typeof item.details?.diff === 'string' ? diffRows(item.details.diff) : null;
   const input = argsText(item);
   return [
     input ? h('pre', { class: 'in', 'aria-label': 'Arguments' }, input) : null,
-    diff ? diffList(diff, 'Diff') : outputBlock(item.output),
+    diff ? diffList(diff, 'Diff') : outputBlock(item.output, openLocal),
   ].flat().filter(Boolean);
 }
 
 // Collapsed to one line; a tap shows the arguments and output until tapped
 // again. `expanded` holds the open calls' ids, so re-renders keep them open.
-function toolRow(item, expanded, reveal, fetchImage) {
+function toolRow(item, expanded, { reveal, fetchImage, openLocal }) {
   const { name, subject, result } = toolLine(item);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -3763,7 +3764,7 @@ function toolRow(item, expanded, reveal, fetchImage) {
     else expanded.delete(key);
     button.setAttribute('aria-expanded', String(open));
     detail.hidden = !open;
-    detail.replaceChildren(...(open ? toolDetail(item) : []));
+    detail.replaceChildren(...(open ? toolDetail(item, openLocal) : []));
   }
   const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage, item.held), detail);
   show(expanded.has(key));
@@ -3938,7 +3939,7 @@ function customRow(item, expanded, reveal, openLocal) {
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
     detail.replaceChildren(
       lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, `${look.body === 'tail' ? 'The last' : 'The first'} ${OUTPUT_LINES} of ${lines.length.toLocaleString()} lines`) : null,
-      h('pre', {}, shown.join('\n')));
+      h('pre', {}, look.body === 'tail' ? outputLinks(shown.join('\n'), openLocal) : shown.join('\n')));
   }
   const row = h('div', { class: 'tool custom' }, button, detail);
   show(expanded.has(key));
@@ -3999,9 +4000,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         const { snap } = ctx.surfaces.get(item.surface);
         return h('div', { class: 'genui' }, surface(snap, ctx.surfaceCtx?.(snap) || {}));
       }
-      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
+      return toolRow(item, expanded, ctx);
     case 'shell':
-      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
+      return toolRow(item, expanded, ctx);
     case 'custom':
       return customRow(item, expanded, ctx.reveal, ctx.openLocal);
     case 'notice':

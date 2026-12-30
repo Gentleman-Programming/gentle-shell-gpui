@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { localAddress } from '../links.js';
+import { localAddress, outputLinks } from '../links.js';
 import { markdown } from '../rich.js';
 import { surface } from '../surfaces.js';
 
@@ -121,4 +121,61 @@ test('a table the agent draws has its local addresses open alike', (t) => {
   assert.deepEqual(links(root).map((a) => a.getAttribute('href')), [null, 'https://example.com']);
   links(root)[0].fire('click');
   assert.deepEqual(opened, [{ port: 5173, path: '/a' }]);
+});
+
+const ESC = '\u001b';
+const outputOf = (text, opened = []) => {
+  const root = drawn(outputLinks(text, (local) => opened.push(local)));
+  assert.equal(root.textContent, text, 'what it says is untouched');
+  return root;
+};
+
+test('in a tool’s output only the local addresses are links, without what is around them', (t) => {
+  withDom(t);
+  for (const [text, ...found] of [
+    ['  ➜  Local:   http://localhost:5173/\n  ➜  Network: http://192.168.1.4:5173/', 'http://localhost:5173/'],
+    ['Listening on http://127.0.0.1:8000.', 'http://127.0.0.1:8000'],
+    ['(http://localhost:1), "http://localhost:2/a?b=1#c"; \'http://[::1]:3\', `http://0.0.0.0:4`! <http://localhost:5> [http://localhost:6]', 'http://localhost:1', 'http://localhost:2/a?b=1#c', 'http://[::1]:3', 'http://0.0.0.0:4', 'http://localhost:5', 'http://localhost:6'],
+    ['“http://localhost:1” «http://localhost:2» **http://localhost:3** http://localhost:4…', 'http://localhost:1', 'http://localhost:2', 'http://localhost:3', 'http://localhost:4'],
+    ['at http://[::1]. Or http://localhost: here', 'http://[::1]', 'http://localhost'],
+    ['[docs](http://localhost:8/docs), {"url":"http://localhost:9/\\n"}', 'http://localhost:8/docs', 'http://localhost:9/'],
+    ['ORIGINS=http://localhost:1,http://localhost:2/;http://example.com', 'http://localhost:1', 'http://localhost:2/'],
+    ['https://localhost:3000 http://app.localhost:1', 'https://localhost:3000', 'http://app.localhost:1'],
+    [`${ESC}[32m➜${ESC}[39m ${ESC}[36mhttp://localhost:5173/${ESC}[39m${ESC}[1m.${ESC}[22m`, 'http://localhost:5173/'],
+    // Vite prints its port in bold.
+    [`${ESC}[36mhttp://localhost:${ESC}[1m5173${ESC}[22m/${ESC}[39m`, `http://localhost:${ESC}[1m5173${ESC}[22m/`],
+    // Ports to be filled in, and addresses that aren’t local.
+    ['http://localhost:${PORT} http://localhost:$PORT/a http://localhost:PORT http://localhost:<port> http://localhost:{port} http://localhost:%d http://localhost:*'],
+    ['"http://localhost:" + port, `http://localhost:`'],
+    [`http://localhost:${ESC}[1m<port>`],
+    ['https://example.com/?next=http://localhost:5173 localhost:5173 http://studio:5173 http://localhost.example.com ws://localhost:1 http://'],
+  ]) assert.deepEqual(links(outputOf(text)).map((a) => a.textContent), found, text);
+});
+
+test('a link of an output opens as those of the markdown, and the rest stays text', (t) => {
+  withDom(t);
+  const opened = [];
+  const root = outputOf(`<img src=x onerror=alert(1)> [a](https://example.com) http://localhost:${ESC}[1m5173${ESC}[22m/x <b>`, opened);
+  assert.deepEqual(all(root).filter((n) => n.tagName).map((n) => n.tagName), ['DIV', 'A']);
+  assert.deepEqual([...links(root)[0].attrs], [['role', 'link'], ['tabindex', '0']]);
+  links(root)[0].fire('click');
+  assert.deepEqual(opened, [{ port: 5173, path: '/x' }]);
+  assert.deepEqual(outputLinks('http://localhost:5173'), ['http://localhost:5173'], 'nobody to open it');
+});
+
+test('a very long output, whatever it says, is read in no time', (t) => {
+  withDom(t);
+  const size = 4_000_000;
+  for (const piece of ['x', 'http://', 'http://localhost:', 'https://example.com/a,', 'http://localhost:1/)))).', `http://localhost${ESC}[1m`, 'GET /index.html 200\n']) {
+    const text = piece.repeat(Math.ceil(size / piece.length));
+    const began = performance.now();
+    outputLinks(text, () => {});
+    const took = performance.now() - began;
+    assert.ok(took < 2000, `${JSON.stringify(piece)}: ${took} ms`);
+  }
+  for (const piece of [')', '.', `${ESC}[1m`, 'a.']) {
+    const began = performance.now();
+    outputLinks(`http://localhost:1/${piece.repeat(size / piece.length)}`, () => {});
+    assert.ok(performance.now() - began < 2000, JSON.stringify(piece));
+  }
 });

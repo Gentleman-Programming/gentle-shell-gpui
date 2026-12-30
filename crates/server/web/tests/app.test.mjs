@@ -10702,3 +10702,24 @@ test('Command center: a card’s local links open the page of its own machine, a
   c.view.leave();
   assert.equal(tabs[2].closed, true);
 });
+
+test('a local address a tool printed opens the page of the session’s machine, also while it runs', async (t) => {
+  const v = await linksOf(t, { machine: remote() });
+  const call = (id) => ({ type: 'toolCall', id, name: 'bash', arguments: { command: 'curl http://localhost:1' } });
+  v.stream.fire('snapshot', { messages: [
+    { role: 'bashExecution', command: 'npm run dev', output: 'on http://localhost:2' },
+    { role: 'custom', customType: 'gentle-jobs.notice', content: 'on http://localhost:3', details: {} },
+    { role: 'custom', customType: 'gentle-ui.event', content: 'on http://localhost:9', details: {} },
+    { role: 'assistant', content: [call('b')] },
+  ], state: { isStreaming: true } });
+  await settled();
+  for (const row of ofClass(v.root, 'tool')) await byTag(row, 'BUTTON')[0].click();
+  assert.deepEqual(v.links().map(textOf), ['http://localhost:2', 'http://localhost:3'], 'what a tool was given is text');
+  v.stream.fire('record', { type: 'tool_execution_update', toolCallId: 'b', partialResult: { content: [{ type: 'text', text: 'ready on http://localhost:4/' }] } });
+  await settled();
+  for (const link of v.links()) {
+    await link.click();
+    await settled();
+  }
+  assert.deepEqual(v.asked, [2, 3, 4].map((port) => ({ machine: BOX, port, path: '/' })));
+});

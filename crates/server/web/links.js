@@ -44,3 +44,35 @@ export function linkTo(url, label, open) {
   if (local) return open ? localLink(local, label, open) : h('span', {}, label);
   return h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, label);
 }
+
+// An address in plain text: up to a space, a quote, `<`, `>`, `|`, `\` or a
+// control character, and without the punctuation it ends with. A terminal's
+// colors may be inside it (Vite's port is in bold), never at its end. Bounded,
+// so no text makes it slow.
+const COLOR = String.raw`\x1b\[[\d;:]*[A-Za-z]`;
+const MARK = String.raw`.,;:!?…()\[\]{}*`;
+const ADDRESS = new RegExp(String.raw`https?:\/\/(?:\[::1\])?(?:(?![)\],;]{1,4}https?:)(?:${COLOR}|[${MARK}]){0,64}[^\s<>"'\x60|\\“”‘’«»\x00-\x1f\x7f${MARK}]){0,2048}`, 'gi');
+const LONGEST = 2048;
+// A host with nothing after it, and what follows one whose port is to be
+// filled in: `http://localhost:<port>`, `"http://localhost:" + port`.
+const HOST_ALONE = /^https?:\/\/(?:[^/?#:]+|\[::1\])$/i;
+const NO_PORT = new RegExp(String.raw`(?:${COLOR})*:(?:${COLOR})*[^\s\x1b]`, 'y');
+
+// `text`, a tool's output, as strings and the links to its local addresses,
+// opened by `open`. Nothing else in it is one, and none of it is changed.
+export function outputLinks(text, open) {
+  if (!open) return [text];
+  const out = [];
+  let last = 0;
+  for (const { 0: found, index } of text.matchAll(ADDRESS)) {
+    const end = index + found.length;
+    const address = found.replace(new RegExp(COLOR, 'g'), '');
+    const local = found.length > LONGEST ? null : localAddress(address);
+    NO_PORT.lastIndex = end;
+    if (!local || (HOST_ALONE.test(address) && NO_PORT.test(text))) continue;
+    out.push(text.slice(last, index), localLink(local, found, open));
+    last = end;
+  }
+  out.push(text.slice(last));
+  return out;
+}

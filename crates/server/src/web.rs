@@ -2932,7 +2932,13 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js", "profiles.js"] {
+        for module in [
+            "dom.js",
+            "links.js",
+            "rich.js",
+            "surfaces.js",
+            "profiles.js",
+        ] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES

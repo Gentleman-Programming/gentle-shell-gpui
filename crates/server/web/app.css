@@ -747,7 +747,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .md h5.md-h, .md h6.md-h { font-size: var(--body-size); color: var(--muted) }
 .md p { white-space: normal }
 .md hr { border: 0; border-top: 1px solid var(--edge); margin: var(--gutter) 0; width: 100% }
-.md a, .surface a { cursor: pointer; color: var(--petal); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere }
+.md a, .surface a, .tool-detail a { cursor: pointer; color: var(--petal); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere }
 .md del { color: var(--muted) }
 .md blockquote { margin: 0; padding: 2px 0 2px var(--inset); border-left: 3px solid color-mix(in srgb, var(--petal) 45%, transparent); color: var(--muted); display: grid; gap: var(--gap) }
 .md-list { padding-left: 1.35em; display: grid; gap: 3px; min-width: 0 }
