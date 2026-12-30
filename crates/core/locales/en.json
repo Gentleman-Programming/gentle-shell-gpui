@@ -1929,6 +1929,7 @@
   "files.viewer.image": "Image",
   "files.viewer.notice.image_refused": "Image not shown",
   "files.viewer.notice.image_refused_why": "It refers to files on this computer, so it isn't opened here.",
+  "files.viewer.notice.image_too_large_why": "It has too many pixels to decode here.",
   "files.viewer.line_one": "line",
   "files.viewer.line_other": "lines",
   "files.viewer.colors_off": "Syntax colors are off for content over",

@@ -2089,6 +2089,11 @@ fn refused(reason: Refused, size: u64) -> Notice {
             "files.viewer.notice.image_refused",
             Detail::Key("files.viewer.notice.image_refused_why"),
         ),
+        Refused::TooLarge => Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.image_refused",
+            Detail::Key("files.viewer.notice.image_too_large_why"),
+        ),
     }
 }
 

@@ -1929,6 +1929,7 @@
   "files.viewer.image": "Imagen",
   "files.viewer.notice.image_refused": "Imagen no mostrada",
   "files.viewer.notice.image_refused_why": "Hace referencia a archivos de este equipo, así que no se abre aquí.",
+  "files.viewer.notice.image_too_large_why": "Tiene demasiados píxeles para decodificarla aquí.",
   "files.viewer.line_one": "línea",
   "files.viewer.line_other": "líneas",
   "files.viewer.colors_off": "Los colores de sintaxis se desactivan en contenido de más de",
