@@ -107,6 +107,9 @@ pub struct FileView {
     picture_poll: Option<Task<()>>,
     /// The stamp of the picture shown when it was read.
     picture_stamp: Option<Stamp>,
+    /// The notice shown stands where a picture was: a reread failed, as for
+    /// a write caught half-done. The file is still followed.
+    picture_notice: bool,
     /// How a diff shows its two sides (Unified until the header's toggle or
     /// [`Self::set_diff_mode`] picks another).
     diff_mode: DiffMode,
@@ -258,6 +261,7 @@ impl FileView {
             header_width: Rc::default(),
             picture_poll: None,
             picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
@@ -305,6 +309,7 @@ impl FileView {
             header_width: Rc::default(),
             picture_poll: None,
             picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: Some(Remote {
@@ -404,6 +409,7 @@ impl FileView {
     ) {
         self.release_picture(cx);
         self.picture_poll = None;
+        self.picture_notice = false;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (stamp, read) = cx
@@ -451,9 +457,8 @@ impl FileView {
             loop {
                 cx.background_executor().timer(POLL).await;
                 let Ok(shown) = this.update_in(cx, |this, window, _| {
-                    matches!(this.body, Body::Image(_))
-                        .then(|| window.is_window_active())
-                        .and_then(|in_front| in_front.then_some(this.picture_stamp))
+                    (window.is_window_active() && this.follows_picture())
+                        .then_some(this.picture_stamp)
                 }) else {
                     break;
                 };
@@ -488,10 +493,22 @@ impl FileView {
         self.picture_stamp = stamp;
         self.release_picture(cx);
         match read {
-            Ok((image, size)) => self.show_image(image, size),
-            Err(notice) => self.show_notice(notice, cx),
+            Ok((image, size)) => {
+                self.picture_notice = false;
+                self.show_image(image, size)
+            }
+            Err(notice) => {
+                self.picture_notice = true;
+                self.show_notice(notice, cx)
+            }
         }
         cx.notify();
+    }
+
+    /// Whether the pane follows its file for a picture: one is shown, or a
+    /// notice stands in for one. A notice for anything else isn't followed.
+    fn follows_picture(&self) -> bool {
+        self.picture_notice || matches!(self.body, Body::Image(_))
     }
 
     /// Forget the picture shown, and have GPUI drop its decoded bitmap: it
@@ -743,6 +760,7 @@ impl FileView {
             header_width: Rc::default(),
             picture_poll: None,
             picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
@@ -3521,6 +3539,33 @@ Binary files a/logo.png and b/logo.png differ
         assert!(
             !std::sync::Arc::ptr_eq(&first, &second),
             "the pane shows the new picture"
+        );
+        // A write caught half-done shows the notice in the picture's place.
+        // The pane keeps following the file, and the finished write brings
+        // the picture back.
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let half = super::read_image(&path, super::ImageKind::Raster, false);
+        assert!(half.is_err(), "not a picture yet");
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.picture_changed(super::stamp_of(&path), half, cx);
+                assert!(matches!(view.body, super::Body::Notice { .. }));
+                assert!(view.follows_picture(), "the file is still followed");
+            })
+        });
+        fs::write(&path, picture(image::ImageFormat::Jpeg)).unwrap();
+        let done = super::read_image(&path, super::ImageKind::Raster, false);
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.picture_changed(super::stamp_of(&path), done, cx);
+                assert!(view.follows_picture());
+            })
+        });
+        assert_eq!(
+            shown_picture(&view, window)
+                .expect("the picture is back")
+                .format,
+            gpui_kit::ImageFormat::Jpeg
         );
         let _ = fs::remove_dir_all(&dir);
     }
