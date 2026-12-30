@@ -34,8 +34,8 @@
 //!   and what came of its answer still goes, as for an answer before the
 //!   whole request was read (a 413); its reset drops only what hadn't
 //!   reached this side yet, as on a direct connection. Its stream
-//!   then ends once the port closes, saying it closed before taking all it
-//!   was sent ([`wire::TCP_PORT_CLOSED_EARLY`]), or, if the port neither
+//!   then ends once the port closes, saying so
+//!   ([`wire::TCP_PORT_CLOSED`]), or, if the port neither
 //!   closes nor sends anything for [`LINGER`], saying why the write failed.
 //! - Closing (`tcp_close`): what the client sent before still goes to the
 //!   port, for [`LINGER`] in all at most, then the stream ends.
@@ -84,7 +84,7 @@ const NO_STREAM: &str = "there is no such stream";
 const UNAVAILABLE: &str = "this server is stopping";
 
 /// Why a stream ended, as `tcp_closed` says (and [`wire::TCP_CLOSED`],
-/// [`wire::TCP_PORT_CLOSED`], [`wire::TCP_PORT_CLOSED_EARLY`]).
+/// [`wire::TCP_PORT_CLOSED`]).
 const NOT_READING: &str = "the port is not reading";
 const STOPPED: &str = "the server stopped";
 
@@ -248,9 +248,10 @@ impl Open {
     /// closing (a reset over what it never read included), a clean end.
     fn closed_by_port(&self, error: Option<&std::io::Error>) -> String {
         match error {
-            _ if self.refused.load(Ordering::SeqCst) => wire::TCP_PORT_CLOSED_EARLY.into(),
-            None => wire::TCP_PORT_CLOSED.into(),
-            Some(error) => format!("could not read it: {error}"),
+            Some(error) if !self.refused.load(Ordering::SeqCst) => {
+                format!("could not read it: {error}")
+            }
+            _ => wire::TCP_PORT_CLOSED.into(),
         }
     }
 
@@ -356,7 +357,7 @@ impl Streams {
         own: impl FnOnce(u16) -> Option<(Reason, String)>,
     ) {
         let refusal = match own(port) {
-            Some((reason, why)) => wire::tcp_own_port(request, port, reason.code(), &why),
+            Some((_, why)) => wire::tcp_own_port(request, port, &why),
             None => {
                 let opened = (self.dial)(port)
                     .ok_or_else(|| gateway::no_answer(port))
@@ -548,7 +549,7 @@ fn read(registry: &Registry, open: &Arc<Open>, mut socket: TcpStream) {
 /// (a write fails) gets nothing more: what the client still sends is
 /// dropped (and acknowledged, so it never waits on it), and what the port
 /// sent before closing still goes, its reader ending the stream once the
-/// port closes ([`wire::TCP_PORT_CLOSED_EARLY`]); one that neither closes
+/// port closes ([`wire::TCP_PORT_CLOSED`]); one that neither closes
 /// nor sends anything for `linger` from then ends it, saying why the write
 /// failed.
 fn write(

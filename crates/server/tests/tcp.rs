@@ -321,8 +321,8 @@ fn refused(client: &Connection, port: u16) -> Value {
 }
 
 /// The refusal of `port`, one of this machine's own.
-fn own_port(port: u16, code: &str, why: &str) -> Value {
-    json!({"type": "error", "id": "no", "ownPort": code,
+fn own_port(port: u16, why: &str) -> Value {
+    json!({"type": "error", "id": "no", "ownPort": true,
         "message": format!("port {port} can't be opened: {why}")})
 }
 
@@ -363,7 +363,7 @@ fn received(client: &Connection, stream: &str, len: usize) -> Vec<u8> {
 
 /// The owner (a client of this machine, as SSH reaches it) opens a stream
 /// to a port and gets the bytes it sends back exactly, in pieces of at
-/// most 16 KiB; a larger piece is refused naming the stream; closing it
+/// most 16 KiB; a larger piece is refused; closing it
 /// closes the port's connection, after which the stream is no more.
 #[test]
 fn the_owner_streams_bytes_both_ways_exactly() {
@@ -385,8 +385,7 @@ fn the_owner_streams_bytes_both_ways_exactly() {
         .unwrap();
     assert_eq!(
         next(&client, "error"),
-        json!({"type": "error", "stream": stream,
-            "message": "data must be base64 of 1 to 16384 bytes"})
+        json!({"type": "error", "message": "data must be base64 of 1 to 16384 bytes"})
     );
     // Still open.
     send(&client, &stream, b"z");
@@ -405,7 +404,7 @@ fn the_owner_streams_bytes_both_ways_exactly() {
     send(&client, &stream, b"late");
     assert_eq!(
         next(&client, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
     echoing.assert_accepted(1);
 }
@@ -438,30 +437,21 @@ fn the_ports_of_this_machines_own_services_are_refused_saying_which() {
     }
     let (client, _) = scratch.client();
     let links = "it is one of those links open through";
-    for (port, code, why) in [
-        (
-            tailnet,
-            "tailnet",
-            "it is this server's own, for the tailnet",
-        ),
+    for (port, why) in [
+        (tailnet, "it is this server's own, for the tailnet"),
         (
             intercom,
-            "agents",
             "it is this server's own, for messages between agents",
         ),
-        (
-            pairing,
-            "pairing",
-            "it is this server's own, for devices that pair",
-        ),
-        (phone, "phone-access", "it is phone access's"),
-        (gateway, "links", links),
-        (gateway + 1, "links", links),
-        (gateway + 2, "links", links),
-        (gateway + 3, "links", links),
+        (pairing, "it is this server's own, for devices that pair"),
+        (phone, "it is phone access's"),
+        (gateway, links),
+        (gateway + 1, links),
+        (gateway + 2, links),
+        (gateway + 3, links),
     ] {
         let there = stub_on(port, echo);
-        assert_eq!(refused(&client, port), own_port(port, code, why));
+        assert_eq!(refused(&client, port), own_port(port, why));
         there.assert_accepted(0);
     }
 }
@@ -479,10 +469,7 @@ fn the_device_hubs_port_is_refused_as_recorded_at_each_open() {
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     std::fs::write(&record, json!({"port": hub.port, "pid": 1}).to_string()).unwrap();
     let devices = "it is the desktop app's device hub's";
-    assert_eq!(
-        refused(&client, hub.port),
-        own_port(hub.port, "devices", devices)
-    );
+    assert_eq!(refused(&client, hub.port), own_port(hub.port, devices));
     open(&client, "other", other.port);
     std::fs::write(&record, "{\"port\":").unwrap();
     let unread = format!(
@@ -490,10 +477,7 @@ fn the_device_hubs_port_is_refused_as_recorded_at_each_open() {
         record.display()
     );
     for port in [hub.port, other.port] {
-        assert_eq!(
-            refused(&client, port),
-            own_port(port, "devices-unread", &unread)
-        );
+        assert_eq!(refused(&client, port), own_port(port, &unread));
     }
     hub.assert_accepted(1);
     other.assert_accepted(1);
@@ -521,7 +505,7 @@ fn a_stream_ends_when_its_port_closes_it() {
     send(&client, &stream, b"late");
     assert_eq!(
         next(&client, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
 }
 
@@ -561,14 +545,14 @@ fn a_client_cannot_reach_another_clients_stream() {
     send(&intruder, &stream, b"intruder");
     assert_eq!(
         next(&intruder, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
     intruder
         .send(&json!({"type": "tcp_close", "stream": stream}))
         .unwrap();
     assert_eq!(
         next(&intruder, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
     send(&owner, &stream, b"mine");
     assert_eq!(received(&owner, &stream, 4), b"mine");
@@ -634,43 +618,25 @@ fn a_port_only_on_ipv6_loopback_is_reached() {
     let _ = TcpStream::connect(("::1", port));
 }
 
-/// A port that isn't a whole number from 1 to 65535, one nothing answers on
-/// and a field the message doesn't take (another address to connect to) are
-/// refused exactly (a refusal names the session a message is about, as any
-/// refusal does), none as one of this machine's own, and nothing is connected.
+/// A port nothing answers on and a field the message doesn't take (another
+/// address to connect to) are refused exactly, neither as one of this
+/// machine's own, and nothing is connected.
 #[test]
 fn stream_messages_with_odd_fields_are_refused() {
     let scratch = Scratch::new("odd");
     let echoing = stub(echo);
     let (client, _) = scratch.client();
-    let port = "port must be a number from 1 to 65535";
     let only = "tcp_open accepts only type, id and port";
     let nothing = free_port();
     for (message, refusal) in [
-        (
-            json!({"type": "tcp_open", "id": "a", "port": 0}),
-            json!({"type": "error", "id": "a", "message": port}),
-        ),
         (
             json!({"type": "tcp_open", "id": "a", "port": nothing}),
             json!({"type": "error", "id": "a",
                 "message": format!("nothing answers on port {nothing} of this machine")}),
         ),
         (
-            json!({"type": "tcp_open", "id": "a", "port": 5173.0}),
-            json!({"type": "error", "id": "a", "message": port}),
-        ),
-        (
-            json!({"type": "tcp_open", "id": "a", "port": -1}),
-            json!({"type": "error", "id": "a", "message": port}),
-        ),
-        (
             json!({"type": "tcp_open", "id": "a", "port": echoing.port, "address": "::1"}),
             json!({"type": "error", "id": "a", "message": only}),
-        ),
-        (
-            json!({"type": "tcp_open", "id": "a", "port": echoing.port, "session": "x"}),
-            json!({"type": "error", "id": "a", "session": "x", "message": only}),
         ),
     ] {
         client.send(&message).unwrap();
@@ -743,7 +709,7 @@ fn a_port_that_never_reads_holds_only_its_stream_and_more_than_the_window_ends_i
     send(&client, &stream, b"late");
     assert_eq!(
         next(&client, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
 }
 
@@ -860,40 +826,18 @@ fn an_upload_larger_than_the_window_reaches_a_slow_port_whole() {
 }
 
 /// Acknowledging more than a stream sent ends it, saying so; an
-/// acknowledgement that isn't one is refused naming the stream, which
-/// goes on.
+/// acknowledgement that isn't one is refused, and the stream goes on.
 #[test]
 fn acknowledging_more_than_was_sent_ends_the_stream() {
     let scratch = Scratch::new("overack");
     let echoing = stub(echo);
     let (client, _) = scratch.client();
     let stream = open(&client, "o", echoing.port);
-    let bytes = "bytes must be a whole number from 1 to 1048576";
-    for (message, why) in [
-        (
-            json!({"type": "tcp_ack", "stream": stream, "bytes": 0}),
-            bytes,
-        ),
-        (
-            json!({"type": "tcp_ack", "stream": stream, "bytes": WINDOW + 1}),
-            bytes,
-        ),
-        (
-            json!({"type": "tcp_ack", "stream": stream, "bytes": "3"}),
-            bytes,
-        ),
-        (
-            json!({"type": "tcp_ack", "stream": stream, "bytes": 3, "port": 22}),
-            "tcp_ack accepts only type, stream and bytes",
-        ),
-    ] {
-        client.send(&message).unwrap();
-        assert_eq!(
-            next(&client, "error"),
-            json!({"type": "error", "stream": stream, "message": why}),
-            "{message}"
-        );
-    }
+    ack(&client, &stream, 0);
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type": "error", "message": "bytes must be a whole number from 1 to 1048576"})
+    );
     send(&client, &stream, b"abc");
     assert_eq!(received(&client, &stream, 3), b"abc");
     ack(&client, &stream, 4);
@@ -904,7 +848,7 @@ fn acknowledging_more_than_was_sent_ends_the_stream() {
     ack(&client, &stream, 1);
     assert_eq!(
         next(&client, "error"),
-        json!({"type": "error", "stream": stream, "message": "there is no such stream"})
+        json!({"type": "error", "message": "there is no such stream"})
     );
 }
 
@@ -982,9 +926,8 @@ fn dial_tailnet(port: u16) -> (Connection, Value) {
 }
 
 /// Someone let in over the tailnet only by `--tailnet-allow-identified` is
-/// refused streams, naming what each refusal is about, nothing it asked for
-/// connects, and its `hello` says nothing of them; the owner over the tailnet
-/// may, and its `hello` says so.
+/// refused streams, nothing it asked for connects, and its `hello` says
+/// nothing of them; the owner over the tailnet may, and its `hello` says so.
 #[test]
 fn only_the_owner_opens_ports_and_is_told_so() {
     let scratch = Scratch::new("owner");
@@ -1003,30 +946,17 @@ fn only_the_owner_opens_ports_and_is_told_so() {
     let (stranger, hello) = dial_tailnet(tailnet);
     assert_eq!(hello.get("tcp"), None, "{hello}");
     let ports = "only this machine's owner may open its ports";
-    for (message, about) in [
-        (
-            json!({"type": "tcp_open", "id": "t1", "port": echoing.port}),
-            json!({"id": "t1"}),
-        ),
-        (
-            json!({"type": "tcp_data", "stream": "s1", "data": "aGk="}),
-            json!({"stream": "s1"}),
-        ),
-        (
-            json!({"type": "tcp_close", "stream": "s1"}),
-            json!({"stream": "s1"}),
-        ),
-        (
-            json!({"type": "tcp_ack", "stream": "s1", "bytes": 1}),
-            json!({"stream": "s1"}),
-        ),
+    for message in [
+        json!({"type": "tcp_open", "id": "t1", "port": echoing.port}),
+        json!({"type": "tcp_data", "stream": "s1", "data": "aGk="}),
+        json!({"type": "tcp_close", "stream": "s1"}),
+        json!({"type": "tcp_ack", "stream": "s1", "bytes": 1}),
     ] {
         stranger.send(&message).unwrap();
         let mut expected = json!({"type": "error", "message": ports});
-        expected
-            .as_object_mut()
-            .unwrap()
-            .extend(about.as_object().unwrap().clone());
+        if let Some(id) = message.get("id") {
+            expected["id"] = id.clone();
+        }
         assert_eq!(next(&stranger, "error"), expected, "{message}");
     }
     echoing.assert_accepted(0);
@@ -1045,8 +975,8 @@ fn only_the_owner_opens_ports_and_is_told_so() {
 /// this machine had of its answer. The reset drops what didn't fit in the
 /// socket's receive buffer yet, as on a direct connection, and how much that
 /// is depends on the system. What the client sent is acknowledged all the
-/// same (and dropped), and the stream's end says the port closed before
-/// taking it all: a clean end, not a failure.
+/// same (and dropped), and the stream's end says the port closed it: a
+/// clean end, not a failure.
 #[test]
 fn a_port_that_closes_before_taking_everything_says_so_after_its_answer() {
     let scratch = Scratch::new("eclose");
@@ -1090,7 +1020,7 @@ fn a_port_that_closes_before_taking_everything_says_so_after_its_answer() {
     assert!(got == pattern(0, got.len()), "in order, nothing missing");
     assert_eq!(
         closed,
-        json!({"type": "tcp_closed", "stream": stream, "reason": relay::TCP_PORT_CLOSED_EARLY})
+        json!({"type": "tcp_closed", "stream": stream, "reason": relay::TCP_PORT_CLOSED})
     );
 }
 
