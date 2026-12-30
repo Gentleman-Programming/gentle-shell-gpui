@@ -8961,17 +8961,19 @@ fn a_link_in_an_answer_copies_its_address(cx: &mut TestAppContext) {
 }
 
 /// With "Open pages" on the browser outside the app, a link to another
-/// machine itself doesn't open this computer's port: the window is asked, and
-/// refuses it. Any other page still opens outside, and so does this
+/// machine itself doesn't open this computer's port: the window is asked.
+/// Any other page still opens outside, and so does this
 /// computer's own.
 #[gpui::test]
 fn a_link_to_another_machine_itself_stays_out_of_this_browser(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
 
-    const LOCAL: &str = "http://localhost:5173/docs";
+    const LOCAL: &str = "http://localhost:5173/";
+    const ANY: &str = "http://0.0.0.0:5173/";
     const WEB: &str = "https://example.com/guide";
     for (remote, url, outside) in [
         (true, LOCAL, false),
+        (true, ANY, false),
         (true, WEB, true),
         (false, LOCAL, true),
     ] {
@@ -9017,7 +9019,7 @@ fn a_link_to_another_machine_itself_stays_out_of_this_browser(cx: &mut TestAppCo
             assert_eq!(cx.opened_url().as_deref(), Some(url), "remote: {remote}");
             assert!(asked.borrow().is_empty(), "remote: {remote}, {url}");
         } else {
-            assert_eq!(cx.opened_url(), before, "nothing opens outside");
+            assert_eq!(cx.opened_url(), before, "{url} opens outside");
             assert_eq!(*asked.borrow(), [url]);
         }
     }
