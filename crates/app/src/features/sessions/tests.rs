@@ -27,7 +27,7 @@ use super::discovery::{
 };
 use super::manage::{
     ConfirmedFile, DeleteError, RenameError, SessionHome, append_name, blocked, changed_refusal,
-    confirmed_file, delete_blocker, locate_with, read_snapshot, tabs_showing, trash_session,
+    confirmed_file, delete_blocker, locate_with, tabs_showing, trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -3062,5 +3062,5 @@ fn a_pipe_among_the_sessions_is_no_session() {
 #[cfg(unix)]
 #[test]
 fn a_pipe_in_a_snapshots_place_cannot_be_read() {
-    assert!(of_a_pipe(|pipe| read_snapshot(pipe).is_err()));
+    assert!(of_a_pipe(|pipe| super::manage::read_snapshot(pipe).is_err()));
 }
