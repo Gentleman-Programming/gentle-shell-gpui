@@ -303,7 +303,10 @@ impl SessionView {
             legacy_chips_shown,
             &self.extension.rate_limits,
             &self.usage_scope(),
-            *self.local_offset.get_or_init(local_offset_secs),
+            // Read each render, not kept per tab: the offset changes with
+            // daylight saving or a new time zone, and the process-wide cache
+            // behind it already probes at most once a minute.
+            local_offset_secs(),
             now_ms(),
             &|key| language::text(cx, key),
         );
