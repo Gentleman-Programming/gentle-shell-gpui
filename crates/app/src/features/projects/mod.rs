@@ -1580,7 +1580,7 @@ fn rollups_below(
 
 /// The status circles' size, spacing and ring, as the status-circles
 /// mockup draws them.
-const CIRCLE: Rems = rems(10.8 / 16.);
+const CIRCLE: Rems = rems(10. / 16.);
 const CIRCLE_GAP: Pixels = px(4.);
 const CIRCLE_RING: Pixels = px(1.5);
 
