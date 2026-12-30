@@ -2531,18 +2531,20 @@ dependencies = [
 
 [[package]]
 name = "gentle-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
+ "hmac",
  "markdown",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "url",
 ]
 
 [[package]]
 name = "gentle-shell-gpui"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2602,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-server"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6512,7 +6514,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "anyhow",
  "async-channel",
