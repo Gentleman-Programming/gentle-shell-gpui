@@ -10506,3 +10506,256 @@ test('leaving Pages drops what comes late, and leaves no empty tab nor sheet', a
   v.go('#/');
   assert.equal(Boolean(v.sheet()), false);
 });
+
+// The local links of a conversation, each a page of the machine it runs on.
+
+// A conversation of session `a` on `machine`; `link` answers each
+// `POST /api/page-link`. `say` has the agent say `text`, in the file `of`.
+async function linksOf(t, { machine = studio([{ id: 'a', state: 'idle' }]), link = () => answer({ url: LINK }), blocked = false } = {}) {
+  const asked = [];
+  const env = page(t, [machine], async (path, options) => {
+    if (path !== 'api/page-link') return answer({ ok: true, success: true, data: {} });
+    asked.push(JSON.parse(options.body));
+    return link(asked.at(-1));
+  });
+  const tabs = openedTabs(t, blocked);
+  const view = app.conversation(machine.id, 'a');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  const say = async (text, of = 'a.jsonl') => {
+    stream.fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'text', text }] }], state: { sessionFile: of } });
+    await settled();
+  };
+  return { ...env, view, stream, asked, tabs, say,
+    links: () => byTag(env.root, 'A').filter((a) => a.getAttribute('role') === 'link'),
+    foot: () => textOf(ofClass(env.root, 'pages-foot')[0]),
+    sheet: () => ofClass(env.appEl, 'sheet')[0] };
+}
+// The tabs the page opens from here on, with where each was sent.
+function openedTabs(t, blocked = false) {
+  const tabs = [];
+  globalThis.window = { ...globalThis.window, open: () => {
+    if (blocked) return null;
+    const sent = [];
+    const tab = { sent, opener: globalThis.window, closed: false, close() { this.closed = true; }, location: { replace: (to) => sent.push(to) } };
+    tabs.push(tab);
+    return tab;
+  } };
+  t.after(() => { delete globalThis.window; });
+  return tabs;
+}
+const remote = (sessions = [{ id: 'a', state: 'idle' }]) => ({ id: BOX, name: 'box', os: 'linux', status: 'connected', sessions });
+
+test('a local link in a conversation opens the page of the machine it runs on, saying which and the port', async (t) => {
+  for (const [machine, sent, name] of [[studio([{ id: 'a', state: 'idle' }]), {}, ':5173 · studio'], [remote(), { machine: BOX }, ':5173 · box']]) {
+    await t.test(name, async (each) => {
+      let give;
+      const v = await linksOf(each, { machine, link: () => new Promise((done) => { give = done; }) });
+      await v.say('It is [ready](http://localhost:5173/docs?a=1#top).');
+      assert.equal(v.foot(), '');
+      v.links()[0].click();
+      assert.equal(v.tabs.length, 1, 'opened in the tap itself');
+      assert.deepEqual([v.tabs[0].opener, v.tabs[0].sent], [null, []]);
+      assert.deepEqual(v.asked, [{ ...sent, port: 5173, path: '/docs?a=1#top' }]);
+      assert.equal(v.foot(), `Asking for a link to ${name}…`);
+      v.links()[0].click();
+      assert.deepEqual([v.tabs.length, v.asked.length], [1, 1], 'a double tap opens one');
+      give(answer({ url: LINK }));
+      await settled();
+      assert.deepEqual([v.tabs[0].sent, v.tabs[0].closed, v.foot()], [[LINK], false, '']);
+      assert.equal(all(v.root).some((n) => [n.data, ...(n.attrs?.values() ?? [])].some((text) => text?.includes('c0de'))), false, 'the link is written nowhere');
+    });
+  }
+});
+
+test('a local address the phone can’t open says why, and opens nothing', async (t) => {
+  const v = await linksOf(t);
+  await v.say('[a](https://localhost:5173/x) [b](http://app.localhost:3000) [c](http://me:pw@localhost:3000)');
+  for (const [at, said] of ['Couldn’t open https://localhost:5173: Only http pages of a machine open from here, not https ones.',
+    'Couldn’t open http://app.localhost:3000: Only pages at localhost, 127.0.0.1, [::1] or 0.0.0.0 open from here.',
+    'Couldn’t open http://localhost:3000: An address with a user or a password doesn’t open from here.'].entries()) {
+    await v.links()[at].click();
+    assert.ok(v.foot().startsWith(said), v.foot());
+  }
+  assert.deepEqual([v.asked, v.tabs], [[], []]);
+  await buttonNamed(v.root, 'Close').click();
+  assert.equal(v.foot(), '');
+});
+
+test('a local link that fails says it in the conversation as Pages does, and leaves no empty tab', async (t) => {
+  const refusals = [{ error: 'nothing answers', reason: 'no-answer' }, { error: LINKS_OFF }];
+  const v = await linksOf(t, { machine: remote(), link: () => answer(refusals.shift()) });
+  await v.say('http://localhost:5173');
+  await v.links()[0].click();
+  await settled();
+  assert.match(v.foot(), /^Couldn’t open :5173 · box: Nothing answers on that port\./);
+  await v.links()[0].click();
+  await settled();
+  assert.match(v.foot(), /turn on “Share links between my devices”/);
+  assert.deepEqual(v.tabs.map(({ closed, sent }) => [closed, sent]), [[true, []], [true, []]]);
+});
+
+test('with every address taken, a local link of a conversation lets the owner choose which page goes', async (t) => {
+  const taken = [{ port: 5173, url: 'https://studio.tail.ts.net:8444' }, { port: 9, machine: BOX, url: 'https://studio.tail.ts.net:8445' }];
+  const v = await linksOf(t, { link: ({ replace }) => answer(replace ? { url: LINK } : { error: 'full', pages: taken }) });
+  app.state.machines.push(remote([]));
+  await v.say('http://localhost:3000/a');
+  await v.links()[0].click();
+  await settled();
+  assert.equal(v.tabs[0].closed, true);
+  assert.match(textOf(v.sheet()), /gives its address to :3000 · studio:/);
+  assert.deepEqual(ofClass(v.sheet(), 'opt').map((b) => b.getAttribute('aria-label')), ['Replace Port 5173 · studio', 'Replace Port 9 · box']);
+  await ofClass(v.sheet(), 'opt')[1].click();
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { port: 3000, path: '/a', replace: { machine: BOX, port: 9 } });
+  assert.deepEqual(v.tabs[1].sent, [LINK]);
+});
+
+test('with no tab, a conversation offers the link to tap, and it goes once used', async (t) => {
+  const v = await linksOf(t, { blocked: true });
+  await v.say('http://localhost:5173');
+  v.stream.fire('open', {}); // its timer isn't one of those below
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await v.links()[0].click();
+  await settled();
+  const offered = () => byTag(v.root, 'A').find((a) => a.getAttribute('href') === LINK);
+  assert.equal(textOf(offered()), 'Open :5173 · studio');
+  await offered().fire('click');
+  t.mock.timers.tick(1);
+  assert.equal(offered(), undefined);
+});
+
+test('leaving a conversation, or its session going to another, drops what was opening', async (t) => {
+  const waiting = [];
+  const v = await linksOf(t, { link: () => new Promise((done) => { waiting.push(done); }) });
+  await v.say('http://localhost:5173');
+  v.links()[0].click();
+  // The same conversation again, as after the phone slept: it goes on.
+  await v.say('http://localhost:5173 still');
+  assert.match(v.foot(), /Asking for a link/);
+  await v.say('another one, http://localhost:4000', 'b.jsonl');
+  assert.deepEqual([v.foot(), v.tabs[0].closed], ['', true]);
+  waiting.shift()(answer({ error: 'late' }));
+  await settled();
+  assert.equal(v.foot(), '');
+  v.links()[0].click();
+  assert.equal(v.asked.at(-1).port, 4000, 'and the next one opens');
+  v.view.leave();
+  assert.equal(v.tabs[1].closed, true);
+  waiting.shift()(answer({ url: LINK }));
+  await settled();
+  assert.deepEqual([v.tabs[1].sent, v.foot()], [[], '']);
+});
+
+test('what a subagent answered, what came before and a table in a conversation open their local links too', async (t) => {
+  const v = await linksOf(t, { machine: remote() });
+  const table = { id: 't', version: 1, kind: 'table', spec: { columns: [{ key: 'url', type: 'link' }], rows: [{ cells: { url: 'http://localhost:2' } }] } };
+  v.stream.fire('snapshot', { messages: [
+    { role: 'custom', customType: 'gentle-agents.result', content: 'Done: http://localhost:1', details: { gentleAgents: { agent: 'worker', status: 'completed' } } },
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'g', name: 'gentle_ui', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 'g', content: '', details: table },
+  ] });
+  await settled();
+  await ofClass(v.root, 'custom')[0].childNodes[0].click();
+  assert.equal(v.links().length, 2);
+  for (const link of v.links()) {
+    await link.click();
+    await settled();
+  }
+  assert.deepEqual(v.asked, [{ machine: BOX, port: 1, path: '/' }, { machine: BOX, port: 2, path: '/' }]);
+});
+
+test('Command center: a card’s local links open the page of its own machine, and another card drops them', async (t) => {
+  const asked = [];
+  let give;
+  const machines = [boxed([doing('w', 'working', { subagents: { shown: [{ id: 'k', name: 'Kid', state: 'finished' }], more: 0, rev: 1 } })]),
+    boxed([doing('r', 'working')], { id: BOX, name: 'box', host: false })];
+  const c = centerOf(t, machines, (path, body) => {
+    assert.equal(path, 'api/page-link');
+    asked.push(body);
+    return new Promise((done) => { give = done; });
+  });
+  const tabs = openedTabs(t);
+  Object.assign(c.details, { w: { ...card, said: '[here](http://localhost:5173)' }, r: { ...card, said: '[there](http://localhost:5173)' },
+    'w/k': { subagent: { id: 'k', name: 'Kid', state: 'finished', needs: 'nothing', said: 'http://localhost:9' } } });
+  const link = () => byTag(c.panel(), 'A').find((a) => a.getAttribute('role') === 'link');
+  const foot = () => textOf(ofClass(c.root, 'pages-foot')[0]);
+  const row = (machine, id) => classed(c.root, 'center-row').find((one) => one.getAttribute('data-key') === `row-${machine}\n${id}`);
+  await c.tap(row('m', 'w'));
+  link().click();
+  assert.equal(foot(), 'Asking for a link to :5173 · studio…');
+  await c.tap(row(BOX, 'r'));
+  assert.deepEqual([foot(), tabs[0].closed], ['', true]);
+  give(answer({ url: LINK }));
+  await settled();
+  assert.deepEqual(tabs[0].sent, []);
+  link().click();
+  assert.equal(foot(), 'Asking for a link to :5173 · box…');
+  give(answer({ url: LINK }));
+  await settled();
+  assert.deepEqual(tabs[1].sent, [LINK]);
+  await c.tap(hanging(c)[0]);
+  link().click();
+  assert.deepEqual(asked, [{ port: 5173, path: '/' }, { machine: BOX, port: 5173, path: '/' }, { port: 9, path: '/' }]);
+  c.view.leave();
+  assert.equal(tabs[2].closed, true);
+});
+
+test('a local address a tool printed opens the page of the session’s machine, also while it runs', async (t) => {
+  const v = await linksOf(t, { machine: remote() });
+  const call = (id) => ({ type: 'toolCall', id, name: 'bash', arguments: { command: 'curl http://localhost:1' } });
+  v.stream.fire('snapshot', { messages: [
+    { role: 'bashExecution', command: 'npm run dev', output: 'on http://localhost:2' },
+    { role: 'custom', customType: 'gentle-jobs.notice', content: 'on http://localhost:3', details: {} },
+    { role: 'custom', customType: 'gentle-ui.event', content: 'on http://localhost:9', details: {} },
+    { role: 'assistant', content: [call('b')] },
+  ], state: { isStreaming: true } });
+  await settled();
+  for (const row of ofClass(v.root, 'tool')) await byTag(row, 'BUTTON')[0].click();
+  assert.deepEqual(v.links().map(textOf), ['http://localhost:2', 'http://localhost:3'], 'what a tool was given is text');
+  v.stream.fire('record', { type: 'tool_execution_update', toolCallId: 'b', partialResult: { content: [{ type: 'text', text: 'ready on http://localhost:4/' }] } });
+  await settled();
+  for (const link of v.links()) {
+    await link.click();
+    await settled();
+  }
+  assert.deepEqual(v.asked, [2, 3, 4].map((port) => ({ machine: BOX, port, path: '/' })));
+});
+
+test('a notice opened in the conversation says only its own words, and how much is cut of a long one', async (t) => {
+  const v = await linksOf(t);
+  const long = Array.from({ length: 401 }, (_, i) => `line ${i}`).join('\n');
+  v.stream.fire('snapshot', { messages: ['short', long].map((content) => ({ role: 'custom', customType: 'gentle-ui.event', content, details: {} })) });
+  await settled();
+  const [short, cut] = ofClass(v.root, 'custom');
+  for (const row of [short, cut]) await byTag(row, 'BUTTON')[0].click();
+  assert.equal(ofClass(short, 'tool-detail')[0].textContent, 'short');
+  assert.match(ofClass(cut, 'tool-detail')[0].textContent, /^The first 400 of 401 linesline 0\n/);
+});
+
+// On the host's own computer `localhost` is right as it is: the way it always
+// opened stays while links are off, and only then.
+for (const [what, { machine, at = 'http://127.0.0.1:47472/', error, link = 'http://localhost:5173/a?b#c' }, direct] of [
+  ['links off, on the host itself, by its number', { error: LINKS_OFF, link: 'http://127.0.0.1:5173/a?b#c' }, true],
+  ['links off, on the host itself', { error: LINKS_OFF }, true],
+  ['links off, on another device', { at: 'https://studio.example.ts.net/', error: LINKS_OFF }, false],
+  ['links off, a session of another machine', { machine: remote(), error: LINKS_OFF }, false],
+  ['nothing answers there', { error: 'nothing answers' }, false],
+]) {
+  test(`a local link the host refuses, ${what}: ${direct ? 'opens directly' : 'opens nothing'}`, async (t) => {
+    const v = await linksOf(t, { machine, link: () => answer({ error }) });
+    globalThis.location = { href: at };
+    t.after(() => { delete globalThis.location; });
+    await v.say(`[app](${link})`);
+    await v.links()[0].click();
+    await settled();
+    const [tab] = v.tabs;
+    assert.deepEqual([tab.sent, tab.closed], direct ? [[link], false] : [[], true]);
+    assert.equal(v.foot() === '', direct, v.foot());
+  });
+}
+
+test('what a conversation says of a local link is in line with its message box at every width', () => {
+  const sides = /max\(var\(--gap\), calc\(\(100% - var\(--col\)\) \/ 2\)\)/;
+  assert.equal(rule('.tx ~ .pages-foot').match(sides)?.[0], rule('.composer').match(sides)[0]);
+});

@@ -6,6 +6,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
+import { localAddress, outputLinks } from './links.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 import * as rules from './profiles.js';
@@ -2532,8 +2533,9 @@ export function center(was) {
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
     h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, to, pasteImage, submit)), note, panel, forYou, failed, finding, boxes, air.el);
+  const pages = pageOpener(); // of the local links of the card
   const main = h('main', { class: 'session-page' },
-    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, last, sections.nav);
+    h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, pages.foot, last, sections.nav);
   screen.replaceChildren(main);
 
   const keyOf = (target) => (target ? key(target.machine, target.session) + (target.agent ? `\n${target.agent}` : '') : '');
@@ -2761,6 +2763,7 @@ export function center(was) {
     }
     own = null; // its words are still in its draft
     answered = null;
+    pages.drop();
     if (!chosen) before = scroll.scrollTop;
     // Back from one of its subagents, their list is as it was.
     if (target?.machine !== chosen?.machine || target?.session !== chosen?.session) wholeCrew = false;
@@ -3034,6 +3037,7 @@ export function center(was) {
     if (q?.req.id === answered.id) return;
     answered = null;
     if (q || input.value.trim()) return;
+    pages.drop();
     const [next] = needing();
     chosen = next ? { machine: next.machine.id, session: next.session.id } : null;
     openCards(chosen ? [chosen] : []);
@@ -3147,7 +3151,7 @@ export function center(was) {
     } }, ui(whole ? 'center_said_less' : 'center_said_more'))];
   }
   const askedText = (text) => longText('asked', text, h('p', { class: 'center-line said' }, text));
-  const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text)));
+  const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text, pages.linksOf(chosen.machine))));
   const stepList = (steps) => h('ul', { class: 'subagent-steps' }, steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
     state !== 'done' && h('span', {}, ui(`center_step_${state}`)))));
 
@@ -3439,6 +3443,7 @@ export function center(was) {
       left = true;
       if (centerScreen === screenOf) centerScreen = null;
       picker?.close();
+      pages.drop();
       stopTick();
       air.clear();
       document.removeEventListener('visibilitychange', seen);
@@ -3712,7 +3717,7 @@ function diffList(rows, label) {
     rows.map((r) => h('li', { class: r.kind }, h('span', { class: 'ln' }, r.num), h('span', { class: 'sg' }, r.sign), h('span', {}, r.text))));
 }
 
-function outputBlock(output) {
+function outputBlock(output, openLocal) {
   if (!output || !output.trim()) return null;
   let lines = output.replace(/\n+$/, '').split('\n');
   const total = lines.length;
@@ -3721,22 +3726,22 @@ function outputBlock(output) {
     lines = lines.slice(-OUTPUT_LINES);
     note = h('p', { class: 'line' }, `Showing the last ${OUTPUT_LINES} of ${total.toLocaleString()} lines`);
   }
-  return [note, h('pre', { 'aria-label': 'Output' }, lines.join('\n'))];
+  return [note, h('pre', { 'aria-label': 'Output' }, outputLinks(lines.join('\n'), openLocal))];
 }
 
 // The full arguments and output of an expanded tool call.
-function toolDetail(item) {
+function toolDetail(item, openLocal) {
   const diff = item.name === 'edit' && typeof item.details?.diff === 'string' ? diffRows(item.details.diff) : null;
   const input = argsText(item);
   return [
     input ? h('pre', { class: 'in', 'aria-label': 'Arguments' }, input) : null,
-    diff ? diffList(diff, 'Diff') : outputBlock(item.output),
+    diff ? diffList(diff, 'Diff') : outputBlock(item.output, openLocal),
   ].flat().filter(Boolean);
 }
 
 // Collapsed to one line; a tap shows the arguments and output until tapped
 // again. `expanded` holds the open calls' ids, so re-renders keep them open.
-function toolRow(item, expanded, reveal, fetchImage) {
+function toolRow(item, expanded, { reveal, fetchImage, openLocal }) {
   const { name, subject, result } = toolLine(item);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -3759,7 +3764,7 @@ function toolRow(item, expanded, reveal, fetchImage) {
     else expanded.delete(key);
     button.setAttribute('aria-expanded', String(open));
     detail.hidden = !open;
-    detail.replaceChildren(...(open ? toolDetail(item) : []));
+    detail.replaceChildren(...(open ? toolDetail(item, openLocal) : []));
   }
   const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage, item.held), detail);
   show(expanded.has(key));
@@ -3906,7 +3911,7 @@ export function customLook(kind, details) {
 
 // An extension's message, folded like a tool call: its title, badge and
 // first line; a tap shows all of it.
-function customRow(item, expanded, reveal) {
+function customRow(item, expanded, reveal, openLocal) {
   const look = customLook(item.customType, item.details);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -3929,12 +3934,13 @@ function customRow(item, expanded, reveal) {
     button.setAttribute('aria-expanded', String(open));
     detail.hidden = !open;
     if (!open) return detail.replaceChildren();
-    if (look.body === 'markdown') return detail.replaceChildren(h('div', { class: 'md' }, markdown(item.text)));
+    if (look.body === 'markdown') return detail.replaceChildren(h('div', { class: 'md' }, markdown(item.text, openLocal)));
     const lines = String(item.text).replace(/\n+$/, '').split('\n');
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
-    detail.replaceChildren(
+    detail.replaceChildren();
+    append(detail, [
       lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, `${look.body === 'tail' ? 'The last' : 'The first'} ${OUTPUT_LINES} of ${lines.length.toLocaleString()} lines`) : null,
-      h('pre', {}, shown.join('\n')));
+      h('pre', {}, look.body === 'tail' ? outputLinks(shown.join('\n'), openLocal) : shown.join('\n'))]);
   }
   const row = h('div', { class: 'tool custom' }, button, detail);
   show(expanded.has(key));
@@ -3962,7 +3968,8 @@ export function todoProgress(tasks) {
 }
 
 // `ctx.surfaces` holds the surfaces by id, the latest version of each, and
-// `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with.
+// `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with;
+// `ctx.openLocal` opens the page of a local link (links.js).
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user': {
@@ -3977,7 +3984,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
       const say = (error) => {
         const text = texts.join('\n\n').trim();
         texts = [];
-        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
+        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text, ctx.openLocal) : null, error ? h('p', { class: 'fail' }, error) : null));
       };
       const shown = thoughtsShown();
       item.blocks.forEach((b, i) => {
@@ -3994,11 +4001,11 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         const { snap } = ctx.surfaces.get(item.surface);
         return h('div', { class: 'genui' }, surface(snap, ctx.surfaceCtx?.(snap) || {}));
       }
-      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
+      return toolRow(item, expanded, ctx);
     case 'shell':
-      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
+      return toolRow(item, expanded, ctx);
     case 'custom':
-      return customRow(item, expanded, ctx.reveal);
+      return customRow(item, expanded, ctx.reveal, ctx.openLocal);
     case 'notice':
       return h('p', { class: `line ${item.tone || ''}` }, item.text);
     case 'worked':
@@ -4471,12 +4478,16 @@ export function conversation(machineId, sessionId) {
   const images = []; // {type, mimeType, data, url} waiting to be sent
   const files = []; // {name, size, blob, path} waiting too; `path` once the session's machine has it
   let sending = []; // those of them on their way
+  const pages = pageOpener(); // of its local links
+  const openLocal = pages.linksOf(machineId);
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
+    openLocal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
+      openLocal,
       send: async (changes, summary, spec) => {
         // The surface on screen may be another conversation's by now.
         if (c.switching || c.replaced) throw new Error(ui('switching'));
@@ -4542,7 +4553,7 @@ export function conversation(machineId, sessionId) {
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
-      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, pages.foot, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -5810,6 +5821,8 @@ export function conversation(machineId, sessionId) {
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        // The session's is another conversation now: what one opens isn't said there.
+        if (c.loaded && c.state?.sessionFile !== snap?.state?.sessionFile) pages.drop();
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -5904,6 +5917,7 @@ export function conversation(machineId, sessionId) {
       stopTick();
       stopPoll();
       sheetOpen?.();
+      pages.drop();
       resized.disconnect();
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);
@@ -7250,7 +7264,123 @@ const pageReason = (reason, why) => {
 };
 const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`].filter(Boolean).join(' · ');
 // With its machine (`on`) when it isn't the host.
-const pageName = (page) => [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
+const pageName = (page) => page.called || [page.project, pageDetail(page), page.on].filter(Boolean).join(' · ');
+
+// The page on `port` of machine `id` for one of its links, whose label may say
+// another: called by its port and its machine alone, the host too, which its
+// `path` could push out of sight.
+function linkedPage(port, id = HOST, path) {
+  const machine = id === HOST ? hostMachine() : findSession(id).machine;
+  const on = machine?.center?.name || machine?.name || (id === HOST ? hostName() : id);
+  return { port, path, on, machine: id === HOST || machine?.host ? undefined : id, called: `:${port} · ${on}` };
+}
+
+// What opens the pages of a screen and says how it goes in `foot`, which the
+// screen puts where it is in sight. `known(port, machine)`: a page as the
+// screen knows it. Without it, the pages are those of its local links, which
+// `linksOf` a machine opens (links.js), and what is said of them can be closed.
+// `drop` gives up what is under way.
+function pageOpener(known) {
+  let asking = null; // while a link is asked for: {tab}, the one waiting for it
+  let expiry = 0;
+  let sheet = null;
+  const foot = h('div', { class: 'foot pages-foot', hidden: true });
+
+  // What came of the last tap.
+  function say(...what) {
+    clearTimeout(expiry);
+    refill(foot, [what, !known && what.length > 0 && !asking && h('button', { class: 'ghost', type: 'button', onclick: () => say() }, ui('workspace_dismiss'))]);
+    foot.hidden = !what.length;
+  }
+
+  // Say `page` wasn't opened, and why; `more`, what to do about it.
+  const refuse = (page, error, more) => say(h('p', { class: 'err', role: 'alert' }, ui('pages_refused', { page, error })), more && h('p', { class: 'hint' }, more));
+
+  const linksOf = (machine) => ({ port, path, url, reason, address }) => {
+    if (!reason) open({ ...linkedPage(port, machine, path), local: url });
+    else if (!asking) refuse(address, pageReason(reason));
+  };
+
+  // Open `page`, in the place of the one at `replace`, {machine, port}, when
+  // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
+  async function open(page, replace) {
+    if (asking) return;
+    const tab = window.open('', '_blank');
+    // The page never gets a way back to this one.
+    if (tab) tab.opener = null;
+    const ask = { tab };
+    asking = ask;
+    const name = pageName(page);
+    say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
+    let url;
+    try {
+      ({ url } = await request('api/page-link', { machine: page.machine, port: page.port, path: page.path || '/', replace }));
+    } catch (failed) {
+      if (asking !== ask) return;
+      asking = null;
+      const off = failed.message.startsWith(LINKS_OFF);
+      // On the host's own computer its sessions' links are right as they are:
+      // with links off they open as they always did.
+      if (off && tab && page.local && !page.machine && localAddress(globalThis.location?.href)) {
+        tab.location.replace(page.local);
+        say();
+        return;
+      }
+      tab?.close();
+      if (failed.pages) {
+        say();
+        choose(page, failed.pages);
+      } else if (replace && failed.message.includes(REPLACE_GONE)) say(h('p', { class: 'err', role: 'alert' }, ui('pages_changed', { page: name })));
+      else refuse(name, pageReason(failed.reason, failed.message), off && ui('pages_off_body'));
+      return;
+    }
+    if (asking !== ask) return;
+    asking = null;
+    if (tab && !tab.closed) {
+      tab.location.replace(url);
+      say();
+    } else offer(page, url);
+  }
+
+  // The link to `page` for the owner's own tap, while it opens it.
+  function offer(page, url) {
+    const name = pageName(page);
+    const another = () => h('button', { class: 'btn sec', type: 'button', 'data-key': 'page-another', onclick: () => open(page) }, ui('pages_link_another'));
+    const over = () => say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_over', { page: name })), another());
+    say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_ready')),
+      // After the tap, which still needs it.
+      h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer', onclick: () => setTimeout(over, 0) }, ui('pages_link_open', { page: name })),
+      another());
+    expiry = setTimeout(over, LINK_LASTS);
+  }
+
+  // Every address has a page, those in `taken`: which one goes for `page`.
+  function choose(page, taken) {
+    const choice = ({ machine: id, port: number, url }) => {
+      const old = (known || linkedPage)(number, id);
+      const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
+      const address = url.replace(/^https?:\/\//, '');
+      return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
+        open(page, { machine: id || HOST, port: number });
+        sheet.close();
+      } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
+    };
+    sheet = openSheet(ui('pages_full_title'), [
+      h('p', { class: 'msg' }, ui('pages_full_body', { page: pageName(page) })),
+      h('ul', { class: 'opts' }, taken.map(choice)),
+    ], { closeLabel: ui('workspace_dismiss'), lang: botLang });
+  }
+
+  function drop() {
+    clearTimeout(expiry);
+    asking?.tab?.close();
+    asking = null;
+    sheet?.close();
+    say();
+  }
+
+  return { foot, open, linksOf, drop };
+}
 
 function pagesScreen() {
   let left = false; // the screen was left: ignore what still comes back
@@ -7259,11 +7389,8 @@ function pagesScreen() {
   let others = []; // those with their {id, name, os}, in the list's order
   let unlisted = ''; // why those couldn't be read
   let looking = false;
-  let asking = null; // while a link is asked for: {tab}, the one waiting for it
-  let expiry = 0;
-  let sheet = null;
   const list = h('div', {});
-  const foot = h('div', { class: 'foot pages-foot', hidden: true });
+  const { foot, open, drop } = pageOpener((port, id) => known(port, id));
   const wrong = h('p', { class: 'err', id: 'pages-port-wrong', role: 'alert' });
   const text = { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' };
   const port = h('input', { ...text, inputmode: 'numeric', 'aria-describedby': 'pages-port-wrong' });
@@ -7392,84 +7519,11 @@ function pagesScreen() {
     machine.hidden = choices.length === 1;
   }
 
-  // What came of the last tap, in sight wherever the list is.
-  function say(...what) {
-    clearTimeout(expiry);
-    refill(foot, what);
-    foot.hidden = !what.length;
-  }
-
-  // Open `page`, in the place of the one at `replace`, {machine, port}, when
-  // the owner chose it. Called in the tap itself: Safari opens no tab after a wait.
-  async function open(page, replace) {
-    if (asking) return;
-    const tab = window.open('', '_blank');
-    // The page never gets a way back to this one.
-    if (tab) tab.opener = null;
-    asking = { tab };
-    const name = pageName(page);
-    say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
-    let url;
-    try {
-      ({ url } = await request('api/page-link', { machine: page.machine, port: page.port, path: page.path || '/', replace }));
-    } catch (failed) {
-      if (left) return;
-      asking = null;
-      tab?.close();
-      if (failed.pages) {
-        say();
-        choose(page, failed.pages);
-      } else {
-        const changed = replace && failed.message.includes(REPLACE_GONE);
-        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: pageReason(failed.reason, failed.message) })),
-          failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
-      }
-      return;
-    }
-    if (left) return;
-    asking = null;
-    if (tab && !tab.closed) {
-      tab.location.replace(url);
-      say();
-    } else offer(page, url);
-  }
-
-  // The link to `page` for the owner's own tap, while it opens it.
-  function offer(page, url) {
-    const name = pageName(page);
-    const another = () => h('button', { class: 'btn sec', type: 'button', 'data-key': 'page-another', onclick: () => open(page) }, ui('pages_link_another'));
-    const over = () => say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_over', { page: name })), another());
-    say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_ready')),
-      // After the tap, which still needs it.
-      h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer', onclick: () => setTimeout(over, 0) }, ui('pages_link_open', { page: name })),
-      another());
-    expiry = setTimeout(over, LINK_LASTS);
-  }
-
-  // Every address has a page, those in `taken`: which one goes for `page`.
-  function choose(page, taken) {
-    const choice = ({ machine: id, port: number, url }) => {
-      const old = known(number, id);
-      const name = old.project ? pageName(old) : [ui('pages_port_named', { port: number }), old.on].filter(Boolean).join(' · ');
-      const address = url.replace(/^https?:\/\//, '');
-      return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
-        open(page, { machine: id || HOST, port: number });
-        sheet.close();
-      } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
-    };
-    sheet = openSheet(ui('pages_full_title'), [
-      h('p', { class: 'msg' }, ui('pages_full_body', { page: pageName(page) })),
-      h('ul', { class: 'opts' }, taken.map(choice)),
-    ], { closeLabel: ui('workspace_dismiss'), lang: botLang });
-  }
-
   look();
   return {
     leave() {
       left = true;
-      clearTimeout(expiry);
-      asking?.tab?.close();
-      sheet?.close();
+      drop();
     },
   };
 }

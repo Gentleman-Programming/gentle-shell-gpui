@@ -6,6 +6,7 @@
 // reader's edit back as the desktop does, a `/gentle-ui:event` message.
 
 import { h, s } from './dom.js';
+import { linkTo } from './links.js';
 
 // The theme's named colors.
 const COLORS = {
@@ -48,7 +49,8 @@ export function eventMessage(snap, changes, summary, spec) {
 }
 
 // `snap` as a card. `ctx.send(changes, summary, spec)` sends an edit;
-// `ctx.expand(title, build)` shows `build()` full screen.
+// `ctx.expand(title, build)` shows `build()` full screen; `ctx.openLocal` opens
+// a local link (links.js).
 export function surface(snap, ctx = {}) {
   const body = h('div', { class: `surf-body ${snap.kind}` });
   let view;
@@ -79,7 +81,7 @@ function render(snap, ctx) {
     case 'sequence': return sequenceView(spec);
     case 'erd': return erdView(spec);
     case 'timeline': return timelineView(spec);
-    case 'table': return tableView(spec);
+    case 'table': return tableView(spec, ctx);
     case 'chart': return chartView(spec);
     case 'checklist': return checklistView(snap, ctx);
     case 'kanban': return kanbanView(snap, ctx);
@@ -512,14 +514,14 @@ function timelineView(spec) {
 // ---------------------------------------------------------------------------
 // Table
 
-function cellView(value, type) {
+function cellView(value, type, ctx) {
   const text = str(value);
   if (type === 'status') return h('span', { class: `status-chip ${text.toLowerCase().replace(/[^a-z]+/g, '-')}` }, text);
-  if (type === 'link' && /^https?:\/\//i.test(text)) return h('a', { href: text, target: '_blank', rel: 'noopener noreferrer' }, text);
+  if (type === 'link' && /^https?:\/\//i.test(text)) return linkTo(text, text, ctx.openLocal);
   return text;
 }
 
-function tableView(spec) {
+function tableView(spec, ctx) {
   const columns = arr(spec.columns).filter((c) => c && c.key != null);
   let rows = arr(spec.rows);
   if (spec.sort?.column) {
@@ -536,7 +538,7 @@ function tableView(spec) {
   return h('div', { class: 'tbl', role: 'region', 'aria-label': 'Table', tabindex: '0' },
     h('table', {},
       h('thead', {}, h('tr', {}, columns.map((c) => h('th', { style: align(c) ? `text-align:${align(c)}` : null }, str(c.label || c.key))))),
-      h('tbody', {}, rows.map((r) => h('tr', {}, columns.map((c) => h('td', { style: align(c) ? `text-align:${align(c)}` : null }, cellView(r?.cells?.[c.key], c.type))))))));
+      h('tbody', {}, rows.map((r) => h('tr', {}, columns.map((c) => h('td', { style: align(c) ? `text-align:${align(c)}` : null }, cellView(r?.cells?.[c.key], c.type, ctx))))))));
 }
 
 // ---------------------------------------------------------------------------
