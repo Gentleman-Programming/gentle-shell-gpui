@@ -134,6 +134,19 @@ impl Workspace {
                                 remote::refresh_bots(&target_owned, cx)
                             }))
                     })
+                    .when(
+                        retry
+                            && self.is_nav_highlighted(
+                                &NavRow::BotRetry {
+                                    target: target.to_owned(),
+                                }
+                                .key(),
+                            ),
+                        |row| {
+                            row.bg(ui::petal().opacity(0.18))
+                                .child(self.reveal_highlight(None))
+                        },
+                    )
                     .test_support(),
             );
         }
@@ -211,6 +224,18 @@ impl Workspace {
             return Vec::new();
         }
         let mut rows = Vec::new();
+        // A bots list that failed draws its retry: the keyboard reaches it
+        // too. A search hides that note, so no row for it then.
+        let listing_failed = machine.is_some_and(|machine| {
+            machine.state == MachineState::Connected
+                && machine.bots.supported
+                && machine.bots.list_failed
+        });
+        if listing_failed && !searching {
+            rows.push(NavRow::BotRetry {
+                target: target.to_owned(),
+            });
+        }
         for id in listed {
             let key: BotKey = (target.to_owned(), id);
             rows.push(NavRow::Bot {
@@ -240,15 +265,26 @@ impl Workspace {
         } else {
             count.min(bots::VISIBLE_ASSIGNMENTS)
         };
-        let mut rows: Vec<NavRow> = inbox
-            .into_iter()
-            .flat_map(|inbox| inbox.records.iter().rev().take(shown))
-            .map(|record| NavRow::Assignment {
+        let mut rows: Vec<NavRow> = Vec::new();
+        // A history that failed with nothing to show draws its retry.
+        if count == 0
+            && inbox.is_some_and(|inbox| matches!(inbox.history, AssignmentHistory::Failed))
+        {
+            rows.push(NavRow::AssignmentRetry {
                 target: target.clone(),
                 bot: bot.clone(),
-                assignment: record.id.clone(),
-            })
-            .collect();
+            });
+        }
+        rows.extend(
+            inbox
+                .into_iter()
+                .flat_map(|inbox| inbox.records.iter().rev().take(shown))
+                .map(|record| NavRow::Assignment {
+                    target: target.clone(),
+                    bot: bot.clone(),
+                    assignment: record.id.clone(),
+                }),
+        );
         if shown < count {
             rows.push(NavRow::ShowAll {
                 target: target.clone(),
@@ -585,6 +621,20 @@ impl Workspace {
                                 remote::refresh_assignments(&retry.0, &retry.1, cx)
                             }))
                     })
+                    .when(
+                        failed
+                            && self.is_nav_highlighted(
+                                &NavRow::AssignmentRetry {
+                                    target: target.to_owned(),
+                                    bot: bot.to_owned(),
+                                }
+                                .key(),
+                            ),
+                        |row| {
+                            row.bg(ui::petal().opacity(0.18))
+                                .child(self.reveal_highlight(None))
+                        },
+                    )
                     .test_support()
                     .into_any_element(),
             );

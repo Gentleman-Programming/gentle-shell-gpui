@@ -69,6 +69,13 @@ pub(in super::super) enum NavRow {
         target: String,
         bot: String,
     },
+    BotRetry {
+        target: String,
+    },
+    AssignmentRetry {
+        target: String,
+        bot: String,
+    },
 }
 
 impl NavRow {
@@ -107,6 +114,10 @@ impl NavRow {
             }
             NavRow::ShowAll { target, bot } => format!("all:{target}:{bot}"),
             NavRow::NewAssignment { target, bot } => format!("new:{target}:{bot}"),
+            NavRow::BotRetry { target } => format!("bot-retry:{target}"),
+            NavRow::AssignmentRetry { target, bot } => {
+                format!("assignment-retry:{target}:{bot}")
+            }
         }
     }
 }
@@ -150,6 +161,10 @@ pub(in super::super) struct TabList {
     /// The row keys as they were last settled, so a row that disappears can
     /// hand the highlight to the nearest one that is still there.
     last_rows: RefCell<Vec<String>>,
+    /// Groups folded from the header while browsing: an explicit fold wins
+    /// over the automatic expansion of the group holding the shown
+    /// workspace, and is forgotten when browsing ends.
+    folded_groups: RefCell<Vec<String>>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
     /// Each workspace's own tab list, which scrolls inside the Accordion
@@ -206,6 +221,7 @@ impl TabList {
             browsing: None,
             highlight_ix: None,
             last_rows: Default::default(),
+            folded_groups: Default::default(),
             reveal: Default::default(),
             groups: Default::default(),
             strip: ScrollHandle::new(),
@@ -412,12 +428,27 @@ impl Workspace {
         section: &'a ProjectSection<'_>,
         searching: bool,
     ) -> &'a [usize] {
-        let browsing_current =
-            self.tab_list.browsing() && section.visible_members(&[], true).contains(&self.current);
+        let browsing_current = self.tab_list.browsing()
+            && !self.folded_while_browsing(section)
+            && section.visible_members(&[], true).contains(&self.current);
         section.visible_members(
             &self.collapsed_project_groups,
             searching || browsing_current,
         )
+    }
+
+    /// Whether the person folded this group from its header while browsing:
+    /// that fold hides its members, even the shown workspace's.
+    fn folded_while_browsing(&self, section: &ProjectSection<'_>) -> bool {
+        match section {
+            ProjectSection::Group { name, .. } => self
+                .tab_list
+                .folded_groups
+                .borrow()
+                .iter()
+                .any(|folded| folded == name),
+            ProjectSection::Workspace(_) => false,
+        }
     }
 
     /// Whether a workspace's tabs are drawn: it is open, or it is the shown
@@ -518,15 +549,24 @@ impl Workspace {
             }
             NavRow::ProjectGroup { name } => {
                 // Enter folds and unfolds the group, as a click on its header
-                // does; a search keeps every group open whatever its fold.
+                // does; a search keeps every group open whatever its fold. A
+                // fold made here holds while browsing, over the group the
+                // shown workspace would otherwise keep open.
                 if !self.searching(cx) {
                     self.toggle_sidebar_project(&name, cx);
+                    let folded = self.collapsed_project_groups.contains(&name);
+                    let mut explicit = self.tab_list.folded_groups.borrow_mut();
+                    explicit.retain(|entry| *entry != name);
+                    if folded {
+                        explicit.push(name);
+                    }
                 }
             }
             NavRow::Workspace { index, .. } => self.select_workspace(index, window, cx),
             NavRow::Tab { id } => {
                 self.tab_list.browsing = None;
                 self.tab_list.highlight_ix = None;
+                self.tab_list.folded_groups.borrow_mut().clear();
                 self.go_to_tab(id, window, cx);
             }
             NavRow::Split { tab, pane, index } => {
@@ -579,6 +619,12 @@ impl Workspace {
             NavRow::ShowAll { target, bot } => {
                 self.bots.show_all.insert((target, bot));
                 cx.notify();
+            }
+            NavRow::BotRetry { target } => {
+                crate::features::remote::refresh_bots(&target, cx);
+            }
+            NavRow::AssignmentRetry { target, bot } => {
+                crate::features::remote::refresh_assignments(&target, &bot, cx);
             }
             NavRow::NewAssignment { target, bot } => {
                 let key = (target, bot);
@@ -651,6 +697,7 @@ impl Workspace {
     fn cancel_browsing(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, back)) = self.tab_list.browsing.take() {
             self.tab_list.highlight_ix = None;
+            self.tab_list.folded_groups.borrow_mut().clear();
             match back {
                 Some(back) => back.focus(window, cx),
                 None => self.focus_active(window, cx),
@@ -673,6 +720,7 @@ impl Workspace {
         if !self.tab_list.focus.is_focused(window) {
             self.tab_list.browsing = None;
             self.tab_list.highlight_ix = None;
+            self.tab_list.folded_groups.borrow_mut().clear();
         } else if !drawn {
             self.cancel_browsing(&Cancel, window, cx);
         } else {
@@ -2026,9 +2074,29 @@ mod tests {
         ws.read_with(cx, |ws, _| {
             assert_eq!(ws.collapsed_project_groups, vec!["G".to_string()])
         });
-        press(cx, "enter");
-        ws.read_with(cx, |ws, _| assert!(ws.collapsed_project_groups.is_empty()));
+        // The explicit fold hides the group's members, its shown workspace
+        // included, while the header keeps the highlight.
+        let members = ws.read_with(cx, |ws, cx| {
+            ws.navigable_rows(cx)
+                .iter()
+                .map(NavRow::key)
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            !members.contains(&NavRow::Tab { id: 11 }.key()),
+            "{members:?}"
+        );
         assert_eq!(highlighted(&ws, cx), header, "the header stays under it");
+        press(cx, "enter");
+        ws.read_with(cx, |ws, cx| {
+            assert!(ws.collapsed_project_groups.is_empty());
+            assert!(
+                ws.navigable_rows(cx)
+                    .iter()
+                    .any(|row| matches!(row, NavRow::Tab { id } if *id == 11))
+            );
+        });
+        assert_eq!(highlighted(&ws, cx), header);
     }
 
     /// Enter on Command center ends browsing first, so Command center
