@@ -37,7 +37,7 @@
 //!   was sent ([`wire::TCP_PORT_CLOSED_EARLY`]), or, if the port neither
 //!   closes nor sends anything for [`LINGER`], saying why the write failed.
 //! - Closing (`tcp_close`): what the client sent before still goes to the
-//!   port, then the stream ends.
+//!   port, for [`LINGER`] in all at most, then the stream ends.
 //! - Ending: `tcp_closed` goes once per stream, after its last `tcp_data`
 //!   or `tcp_ack`, saying why: a clean end ([`wire::tcp_closed_cleanly`]:
 //!   `tcp_close`, the port closed it, before taking all it was sent too)
@@ -141,6 +141,8 @@ struct Open {
     connection: Arc<Connection>,
     /// To its writer thread; taken when it ends.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// When the client closed it, what it sent before still going.
+    closing: Mutex<Option<Instant>>,
     /// Held to send one of its messages, so none follows its `tcp_closed`.
     sending: Mutex<()>,
     ended: AtomicBool,
@@ -333,6 +335,7 @@ impl Streams {
             DeviceMessage::TcpClose { stream } => {
                 let open = self.find(client, &stream).ok_or(NO_STREAM)?;
                 // Its writer ends it, once the port took what is queued.
+                *open.closing.lock().unwrap() = Some(Instant::now());
                 open.input.lock().unwrap().take().ok_or(NO_STREAM)?;
                 Ok(None)
             }
@@ -408,6 +411,7 @@ impl Streams {
             socket: socket.try_clone()?,
             connection: connection.clone(),
             input: Mutex::new(Some(input)),
+            closing: Mutex::new(None),
             sending: Mutex::new(()),
             ended: AtomicBool::new(false),
             refused: AtomicBool::new(false),
@@ -575,8 +579,12 @@ fn write(
                 }
             }
         };
+        let closing = *open.closing.lock().unwrap();
+        let deadline = closing.map_or(WRITE_DEADLINE, |since| {
+            linger.saturating_sub(since.elapsed())
+        });
         if refused.is_none()
-            && let Err(error) = write_within(&mut socket, &piece, WRITE_DEADLINE)
+            && let Err(error) = write_within(&mut socket, &piece, deadline)
         {
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                 end(registry, open, Some(NOT_READING));
@@ -682,6 +690,69 @@ mod tests {
         assert!(streams.find(1, &stream).is_none());
         drop(done);
         holding.join().unwrap();
+    }
+
+    /// Give `socket` a fixed 16 KiB for `buffer`.
+    fn small(socket: &impl std::os::fd::AsRawFd, buffer: libc::c_int) {
+        let size: libc::c_int = 16 * 1024;
+        // SAFETY: `size` outlives the call, and its length is the one given.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                buffer,
+                (&raw const size).cast(),
+                size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+    }
+
+    /// A closed stream gives its place back though its port takes what was
+    /// queued a drop at a time: after `linger` in all, not a deadline a piece.
+    #[test]
+    fn a_closed_stream_never_waits_long_for_a_port_that_barely_reads() {
+        let streams = Streams::lingering(Duration::from_millis(400));
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = Arc::new(Connection::plain(Stream::Unix(theirs), "server".into()).unwrap());
+        let client = Connection::plain(Stream::Unix(ours), "client".into()).unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // Small and fixed, or the system could keep the whole window itself.
+        small(&listener, libc::SO_RCVBUF);
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut drop = [0u8; 4096];
+            while matches!(socket.read(&mut drop), Ok(1..)) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let open = DeviceMessage::TcpOpen {
+            id: "o".into(),
+            port,
+        };
+        assert_eq!(streams.act(1, &server, |_| None, open), Ok(None));
+        let stream = heard(&client, "tcp_opened")["stream"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        small(&streams.find(1, &stream).unwrap().socket, libc::SO_SNDBUF);
+        for _ in 0..TCP_WINDOW / TCP_CHUNK {
+            let data = DeviceMessage::TcpData {
+                stream: stream.clone(),
+                data: vec![7; TCP_CHUNK],
+            };
+            assert_eq!(streams.act(1, &server, |_| None, data), Ok(None));
+        }
+        let closing = Instant::now();
+        let data = DeviceMessage::TcpClose {
+            stream: stream.clone(),
+        };
+        assert_eq!(streams.act(1, &server, |_| None, data), Ok(None));
+        assert_eq!(heard(&client, "tcp_closed")["reason"], NOT_READING);
+        let took = closing.elapsed();
+        assert!(took < Duration::from_secs(5), "after {took:?}");
+        assert!(streams.find(1, &stream).is_none());
     }
 
     /// A port slow to take its connection holds back only its own
