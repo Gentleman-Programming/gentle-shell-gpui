@@ -16,7 +16,8 @@
 //! `--web`, serves the phone on loopback for `tailscale serve`, or on
 //! one address for the owner's own reverse proxy (`web.rs`), and beside it
 //! the gateway that opens links to what projects serve on this machine
-//! (`gateway.rs`). From a
+//! (`gateway.rs`). For its owner it opens byte streams to this machine's own
+//! ports (`tcp.rs`). From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
 //!
@@ -65,6 +66,7 @@ mod saved;
 mod scene;
 mod service;
 mod tailnet;
+mod tcp;
 #[cfg(unix)]
 mod terminal;
 mod theme;
