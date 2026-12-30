@@ -8,7 +8,8 @@
 //!   else; never port 0 (the relay's parser refuses it) nor one of this
 //!   machine's own services', as `host.rs` says when each stream opens: those
 //!   have an admission of their own, or none (the desktop app's device hub).
-//!   That refusal alone carries `ownPort` ([`wire::tcp_own_port`]).
+//!   That refusal alone carries `ownPort` ([`wire::tcp_own_port`]), as the
+//!   one of a port nothing answers on `noAnswer` ([`wire::tcp_no_answer`]).
 //! - None of a client's messages ever waits on a stream's port, connecting to
 //!   it included (on a thread of its own), so one port never holds the
 //!   others of that connection back.
@@ -38,7 +39,8 @@
 //!   ([`wire::TCP_PORT_CLOSED`]), or, if the port neither
 //!   closes nor sends anything for [`LINGER`], saying why the write failed.
 //! - Closing (`tcp_close`): what the client sent before still goes to the
-//!   port, for [`LINGER`] in all at most, then the stream ends.
+//!   port, for [`LINGER`] in all at most, closed again or not, and as long as
+//!   the piece being written then still has; then the stream ends.
 //! - Ending: `tcp_closed` goes once per stream, after its last `tcp_data`
 //!   or `tcp_ack`, saying why: a clean end ([`wire::tcp_closed_cleanly`]:
 //!   `tcp_close`, the port closed it, before taking all it was sent too)
@@ -142,7 +144,7 @@ struct Open {
     connection: Arc<Connection>,
     /// To its writer thread; taken when it ends.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    /// When the client closed it, what it sent before still going.
+    /// When the client first closed it, what it sent before still going.
     closing: Mutex<Option<Instant>>,
     /// Held to send one of its messages, so none follows its `tcp_closed`.
     sending: Mutex<()>,
@@ -337,7 +339,10 @@ impl Streams {
             DeviceMessage::TcpClose { stream } => {
                 let open = self.find(client, &stream).ok_or(NO_STREAM)?;
                 // Its writer ends it, once the port took what is queued.
-                *open.closing.lock().unwrap() = Some(Instant::now());
+                open.closing
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Instant::now);
                 open.input.lock().unwrap().take().ok_or(NO_STREAM)?;
                 Ok(None)
             }
@@ -359,15 +364,15 @@ impl Streams {
         let refusal = match own(port) {
             Some((_, why)) => wire::tcp_own_port(request, port, &why),
             None => {
-                let opened = (self.dial)(port)
-                    .ok_or_else(|| gateway::no_answer(port))
-                    .and_then(|socket| {
-                        self.start(client, connection, request, socket)
-                            .map_err(|error| format!("could not open the stream: {error}"))
-                    });
-                match opened {
-                    Ok(()) => return,
-                    Err(why) => wire::error(&wire::tcp_open(request, port), &why),
+                let started =
+                    (self.dial)(port).map(|socket| self.start(client, connection, request, socket));
+                match started {
+                    Some(Ok(())) => return,
+                    Some(Err(error)) => {
+                        let why = format!("could not open the stream: {error}");
+                        wire::error(&wire::tcp_open(request, port), &why)
+                    }
+                    None => wire::tcp_no_answer(request, &gateway::no_answer(port)),
                 }
             }
         };
@@ -751,6 +756,16 @@ mod tests {
             stream: stream.clone(),
         };
         assert_eq!(streams.act(1, &server, |_| None, data), Ok(None));
+        // Closed again, its port isn't given that long anew.
+        let open = streams.find(1, &stream).unwrap();
+        let since = *open.closing.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let again = DeviceMessage::TcpClose {
+            stream: stream.clone(),
+        };
+        let again = streams.act(1, &server, |_| None, again);
+        assert_eq!(again, Err(NO_STREAM.into()));
+        assert_eq!(*open.closing.lock().unwrap(), since);
         assert_eq!(heard(&client, "tcp_closed")["reason"], NOT_READING);
         let took = closing.elapsed();
         assert!(took < Duration::from_secs(5), "after {took:?}");

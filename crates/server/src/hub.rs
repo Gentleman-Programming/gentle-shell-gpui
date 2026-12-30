@@ -22,6 +22,9 @@
 //! [`VIEW_BACKLOG`] of its records wait for the phone; one further behind
 //! is let go ([`Watching::fell_behind`]) and comes back for a fresh
 //! snapshot.
+//!
+//! A byte stream to a port of one of those machines goes over connections of
+//! its own to that machine's server ([`streams`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,6 +45,7 @@ pub mod center;
 pub mod details;
 pub mod letters;
 pub mod recent;
+mod streams;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
@@ -270,6 +274,8 @@ pub enum Failure {
 
 struct Peer {
     relay: Connection,
+    /// Its server opens its ports (`plain::runs_tcp`).
+    tcp: bool,
     bot_definitions: bool,
     bot_assignments: bool,
     bot_assignment_replies: bool,
@@ -294,6 +300,8 @@ struct Link {
     stopped: AtomicBool,
     /// Its server is this one.
     itself: AtomicBool,
+    /// Its connections for streams.
+    pools: Arc<streams::Pools>,
 }
 
 impl Link {
@@ -301,6 +309,7 @@ impl Link {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.lock().unwrap().take();
         self.connection.lock().unwrap().take();
+        self.pools.close();
     }
 
     /// Send `message`, which carries `id`, and wait for the message
@@ -405,6 +414,8 @@ pub struct Hub {
     /// This machine's name, read once, when first asked for.
     name: OnceLock<String>,
     links: Mutex<Vec<Arc<Link>>>,
+    /// The machines of the list only paired, which it doesn't reach.
+    paired: Mutex<HashSet<String>>,
     /// Told when what `machines` says may have changed.
     watchers: Mutex<Vec<mpsc::SyncSender<()>>>,
     /// The phone's attachments, so a command reuses one already open.
@@ -422,6 +433,7 @@ impl Hub {
             instance,
             name: OnceLock::new(),
             links: Mutex::default(),
+            paired: Mutex::default(),
             watchers: Mutex::default(),
             viewers: Mutex::default(),
             post: Mutex::default(),
@@ -440,6 +452,7 @@ impl Hub {
     /// Follow `machines`, the host's list now: a machine no longer in it is
     /// let go, a new one is connected.
     pub fn set_machines(self: &Arc<Self>, machines: &[Value]) {
+        *self.paired.lock().unwrap() = paired(machines);
         let wanted = wanted(machines);
         let mut new = Vec::new();
         {
@@ -1221,6 +1234,7 @@ impl Hub {
     fn spawn(self: &Arc<Self>, id: String, name: String, target: Target) {
         let (wake, woken) = mpsc::channel();
         let link = Arc::new(Link {
+            pools: Arc::new(streams::Pools::new()),
             id,
             name: Mutex::new(name),
             target,
@@ -1276,6 +1290,14 @@ fn wanted(machines: &[Value]) -> Vec<(String, String, Target)> {
         wanted.push((id.to_string(), name, target));
     }
     wanted
+}
+
+/// The fingerprints of the machines of the list only paired: their key is the
+/// app's, so the hub reaches none of them.
+fn paired(machines: &[Value]) -> HashSet<String> {
+    let fingerprints = machines.iter().filter_map(|m| m["fingerprint"].as_str());
+    let paired = fingerprints.filter(|fingerprint| fingerprint.starts_with("SHA256:"));
+    paired.map(str::to_string).collect()
 }
 
 /// The fields of an assignment run a phone may see, when `run` is well formed:
@@ -1390,6 +1412,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 };
                 *link.connection.lock().unwrap() = Some(Peer {
                     relay: connection,
+                    tcp: plain::runs_tcp(&hello),
                     bot_definitions: wire::supports_bot_definitions(&hello),
                     bot_assignments: wire::supports_bot_assignments(&hello),
                     bot_assignment_replies: hello["botAssignmentReplies"] == true,

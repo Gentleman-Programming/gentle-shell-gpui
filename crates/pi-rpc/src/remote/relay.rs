@@ -179,8 +179,8 @@
 //!   `{"type":"tcp_open","id":"…","port":5173}` connects to `127.0.0.1`
 //!   (else `::1`) on `port` and nowhere else, never port 0 nor one of that
 //!   machine's own services ([`tcp_own_port`]), answered `tcp_opened` with
-//!   its `stream` id once it connected, or `error` with the `id`; other
-//!   messages go on meanwhile. At most [`TCP_STREAMS_LIMIT`] per
+//!   its `stream` id once it connected, or `error` with the `id` (a port
+//!   nothing answers on: [`tcp_no_answer`]); other messages go on meanwhile. At most [`TCP_STREAMS_LIMIT`] per
 //!   connection, those still connecting included.
 //!   `{"type":"tcp_data","stream":"…","data":"…"}` carries at most
 //!   [`TCP_CHUNK`] bytes, base64, both ways.
@@ -1528,6 +1528,12 @@ pub fn tcp_opened(id: &str, stream: &str) -> Value {
 pub fn tcp_own_port(id: &str, port: u16, why: &str) -> Value {
     json!({"type": "error", "id": id, "ownPort": true,
         "message": format!("port {port} can't be opened: {why}")})
+}
+
+/// `error` for `tcp_open` `id` to a port nothing answers on: `why` for a
+/// person, and `"noAnswer": true`, which no other refusal carries.
+pub fn tcp_no_answer(id: &str, why: &str) -> Value {
+    json!({"type": "error", "id": id, "noAnswer": true, "message": why})
 }
 
 /// `tcp_data`: `data` (at most [`TCP_CHUNK`] bytes) for or from `stream`.
