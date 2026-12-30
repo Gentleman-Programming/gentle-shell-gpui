@@ -35,7 +35,7 @@ pub(super) struct Opening {
     pub(super) from: Asker,
     page: MachinePage,
     window: AnyWindowHandle,
-    _asked: Task<()>,
+    asked: Task<()>,
 }
 
 /// The notice that says which page is being opened, one for each.
@@ -114,17 +114,14 @@ impl Workspace {
             let made = asked.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.stop_opening(|one| one.from == from && one.page.is(&answered), cx);
-                // Its tab may be gone, or in another conversation.
-                if this.still_asks(from, cx) {
-                    this.page_answered(from, answered, made, window, cx);
-                }
+                this.page_answered(from, answered, made, window, cx);
             });
         });
         self.opening_pages.push(Opening {
             from,
             page,
             window: window.window_handle(),
-            _asked: asked,
+            asked,
         });
     }
 
@@ -134,13 +131,16 @@ impl Workspace {
     }
 
     /// The pages `which` says aren't being opened any more: their links open
-    /// nothing, and their notices go.
+    /// nothing, and their notices go. The host was asked already, and may have
+    /// given one the address of a card's page: its answer still says so.
     pub(super) fn stop_opening(&mut self, which: impl Fn(&Opening) -> bool, cx: &mut App) {
         for gone in self.opening_pages.extract_if(.., |one| which(one)) {
+            gone.asked.detach();
             let key = notice_key(gone.from, &gone.page);
+            let shown_in = gone.window;
             // Whoever closes a pane may have no window at hand.
             cx.defer(move |cx| {
-                let _ = gone.window.update(cx, |_, window, cx| {
+                let _ = shown_in.update(cx, |_, window, cx| {
                     window.remove_notification1::<OpeningNotice>(key, cx)
                 });
             });
@@ -155,8 +155,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Its tab may be gone, or in another conversation.
+        let opens = self.still_asks(from, cx);
         let once = match made {
             Ok(url) => url.into_string(),
+            Err(_) if !opens => return,
             Err(NoLink::Full(open)) => return self.choose_which_goes(from, page, open, window, cx),
             Err(no) if no.nothing_replaced() => {
                 let text = language::text(cx, "phone.ui.pages_changed");
@@ -167,12 +170,18 @@ impl Workspace {
             Err(no) => return not_opened(&page.called(), &no.text(cx), window, cx),
         };
         let Some(address) = on_its_server(&once, &page.path) else {
+            if !opens {
+                return;
+            }
             let no = NoLink::Refused(String::new());
             return not_opened(&page.called(), &no.text(cx), window, cx);
         };
         for stage in &self.stages {
             let panel = stage.panel.clone();
             panel.update(cx, |panel, cx| panel.address_taken(&page, &address, cx));
+        }
+        if !opens {
+            return;
         }
         if external::agent_pages(cx).outside() {
             return external::open(&once, cx);

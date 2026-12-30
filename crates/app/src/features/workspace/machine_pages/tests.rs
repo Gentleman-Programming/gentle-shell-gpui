@@ -249,6 +249,19 @@ impl Desk {
         self.tick();
     }
 
+    /// The tab closes, or its session goes to another conversation.
+    fn leave(&mut self, closes: bool) {
+        let (workspace, session, pane) = (self.workspace.clone(), self.session.clone(), self.pane);
+        self.cx.update(|window, cx| {
+            if closes {
+                workspace.update(cx, |ws, cx| ws.close_pane_now(pane, window, cx));
+            } else {
+                session.update(cx, |session, cx| session.shows_another(cx));
+            }
+        });
+        self.tick();
+    }
+
     fn outside(&mut self) {
         self.cx
             .update(|_, cx| external::set_test_agent_pages(AgentPages::Browser, cx));
@@ -563,18 +576,10 @@ fn what_a_tab_left_was_opening_doesnt_open(cx: &mut TestAppContext) {
             if choosing {
                 desk.refuses(&asked, "all taken", None, &full());
             }
-            let (workspace, session, pane) =
-                (desk.workspace.clone(), desk.session.clone(), desk.pane);
-            desk.cx.update(|window, cx| {
-                if closed {
-                    workspace.update(cx, |ws, cx| ws.close_pane_now(pane, window, cx));
-                } else {
-                    session.update(cx, |session, cx| session.shows_another(cx));
-                }
-            });
-            desk.tick();
+            desk.leave(closed);
             // Closing a tab says so.
             assert_eq!(desk.toasts(), usize::from(closed), "closed: {closed}");
+            let workspace = desk.workspace.clone();
             workspace.read_with(&desk.cx, |ws, _| assert!(ws.opening_pages.is_empty()));
             if choosing {
                 desk.press("machine-page-goes-1");
@@ -583,6 +588,37 @@ fn what_a_tab_left_was_opening_doesnt_open(cx: &mut TestAppContext) {
                 desk.gives(&asked, 8444);
             }
             assert!(desk.cards().is_empty(), "closed: {closed}");
+        }
+    }
+}
+
+/// The page of a chosen address went when its tab was left before the answer:
+/// what is open at that address isn't called by it any more, and nothing else
+/// opens, in the app or outside.
+#[gpui::test]
+fn a_page_replaced_for_a_tab_left_loses_its_name(cx: &mut TestAppContext) {
+    for closed in [true, false] {
+        for outside in [false, true] {
+            let mut desk = Desk::new(cx);
+            desk.click("http://localhost:8000/");
+            let asked = desk.one();
+            desk.gives(&asked, 8444);
+            desk.goes(0, "https://h:8444/");
+            assert_eq!(desk.cards()[0].0, ":8000 · box");
+            if outside {
+                desk.outside();
+            }
+            desk.click(LINK);
+            let asked = desk.one();
+            desk.refuses(&asked, "all taken", None, &full());
+            desk.press("machine-page-goes-1");
+            let asked = desk.one();
+            let before = desk.cx.opened_url();
+            desk.leave(closed);
+            desk.gives(&asked, 8444);
+            desk.until(|ws| ws.stages[0].summary.0 != ":8000 · box");
+            assert_eq!(desk.cards(), [("h:8444".into(), "h:8444/".into())]);
+            assert_eq!(desk.cx.opened_url(), before);
         }
     }
 }
