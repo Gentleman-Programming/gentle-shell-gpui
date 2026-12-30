@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+/// The status written with every project and node: nothing is left unset,
+/// and a row from an older database without one reads the same.
+const DEFAULT_STATUS: &str = "NotStarted";
+
 const MIGRATIONS: [(u64, &str); 3] = [
     (
         1,
@@ -88,40 +92,9 @@ pub enum Error {
     File(String),
 }
 
-/// The status of a project or node, stored by name so a later state can be inserted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    NotStarted,
-    InProgress,
-    Finished,
-    Cancelled,
-}
-
-impl Status {
-    pub fn all() -> [Self; 4] {
-        [
-            Self::NotStarted,
-            Self::InProgress,
-            Self::Finished,
-            Self::Cancelled,
-        ]
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotStarted => "NotStarted",
-            Self::InProgress => "InProgress",
-            Self::Finished => "Finished",
-            Self::Cancelled => "Cancelled",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::all()
-            .into_iter()
-            .find(|status| status.as_str() == name)
-    }
-}
+/// The status of a project or node, stored by name so a later state can be
+/// inserted; one definition, in core, for the store and the view.
+pub use gentle_core::projects::Status;
 
 /// A note saved on a project or node; `text` is empty when nothing is saved.
 #[derive(Debug, PartialEq, Eq)]
@@ -253,8 +226,8 @@ impl Store {
         let id: i64 = self.conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
         debug_assert_eq!(
             self.conn.execute(
-                "INSERT INTO projects (id, name, folder, position) VALUES (?1, ?2, ?3, ?4)",
-                params![id, name, folder, position],
+                "INSERT INTO projects (id, name, folder, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, folder, position, DEFAULT_STATUS],
             )?,
             1
         );
@@ -277,15 +250,15 @@ impl Store {
         let id: i64 = self.conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
         let changed = if depth == 0 {
             self.conn.execute(
-                "INSERT INTO nodes (id, project_id, parent_id, name, position)
-                 VALUES (?1, ?2, NULL, ?3, ?4)",
-                params![id, parent, name, position],
+                "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+                params![id, parent, name, position, DEFAULT_STATUS],
             )?
         } else {
             self.conn.execute(
-                "INSERT INTO nodes (id, project_id, parent_id, name, position)
-                 SELECT ?2, project_id, id, ?3, ?4 FROM nodes WHERE id = ?1",
-                params![parent, id, name, position],
+                "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
+                 SELECT ?2, project_id, id, ?3, ?4, ?5 FROM nodes WHERE id = ?1",
+                params![parent, id, name, position, DEFAULT_STATUS],
             )?
         };
         debug_assert_eq!(changed, 1);
@@ -403,6 +376,10 @@ impl Store {
         Ok(())
     }
 
+    /// The status of the node or project `id`. One never set, or set to a
+    /// name this app doesn't know, reads Not Started. The pane reads every
+    /// status at once ([`Self::statuses`]); this single read is for tests.
+    #[cfg(test)]
     pub fn status(&self, id: i64) -> Result<Option<Status>, Error> {
         let name: Option<String> = self
             .conn
@@ -415,7 +392,27 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::NotFound)?;
-        Ok(name.as_deref().and_then(Status::parse))
+        Ok(Some(read_status(name.as_deref())))
+    }
+
+    /// Every project's and node's status by id, read at once, each as
+    /// [`Self::status`] gives it.
+    pub fn statuses(&self) -> Result<HashMap<i64, Status>, Error> {
+        let stored = self
+            .conn
+            .prepare(
+                "SELECT id, status FROM nodes
+                 UNION ALL
+                 SELECT id, status FROM projects",
+            )?
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(stored
+            .into_iter()
+            .map(|(id, name)| (id, read_status(name.as_deref())))
+            .collect())
     }
 
     pub fn set_status(&self, id: i64, status: Status) -> Result<(), Error> {
@@ -587,6 +584,12 @@ impl Store {
             id = next;
         }
     }
+}
+
+/// The status stored as `name`: one never stored, or stored under a name
+/// this app doesn't know, is Not Started.
+fn read_status(name: Option<&str>) -> Status {
+    name.and_then(Status::parse).unwrap_or(Status::NotStarted)
 }
 
 fn not_found_if_empty(changed: usize) -> Result<(), Error> {
@@ -966,18 +969,29 @@ mod tests {
             store.tree().unwrap(),
             vec![project(4, "P", None, vec![leaf(7, "a")])]
         );
-        assert_eq!(store.status(4).unwrap(), None);
+        assert_eq!(store.status(4).unwrap(), Some(Status::NotStarted));
         assert_eq!(store.note(7).unwrap().text, "");
         assert_eq!(store.add_node(7, "b").unwrap(), 8);
     }
 
     #[test]
-    fn status_round_trips_every_value_and_starts_unset() {
+    fn status_round_trips_every_value_and_starts_not_started() {
         let store = Store::in_memory().unwrap();
         let p = store.add_project("P", None).unwrap();
         let a = store.add_node(p, "a").unwrap();
-        assert_eq!(store.status(p).unwrap(), None);
-        assert_eq!(store.status(a).unwrap(), None);
+        assert_eq!(store.status(p).unwrap(), Some(Status::NotStarted));
+        assert_eq!(store.status(a).unwrap(), Some(Status::NotStarted));
+        // Written with the row, so an older app reads the same default.
+        for (sql, id) in [
+            ("SELECT status FROM projects WHERE id = ?1", p),
+            ("SELECT status FROM nodes WHERE id = ?1", a),
+        ] {
+            let stored: String = store
+                .conn
+                .query_row(sql, params![id], |row| row.get(0))
+                .unwrap();
+            assert_eq!(stored, "NotStarted");
+        }
 
         for status in Status::all() {
             assert_eq!(Status::parse(status.as_str()), Some(status));
@@ -999,6 +1013,85 @@ mod tests {
             store.set_status(42, Status::InProgress),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_node_added_under_a_node_also_starts_not_started() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        let a = store.add_node(p, "a").unwrap();
+        let b = store.add_node(a, "b").unwrap();
+        assert_eq!(store.status(a).unwrap(), Some(Status::NotStarted));
+        assert_eq!(store.status(b).unwrap(), Some(Status::NotStarted));
+    }
+
+    #[test]
+    fn a_v2_database_with_unset_statuses_reads_not_started_unrewritten() {
+        let scratch = Scratch::new("v2-status");
+        let (p, a, b) = {
+            let v2 = Connection::open(scratch.db()).unwrap();
+            for (_, sql) in &MIGRATIONS[..2] {
+                v2.execute_batch(sql).unwrap();
+            }
+            v2.pragma_update(None, "user_version", 2).unwrap();
+            // One statement per row: each parent exists before its child.
+            v2.execute(
+                "INSERT INTO projects (id, name, folder, position, status) VALUES (4, 'P', NULL, 0, NULL)",
+                [],
+            )
+            .unwrap();
+            for (id, parent, name, status) in [
+                (Some(7), None, "a", None),
+                (Some(8), Some(7), "b", Some("InProgress")),
+            ] {
+                let mut insert = v2
+                    .prepare(
+                        "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
+                         VALUES (?1, 4, ?2, ?3, 0, ?4)",
+                    )
+                    .unwrap();
+                insert.execute(params![id, parent, name, status]).unwrap();
+            }
+            (4, 7, 8)
+        };
+
+        let store = Store::open(scratch.db()).unwrap();
+        for id in [p, a] {
+            assert_eq!(store.status(id).unwrap(), Some(Status::NotStarted));
+        }
+        assert_eq!(store.status(b).unwrap(), Some(Status::InProgress));
+        assert_eq!(
+            store.statuses().unwrap(),
+            HashMap::from([
+                (p, Status::NotStarted),
+                (a, Status::NotStarted),
+                (b, Status::InProgress),
+            ])
+        );
+        // Reading rewrote nothing: the rows keep their NULL.
+        let unset: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT status FROM projects UNION ALL SELECT status FROM nodes)
+                 WHERE status IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unset, 2);
+        assert_eq!(rows(&store, "PRAGMA user_version"), 3);
+        // A status nobody knows reads as Not Started too.
+        store
+            .conn
+            .execute(
+                "UPDATE nodes SET status = 'Someday' WHERE id = ?1",
+                params![a],
+            )
+            .unwrap();
+        assert_eq!(store.status(a).unwrap(), Some(Status::NotStarted));
+        assert_eq!(store.statuses().unwrap()[&a], Status::NotStarted);
+        assert!(matches!(store.status(42), Err(Error::NotFound)));
     }
 
     #[test]

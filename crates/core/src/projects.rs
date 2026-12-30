@@ -4,6 +4,117 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_DEPTH: usize = 3;
 
+/// The status of a project or node, stored by name so a later state can be
+/// inserted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    NotStarted,
+    InProgress,
+    Finished,
+    Cancelled,
+}
+
+impl Status {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::NotStarted,
+            Self::InProgress,
+            Self::Finished,
+            Self::Cancelled,
+        ]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "NotStarted",
+            Self::InProgress => "InProgress",
+            Self::Finished => "Finished",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::all()
+            .into_iter()
+            .find(|status| status.as_str() == name)
+    }
+}
+
+/// What a node with children shows in place of a status of its own: its
+/// descendants' statuses, each circle standing for one rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rollup {
+    /// Some descendant is not started.
+    pub not_started: bool,
+    /// Some descendant is in progress.
+    pub in_progress: bool,
+    /// Every descendant is finished (false without descendants).
+    pub all_finished: bool,
+    /// Some descendant is cancelled.
+    pub cancelled: bool,
+}
+
+impl Rollup {
+    /// All four circles empty: nothing counted yet.
+    pub const EMPTY: Self = Self {
+        not_started: false,
+        in_progress: false,
+        all_finished: false,
+        cancelled: false,
+    };
+
+    /// Fold one descendant's status in. In circle order: not started, in
+    /// progress, all finished, cancelled.
+    fn push(&mut self, status: Status) {
+        match status {
+            Status::NotStarted => self.not_started = true,
+            Status::InProgress => self.in_progress = true,
+            Status::Finished => {}
+            Status::Cancelled => self.cancelled = true,
+        }
+    }
+
+    /// The circles, checked (`true`) or empty, in display order.
+    pub fn circles(self) -> [bool; 4] {
+        [
+            self.not_started,
+            self.in_progress,
+            self.all_finished,
+            self.cancelled,
+        ]
+    }
+}
+
+/// Summarize the leaves below `children` (nodes without children of their
+/// own, at any depth) by the status `status_of` gives each of them; a node
+/// with children has no status of its own, since it shows this summary.
+/// Circle 1 when some leaf is not started, circle 2 when some is in
+/// progress, circle 3 when all are finished, circle 4 when some is
+/// cancelled.
+pub fn rollup_children(children: &[Node], status_of: &impl Fn(i64) -> Status) -> Rollup {
+    let mut rollup = Rollup::EMPTY;
+    let mut counted = 0;
+    fold_leaves(children, status_of, &mut rollup, &mut counted);
+    rollup.all_finished =
+        counted > 0 && !rollup.not_started && !rollup.in_progress && !rollup.cancelled;
+    rollup
+}
+
+fn fold_leaves(
+    nodes: &[Node],
+    status_of: &impl Fn(i64) -> Status,
+    rollup: &mut Rollup,
+    counted: &mut usize,
+) {
+    for node in nodes {
+        if node.children.is_empty() {
+            rollup.push(status_of(node.id));
+            *counted += 1;
+        }
+        fold_leaves(&node.children, status_of, rollup, counted);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: i64,
@@ -201,5 +312,194 @@ mod tests {
         assert_eq!(depth_of(&tree, 100), Some(2));
         assert_eq!(depth_of(&tree, 2), Some(0));
         assert_eq!(depth_of(&tree, 999), None);
+    }
+
+    fn by(map: &[(i64, Status)]) -> impl Fn(i64) -> Status + '_ {
+        move |id| {
+            map.iter()
+                .find(|(known, _)| *known == id)
+                .map_or(Status::NotStarted, |(_, status)| *status)
+        }
+    }
+
+    fn rollup_of(children: &[Node], map: &[(i64, Status)]) -> Rollup {
+        rollup_children(children, &by(map))
+    }
+
+    #[test]
+    fn a_node_without_descendants_has_no_circle_checked() {
+        assert_eq!(rollup_of(&[], &[]), Rollup::EMPTY);
+        assert!(!rollup_of(&[], &[]).all_finished);
+    }
+
+    #[test]
+    fn each_circle_follows_its_own_rule() {
+        let children = vec![
+            node(1, "a", vec![]),
+            node(2, "b", vec![]),
+            node(3, "c", vec![]),
+            node(4, "d", vec![]),
+        ];
+        // The others are finished: the status a stored one doesn't light up.
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::NotStarted),
+                    (2, Status::Finished),
+                    (3, Status::Finished),
+                    (4, Status::Finished)
+                ]
+            )
+            .circles(),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::Finished),
+                    (2, Status::InProgress),
+                    (3, Status::Finished),
+                    (4, Status::Finished)
+                ]
+            )
+            .circles(),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::Finished),
+                    (2, Status::Finished),
+                    (3, Status::Cancelled),
+                    (4, Status::Finished)
+                ]
+            )
+            .circles(),
+            [false, false, false, true]
+        );
+        // All finished lights only the finished circle, not this one.
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::Finished),
+                    (2, Status::Finished),
+                    (3, Status::Finished),
+                    (4, Status::Finished)
+                ]
+            )
+            .circles(),
+            [false, false, true, false]
+        );
+        // A status nobody stored reads as Not Started.
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished)]).circles(),
+            [true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn the_finished_circle_needs_every_descendant_finished() {
+        let children = vec![node(1, "a", vec![]), node(2, "b", vec![])];
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished), (2, Status::Finished)]).circles(),
+            [false, false, true, false]
+        );
+        // One not finished: the circle is empty, and its own may light up.
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished)]).circles(),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished), (2, Status::Cancelled)]).circles(),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_node_with_children_adds_no_status_of_its_own() {
+        // All leaves finished: the middle node's own Not Started is not
+        // counted, or the finished circle could never come on.
+        let children = vec![
+            node(1, "done", vec![]),
+            node(2, "parent", vec![node(20, "done too", vec![])]),
+        ];
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished), (20, Status::Finished)]).circles(),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            rollup_of(&children, &[(1, Status::Finished), (2, Status::Finished)]).circles(),
+            [true, false, false, false],
+            "a leaf without a stored status counts as Not Started"
+        );
+    }
+
+    #[test]
+    fn several_circles_can_be_checked_at_once() {
+        let children = vec![
+            node(1, "a", vec![]),
+            node(2, "b", vec![]),
+            node(3, "c", vec![]),
+            node(4, "d", vec![]),
+        ];
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::NotStarted),
+                    (2, Status::InProgress),
+                    (3, Status::Finished),
+                    (4, Status::Cancelled)
+                ]
+            )
+            .circles(),
+            [true, true, false, true]
+        );
+    }
+
+    #[test]
+    fn descendants_count_at_every_depth() {
+        let tree = [project(
+            1,
+            "P",
+            None,
+            vec![node(
+                10,
+                "task",
+                vec![
+                    node(100, "sub", vec![node(1000, "leaf", vec![])]),
+                    node(101, "done", vec![]),
+                ],
+            )],
+        )];
+        let map = [
+            (10, Status::Finished),
+            (100, Status::Finished),
+            (1000, Status::InProgress),
+            (101, Status::Finished),
+        ];
+        // The project and the task see the same leaves, three and two levels
+        // down; the subtask, one.
+        assert_eq!(
+            rollup_of(&tree[0].children, &map).circles(),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            rollup_of(&tree[0].children[0].children, &map).circles(),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            rollup_of(&tree[0].children[0].children[0].children, &map).circles(),
+            [false, true, false, false]
+        );
+        // A status nobody stored reads as NotStarted, at any depth.
+        assert_eq!(
+            rollup_of(&tree[0].children, &[(101, Status::Finished)]).circles(),
+            [true, false, false, false]
+        );
     }
 }

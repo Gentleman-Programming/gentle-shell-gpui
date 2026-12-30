@@ -8,10 +8,10 @@ mod store;
 pub use store::{Status, Store};
 
 use notes_dialog::NotesDialog;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use gentle_core::projects::{self, Project};
+use gentle_core::projects::{self, Project, Rollup};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -24,8 +24,8 @@ use gpui_kit::*;
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
-/// The Files tree's row frame: same height and indentation, so both trees
-/// line up in the sidebar.
+/// The Files tree's row frame: same 26 px height and indentation, so both
+/// trees line up in the sidebar.
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
 /// The tree's key context; the bindings below add `&& !Input` to it.
@@ -243,8 +243,12 @@ enum Item {
 struct Row {
     item: Item,
     depth: usize,
-    /// The node's status; `None` when none is set (or it is the draft).
+    /// A leaf's status; `None` for a node with children (and the draft),
+    /// which shows `rollup` instead.
     status: Option<Status>,
+    /// What a node with children shows: its descendants' statuses summed
+    /// up; `None` for a leaf and the draft.
+    rollup: Option<Rollup>,
     /// Whether a note worth marking is saved on the node.
     has_note: bool,
 }
@@ -335,6 +339,7 @@ impl ProjectsView {
             item: Item::Draft { is_project },
             depth,
             status: None,
+            rollup: None,
             has_note: false,
         };
         let mut rows = Vec::new();
@@ -352,6 +357,7 @@ impl ProjectsView {
                 item: Item::Node(node),
                 depth,
                 status: None,
+                rollup: None,
                 has_note: false,
             });
             if new == Some(Some(id)) {
@@ -361,13 +367,21 @@ impl ProjectsView {
         if let Some(at) = pending {
             rows.push(draft(at, false));
         }
-        // Each node's status and whether it has a note, read with the tree.
+        // Every status is read once with the tree: a node with children
+        // shows the summary of its descendants, a leaf its own status. Each
+        // note mark is read per row.
         if let Some(store) = self.store.as_ref() {
+            let statuses = store.statuses().unwrap_or_default();
+            let mut rollups = rollups(&self.tree, &statuses);
             for row in &mut rows {
                 let Some(id) = row.id() else {
                     continue;
                 };
-                row.status = store.status(id).ok().flatten();
+                if let Some(rollup) = rollups.remove(&id) {
+                    row.rollup = Some(rollup);
+                } else {
+                    row.status = statuses.get(&id).copied();
+                }
                 row.has_note = store.has_note(id).unwrap_or(false);
             }
         }
@@ -1030,7 +1044,7 @@ impl ProjectsView {
         }
         let menu_id = id;
         shell
-            .child(self.render_status(id, row.status, cx))
+            .child(self.render_status(id, row, cx))
             .child(
                 div()
                     .flex_1()
@@ -1082,41 +1096,64 @@ impl ProjectsView {
             }))
     }
 
-    /// The four status dots of the node `id`: a radio group, the set one
-    /// filled; a click sets that status.
-    fn render_status(&self, id: i64, status: Option<Status>, cx: &mut Context<Self>) -> AnyElement {
+    /// The four status circles of the node `id`: a leaf's radio group, the
+    /// set one filled, a click setting that status; a node with children
+    /// shows check circles filled per the summary of its descendants, which
+    /// take no click.
+    fn render_status(&self, id: i64, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        match row.rollup {
+            Some(rollup) => self.render_rollup(id, rollup),
+            None => self.render_radio(id, row.status, cx),
+        }
+    }
+
+    /// A leaf's four status circles: a radio group, the set one filled; a
+    /// click sets that status.
+    fn render_radio(&self, id: i64, status: Option<Status>, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .id(SharedString::from(format!("projects-status-group-{id}")))
             .role(Role::RadioGroup)
             .flex_none()
-            .gap(px(3.))
+            .gap(CIRCLE_GAP)
             .children(Status::all().map(|candidate| {
                 let set = status == Some(candidate);
-                let name = status_key(candidate);
-                div()
-                    .id(SharedString::from(format!(
-                        "projects-status-{id}-{}",
-                        candidate.as_str()
-                    )))
-                    .debug_selector(move || format!("projects-status-{id}-{}", candidate.as_str()))
+                let key = status_key(candidate);
+                status_circle(id, candidate, set)
                     .role(Role::RadioButton)
                     .aria_toggled(if set { Toggled::True } else { Toggled::False })
-                    .size(rems(11. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .cursor_pointer()
-                    .tooltip(move |window, cx| status_tooltip(name, window, cx))
+                    .tooltip(move |window, cx| status_tooltip(key, window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_status(id, candidate, cx)))
-                    .child(
-                        div()
-                            .size(rems(7. / 16.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if set { ui::accent() } else { ui::muted() })
-                            .when(set, |dot| dot.bg(ui::accent())),
-                    )
             }))
+            .into_any_element()
+    }
+
+    /// A parent's four circles: checkboxes, checked per the summary of its
+    /// descendants (several may be), each saying what it stands for. Nothing
+    /// takes a click: the summary follows the descendants alone.
+    fn render_rollup(&self, id: i64, rollup: Rollup) -> AnyElement {
+        h_flex()
+            .id(SharedString::from(format!("projects-status-group-{id}")))
+            .role(Role::Group)
+            .flex_none()
+            .gap(CIRCLE_GAP)
+            .children(
+                Status::all()
+                    .into_iter()
+                    .zip(rollup.circles())
+                    .map(|(circle, checked)| {
+                        status_circle(id, circle, checked)
+                            .role(Role::CheckBox)
+                            .aria_toggled(if checked {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .tooltip(move |window, cx| {
+                                status_tooltip(rollup_key(circle), window, cx)
+                            })
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1310,6 +1347,93 @@ fn status_key(status: Status) -> &'static str {
     }
 }
 
+/// The tooltip key of each of a parent's circles: the rule it stands for.
+fn rollup_key(circle: Status) -> &'static str {
+    match circle {
+        Status::NotStarted => "projects.status.some_not_started",
+        Status::InProgress => "projects.status.some_in_progress",
+        Status::Finished => "projects.status.all_finished",
+        Status::Cancelled => "projects.status.some_cancelled",
+    }
+}
+
+/// Every node of the tree that has children, with the summary of its
+/// descendants' statuses; a status nobody stored reads Not Started.
+fn rollups(tree: &[Project], statuses: &HashMap<i64, Status>) -> HashMap<i64, Rollup> {
+    let status_of = |id: i64| statuses.get(&id).copied().unwrap_or(Status::NotStarted);
+    let mut out = HashMap::new();
+    for project in tree {
+        if !project.children.is_empty() {
+            out.insert(
+                project.id,
+                projects::rollup_children(&project.children, &status_of),
+            );
+        }
+        rollups_below(&project.children, &status_of, &mut out);
+    }
+    out
+}
+
+fn rollups_below(
+    nodes: &[projects::Node],
+    status_of: &impl Fn(i64) -> Status,
+    out: &mut HashMap<i64, Rollup>,
+) {
+    for node in nodes {
+        if !node.children.is_empty() {
+            out.insert(
+                node.id,
+                projects::rollup_children(&node.children, status_of),
+            );
+        }
+        rollups_below(&node.children, status_of, out);
+    }
+}
+
+/// The status circles' size, spacing and ring, as the status-circles
+/// mockup draws them.
+const CIRCLE: Rems = rems(12. / 16.);
+const CIRCLE_GAP: Pixels = px(4.);
+const CIRCLE_RING: Pixels = px(1.5);
+
+/// The color of each status circle by its position: white, yellow, green
+/// and red, from the app's semantic tokens.
+fn status_color(status: Status) -> Hsla {
+    match status {
+        Status::NotStarted => ui::fg(),
+        Status::InProgress => ui::warning(),
+        Status::Finished => ui::success(),
+        Status::Cancelled => ui::danger(),
+    }
+}
+
+/// One status circle of the node `id` for `status`: a ring in that status's
+/// color, filled with it when `checked`, otherwise empty inside. Only the
+/// filled one is drawn as `projects-status-{id}-{status}-filled`.
+fn status_circle(id: i64, status: Status, checked: bool) -> Stateful<Div> {
+    let name = status.as_str();
+    let selector = format!("projects-status-{id}-{name}");
+    let filled = format!("projects-status-{id}-{name}-filled");
+    let color = status_color(status);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .size(CIRCLE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .size(CIRCLE)
+                .rounded_full()
+                .border(CIRCLE_RING)
+                .border_color(color)
+                .when(checked, move |dot| {
+                    dot.debug_selector(move || filled.clone()).bg(color)
+                }),
+        )
+}
+
 /// The frame every tree row shares: the Files tree's height, indent, hover
 /// and selection.
 fn row_shell(id: SharedString, depth: usize, highlighted: bool) -> Stateful<Div> {
@@ -1351,12 +1475,15 @@ fn empty_state(icon: IconName, text: String) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{DropPlace, Item, ProjectsEvent, ProjectsView, Status, Store, TOOLTIPS_BUILT};
+    use super::{
+        DropPlace, Item, ProjectsEvent, ProjectsView, Rollup, Status, Store, TOOLTIPS_BUILT,
+    };
     use gpui_kit::AppContext as _;
     use gpui_kit::{
         Entity, Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px,
     };
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::Duration;
@@ -1623,29 +1750,33 @@ mod tests {
     #[gpui::test]
     fn clicking_the_second_dot_sets_in_progress_and_it_survives_a_reload(cx: &mut TestAppContext) {
         let (store, ids) = seeded();
-        let backend = ids[1];
+        let api = ids[2];
         let (view, cx) = opened(cx, store, ids);
-        // Four empty dots per row: nothing is set.
+        // Four circles on the leaf; its Not Started one is filled.
         for status in Status::all() {
-            let selector: &'static str = Box::leak(
-                format!("projects-status-{backend}-{}", status.as_str()).into_boxed_str(),
-            );
+            let selector: &'static str =
+                Box::leak(format!("projects-status-{api}-{}", status.as_str()).into_boxed_str());
             assert!(bounds(cx, selector).is_some(), "{selector} is drawn");
         }
-        assert_eq!(view.read_with(cx, |view, _| view.rows[1].status), None);
-        click(cx, "projects-status-2-InProgress");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.rows[2].status),
+            Some(Status::NotStarted)
+        );
+        let second: &'static str =
+            Box::leak(format!("projects-status-{api}-InProgress").into_boxed_str());
+        click(cx, second);
         assert_eq!(
             view.read_with(cx, |view, _| view
                 .store
                 .as_ref()
                 .unwrap()
-                .status(backend)
+                .status(api)
                 .unwrap()),
             Some(Status::InProgress)
         );
         cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
         assert_eq!(
-            view.read_with(cx, |view, _| view.rows[1].status),
+            view.read_with(cx, |view, _| view.rows[2].status),
             Some(Status::InProgress)
         );
         // The other rows keep theirs.
@@ -1788,6 +1919,190 @@ mod tests {
         }
     }
 
+    /// The pane over 'Project > Task > Subtask', all expanded: the ids in
+    /// that order.
+    fn nested(cx: &mut TestAppContext) -> (Entity<ProjectsView>, &mut VisualTestContext, [i64; 3]) {
+        let store = Store::in_memory().unwrap();
+        let project = store.add_project("Project", None).unwrap();
+        let task = store.add_node(project, "Task").unwrap();
+        let subtask = store.add_node(task, "Subtask").unwrap();
+        let (view, cx) = host(cx, Some(store));
+        for id in [project, task] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        assert_eq!(rows(&view, cx), ["Project", "Task", "Subtask"]);
+        (view, cx, [project, task, subtask])
+    }
+
+    /// The four circles of the node 'id' as drawn: which are filled.
+    fn circles(cx: &mut VisualTestContext, id: i64) -> [bool; 4] {
+        cx.run_until_parked();
+        let mut out = [false; 4];
+        for (slot, status) in Status::all().into_iter().enumerate() {
+            let selector: &'static str = Box::leak(
+                format!("projects-status-{id}-{}-filled", status.as_str()).into_boxed_str(),
+            );
+            out[slot] = bounds(cx, selector).is_some();
+        }
+        out
+    }
+
+    /// Set a status through the pane's handler, as a leaf's dot does.
+    fn set(view: &Entity<ProjectsView>, cx: &mut VisualTestContext, id: i64, status: Status) {
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_status(id, status, cx)));
+        cx.run_until_parked();
+    }
+
+    /// A node added to the pane's store, as the store would between reads.
+    fn added(
+        view: &Entity<ProjectsView>,
+        cx: &mut VisualTestContext,
+        parent: i64,
+        name: &str,
+    ) -> i64 {
+        let id = view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().add_node(parent, name).unwrap()
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
+        cx.run_until_parked();
+        id
+    }
+
+    /// Every status the store holds, by id.
+    fn stored(view: &Entity<ProjectsView>, cx: &mut VisualTestContext) -> HashMap<i64, Status> {
+        view.read_with(cx, |view, _| {
+            view.store.as_ref().unwrap().statuses().unwrap()
+        })
+    }
+
+    fn circles_of(
+        view: &Entity<ProjectsView>,
+        cx: &mut VisualTestContext,
+        row: usize,
+    ) -> Option<[bool; 4]> {
+        view.read_with(cx, |view, _| view.rows[row].rollup.map(Rollup::circles))
+    }
+
+    #[gpui::test]
+    fn a_parents_circles_sum_up_its_descendants(cx: &mut TestAppContext) {
+        let (view, cx, [project, task, subtask]) = nested(cx);
+        let both = |cx: &mut VisualTestContext, expected: [bool; 4]| {
+            assert_eq!(circles(cx, project), expected, "the project");
+            assert_eq!(circles(cx, task), expected, "the task");
+        };
+        // Rule 1: the subtask is Not Started, like every new node.
+        both(cx, [true, false, false, false]);
+        assert_eq!(circles(cx, subtask), [true, false, false, false]);
+        // Rule 2: only the subtask is in progress; the task itself, read-only,
+        // adds no status of its own.
+        set(&view, cx, subtask, Status::InProgress);
+        both(cx, [false, true, false, false]);
+        assert_eq!(circles(cx, subtask), [false, true, false, false]);
+        // Rule 3: every descendant finished.
+        set(&view, cx, subtask, Status::Finished);
+        both(cx, [false, false, true, false]);
+        assert_eq!(circles(cx, subtask), [false, false, true, false]);
+        // Rule 4.
+        set(&view, cx, subtask, Status::Cancelled);
+        both(cx, [false, false, false, true]);
+        assert_eq!(circles(cx, subtask), [false, false, false, true]);
+
+        // Two subtasks, one finished and one not started: the first circle,
+        // not the finished one.
+        let second = added(&view, cx, task, "Second");
+        set(&view, cx, subtask, Status::Finished);
+        both(cx, [true, false, false, false]);
+        // All finished, seen two levels above.
+        set(&view, cx, second, Status::Finished);
+        both(cx, [false, false, true, false]);
+        // A cancelled sibling task lights the fourth circle at its project only.
+        let other = added(&view, cx, project, "Other");
+        set(&view, cx, other, Status::Cancelled);
+        assert_eq!(circles(cx, project), [false, false, false, true]);
+        assert_eq!(circles(cx, task), [false, false, true, false]);
+        // Several at once: not started, finished and cancelled under one project.
+        let third = added(&view, cx, task, "Third");
+        assert_eq!(circles(cx, project), [true, false, false, true]);
+        assert_eq!(circles(cx, task), [true, false, false, false]);
+        // Deleting the cancelled one takes its circle with it.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.delete(other, cx)));
+        assert_eq!(circles(cx, project), [true, false, false, false]);
+        // Moving the finished subtask under the not-started `Third` leaves
+        // `Third` a parent: every leaf is finished, two levels up.
+        drop_on(&view, cx, subtask, third, DropPlace::Into);
+        assert_eq!(circles(cx, project), [false, false, true, false]);
+        assert_eq!(circles(cx, task), [false, false, true, false]);
+        // `Second` stays a leaf with its finished radio; `Third` now sums.
+        assert_eq!(circles(cx, second), [false, false, true, false]);
+        assert_eq!(circles(cx, third), [false, false, true, false]);
+    }
+
+    #[gpui::test]
+    fn clicking_a_parents_circles_writes_nothing(cx: &mut TestAppContext) {
+        let (view, cx, [project, _, subtask]) = nested(cx);
+        let before = stored(&view, cx);
+        assert_eq!(before.len(), 3);
+        for status in Status::all() {
+            let selector: &'static str = Box::leak(
+                format!("projects-status-{project}-{}", status.as_str()).into_boxed_str(),
+            );
+            click(cx, selector);
+            assert_eq!(circles(cx, project), [true, false, false, false]);
+            assert_eq!(stored(&view, cx), before, "after clicking {selector}");
+        }
+        assert_eq!(circles_of(&view, cx, 0), Some([true, false, false, false]));
+        // The leaf's radio still sets its status, and the sum follows.
+        set(&view, cx, subtask, Status::Finished);
+        assert_eq!(stored(&view, cx)[&subtask], Status::Finished);
+        assert_eq!(circles_of(&view, cx, 0), Some([false, false, true, false]));
+    }
+
+    #[gpui::test]
+    fn a_node_added_now_shows_not_started_on_its_radio(cx: &mut TestAppContext) {
+        let (view, cx, [_, task, _]) = nested(cx);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.start_new(Some(task), window, cx)));
+        commit(&view, "New", cx);
+        assert_eq!(rows(&view, cx), ["Project", "Task", "Subtask", "New"]);
+        let added_id = view.read_with(cx, |view, _| view.rows[3].id().unwrap());
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.rows[3].status, view.rows[3].rollup)),
+            (Some(Status::NotStarted), None)
+        );
+        assert_eq!(circles(cx, added_id), [true, false, false, false]);
+        assert_eq!(circles(cx, task), [true, false, false, false]);
+        // A new project too: a leaf until it has children.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.start_new(None, window, cx)));
+        commit(&view, "Another", cx);
+        let last = rows(&view, cx).len() - 1;
+        assert_eq!(rows(&view, cx)[last], "Another");
+        let project = view.read_with(cx, |view, _| view.rows[last].id().unwrap());
+        assert_eq!(
+            view.read_with(cx, |view, _| (
+                view.rows[last].status,
+                view.rows[last].rollup
+            )),
+            (Some(Status::NotStarted), None)
+        );
+        assert_eq!(circles(cx, project), [true, false, false, false]);
+    }
+
+    #[gpui::test]
+    fn the_rollup_follows_a_childs_status_change_without_a_reload(cx: &mut TestAppContext) {
+        let (view, cx, [_, _, subtask]) = nested(cx);
+        assert_eq!(circles_of(&view, cx, 0), Some([true, false, false, false]));
+        // Read right after the handler returns, before any draw.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_status(subtask, Status::Cancelled, cx)
+            });
+            let rolled = |cx: &mut gpui_kit::App, row: usize| {
+                view.read_with(cx, |view, _| view.rows[row].rollup.map(Rollup::circles))
+            };
+            assert_eq!(rolled(cx, 0), Some([false, false, false, true]));
+            assert_eq!(rolled(cx, 1), Some([false, false, false, true]));
+        });
+        assert_eq!(circles(cx, subtask), [false, false, false, true]);
+    }
     // ── Moving ────────────────────────────────────────────────────────────
 
     /// A store with `One > a, b` (`a > a1 > a2`) and `Two > x`: the ids in
