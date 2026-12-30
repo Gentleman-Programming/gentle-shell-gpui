@@ -2482,6 +2482,7 @@
   "phone.ui.center_not_here": "Nothing can be sent there from here",
   "phone.ui.center_started": "Started a new session.",
   "phone.ui.center_sent": "Sent.",
+  "phone.ui.center_left_empty": "Nothing was sent: the message was left empty.",
   "phone.ui.center_answered": "Answered.",
   "phone.ui.center_unconfirmed": "No confirmation came back. Open the session to see whether it arrived.",
   "phone.ui.center_words_kept": "The session stopped asking for your words. They weren’t sent; they are still written here.",

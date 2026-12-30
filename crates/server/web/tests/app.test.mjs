@@ -9116,6 +9116,96 @@ test('Command center: a file taken out while it is saved isn’t sent, and one g
   assert.equal(c.sent().at(-1)[1].message, 'look');
 });
 
+// A save that answers when told to: `saved()` ends the last one asked.
+function slowClip(t, sessions) {
+  let done;
+  const c = clipOf(t, sessions, (x, n) => new Promise((end) => { done = () => end(answer({ success: true, data: { path: `/up/${n}/${x.name}` } })); }));
+  return Object.assign(c, { saved: () => done() });
+}
+
+test('Command center: a file taken out while its session starts isn’t saved nor sent, and one added meanwhile waits', async (t) => {
+  let open;
+  const c = clipOf(t, [doing('w', 'working', { since: 5 })]);
+  const { fetch } = globalThis;
+  globalThis.fetch = async (url, ...rest) => { if (String(url).includes('api/open')) await new Promise((done) => { open = done; }); return fetch(url, ...rest); };
+  await c.tap('Attach files');
+  await c.pick(doc('a.pdf'), doc('b.pdf'));
+  await c.write('look');
+  const sending = c.tap('Send');
+  await settled();
+  await c.tap('Remove a.pdf');
+  await c.pick(doc('later.pdf'));
+  open();
+  await sending;
+  assert.deepEqual(c.sent(), [
+    ['api/open'],
+    ['fresh', saveOf('b.pdf')],
+    ['fresh', { type: 'prompt', message: 'look\n\nAttached files:\n- /up/1/b.pdf', streamingBehavior: 'steer' }],
+  ]);
+  assert.deepEqual(c.attached(), ['later.pdf8 B']);
+  await c.tap('Remove later.pdf');
+});
+
+test('Command center: an image taken out while a file is saved isn’t sent, and one added meanwhile waits', async (t) => {
+  const c = slowClip(t, [doing('w', 'working')]);
+  await c.tap(c.row('w'));
+  await c.tap('Attach files');
+  await c.pick(doc('a.pdf'), { name: 'one.png', type: 'image/png', size: 8 }, { name: 'two.png', type: 'image/png', size: 8 });
+  await c.write('look');
+  const sending = c.tap('Send');
+  await settled();
+  await c.tap('Remove image 1');
+  await c.pick({ name: 'later.png', type: 'image/png', size: 8 });
+  c.saved();
+  await sending;
+  assert.deepEqual(c.sent().at(-1)[1].images, [pic('image/png', btoa('two.png'))]);
+  assert.equal(c.attached().length, 1, 'the later one is still there');
+  await c.tap('Remove image 1');
+});
+
+test('Command center: with its only file taken out while it is saved nothing is sent, and it says so', async (t) => {
+  const c = slowClip(t, [doing('w', 'working', crew(three))]);
+  for (const [who, name] of [[() => c.row('w'), 'a.pdf'], [() => hanging(c)[0], 'b.pdf']]) {
+    await c.tap(who());
+    await c.tap('Attach files');
+    await c.pick(doc(name));
+    const sending = c.tap('Send');
+    await settled();
+    await c.tap(`Remove ${name}`);
+    c.saved();
+    await sending;
+    assert.equal(c.said(), 'Nothing was sent: the message was left empty.');
+  }
+  assert.deepEqual(c.sent().map(([, { type }]) => type), ['save_file', 'save_file'], 'no message, nor one with only whom it is about');
+});
+
+test('Command center: files that add up to too much once two drafts are joined aren’t sent', async (t) => {
+  let fail;
+  const c = clipOf(t, [doing('w', 'working', crew(three))], () => new Promise((end) => { fail = () => end(answer({ error: 'gone' })); }));
+  await c.tap(c.row('w'));
+  await c.tap('Attach files');
+  await c.pick(doc('a.zip', 10 * MB));
+  await c.tap(hanging(c)[0]);
+  await c.tap('Attach files');
+  await c.pick(doc('b.zip', 10 * MB));
+  const sending = c.tap('Send');
+  await settled();
+  // Its session no longer lists it, and its card is closed while it is sent.
+  c.feed(boxed([doing('w', 'working', crew([]))]));
+  await settled();
+  while (!classed(c.root, 'center-panel')[0].hidden) await c.tap('Close');
+  fail();
+  await sending;
+  assert.deepEqual(c.attached(), ['a.zip10.0 MB', 'b.zip10.0 MB']);
+  const before = c.posts.length;
+  await c.tap('Send');
+  assert.equal(c.posts.length, before, 'nothing is asked');
+  assert.match(c.said(), /b\.zip doesn’t fit/);
+  assert.equal(c.attached().length, 2, 'they stay, to take one out');
+  await c.tap('Remove a.zip');
+  await c.tap('Remove b.zip');
+});
+
 test('Command center: an answer takes no files', async (t) => {
   const c = clipOf(t, [asks('a', 1, { id: 'qa', method: 'input' }), doing('w', 'working')]);
   assert.equal(buttonNamed(c.root, 'Attach files').hidden, false);
@@ -9982,6 +10072,10 @@ test('Command center: a subagent’s card says what it runs on, spent and took, 
   await c.tap(buttonNamed(c.panel(), 'Back to “Talk z”') || 'See “Talk z”');
   await c.tap(classed(c.panel(), 'subagent')[0]);
   assert.deepEqual(rows(), []);
+});
+
+test('Command center: a long place gives way to Send, not the other way round', () => {
+  assert.match(rule('.center-to .center-pick'), /flex: 0 1 auto/, 'over the chip’s own');
 });
 
 test('Command center: a long word breaks inside its card, which is one column no wider than the page', () => {

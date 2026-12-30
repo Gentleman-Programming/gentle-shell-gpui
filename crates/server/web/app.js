@@ -2929,6 +2929,9 @@ export function center(was) {
     }
     const at = place();
     if (what === 'start' && !at) return pickPlace();
+    // Two drafts joined, as a subagent's that went to its session, may not fit.
+    const files = attached.filter((x) => !isImage(x));
+    if (tooMuch(files)) return say(ui('files_limit', { name: files.at(-1).name }), true);
     let target = chosen;
     // Subagents listen only to their session: it is told which one it is about.
     const about = chosen?.agent ? person : null;
@@ -2949,21 +2952,25 @@ export function center(was) {
         // From here the text is that session's: sent again, it starts no other.
         target = { machine: at.machine.id, session: data.session };
         centerDrafts.set(keyOf(target), text);
-        setAttached(keyOf(target), attached);
+        // What was taken out while it started stays out.
+        setAttached(keyOf(target), attached.filter((x) => attachedTo(from).includes(x)));
         went(null, text, attached);
       }
       const { machine, session } = target;
       const command = (cmd) => request('api/command', { machine, session, command: cmd });
       const k = keyOf(target);
-      const files = await saveFiles(attached.filter((x) => !isImage(x)), (file) => attachedTo(k).includes(file), command, state.machines.find(({ id }) => id === machine))
+      const wanted = (x) => attachedTo(k).includes(x);
+      const saved = await saveFiles(files, wanted, command, state.machines.find(({ id }) => id === machine))
         // The message didn't go, so why is all there is to say.
         .catch((error) => { throw Object.assign(error, { refused: true }); });
-      const images = attached.filter(isImage);
-      if (message || images.length || files.length) {
-        await command({ type: 'prompt', message: files.length ? withFiles(message, files.map(({ path }) => path)) : message, streamingBehavior: 'steer', ...(images.length && { images: sentImages(images) }) });
+      const images = attached.filter((x) => isImage(x) && wanted(x));
+      const some = text || images.length || saved.length;
+      if (some) {
+        await command({ type: 'prompt', message: saved.length ? withFiles(message, saved.map(({ path }) => path)) : message, streamingBehavior: 'steer', ...(images.length && { images: sentImages(images) }) });
       }
       went(target, text, attached);
-      outcome = [about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui(what === 'start' ? 'center_started' : 'center_sent')];
+      outcome = [what === 'start' ? ui('center_started') : !some ? ui('center_left_empty')
+        : about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui('center_sent')];
     } catch (error) {
       let why = refusal(error);
       if (!chosen && target && !left) {

@@ -2482,6 +2482,7 @@
   "phone.ui.center_not_here": "Desde aquí no se le puede enviar nada",
   "phone.ui.center_started": "Se inició una sesión nueva.",
   "phone.ui.center_sent": "Enviado.",
+  "phone.ui.center_left_empty": "No se envió nada: el mensaje quedó vacío.",
   "phone.ui.center_answered": "Respondida.",
   "phone.ui.center_unconfirmed": "No llegó la confirmación. Abre la sesión para ver si llegó.",
   "phone.ui.center_words_kept": "La sesión dejó de pedir tus palabras. No se enviaron; siguen escritas aquí.",
