@@ -3303,6 +3303,7 @@ exec /bin/cat >/dev/null
         crate::features::setup::mark_done();
         save(&SavedState {
             workspaces: vec![SavedWorkspace {
+                id: 1,
                 name: "shop".into(),
                 root: root.clone(),
                 tabs: vec![SavedTab {
@@ -3323,6 +3324,7 @@ exec /bin/cat >/dev/null
                 badge: Default::default(),
                 sidebar_expanded: true,
                 project_group: None,
+                opened: 0,
             }],
             ..Default::default()
         })
