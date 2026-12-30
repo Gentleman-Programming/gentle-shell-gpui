@@ -9380,10 +9380,11 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
     );
 }
 
-/// gentle-shell's end-of-run TPS summary is the agent's own output: it lands
-/// verbatim in the conversation as one info notice, with neither a toast,
-/// a row behind the bell, nor a running command's result card; a plain info
-/// notify still adds nothing to the conversation.
+/// gentle-shell's end-of-run TPS summary is the agent's own output: an info
+/// notify with it lands verbatim in the live conversation as one notice, with
+/// neither a toast, a row behind the bell, nor a running command's result
+/// card; a plain info notify still adds nothing, and the same text sent as an
+/// error keeps its own path.
 #[gpui::test]
 fn a_turn_summary_notify_lands_in_the_conversation_verbatim(cx: &mut TestAppContext) {
     use gentle_core::transcript::NoticeLevel;
@@ -9424,8 +9425,10 @@ fn a_turn_summary_notify_lands_in_the_conversation_verbatim(cx: &mut TestAppCont
     });
 
     let summary = "TPS 29.5 tok/s. out 1,025, in 1,750, cache r/w 4,100/50, total 6,925, 2.5s · 2026-12-27 07:49";
+    let toasts_before = warnings(cx);
     deliver(cx, notify("tps-1", summary, "info"));
-    assert!(shown.borrow().is_empty(), "the summary is worth no toast");
+    assert!(shown.borrow().is_empty(), "the summary is worth no bell");
+    assert_eq!(warnings(cx), toasts_before, "the summary raises no toast");
     view.read_with(cx, |view, _| {
         assert_eq!(
             view.transcript.items.len(),
@@ -9455,11 +9458,33 @@ fn a_turn_summary_notify_lands_in_the_conversation_verbatim(cx: &mut TestAppCont
     // A plain info notify still interrupts nothing and lands nowhere.
     deliver(cx, notify("ui-2", "all good", "info"));
     assert!(shown.borrow().is_empty());
+    assert_eq!(
+        warnings(cx),
+        toasts_before,
+        "a plain info notify raises no toast"
+    );
     view.read_with(cx, |view, _| {
         assert_eq!(
             view.transcript.items.len(),
             1,
             "the conversation keeps only the summary"
+        );
+    });
+
+    // The same text sent as an error keeps its own path: a toast and the
+    // bell, and no entry in the conversation.
+    deliver(cx, notify("tps-err", summary, "error"));
+    assert_eq!(shown.borrow().as_slice(), &[NoticeLevel::Error]);
+    assert_eq!(
+        warnings(cx),
+        toasts_before + 1,
+        "an error summary still toasts"
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.transcript.items.len(),
+            1,
+            "an error summary adds no conversation entry"
         );
     });
 }
