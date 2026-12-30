@@ -1234,6 +1234,7 @@ impl Hub {
     fn spawn(self: &Arc<Self>, id: String, name: String, target: Target) {
         let (wake, woken) = mpsc::channel();
         let link = Arc::new(Link {
+            pools: Arc::new(streams::Pools::of(&id)),
             id,
             name: Mutex::new(name),
             target,
@@ -1243,7 +1244,6 @@ impl Hub {
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             itself: AtomicBool::new(false),
-            pools: Arc::default(),
         });
         self.links.lock().unwrap().push(link.clone());
         let hub = Arc::downgrade(self);

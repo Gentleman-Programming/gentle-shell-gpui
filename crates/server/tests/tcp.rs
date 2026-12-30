@@ -653,7 +653,7 @@ fn stream_messages_with_odd_fields_are_refused() {
         ),
         (
             json!({"type": "tcp_open", "id": "a", "port": nothing}),
-            json!({"type": "error", "id": "a",
+            json!({"type": "error", "id": "a", "noAnswer": true,
                 "message": format!("nothing answers on port {nothing} of this machine")}),
         ),
         (

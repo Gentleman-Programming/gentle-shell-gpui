@@ -8,6 +8,9 @@
 //!   reached only when all are full, [`POOLS`] at most; one with no stream is
 //!   closed after [`POOL_IDLE`]. A stream closed here keeps its place until its
 //!   server says it let go of it: there it counts until then.
+//! - One whose server left a `tcp_open` unanswered takes no more streams and
+//!   isn't one of those [`POOLS`]: it closes once those it has ended here and
+//!   there, or as the oldest of more than [`BROKEN`] such.
 //! - Past them, one more waits its turn ([`Turns`]) for up to [`TURN`]. A place
 //!   freed goes to whoever's address (the gateway's port it is for) has the
 //!   fewest streams to that machine, the first to come of those: a page that
@@ -43,10 +46,15 @@ use pi_rpc::remote::{Connection, plain};
 use serde_json::Value;
 
 use super::{ANSWER_DEADLINE, Hub, THIS};
+use crate::web::for_log;
 
 /// The most connections of their own for streams the hub keeps to one
 /// machine ([`Pools`]).
 const POOLS: usize = 4;
+
+/// The most connections of those a machine left a stream unanswered on that
+/// stay open for the streams they have, besides the [`POOLS`].
+const BROKEN: usize = 4;
 
 /// How long a connection for streams stays open with no stream: longer than
 /// its server takes to let go of those closed (30 s).
@@ -118,15 +126,15 @@ impl NoStream {
         Self::OutOfReach(why.into())
     }
 
-    /// Why that machine refused `port`, from its `error`.
-    fn refused(port: u16, error: &Value) -> Self {
+    /// Why that machine refused a port, from its `error`.
+    fn refused(error: &Value) -> Self {
         let why = said(error["message"].as_str().unwrap_or("refused"));
         match error["ownPort"].as_str() {
             Some(code) => Self::OwnPort {
                 code: said(code),
                 why,
             },
-            None if why == crate::gateway::no_answer(port) => Self::NoAnswer,
+            None if error["noAnswer"] == true => Self::NoAnswer,
             None => Self::Refused(why),
         }
     }
@@ -202,8 +210,11 @@ const LIMITS: Limits = Limits {
 
 /// A machine's connections of their own for streams ([`Hub::open_stream`]):
 /// at most [`POOLS`], each carrying up to [`wire::TCP_STREAMS_LIMIT`]
-/// streams; a new one is reached only when all are full.
+/// streams; a new one is reached only when all are full. Those that take no
+/// more ([`PoolState::broken`]) aren't among them, [`BROKEN`] at most.
 pub(super) struct Pools {
+    /// Its id in the machine list, for the log.
+    machine: String,
     /// Locked before any of its pools' state, never after.
     turns: Mutex<Turns>,
     limits: Limits,
@@ -225,15 +236,15 @@ struct Waiting {
     turn: mpsc::Sender<(Arc<Pool>, bool)>,
 }
 
-impl Default for Pools {
-    fn default() -> Self {
-        Self::with(LIMITS)
-    }
-}
-
 impl Pools {
-    fn with(limits: Limits) -> Self {
+    /// Those of `machine`, its id in the list: none yet.
+    pub(super) fn of(machine: &str) -> Self {
+        Self::with(machine, LIMITS)
+    }
+
+    fn with(machine: &str, limits: Limits) -> Self {
         Self {
+            machine: machine.into(),
             turns: Mutex::new(Turns {
                 pools: Some(Vec::new()),
                 waiting: Vec::new(),
@@ -241,6 +252,15 @@ impl Pools {
             limits,
             counter: AtomicU64::new(0),
         }
+    }
+
+    /// What the log says once reaching its machine failed for `why`.
+    fn trying_again(&self, why: &str) -> String {
+        format!(
+            "hub: could not reach {} for streams, trying again: {}",
+            for_log(&self.machine),
+            for_log(why)
+        )
     }
 
     /// A stream to `port` for `address`, on a connection with room for it or
@@ -321,7 +341,7 @@ impl Pools {
             let address = waiting[next].address;
             let place = match pools.iter().find(|pool| pool.reserve(address)) {
                 Some(pool) => (pool.clone(), false),
-                None if pools.len() < POOLS => {
+                None if pools.iter().filter(|pool| !pool.broken()).count() < POOLS => {
                     let pool = Pool::reserved(Arc::downgrade(self), address);
                     pools.push(pool.clone());
                     (pool, true)
@@ -330,6 +350,20 @@ impl Pools {
             };
             // Taken: it leaves the line before it stops listening.
             let _ = waiting.remove(next).turn.send(place);
+        }
+    }
+
+    /// Close the oldest of the connections that take no more streams, past
+    /// [`BROKEN`] of them.
+    fn shed(&self) {
+        let oldest = {
+            let turns = self.turns.lock().unwrap();
+            let open = turns.pools.iter().flatten();
+            let mut broken = open.filter(|pool| pool.broken()).rev();
+            broken.nth(BROKEN).cloned()
+        };
+        if let Some(pool) = oldest {
+            pool.shut(NoStream::lost(LOST), None);
         }
     }
 
@@ -390,7 +424,6 @@ struct Pool {
 /// A `tcp_open` not answered yet.
 struct Asked {
     address: u16,
-    port: u16,
     /// Told the stream's id and data, or why not.
     answer: mpsc::Sender<Result<(String, Arc<Inbox>), NoStream>>,
 }
@@ -398,15 +431,18 @@ struct Asked {
 struct PoolState {
     phase: Phase,
     /// The address of each place taken, at most [`wire::TCP_STREAMS_LIMIT`]:
-    /// one for each stream asked for, open or `leaving`.
+    /// one for each stream asked for, open, `leaving` or `given_up`.
     places: Vec<u16>,
     /// Each open stream's data and address, by its server's id for it.
     streams: HashMap<String, (Arc<Inbox>, u16)>,
     /// Who waits for which `tcp_open`, by its id.
     waiting: HashMap<String, Asked>,
-    /// The address of each stream closed here and each `tcp_open` given up,
-    /// by its id, until its server lets go of it.
+    /// The address of each stream closed here, by its id, until its server
+    /// lets go of it: what it was sent last may still be on its way.
     leaving: HashMap<String, u16>,
+    /// The address of each `tcp_open` given up, by its id, until its server
+    /// answers it.
+    given_up: HashMap<String, u16>,
     /// Since when it has had no stream.
     idle_since: Instant,
     /// Whether its server left a `tcp_open` unanswered: it takes no new
@@ -416,7 +452,7 @@ struct PoolState {
 
 impl PoolState {
     fn idle(&self) -> bool {
-        self.places.len() == self.leaving.len()
+        self.places.len() == self.leaving.len() + self.given_up.len()
     }
 
     /// Free one of `address`'s places.
@@ -438,6 +474,7 @@ impl Pool {
                 streams: HashMap::new(),
                 waiting: HashMap::new(),
                 leaving: HashMap::new(),
+                given_up: HashMap::new(),
                 idle_since: Instant::now(),
                 broken: false,
             }),
@@ -445,6 +482,10 @@ impl Pool {
             home,
             counter: AtomicU64::new(0),
         })
+    }
+
+    fn broken(&self) -> bool {
+        self.state.lock().unwrap().broken
     }
 
     /// Keep a place for `address`: whether it had one.
@@ -483,7 +524,9 @@ impl Pool {
         let let_go = || matches!(self.state.lock().unwrap().phase, Phase::Closed(_));
         let reached = match reach() {
             Err(NoStream::OutOfReach(why)) if !let_go() => {
-                eprintln!("hub: could not reach that machine for streams, trying again: {why}");
+                if let Some(home) = self.home.upgrade() {
+                    eprintln!("{}", home.trying_again(&why));
+                }
                 reach()
             }
             reached => reached,
@@ -525,8 +568,8 @@ impl Pool {
         self.shut(NoStream::lost(LOST), None);
     }
 
-    /// Close it once it has had no stream for `idle`, or at once once it has
-    /// none and is broken.
+    /// Close it once it has had no stream for `idle`, or, broken, at once
+    /// once it has none, not even leaving.
     fn watch(&self, idle: Duration) {
         let mut state = self.state.lock().unwrap();
         loop {
@@ -537,7 +580,8 @@ impl Pool {
                 state = self.changed.wait(state).unwrap();
                 continue;
             }
-            let idle = if state.broken { Duration::ZERO } else { idle };
+            let over = state.broken && state.leaving.is_empty();
+            let idle = if over { Duration::ZERO } else { idle };
             let left = (state.idle_since + idle).saturating_duration_since(Instant::now());
             if left.is_zero() {
                 drop(state);
@@ -638,11 +682,7 @@ impl Pool {
         }
         let id = format!("open-{}", self.counter.fetch_add(1, Ordering::Relaxed) + 1);
         let (answer, answered) = mpsc::channel();
-        let asked = Asked {
-            address,
-            port,
-            answer,
-        };
+        let asked = Asked { address, answer };
         state.waiting.insert(id.clone(), asked);
         self.send(&wire::tcp_open(&id, port));
         drop(state);
@@ -661,11 +701,14 @@ impl Pool {
             let mut state = self.state.lock().unwrap();
             if state.waiting.remove(&id).is_some() {
                 // Its server may still open it: closed then.
-                state.leaving.insert(id, address);
+                state.given_up.insert(id, address);
                 // One that doesn't answer may not be there: no new stream
                 // goes on this connection.
                 state.broken |= why != NoStream::Gone;
                 self.settle(state);
+                if let Some(home) = self.home.upgrade() {
+                    home.shed();
+                }
                 return Err(why);
             }
             // Answered in the meantime.
@@ -694,7 +737,7 @@ impl Pool {
                     let opened = (inbox.clone(), asked.address);
                     state.streams.insert(stream.clone(), opened);
                     let _ = asked.answer.send(Ok((stream, inbox)));
-                } else if let Some(address) = state.leaving.remove(&id) {
+                } else if let Some(address) = state.given_up.remove(&id) {
                     self.send(&wire::tcp_close(&stream));
                     state.leaving.insert(stream, address);
                 } else {
@@ -733,9 +776,9 @@ impl Pool {
                 if let Some(asked) = state.waiting.remove(id) {
                     state.release(asked.address);
                     self.settle(state);
-                    let why = NoStream::refused(asked.port, message);
+                    let why = NoStream::refused(message);
                     let _ = asked.answer.send(Err(why));
-                } else if let Some(address) = state.leaving.remove(id) {
+                } else if let Some(address) = state.given_up.remove(id) {
                     state.release(address);
                     self.settle(state);
                 }
@@ -972,7 +1015,9 @@ impl RemoteStream {
     }
 
     /// Close it now, from any thread: a read waiting returns 0, a write
-    /// fails, and what was written still goes to the port. With
+    /// fails, and what was written still goes to the port, which has 30 s in
+    /// all to take it, and as long as the piece being written then still has
+    /// (`tcp.rs`, Closing). With
     /// [`Shutdown::Write`] only writes end, and the port isn't told: the relay
     /// has no message for it.
     pub fn shutdown(&self, how: Shutdown) {
@@ -1248,7 +1293,7 @@ mod tests {
 
         fn with(limits: Limits, deaf: Option<u16>) -> Arc<Self> {
             Arc::new(Self {
-                pools: Arc::new(Pools::with(limits)),
+                pools: Arc::new(Pools::with("far", limits)),
                 ends: Arc::default(),
                 deaf,
             })
@@ -1333,10 +1378,14 @@ mod tests {
 
     impl Played {
         fn new() -> Self {
+            Self::with(LIMITS)
+        }
+
+        fn with(limits: Limits) -> Self {
             let (ours, far) = pair();
             Self {
                 far,
-                pools: Arc::default(),
+                pools: Arc::new(Pools::with("far", limits)),
                 ours: Arc::new(Mutex::new(Some(ours))),
             }
         }
@@ -1653,7 +1702,7 @@ mod tests {
         assert_eq!(round_trip(&mut held, b"held"), b"held");
 
         // Its machine is still being reached.
-        let pools = Arc::new(Pools::default());
+        let pools = Arc::new(Pools::of("far"));
         let (reaching, reached) = mpsc::channel::<()>();
         let (sent, got) = mpsc::channel();
         let opening = pools.clone();
@@ -1688,7 +1737,7 @@ mod tests {
         assert_eq!(far.open(port).err(), Some(let_go.clone()));
 
         // Reached only after it was let go: closed, and nothing asked.
-        let pools = Arc::new(Pools::default());
+        let pools = Arc::new(Pools::of("far"));
         let (go_on, reached) = mpsc::channel::<()>();
         let (ours, theirs) = pair();
         let ours = Mutex::new(Some(ours));
@@ -1805,7 +1854,7 @@ mod tests {
     /// why.
     #[test]
     fn a_server_too_old_and_a_machine_out_of_reach_are_told_apart() {
-        let pools = Arc::new(Pools::default());
+        let pools = Arc::new(Pools::of("far"));
         let none = || {
             let turns = pools.turns.lock().unwrap();
             turns.pools.as_ref().unwrap().is_empty()
@@ -1836,7 +1885,7 @@ mod tests {
     #[test]
     fn a_failed_reach_is_tried_again_before_its_streams_fail() {
         let (port, _) = stub(echo);
-        let pools = Arc::new(Pools::default());
+        let pools = Arc::new(Pools::of("far"));
         let tries = Arc::new(AtomicU64::new(0));
         let (fail, failing) = mpsc::channel::<()>();
         let failing = Arc::new(Mutex::new(failing));
@@ -2116,5 +2165,89 @@ mod tests {
         });
         assert_eq!(round_trip(&mut next, b"next"), b"next");
         assert_eq!(far.pools().len(), 1);
+    }
+
+    /// Connections whose server left a `tcp_open` unanswered never keep the
+    /// machine from being reached, with streams still on them; past
+    /// [`BROKEN`] of those, the oldest closes.
+    #[test]
+    fn connections_left_unanswered_never_hold_the_machine_back() {
+        let (port, _) = stub(echo);
+        let deaf = nobody();
+        let limits = Limits {
+            answer: Duration::from_millis(100),
+            turn: Duration::from_millis(1500),
+            ..LIMITS
+        };
+        let far = Far::with(limits, Some(deaf));
+        let mut held = Vec::new();
+        let leave_one = |held: &mut Vec<RemoteStream>| {
+            held.push(far.open(port).expect("a stream"));
+            let unanswered = NoStream::OutOfReach(UNANSWERED.into());
+            assert_eq!(far.open(deaf).err(), Some(unanswered));
+        };
+        for _ in 0..BROKEN {
+            leave_one(&mut held);
+        }
+        for stream in &mut held {
+            assert_eq!(round_trip(stream, b"held"), b"held");
+        }
+        leave_one(&mut held);
+        assert_eq!(rest(&mut held[0]), (Vec::new(), Err(LOST.into())));
+        for stream in &mut held[1..] {
+            assert_eq!(round_trip(stream, b"held"), b"held");
+        }
+        // Every place of the usual ones, besides.
+        let mut all = far.take(ALL, port, ANY);
+        assert_eq!(round_trip(&mut all[0], b"all"), b"all");
+    }
+
+    /// A connection left unanswered waits for the streams closed on it to end
+    /// at its server, which still has what they were sent.
+    #[test]
+    fn a_connection_left_unanswered_waits_for_the_streams_leaving_it() {
+        let limits = Limits {
+            answer: Duration::from_millis(100),
+            ..LIMITS
+        };
+        let played = Played::with(limits);
+        let mut stream = played.stream("s1");
+        stream.write_all(b"the last bytes").unwrap();
+        let unanswered = played.open(|_| json!({"type": "nothing"}));
+        assert_eq!(
+            unanswered.err(),
+            Some(NoStream::OutOfReach(UNANSWERED.into()))
+        );
+        drop(stream);
+        assert_eq!(heard(&played.far, "tcp_close"), wire::tcp_close("s1"));
+        // Longer than it took to close before.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!played.far.incoming().is_closed(), "closed on its stream");
+        played.say(&wire::tcp_closed("s1", wire::TCP_CLOSED));
+        wait_for("its connection closed", || {
+            played.far.incoming().is_closed()
+        });
+    }
+
+    /// Nobody there is told by its field, never by what the message says.
+    #[test]
+    fn nobody_on_a_port_is_told_by_a_field_not_the_text() {
+        let played = Played::new();
+        let said = "nothing answers on port 5173 of this machine";
+        let refused = played.open(|id| json!({"type": "error", "id": id, "message": said}));
+        assert_eq!(refused.err(), Some(NoStream::Refused(said.into())));
+        let refused = played.open(|id| wire::tcp_no_answer(id, "nadie responde"));
+        assert_eq!(refused.err(), Some(NoStream::NoAnswer));
+    }
+
+    /// The log names the machine that couldn't be reached, on one line.
+    #[test]
+    fn the_log_names_the_machine_out_of_reach() {
+        let pools = Pools::of("ssh://me@box\n");
+        assert_eq!(
+            pools.trying_again("ssh: no route\nto host"),
+            "hub: could not reach ssh://me@box\\n for streams, trying again: \
+             ssh: no route\\nto host"
+        );
     }
 }
