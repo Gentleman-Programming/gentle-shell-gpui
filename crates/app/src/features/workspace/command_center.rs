@@ -68,8 +68,6 @@ impl Workspace {
         }
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
-        // A web page may own the keyboard.
-        crate::features::browser::reclaim_keyboard(window);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -312,6 +310,18 @@ impl Workspace {
                         None => view.load_opened(window, cx),
                     });
                 }
+                cx.notify();
+            }
+            CommandCenterEvent::LoadAll => {
+                let Some((view, _)) = &self.command_center else {
+                    return;
+                };
+                let view = view.clone();
+                for key in view.read(cx).to_load(cx) {
+                    self.open_behind(&key, window, cx);
+                }
+                self.sync_command_center(cx);
+                view.update(cx, |view, cx| view.load_all(window, cx));
                 cx.notify();
             }
         }
