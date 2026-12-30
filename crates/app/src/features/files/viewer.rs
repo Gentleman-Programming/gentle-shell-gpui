@@ -257,6 +257,7 @@ impl FileView {
             remote: None,
         };
         if let Some(kind) = image_kind(&this.path) {
+            Self::drop_picture_with_the_pane(cx);
             this.load_image(kind, false, window, cx);
             return this;
         }
@@ -304,6 +305,7 @@ impl FileView {
                 _poll: Task::ready(()),
             }),
         };
+        Self::drop_picture_with_the_pane(cx);
         this.load_there(false, window, cx);
         this
     }
@@ -329,7 +331,7 @@ impl FileView {
         };
         let path = self.path.clone();
         let kind = image_kind(&path);
-        self.body = Body::Loading;
+        self.release_picture(cx);
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_executor()
@@ -392,7 +394,7 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.body = Body::Loading;
+        self.release_picture(cx);
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
@@ -416,6 +418,19 @@ impl FileView {
     fn show_image(&mut self, image: Arc<Image>, size: u64) {
         self.meta.size = Some(size);
         self.body = Body::Image(image);
+    }
+
+    /// Forget the picture shown, and have GPUI drop its decoded bitmap: it
+    /// keeps one until told, for as long as the app runs.
+    fn release_picture(&mut self, cx: &mut App) {
+        if let Body::Image(image) = std::mem::replace(&mut self.body, Body::Loading) {
+            image.remove_asset(cx);
+        }
+    }
+
+    /// GPUI drops a pane's decoded bitmap when the pane goes away.
+    fn drop_picture_with_the_pane(cx: &mut Context<Self>) {
+        cx.on_release(|this, cx| this.release_picture(cx)).detach();
     }
 
     /// Content replaced the notice while the pane had focus: give it to
@@ -3356,6 +3371,51 @@ Binary files a/logo.png and b/logo.png differ
         );
         let _ = fs::remove_dir_all(&dir);
     }
+    /// The picture a file pane shows, once loaded; `None` for other content.
+    fn shown_picture(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<std::sync::Arc<gpui_kit::Image>> {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.body {
+            super::Body::Image(image) => Some(image.clone()),
+            _ => None,
+        })
+    }
+
+    /// GPUI keeps a picture's decoded bitmap until told to drop it. A file
+    /// pane drops its picture when the pane goes away.
+    #[gpui::test]
+    fn a_panes_picture_is_dropped_when_the_pane_goes_away(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::ImageSource;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-release");
+        fs::write(dir.join("a.png"), picture(image::ImageFormat::Png)).unwrap();
+        let (view, window) =
+            cx.add_window_view(|window, cx| super::FileView::open(dir.join("a.png"), window, cx));
+        let shown = shown_picture(&view, window).expect("a picture");
+        let source = ImageSource::Image(shown);
+        assert!(
+            window.update(|_, cx| source.is_asset_cached(cx)),
+            "GPUI holds it while shown"
+        );
+        window.update(|window, _| window.remove_window());
+        drop(view);
+        // Removing the window and releasing the view are each deferred
+        // until effects are flushed.
+        for _ in 0..2 {
+            cx.update(|_| ());
+            cx.run_until_parked();
+        }
+        assert!(
+            !cx.update(|cx| source.is_asset_cached(cx)),
+            "dropped with the pane"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Another machine's image file (a remote tab's Files) shows its picture
     /// from the bytes read there, as here: nothing of it is read from this
     /// computer, whose disk has no such path.
