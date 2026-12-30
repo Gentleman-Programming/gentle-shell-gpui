@@ -1232,11 +1232,19 @@ impl SessionView {
         if let Some(id) = state["sessionId"].as_str() {
             let shown = self.identity.shown();
             self.identity.identified(id);
-            // Another client's switch, or a restart with nothing to resume. The
-            // first one named is another when the file shown wasn't its own.
+            // Another client's switch, or a restart with nothing to resume;
+            // with a file shown, a session other than the file's.
             let of_file = self.diagrams_file.take();
-            if self.identity.shown() != shown || of_file.is_some_and(|file| file != id) {
+            let another = match &of_file {
+                Some(file) => file != id,
+                None => self.identity.shown() != shown,
+            };
+            if another {
                 self.renew_diagrams();
+            }
+            // Still on screen, it goes on drawing until the messages come.
+            if matches!(self.backend.preload, Preload::Shown(_)) {
+                self.diagrams_file = of_file;
             }
         }
         self.models.current = ModelInfo::parse(&state["model"]);
@@ -1443,6 +1451,12 @@ impl SessionView {
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
         self.conversation_read = true;
+        // The file's conversation drew its own until now, whoever was named.
+        if let Some(named) = self.identity.session_id()
+            && self.diagrams_file.take().is_some_and(|file| file != named)
+        {
+            self.renew_diagrams();
+        }
         match shown {
             Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {

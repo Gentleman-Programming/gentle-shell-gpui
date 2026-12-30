@@ -260,8 +260,8 @@ pub struct SessionView {
     tool_paths: HashMap<usize, view::ToolPath>,
     /// The conversation's Mermaid diagrams, drawn by the diagram renderer.
     diagrams: std::sync::Arc<crate::features::files::MermaidDiagrams>,
-    /// The session whose file was shown, and may have drawn some of them,
-    /// before the backend named its own.
+    /// The session whose file is shown, and may draw some of them, until the
+    /// messages of the one the backend names take its place.
     diagrams_file: Option<String>,
     /// The `data:` images messages you sent show, decoded once.
     bubble_images: std::sync::Arc<crate::features::files::EmbeddedImages>,

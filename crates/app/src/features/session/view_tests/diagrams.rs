@@ -84,6 +84,20 @@ impl Dir {
             vec![missing]
         }
     }
+
+    /// The file of session `a`, which says "one". The header names the
+    /// session, whatever the file is called.
+    fn session_file(&self) -> PathBuf {
+        let file = self.0.join("2026-01-01_copy.jsonl");
+        let lines = [
+            json!({"type": "session", "version": 3, "id": "a", "cwd": "/w",
+                   "timestamp": "2026-01-01T00:00:00.000Z"}),
+            json!({"type": "message", "id": "m", "parentId": null,
+                   "message": {"role": "user", "content": "one"}}),
+        ];
+        std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+        file
+    }
 }
 
 impl Drop for Dir {
@@ -171,15 +185,8 @@ fn a_restart_keeps_the_diagrams_of_the_same_session(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_session_of_the_file_shown_first_keeps_its_diagrams(cx: &mut TestAppContext) {
     let dir = Dir::new("file");
-    // The header names the session, whatever the file is called.
-    let file = dir.0.join("2026-01-01_copy.jsonl");
+    let file = dir.session_file();
     let user = |text: &str| json!({"role": "user", "content": text});
-    let lines = [
-        json!({"type": "session", "version": 3, "id": "a", "cwd": "/w",
-               "timestamp": "2026-01-01T00:00:00.000Z"}),
-        json!({"type": "message", "id": "m", "parentId": null, "message": user("one")}),
-    ];
-    std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
 
     for (session, expected) in [("a", DRAWN), ("b", "source")] {
         for told in ["state", "first snapshot", "later snapshot"] {
@@ -203,6 +210,116 @@ fn the_session_of_the_file_shown_first_keeps_its_diagrams(cx: &mut TestAppContex
             assert_eq!(shown(&view, cx), expected, "{session} by its {told}");
         }
     }
+}
+
+/// What a starting tab is told, one thing at a time: its session's file is
+/// read, or its backend names `session` or answers with its messages.
+fn told(
+    view: &Entity<SessionView>,
+    what: &str,
+    session: &str,
+    file: &Path,
+    cx: &mut VisualTestContext,
+) {
+    view.update(cx, |view, cx| match what {
+        "named" => view.apply_state(&json!({"sessionId": session})),
+        "file" => {
+            view.runs_on = Some(Backend::Local);
+            view.preload_session(file.to_path_buf(), cx);
+        }
+        _ => {
+            let said = ["one", "two"].map(|text| json!({"role": "user", "content": text}));
+            view.messages_answered(Ok(json!({"messages": said})));
+        }
+    });
+    if what == "file" {
+        cx.run_until_parked();
+    }
+}
+
+/// The backend may name its session before the file is read, and the file's
+/// conversation stays on screen, drawing its own, until the messages come.
+#[gpui_kit::test]
+fn the_messages_of_another_session_leave_the_files_diagrams(cx: &mut TestAppContext) {
+    let dir = Dir::new("order");
+    let file = dir.session_file();
+    for order in [
+        &["named", "file", "messages"][..],
+        &["file", "named", "messages"],
+        &["file", "messages", "named"],
+        &["named", "file", "named", "messages"],
+    ] {
+        for (session, expected) in [("b", "source"), ("a", DRAWN)] {
+            let (view, cx) = tab(cx);
+            for what in order {
+                told(&view, what, session, &file, cx);
+                view.update(cx, |view, _| {
+                    let cli = Some(&"merman".into());
+                    if view.transcript.items.len() == 1 {
+                        for job in view.diagrams.prepare(DOC, true, cli).jobs {
+                            view.diagrams.finish(&job, Ok(DRAWN.into()));
+                        }
+                    }
+                });
+            }
+            assert_eq!(shown(&view, cx), expected, "{session}: {order:?}");
+
+            // From here on they are its own.
+            let own = view.read_with(cx, |view, _| view.diagrams.clone());
+            told(&view, "named", session, &file, cx);
+            told(&view, "messages", session, &file, cx);
+            let kept = view.read_with(cx, |view, _| std::sync::Arc::ptr_eq(&own, &view.diagrams));
+            assert!(kept, "{session} goes on: {order:?}");
+        }
+
+        for renderer in dir.renderers() {
+            let (view, cx) = tab(cx);
+            for what in order {
+                told(&view, what, "b", &file, cx);
+                view.update(cx, |view, cx| {
+                    if view.transcript.items.len() == 1 {
+                        draw(view, &renderer, cx);
+                    }
+                });
+            }
+            cx.run_until_parked();
+            assert_eq!(shown(&view, cx), "source", "late, {renderer:?}: {order:?}");
+        }
+    }
+}
+
+/// The messages came first: the file isn't shown, and takes nothing away.
+#[gpui_kit::test]
+fn a_file_read_after_the_messages_leaves_the_diagrams(cx: &mut TestAppContext) {
+    let dir = Dir::new("after");
+    let file = dir.session_file();
+    let (view, cx) = tab(cx);
+    told(&view, "named", "b", &file, cx);
+    view.update(cx, |view, cx| {
+        view.runs_on = Some(Backend::Local);
+        view.preload_session(file.clone(), cx);
+    });
+    told(&view, "messages", "b", &file, cx);
+    view.update(cx, |view, _| drawn(view, DRAWN));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 2));
+    assert_eq!(shown(&view, cx), DRAWN);
+}
+
+/// A tab whose backend ended resumes another session: the file shows before
+/// the new backend names it, without the old one's, and then keeps its own.
+#[gpui_kit::test]
+fn a_file_shown_after_another_session_starts_without_its_diagrams(cx: &mut TestAppContext) {
+    let dir = Dir::new("resumed");
+    let file = dir.session_file();
+    let (view, cx) = tab(cx);
+    told(&view, "named", "b", &file, cx);
+    view.update(cx, |view, _| drawn(view, "<svg>old</svg>"));
+    told(&view, "file", "a", &file, cx);
+    view.update(cx, |view, _| drawn(view, DRAWN));
+    told(&view, "named", "a", &file, cx);
+    told(&view, "messages", "a", &file, cx);
+    assert_eq!(shown(&view, cx), DRAWN);
 }
 
 /// A session that slept and woke, or is followed again, comes back as a

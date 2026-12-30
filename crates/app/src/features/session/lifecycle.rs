@@ -983,6 +983,12 @@ impl SessionView {
             let _ = this.update(cx, |this, cx| {
                 this.show_preloaded(messages, cx);
                 if matches!(this.backend.preload, Preload::Shown(_)) {
+                    // Those there are may be of the session shown before.
+                    let before = this.diagrams_file.as_deref();
+                    let before = before.or(this.identity.session_id());
+                    if before.is_some() && before != session.as_deref() {
+                        this.renew_diagrams();
+                    }
                     this.diagrams_file = session;
                 }
             });
