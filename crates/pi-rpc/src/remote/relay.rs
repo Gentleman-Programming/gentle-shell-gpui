@@ -232,7 +232,8 @@
 //!   machine's (`this`, or none, the host's own), only to a server whose
 //!   `hello` says `"linkMachines": true`
 //!   ([`super::plain::links_machines`]): one from before would open its own
-//!   port. A refusal then carries `reason` too, a name for why. An open page
+//!   port. A refusal about that page or its machine then carries `reason`
+//!   too, a name for why. An open page
 //!   of another machine has its `machine`, and `"replace"` is
 //!   `{"machine":"…","port":3000}` ([`PageAt`]) when its port alone names
 //!   more than one.

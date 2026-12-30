@@ -360,16 +360,16 @@ impl Pools {
         }
     }
 
-    /// Close the oldest of the connections that take no more streams, past
-    /// [`BROKEN`] of them.
+    /// Close the connections that take no more streams past the newest
+    /// [`BROKEN`]: several may have been left unanswered at once.
     fn shed(&self) {
-        let oldest = {
+        let older: Vec<Arc<Pool>> = {
             let turns = self.turns.lock().unwrap();
             let open = turns.pools.iter().flatten();
-            let mut broken = open.filter(|pool| pool.broken()).rev();
-            broken.nth(BROKEN).cloned()
+            let broken = open.filter(|pool| pool.broken()).rev();
+            broken.skip(BROKEN).cloned().collect()
         };
-        if let Some(pool) = oldest {
+        for pool in older {
             pool.shut(NoStream::lost(LOST), None);
         }
     }
@@ -2159,7 +2159,7 @@ mod tests {
         let (port, _) = stub(echo);
         let deaf = nobody();
         let limits = Limits {
-            answer: Duration::from_millis(100),
+            answer: Duration::from_secs(1),
             turn: Duration::from_millis(1500),
             ..LIMITS
         };
