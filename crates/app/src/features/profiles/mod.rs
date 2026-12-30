@@ -116,8 +116,10 @@ type Then = Box<dyn FnOnce(&mut ProfilesView, &SetConfigResult, &mut Context<Pro
 enum Backend {
     /// The tab's Shell has not said yet whether it serves them.
     Undecided,
-    /// Directly in the files (`env`, `files`, `pins`).
-    Legacy,
+    /// Directly in the files (`env`, `files`, `pins`). `from_sleep` is true
+    /// when this fallback was chosen only because the local session was asleep,
+    /// so the screen re-evaluates RPC support once the session wakes.
+    Legacy { from_sleep: bool },
     /// Through the tab's Desktop RPC session.
     Rpc(Box<Remote<Then>>),
     /// Another machine's Shell isn't serving its config: nothing is read or
@@ -270,6 +272,12 @@ pub struct ProfilesView {
     definitions: Option<(ReadTicket, bool)>,
     /// The `clear_profile_binding` in flight.
     clearing: Option<ConfigTicket>,
+    /// Position in the session's config change stream, so multiple observers
+    /// never steal each other's store change notifications.
+    config_changes_cursor: u64,
+    /// Generation counter for `reload_files` jobs so a late file read cannot
+    /// overwrite an RPC load or a newer file load.
+    file_load_gen: u64,
     /// A seed for a missing `profiles` store is being written.
     seeding: bool,
     /// The `profiles` store was read while other reads were in flight; the
@@ -343,6 +351,11 @@ impl ProfilesView {
         self.error.as_deref()
     }
 
+    /// Whether the screen is still waiting for its initial load.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     /// Whether the stores are read through the tab's Gentle Shell.
     pub(crate) fn on_rpc(&self) -> bool {
         self.is_rpc()
@@ -351,7 +364,7 @@ impl ProfilesView {
     /// Whether the screen took this computer's files: the direct-file path,
     /// or the homes resolved here.
     pub(crate) fn on_this_computers_files(&self) -> bool {
-        matches!(self.backend, Backend::Legacy) || self.env.is_some()
+        matches!(self.backend, Backend::Legacy { .. }) || self.env.is_some()
     }
 
     /// The profiles listed, and the one shown.
@@ -509,6 +522,9 @@ impl ProfilesView {
             .as_ref()
             .and_then(|s| s.read(cx).remote_machine().map(str::to_string));
         let machine_key = machine.clone();
+        let config_changes_cursor = session
+            .as_ref()
+            .map_or(0, |s| s.read(cx).config_change_cursor());
         let mut this = Self {
             env: None,
             cwd,
@@ -518,6 +534,8 @@ impl ProfilesView {
             local_loaded: false,
             definitions: None,
             clearing: None,
+            config_changes_cursor,
+            file_load_gen: 0,
             seeding: false,
             profiles_moved: false,
             io_jobs: 0,
@@ -604,11 +622,19 @@ impl ProfilesView {
         if self.machine.is_none() {
             self.read_claude_accounts(cx);
         }
+        let asleep = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.read(cx).asks_on_its_own());
         match self.backend {
-            Backend::Legacy => return self.reload_files(cx),
-            Backend::Rpc(_) => return self.reload_rpc(cx),
-            // Retry: what failed may have been passing.
-            Backend::Unserved { .. } => self.backend = Backend::Undecided,
+            Backend::Legacy { from_sleep } if !from_sleep || asleep => {
+                return self.reload_files(cx);
+            }
+            Backend::Legacy { .. } => self.backend = Backend::Undecided,
+            Backend::Rpc(_) if self.error.is_none() => return self.reload_rpc(cx),
+            // Retry after an error: re-evaluate config_support() in case the
+            // session restarted, slept, or its channel changed.
+            Backend::Rpc(_) | Backend::Unserved { .. } => self.backend = Backend::Undecided,
             Backend::Undecided => {}
         }
         let support = match &self.session {
@@ -622,10 +648,15 @@ impl ProfilesView {
         }
         match support {
             ConfigSupport::Legacy => {
-                self.backend = Backend::Legacy;
+                self.backend = Backend::Legacy { from_sleep: asleep };
                 self.reload_files(cx);
             }
             ConfigSupport::Rpc => {
+                self.loading = true;
+                self.error = None;
+                if let Some(session) = &self.session {
+                    self.config_changes_cursor = session.read(cx).config_change_cursor();
+                }
                 self.backend = Backend::Rpc(Box::new(Remote::new()));
                 self.reload_rpc(cx);
             }
@@ -673,6 +704,8 @@ impl ProfilesView {
         let key = unserved_key(support, up);
         let reason = machine_text(cx, key, machine);
         self.backend = Backend::Unserved { support, up };
+        self.definitions = None;
+        self.clearing = None;
         self.loading = false;
         self.error = Some(match failure {
             Some(failure) if key == UNSERVED => format!("{} {reason}", failure.message()),
@@ -732,7 +765,13 @@ impl ProfilesView {
             cx.notify();
         }
         match self.backend {
-            Backend::Legacy => {}
+            Backend::Legacy { from_sleep: true } => {
+                if session.read(cx).asks_on_its_own() {
+                    self.backend = Backend::Undecided;
+                    self.reload(cx);
+                }
+            }
+            Backend::Legacy { from_sleep: false } => {}
             Backend::Unserved { support, up } => {
                 if self.session_state(cx) != (support, up) {
                     self.backend = Backend::Undecided;
@@ -744,12 +783,22 @@ impl ProfilesView {
                     self.reload(cx);
                 }
             }
-            Backend::Rpc(_) => {
+            Backend::Rpc(ref remote) => {
+                let mut open_tickets = remote.tickets();
+                if let Some(ticket) = self.clearing {
+                    open_tickets.push(ticket);
+                }
                 let (outcomes, changes) = session.update(cx, |session, _| {
-                    (
-                        session.take_config_outcomes(),
-                        session.take_config_changes(),
-                    )
+                    let outcomes = open_tickets
+                        .into_iter()
+                        .filter_map(|ticket| {
+                            session
+                                .take_config_outcome(ticket)
+                                .map(|outcome| (ticket, outcome))
+                        })
+                        .collect::<Vec<_>>();
+                    let changes = session.config_changes_since(&mut self.config_changes_cursor);
+                    (outcomes, changes)
                 });
                 for (ticket, outcome) in outcomes {
                     if self.clearing == Some(ticket) {
@@ -817,7 +866,9 @@ impl ProfilesView {
     /// (neither is a config store).
     fn reload_rpc(&mut self, cx: &mut Context<Self>) {
         self.reread(&SCREEN_STORES, cx);
-        self.read_agents(true, cx);
+        if self.is_rpc() && self.error.is_none() {
+            self.read_agents(true, cx);
+        }
     }
 
     /// The agent names (when `full`) and Pi's default orchestrator: Gentle
@@ -999,15 +1050,18 @@ impl ProfilesView {
                 self.adopt_rpc(false, cx);
             }
             Landed::Conflict(_, store) => {
-                self.seeding = false;
-                self.say(
-                    format!(
-                        "{}{store}{}",
-                        language::text(cx, "profiles.error.conflict_prefix"),
-                        language::text(cx, "profiles.error.conflict_suffix")
-                    ),
-                    Tone::Bad,
+                let was_seeding = std::mem::take(&mut self.seeding);
+                let message = format!(
+                    "{}{store}{}",
+                    language::text(cx, "profiles.error.conflict_prefix"),
+                    language::text(cx, "profiles.error.conflict_suffix")
                 );
+                if was_seeding && !self.remote().is_some_and(|remote| remote.loading()) {
+                    self.loading = false;
+                    self.error = Some(message);
+                } else {
+                    self.say(message, Tone::Bad);
+                }
             }
             Landed::Busy(_, store) => {
                 if std::mem::take(&mut self.seeding) {
@@ -1069,12 +1123,18 @@ impl ProfilesView {
         if let Backend::Rpc(remote) = &mut self.backend {
             remote.forget();
         }
+        self.definitions = None;
+        self.clearing = None;
         self.seeding = false;
         // Another machine's files are not here to fall back to.
         if let Some(machine) = self.machine.clone() {
             return self.remote_unserved(&machine, Some(failure), cx);
         }
-        self.backend = Backend::Legacy;
+        let from_sleep = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.read(cx).asks_on_its_own());
+        self.backend = Backend::Legacy { from_sleep };
         self.say(
             format!(
                 "{} {}",
@@ -1162,6 +1222,8 @@ impl ProfilesView {
     /// Re-read the store, agents and pins from the files.
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         let env = self.env.clone();
+        self.file_load_gen = self.file_load_gen.wrapping_add(1);
+        let generation = self.file_load_gen;
         let cwd = self.cwd.clone();
         self.run_io(
             cx,
@@ -1170,7 +1232,12 @@ impl ProfilesView {
                 let loaded = load_screen(&env);
                 (env, loaded)
             },
-            |this, (env, loaded), cx| {
+            move |this, (env, loaded), cx| {
+                if !matches!(this.backend, Backend::Legacy { .. })
+                    || this.file_load_gen != generation
+                {
+                    return;
+                }
                 this.env = Some(env);
                 match loaded {
                     Err(error) => {

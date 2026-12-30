@@ -16,6 +16,7 @@ use pi_rpc::desktop_rpc::{
 
 use super::SettingsView;
 use crate::features::profiles::{ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket};
+use crate::features::session::SessionView;
 use crate::shared::language;
 
 /// The stores this screen reads and writes.
@@ -46,6 +47,7 @@ enum Asked {
 pub(super) struct ShellConfig {
     stores: HashMap<ConfigStore, StoreSource>,
     tickets: HashMap<ConfigTicket, Asked>,
+    changes_cursor: u64,
     /// Asked while the tab's probe had not answered: asked again once it
     /// does.
     awaiting: bool,
@@ -185,15 +187,37 @@ impl SettingsView {
         let Some(session) = self.session.clone() else {
             return;
         };
-        match session.read(cx).config_support() {
+        let (support, asks) = {
+            let session = session.read(cx);
+            (session.config_support(), session.asks_on_its_own())
+        };
+        match support {
             ConfigSupport::Rpc => {}
             ConfigSupport::NotReady => {
                 self.shell_config.awaiting = true;
                 return;
             }
-            ConfigSupport::Legacy | ConfigSupport::Unavailable => return,
+            ConfigSupport::Legacy if !asks => {
+                self.shell_config.awaiting = true;
+                return;
+            }
+            ConfigSupport::Legacy | ConfigSupport::Unavailable => {
+                self.shell_config.awaiting = false;
+                return;
+            }
         }
         self.shell_config.awaiting = false;
+        if !self.shell_config.tickets.is_empty() {
+            let (had_outcomes, adopted, _) = self.drain_shell_outcomes(&session, cx);
+            if adopted {
+                self.adopt_shell(cx);
+            } else if had_outcomes {
+                cx.notify();
+            }
+        }
+        if self.shell_config.stores.is_empty() && self.shell_config.tickets.is_empty() {
+            self.shell_config.changes_cursor = session.read(cx).config_change_cursor();
+        }
         let stores: Vec<ConfigStore> = SETTINGS_STORES
             .into_iter()
             .filter(|store| self.shell_config.stores.get(store) != Some(&StoreSource::Files))
@@ -221,35 +245,53 @@ impl SettingsView {
         }
     }
 
-    /// The tab changed: a probe that answered, config answers and
-    /// `config_changed` events for the settings stores.
-    pub(super) fn shell_config_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        if self.shell_config.awaiting {
-            if session.read(cx).config_support() != ConfigSupport::NotReady {
-                self.ask_shell_config(cx);
-            }
-            return;
+    /// Collect and land any already-settled ticket outcomes for Settings.
+    fn drain_shell_outcomes(
+        &mut self,
+        session: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) -> (bool, bool, Vec<ConfigStore>) {
+        if self.shell_config.tickets.is_empty() {
+            return (false, false, Vec::new());
         }
-        if self.shell_config.tickets.is_empty() && self.shell_config.stores.is_empty() {
-            return;
-        }
-        let (outcomes, changes) = session.update(cx, |session, _| {
-            (
-                session.take_config_outcomes(),
-                session.take_config_changes(),
-            )
+        let open_tickets: Vec<ConfigTicket> = self.shell_config.tickets.keys().copied().collect();
+        let outcomes = session.update(cx, |session, _| {
+            open_tickets
+                .into_iter()
+                .filter_map(|ticket| {
+                    session
+                        .take_config_outcome(ticket)
+                        .map(|outcome| (ticket, outcome))
+                })
+                .collect::<Vec<_>>()
         });
-        let changed = !outcomes.is_empty() || !changes.is_empty();
+        let had_outcomes = !outcomes.is_empty();
         let mut adopted = false;
         let mut reread = Vec::new();
         for (ticket, outcome) in outcomes {
-            let persona_write =
-                self.shell_config.tickets.get(&ticket) == Some(&Asked::Write(ConfigStore::Persona));
+            let asked = self.shell_config.tickets.get(&ticket).copied();
+            let dropped_read = match (asked, &outcome) {
+                (Some(Asked::Read(store)), ConfigOutcome::Failed(ConfigFailure::Dropped)) => {
+                    Some(store)
+                }
+                _ => None,
+            };
+            let persona_write = asked == Some(Asked::Write(ConfigStore::Persona));
             match land(&mut self.shell_config, ticket, outcome) {
-                Landed::Ignored | Landed::ReadFailed => {}
+                Landed::Ignored => {}
+                Landed::ReadFailed => {
+                    if let Some(store) = dropped_read {
+                        let (asks, support) = {
+                            let session = session.read(cx);
+                            (session.asks_on_its_own(), session.config_support())
+                        };
+                        if !asks {
+                            self.shell_config.awaiting = true;
+                        } else if support == ConfigSupport::Rpc && !reread.contains(&store) {
+                            reread.push(store);
+                        }
+                    }
+                }
                 Landed::Adopted => {
                     adopted = true;
                     if persona_write {
@@ -297,6 +339,39 @@ impl SettingsView {
                 }
             }
         }
+        (had_outcomes, adopted, reread)
+    }
+
+    /// The tab changed: a probe that answered, config answers and
+    /// `config_changed` events for the settings stores.
+    pub(super) fn shell_config_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if self.shell_config.awaiting {
+            let (had_outcomes, adopted, _) = self.drain_shell_outcomes(&session, cx);
+            if adopted {
+                self.adopt_shell(cx);
+            } else if had_outcomes {
+                cx.notify();
+            }
+            let ready = {
+                let session = session.read(cx);
+                session.asks_on_its_own() && session.config_support() != ConfigSupport::NotReady
+            };
+            if ready {
+                self.ask_shell_config(cx);
+            }
+            return;
+        }
+        if self.shell_config.tickets.is_empty() && self.shell_config.stores.is_empty() {
+            return;
+        }
+        let (had_outcomes, adopted, mut reread) = self.drain_shell_outcomes(&session, cx);
+        let changes = session
+            .read(cx)
+            .config_changes_since(&mut self.shell_config.changes_cursor);
+        let changed = had_outcomes || !changes.is_empty();
         let changes: Vec<(ConfigStore, Option<String>)> = changes
             .into_iter()
             .filter(|change| SETTINGS_STORES.contains(&change.store))

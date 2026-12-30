@@ -956,3 +956,156 @@ fn an_untouched_orchestrator_adds_no_effort_to_all_agents(cx: &mut TestAppContex
         })
     );
 }
+
+/// Two Profiles screens observing the same session (such as the composer's
+/// quick switch and the full Profiles screen) each take only their own config
+/// tickets so neither steals the other's answers and leaves it stuck loading.
+#[gpui::test]
+fn two_profiles_views_on_one_session_both_finish_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, connected(&view));
+
+    let first = profiles(&view, cx);
+    let second = profiles(&view, cx);
+    played.play(&view, cx, &studio, |_, cx| {
+        !first.read_with(cx, |s, _| s.is_loading()) && !second.read_with(cx, |s, _| s.is_loading())
+    });
+
+    for screen in [&first, &second] {
+        screen.read_with(cx, |screen, _| {
+            assert!(!screen.is_loading());
+            assert_eq!(screen.error(), None);
+            assert_eq!(
+                screen.listed(),
+                (vec!["openai".into(), "opensource".into()], Some("openai"),)
+            );
+        });
+    }
+}
+
+/// A sleeping session cannot pump config RPC requests on its own, so opening
+/// Profiles while it sleeps must not enqueue requests that stay stuck loading
+/// forever; once it wakes, Profiles reloads cleanly.
+#[gpui::test]
+fn a_sleeping_session_does_not_leave_profiles_stuck_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, desktop_idle(&view));
+
+    view.update(cx, |view, cx| view.set_asleep(true, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.config_support()),
+        ConfigSupport::Legacy
+    );
+    assert!(!view.read_with(cx, |view, _| view.profile_apply_supported()));
+    assert!(!view.read_with(cx, |view, _| view.binding_clear_supported()));
+    assert_eq!(
+        view.update(cx, |view, cx| view
+            .config_get(pi_rpc::desktop_rpc::ConfigStore::Profiles, cx)),
+        Err(crate::features::profiles::ConfigFailure::Dropped)
+    );
+
+    let screen = profiles(&view, cx);
+    cx.run_until_parked();
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading(), "must not spin while session sleeps");
+        assert!(screen.error().is_some());
+    });
+    assert!(
+        played.host.try_recv().is_err(),
+        "must not wake a sleeping session with config reads"
+    );
+
+    // Waking the session lets Profiles decide again and load over RPC.
+    view.update(cx, |view, cx| view.set_asleep(false, cx));
+    played.play(&view, cx, &studio, listing(&screen));
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading());
+        assert_eq!(screen.error(), None);
+    });
+}
+
+/// The tab is connected, its Desktop channel has finished `get_snapshot`
+/// (`Step::Ready`), and no follow-up request is currently in flight.
+fn desktop_idle(view: &Entity<SessionView>) -> impl Fn(&Played, &mut VisualTestContext) -> bool {
+    let view = view.clone();
+    move |_, cx| {
+        view.update(cx, |view, _| {
+            view.config_support() == ConfigSupport::Rpc
+                && !view.model_choices().is_empty()
+                && view.desktop.step() == crate::features::session::state::desktop::Step::Ready
+                && view.desktop.session().pending().is_none()
+        })
+    }
+}
+
+/// If the Desktop channel was abandoned back to Idle after capabilities
+/// arrived, opening Profiles surfaces the unavailable channel instead of
+/// queueing requests that will never pump.
+#[gpui::test]
+fn an_abandoned_channel_does_not_leave_profiles_stuck_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, desktop_idle(&view));
+
+    // Force a resync and expire it so Desktop::abandon() moves the channel to Step::Idle.
+    view.update(cx, |view, cx| {
+        let sends = view.desktop.resync();
+        assert_eq!(sends.len(), 1);
+        let _ = view.desktop.expire(sends[0].generation);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.config_support()),
+        ConfigSupport::Unavailable
+    );
+
+    let screen = profiles(&view, cx);
+    screen.read_with(cx, |screen, _| {
+        assert!(
+            !screen.is_loading(),
+            "must not spin on an abandoned channel"
+        );
+        assert!(screen.error().is_some());
+    });
+}
+
+/// A deferred `pending_resync` recorded while a supervision/subscription
+/// request was in flight must be flushed once that request settles (and when
+/// `sync_config` runs) so Profiles cannot deadlock waiting for `config_pump`.
+#[gpui::test]
+fn deferred_resync_does_not_deadlock_profiles_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, desktop_idle(&view));
+
+    view.update(cx, |view, cx| {
+        assert!(
+            view.desktop
+                .session()
+                .issue(pi_rpc::desktop_rpc::DesktopMethod::ListJobs)
+                .is_ok(),
+            "channel must be idle before simulating an in-flight request"
+        );
+        assert!(
+            view.desktop.resync().is_empty(),
+            "resync deferred while busy"
+        );
+        view.desktop.session().abandon();
+        view.apply_supervision(Default::default(), cx);
+    });
+
+    let screen = profiles(&view, cx);
+    played.play(&view, cx, &studio, listing(&screen));
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading());
+        assert_eq!(screen.error(), None);
+        assert_eq!(
+            screen.listed(),
+            (vec!["openai".into(), "opensource".into()], Some("openai"))
+        );
+    });
+}

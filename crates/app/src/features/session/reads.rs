@@ -48,6 +48,9 @@ impl SessionView {
         request: ReadRequest,
         cx: &mut Context<Self>,
     ) -> Result<ReadTicket, ReadFailure> {
+        if !self.asks_on_its_own() {
+            return Err(ReadFailure::Dropped);
+        }
         let ticket = self.desktop.reads_enqueue(request)?;
         self.sync_config(cx);
         Ok(ticket)
@@ -64,7 +67,7 @@ impl SessionView {
             return;
         }
         let applied = self.desktop.reads_pump();
-        if !applied.sends.is_empty() {
+        if !applied.sends.is_empty() || applied.answered {
             self.apply_reads(applied, cx);
         }
     }
