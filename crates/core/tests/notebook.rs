@@ -47,10 +47,11 @@ fn bounds_buffer_size_cell_count_and_layout_even_for_small_files() {
     let cell = r#"{"cell_type":"raw","source":""}"#;
     let many = |cells| vec![cell; cells].join(",");
     let filled = |text: &str, times| cell.replace("\"\"", &format!("\"{}\"", text.repeat(times)));
-    // The limit itself is accepted; one more is not. 4,999 breaks are 5,000 lines.
+    // The limit itself is accepted; one more is not. A final break adds no line.
     for (limit, over) in [
         (many(500), many(501)),
-        (filled("\\n", 4_999), filled("\\n", 5_000)),
+        (filled("x\\n", 5_000), filled("x\\n", 5_001)),
+        (filled("\\n", 5_000), filled("\\n", 5_001)),
         (filled("a", 131_072), filled("a", 131_073)),
     ] {
         let notebook = |cells| format!(r#"{{"nbformat":4,"cells":[{cells}]}}"#);

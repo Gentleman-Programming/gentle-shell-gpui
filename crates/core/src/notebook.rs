@@ -98,7 +98,8 @@ pub fn parse(input: &str) -> Result<Vec<Cell>, Error> {
     let mut lines = 0;
     for cell in &cells {
         bytes += cell.source.len();
-        lines += cell.source.matches('\n').count() + 1;
+        // An empty cell still takes a line; a final break doesn't add one.
+        lines += cell.source.lines().count().max(1);
         if bytes > MAX_SOURCE_BYTES || lines > MAX_SOURCE_LINES {
             return Err(Error::TooLarge);
         }
