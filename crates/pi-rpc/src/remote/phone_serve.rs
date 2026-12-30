@@ -1,9 +1,8 @@
 //! Bounded, read-only query of the local Tailscale Serve configuration, and
-//! the rule the server's `phone-url` reads the preview gateway's route by
-//! ([`gateway_route`]), with the HTTPS port to publish it on
-//! ([`gateway_https_port`]).
+//! the rule the server's `phone-url` reads the preview gateway's routes by
+//! ([`gateway_routes`]), with the HTTPS ports to publish them on.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -101,6 +100,15 @@ pub fn probe_with(
     (verify(&status, &node_after).as_deref() == Some(before.as_str())).then_some(before)
 }
 
+/// How many listeners the preview gateway has, each with one page at a time.
+pub const GATEWAY_LISTENERS: u16 = 4;
+
+/// The loopback ports of the preview gateway on `gateway`: that one and the
+/// next ones up, [`GATEWAY_LISTENERS`] in all.
+pub fn gateway_ports(gateway: u16) -> impl Iterator<Item = u16> {
+    gateway..=gateway.saturating_add(GATEWAY_LISTENERS - 1)
+}
+
 /// The HTTPS port suggested to publish the preview gateway on, beside phone
 /// access's route, unless something else is served there
 /// ([`gateway_https_port`]).
@@ -117,21 +125,76 @@ const PHONE_HTTPS_PORT: u16 = 443;
 /// `tailscale serve --https=<port>` replaces the route a port has. With
 /// every one taken, [`GATEWAY_HTTPS_PORT`].
 pub fn gateway_https_port(status: &Value) -> u16 {
-    let sessions = status["Foreground"].as_object();
-    let used: HashSet<u16> = sessions
-        .into_iter()
-        .flat_map(|sessions| sessions.values())
+    free_https_ports(status)
+        .next()
+        .unwrap_or(GATEWAY_HTTPS_PORT)
+}
+
+/// The HTTPS ports from [`GATEWAY_HTTPS_PORT`] up that nothing uses in
+/// `status`, as [`gateway_https_port`] says.
+fn free_https_ports(status: &Value) -> impl Iterator<Item = u16> {
+    let used: HashSet<u16> = foreground(status)
         .chain([status])
-        .flat_map(|config| ["TCP", "Web", "AllowFunnel"].map(|part| config[part].as_object()))
-        .flatten()
+        .flat_map(used_ports)
+        .collect();
+    (GATEWAY_HTTPS_PORT..=u16::MAX).filter(move |port| !used.contains(port))
+}
+
+/// What each foreground `tailscale serve` in `status` serves, a
+/// configuration as the background one.
+fn foreground(status: &Value) -> impl Iterator<Item = &Value> {
+    let sessions = status["Foreground"].as_object().into_iter();
+    sessions.flat_map(|sessions| sessions.values())
+}
+
+/// The ports `config` uses itself, on any name and in any way.
+fn used_ports(config: &Value) -> impl Iterator<Item = u16> {
+    ["TCP", "Web", "AllowFunnel"]
+        .into_iter()
+        .filter_map(|part| config[part].as_object())
         .flatten()
         .filter(|(_, value)| **value != Value::Bool(false))
         // `<port>`, or `<host>:<port>`.
         .filter_map(|(name, _)| name.rsplit(':').next()?.parse().ok())
-        .collect();
-    (GATEWAY_HTTPS_PORT..=u16::MAX)
-        .find(|port| !used.contains(port))
-        .unwrap_or(GATEWAY_HTTPS_PORT)
+}
+
+/// Where `status` publishes each of the preview gateway's `listeners`, as
+/// [`gateway_route`] reads it; those with no route each to be published on
+/// another free HTTPS port.
+pub fn gateway_routes(status: &Value, listeners: &[u16], host: &str) -> Vec<GatewayRoute> {
+    let mut free = free_https_ports(status);
+    listeners
+        .iter()
+        .map(|listener| match gateway_route(status, *listener, host) {
+            GatewayRoute::Missing { https } => GatewayRoute::Missing {
+                https: free.next().unwrap_or(https),
+            },
+            route => route,
+        })
+        .collect()
+}
+
+/// The HTTPS ports whose `/` `status` sends to loopback `port`, on any name
+/// and in whatever way, lowest first, each with whether it serves nothing
+/// else, so turning it off turns off only that.
+pub fn https_ports_to(status: &Value, port: u16) -> Vec<(u16, bool)> {
+    let web = status["Web"].as_object().into_iter().flatten();
+    // Each port's routes, and whether one of them is that.
+    let mut ports: BTreeMap<u16, (usize, bool)> = BTreeMap::new();
+    for (name, server) in web {
+        if let Some(https) = name.rsplit(':').next().and_then(|https| https.parse().ok()) {
+            let (routes, reaches) = ports.entry(https).or_default();
+            *routes += server["Handlers"]
+                .as_object()
+                .map_or(0, |routes| routes.len());
+            *reaches |= gateway_root(server, port);
+        }
+    }
+    ports
+        .into_iter()
+        .filter(|(_, (_, reaches))| *reaches)
+        .map(|(https, (routes, _))| (https, routes == 1))
+        .collect()
 }
 
 /// Where a `tailscale serve` configuration publishes the preview gateway,
@@ -145,9 +208,12 @@ pub enum GatewayRoute {
     /// access's port; `https`, the port to publish it on
     /// ([`gateway_https_port`]).
     Missing { https: u16 },
+    /// A foreground `tailscale serve` has HTTPS port `https`, where it is
+    /// published, or alone publishes it there: nothing is wrong with the
+    /// route, once that one stops.
+    Foreground { https: u16 },
     /// One does, but not as its only handler, not as HTTPS, or through
-    /// Funnel; or the configuration has a foreground overlay or can't be
-    /// read.
+    /// Funnel; or the configuration can't be read.
     Unsafe,
 }
 
@@ -156,19 +222,19 @@ impl GatewayRoute {
     pub fn url(&self) -> Option<String> {
         match self {
             Self::Published { host, port } => Some(format!("https://{host}:{port}")),
-            Self::Missing { .. } | Self::Unsafe => None,
+            Self::Missing { .. } | Self::Foreground { .. } | Self::Unsafe => None,
         }
     }
 
     /// The command that publishes the gateway on loopback `gateway`: on the
     /// HTTPS port it is published on, else on the one suggested. None when
-    /// [`Self::Unsafe`]: publishing it again would leave there what makes
-    /// it so.
+    /// [`Self::Unsafe`] or [`Self::Foreground`]: publishing it again would
+    /// leave there what makes it so.
     pub fn command(&self, gateway: u16) -> Option<String> {
         let https = match self {
             Self::Published { port, .. } => port,
             Self::Missing { https } => https,
-            Self::Unsafe => return None,
+            Self::Foreground { .. } | Self::Unsafe => return None,
         };
         Some(format!(
             "tailscale serve --bg --https={https} http://127.0.0.1:{gateway}"
@@ -185,18 +251,33 @@ impl GatewayRoute {
 /// there is to be published on another. That route must be
 /// the gateway's alone (its only handler `/`, nothing but `Proxy`), served
 /// as HTTPS (its port's `TCP` entry only `{"HTTPS":true}`) and not through
-/// Funnel, and the configuration must have no foreground overlay; else
-/// [`GatewayRoute::Unsafe`]. A route on another name (left from before a
+/// Funnel; else [`GatewayRoute::Unsafe`]. A foreground `tailscale serve`
+/// takes over the HTTPS ports it uses while it runs: on that one, or alone
+/// publishing the gateway, it is [`GatewayRoute::Foreground`]; on any other
+/// it is no matter. A route on another name (left from before a
 /// rename), another port or a path is none. Like the phone's route, it
 /// describes configuration, not reachability.
 pub fn gateway_route(status: &Value, gateway: u16, host: &str) -> GatewayRoute {
+    let route = background_route(status, gateway, host);
+    let taken = match &route {
+        GatewayRoute::Published { port, .. } => foreground(status)
+            .flat_map(used_ports)
+            .find(|used| used == port),
+        GatewayRoute::Missing { .. } => foreground(status)
+            .flat_map(|config| https_ports_to(config, gateway))
+            .map(|(https, _)| https)
+            .find(|https| *https != PHONE_HTTPS_PORT),
+        GatewayRoute::Foreground { .. } | GatewayRoute::Unsafe => None,
+    };
+    taken.map_or(route, |https| GatewayRoute::Foreground { https })
+}
+
+/// [`gateway_route`], whatever foreground `tailscale serve` runs.
+fn background_route(status: &Value, gateway: u16, host: &str) -> GatewayRoute {
     let Some(config) = status.as_object() else {
         return GatewayRoute::Unsafe;
     };
-    if config
-        .get("Foreground")
-        .is_some_and(|v| v.as_object().is_none_or(|v| !v.is_empty()))
-    {
+    if config.get("Foreground").is_some_and(|v| !v.is_object()) {
         return GatewayRoute::Unsafe;
     }
     let missing = || GatewayRoute::Missing {
@@ -255,7 +336,7 @@ pub fn gateway_route(status: &Value, gateway: u16, host: &str) -> GatewayRoute {
 }
 
 /// `status` without the web routes that are the preview gateway's alone (only
-/// `/`, proxying to loopback `gateway`), so the phone's route is verified
+/// `/`, proxying to one of its [`gateway_ports`]), so the phone's route is verified
 /// beside it (the desktop's phone check takes one route per node). What
 /// isn't a configuration is returned as it came.
 pub fn without_gateway_routes(status: &str, gateway: u16) -> String {
@@ -268,7 +349,7 @@ pub fn without_gateway_routes(status: &str, gateway: u16) -> String {
     let gateways: Vec<String> = web
         .iter()
         .filter(|(_, server)| {
-            gateway_root(server, gateway)
+            gateway_ports(gateway).any(|port| gateway_root(server, port))
                 && server["Handlers"].as_object().map(|h| h.len()) == Some(1)
         })
         .map(|(name, _)| name.clone())
@@ -511,8 +592,7 @@ mod tests {
             assert_eq!(route(&status), GatewayRoute::Missing { https }, "{status}");
         }
         // Public through Funnel, plain HTTP, no TCP entry, more handlers
-        // than the root, more than `Proxy`, a foreground overlay (even one
-        // that serves the gateway), or what can't be read: unsafe.
+        // than the root, more than `Proxy`, or what can't be read: unsafe.
         let mut funnel = both();
         funnel["AllowFunnel"] = json!({"studio.example.ts.net:8444": true});
         let mut odd_funnel = both();
@@ -527,8 +607,10 @@ mod tests {
         let mut wider = both();
         wider["Web"]["studio.example.ts.net:8444"]["Handlers"]["/"]["Text"] = json!("hi");
         let mut foreground = both();
-        foreground["Foreground"] = json!({"abc": {}});
-        let foreground_only = json!({"Foreground": {"abc": both()}});
+        foreground["Foreground"] = json!([]);
+        // One to turn off, whatever covers it meanwhile.
+        let mut covered = plain.clone();
+        covered["Foreground"] = json!({"abc": both()});
         for status in [
             funnel,
             odd_funnel,
@@ -537,7 +619,7 @@ mod tests {
             extra,
             wider,
             foreground,
-            foreground_only,
+            covered,
             json!([]),
             json!({"Web": []}),
         ] {
@@ -548,6 +630,45 @@ mod tests {
         elsewhere["AllowFunnel"] =
             json!({"studio.example.ts.net:443": true, "studio.example.ts.net:8444": false});
         assert_eq!(route(&elsewhere), published(8444));
+    }
+
+    /// A foreground `tailscale serve` takes over the HTTPS ports it uses: it
+    /// matters only on the gateway's, or when it alone serves the gateway.
+    #[test]
+    fn a_foreground_serve_matters_only_on_the_gateways_https_port() {
+        let route = |foreground: Value| {
+            let mut status = both();
+            status["Foreground"] = foreground;
+            gateway_route(&status, 47474, HOST)
+        };
+        let https = json!({"HTTPS": true});
+        let web = json!({"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}});
+        for elsewhere in [
+            json!({}),
+            json!({"abc": {}}),
+            json!({"abc": {"TCP": {"443": https}, "Web": {"studio.example.ts.net:443": web}}}),
+            json!({"abc": {"TCP": {"8443": https}}, "def": {"TCP": {"18444": https}}}),
+            json!({"abc": {"AllowFunnel": {"studio.example.ts.net:8444": false}}}),
+        ] {
+            assert_eq!(route(elsewhere.clone()), published(8444), "{elsewhere}");
+        }
+        let covered = GatewayRoute::Foreground { https: 8444 };
+        for on_it in [
+            json!({"abc": {}, "def": {"TCP": {"8444": https}}}),
+            json!({"abc": {"Web": {"studio.example.ts.net:8444": web}}}),
+            json!({"abc": {"AllowFunnel": {"studio.example.ts.net:8444": true}}}),
+            json!({"abc": both()}),
+        ] {
+            assert_eq!(route(on_it.clone()), covered, "{on_it}");
+        }
+        assert_eq!((covered.url(), covered.command(47474)), (None, None));
+        // Nothing else publishes it.
+        let only = json!({"Foreground": {"abc": both()}});
+        assert_eq!(gateway_route(&only, 47474, HOST), covered);
+        assert_eq!(
+            gateway_routes(&only, &[47474, 47475], HOST),
+            [covered, GatewayRoute::Missing { https: 8445 }]
+        );
     }
 
     #[test]
@@ -612,6 +733,42 @@ mod tests {
         }
     }
 
+    /// Each listener by its own port; those not published each on another
+    /// free HTTPS port, so the commands don't replace one another.
+    #[test]
+    fn each_listener_is_published_on_an_https_port_of_its_own() {
+        let four: Vec<u16> = gateway_ports(47474).collect();
+        assert_eq!(four, [47474, 47475, 47476, 47477]);
+        assert_eq!(gateway_ports(65534).last(), Some(65535));
+        let mut status = both();
+        status["TCP"]["8446"] = json!({"HTTPS": true});
+        let missing = |https| GatewayRoute::Missing { https };
+        assert_eq!(
+            gateway_routes(&status, &four, HOST),
+            [published(8444), missing(8445), missing(8447), missing(8448)]
+        );
+    }
+
+    /// Every HTTPS port that sends its root to a loopback port, phone
+    /// access's and one with more routes too.
+    #[test]
+    fn the_https_ports_that_reach_a_port_are_all_found() {
+        let mut status = both();
+        assert_eq!(https_ports_to(&status, 47474), [(8444, true)]);
+        assert_eq!(https_ports_to(&status, 47475), []);
+        // One with a route more, and one that another name uses too.
+        let root = json!({"Proxy": "http://localhost:47474/"});
+        status["Web"]["studio.example.ts.net:443"] =
+            json!({"Handlers": {"/": root, "/x": {"Text": "x"}}});
+        status["Web"]["old.example.ts.net:9000"] = json!({"Handlers": {"/": root}});
+        status["Web"]["studio.example.ts.net:9000"] = json!({"Handlers": {"/": {"Text": "x"}}});
+        assert_eq!(
+            https_ports_to(&status, 47474),
+            [(443, false), (8444, true), (9000, false)]
+        );
+        assert_eq!(https_ports_to(&json!([]), 47474), []);
+    }
+
     #[test]
     fn only_routes_that_are_the_gateway_s_alone_are_left_out() {
         let status = both().to_string();
@@ -623,6 +780,15 @@ mod tests {
                 "Web": {"studio.example.ts.net:443": {"Handlers": {"/": {"Proxy": PHONE}}}}
             })
         );
+        // Those of its other three listeners too.
+        let mut four = both();
+        for (https, port) in [(8445, 47475), (8446, 47476), (9000, 47477)] {
+            four["TCP"][https.to_string()] = json!({"HTTPS": true});
+            four["Web"][format!("studio.example.ts.net:{https}")] =
+                json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{port}")}}});
+        }
+        let four = without_gateway_routes(&four.to_string(), 47474);
+        assert_eq!(serde_json::from_str::<Value>(&four).unwrap(), left);
         // Another gateway port, or a route with more than the gateway's
         // root: kept, with its port's TCP entry.
         let kept = |status: &str, gateway| {

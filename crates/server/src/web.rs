@@ -866,6 +866,9 @@ pub(crate) struct Request {
     pub(crate) headers: Vec<(String, String)>,
     /// Whether a header value wasn't UTF-8, so reads altered in `headers`.
     pub(crate) lossy: bool,
+    /// Whether the target can't be decoded: `path` is then what can be of it,
+    /// the rest as sent, and `query` is empty.
+    pub(crate) undecoded: bool,
     body: Vec<u8>,
 }
 
@@ -893,7 +896,8 @@ impl Request {
 }
 
 /// The request head at the start of `buffer`: its length and the request,
-/// without its body; none while it is cut short.
+/// without its body; none while it is cut short. One whose target can't be
+/// decoded is one too, for who passes it on as sent ([`Request::undecoded`]).
 pub(crate) fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16, String)> {
     let bad = |why: &str| (400, why.to_string());
     let mut headers = [httparse::EMPTY_HEADER; HEADERS];
@@ -910,7 +914,13 @@ pub(crate) fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16
         Err(_) => return Err(bad("not an HTTP request")),
     };
     let target = parsed.path.unwrap_or_default();
-    let (path, query) = split_target(target).ok_or_else(|| bad("a bad request path"))?;
+    let decoded = split_target(target);
+    let undecoded = decoded.is_none();
+    let (path, query) = decoded.unwrap_or_else(|| {
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let bytes = unescape(path).0;
+        (String::from_utf8_lossy(&bytes).into_owned(), HashMap::new())
+    });
     let request = Request {
         method: parsed.method.unwrap_or_default().to_string(),
         target: target.to_string(),
@@ -928,6 +938,7 @@ pub(crate) fn parse_head(buffer: &[u8]) -> Result<Option<(usize, Request)>, (u16
             .headers
             .iter()
             .any(|header| std::str::from_utf8(header.value).is_err()),
+        undecoded,
         body: Vec::new(),
     };
     Ok(Some((head, request)))
@@ -972,6 +983,9 @@ fn read_head(
         let read = receive(stream, &mut chunk, deadline)?;
         buffer.extend_from_slice(&chunk[..read]);
         if let Some((head, request)) = parse_head(&buffer)? {
+            if request.undecoded {
+                return Err((400, BAD_TARGET.into()));
+            }
             return Ok((request, buffer.split_off(head)));
         }
     }
@@ -1056,27 +1070,51 @@ fn split_target(target: &str) -> Option<(String, HashMap<String, String>)> {
 /// `text` with its `%XX` escapes and `+` decoded; none when they aren't
 /// UTF-8 or are cut short.
 pub(crate) fn decode(text: &str) -> Option<String> {
+    let (bytes, whole) = unescape(text);
+    String::from_utf8(bytes).ok().filter(|_| whole)
+}
+
+/// `text` with its `%XX` escapes and `+` decoded, and whether all of them
+/// were: a `%` that begins none stays.
+fn unescape(text: &str) -> (Vec<u8>, bool) {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut whole = true;
     let mut at = 0;
     while at < bytes.len() {
-        match bytes[at] {
-            b'%' => {
-                let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                at += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                at += 1;
-            }
-            byte => {
-                out.push(byte);
-                at += 1;
-            }
-        }
+        let escaped = (bytes[at] == b'%')
+            .then(|| std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        whole &= bytes[at] != b'%' || escaped.is_some();
+        out.push(match (escaped, bytes[at]) {
+            (Some(byte), _) => byte,
+            (None, b'+') => b' ',
+            (None, byte) => byte,
+        });
+        at += if escaped.is_some() { 3 } else { 1 };
     }
-    String::from_utf8(out).ok()
+    (out, whole)
+}
+
+/// Why a request whose target can't be decoded isn't served.
+pub(crate) const BAD_TARGET: &str = "a bad request path";
+
+/// The most characters of what a client sent a line of the log shows.
+const LOGGED: usize = 300;
+
+/// `text`, with something a client sent in it, as a line of the server's log
+/// shows it: what would end the line, or a terminal obey, escaped, and cut
+/// past [`LOGGED`].
+pub(crate) fn for_log(text: &str) -> String {
+    let shown = format!("{text:?}");
+    // Without the quotes `{:?}` puts around it.
+    let mut shown = shown[1..shown.len() - 1].chars();
+    let mut line: String = shown.by_ref().take(LOGGED).collect();
+    if shown.next().is_some() {
+        line.push('…');
+    }
+    line
 }
 
 /// Answer one request on `stream`.
@@ -1106,7 +1144,12 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             _ => same_site(&request),
         });
     if let Err(why) = admitted {
-        eprintln!("phone access: refused {} {path}: {why}", request.method);
+        eprintln!(
+            "phone access: refused {} {}: {}",
+            for_log(&request.method),
+            for_log(path),
+            for_log(&why)
+        );
         return failed(&mut stream, (403, why));
     }
     if request.method == "POST" && !is_json(&request) {
@@ -2683,6 +2726,7 @@ mod tests {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             lossy: false,
+            undecoded: false,
             body: Vec::new(),
         }
     }

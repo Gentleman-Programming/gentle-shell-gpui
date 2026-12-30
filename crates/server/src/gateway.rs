@@ -5,7 +5,10 @@
 //! --https=<port> http://127.0.0.1:<gateway port>` to put HTTPS in front of
 //! on the owner's tailnet. It serves at the root path, so a page's absolute
 //! URLs work without touching the project, on its own port
-//! ([`DEFAULT_PORT`], or `--web-gateway=PORT`), and runs exactly while phone
+//! ([`DEFAULT_PORT`], or `--web-gateway=PORT`) and the next three, each a
+//! listener with one preview at a time ([`Pages`]) and, published, an address
+//! of its own; one of those three it can't take, or that is a service's of
+//! this machine, is left out. It runs exactly while phone
 //! access ([`crate::web`]) serves. A connection carries one request after
 //! another (HTTP/1.1 keep-alive, so `tailscale serve` needn't open one per
 //! request), each read and checked anew, from admission on, exactly as the
@@ -13,14 +16,20 @@
 //!
 //! - `GET /__gentle/open?code=<code>`: open the link [`Gate::link`] made
 //!   with that code ([`Links`]: once, within [`LINK_LIFE`], only the preview
-//!   and path it was made for; nothing else in the address counts). It
-//!   chooses that preview, its whole port and for as long as the browser
+//!   and path it was made for, at the one listener it was made for; nothing
+//!   else in the address counts). It gives the listener to that preview, and
+//!   chooses it, its whole port and for as long as the browser
 //!   keeps its cookies, not only that path nor that minute, kept in the
-//!   cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with the
-//!   gateway's key: [`Target::cookie`]), keeps the key in the cookie
+//!   listener's cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with
+//!   the gateway's key: [`Target::cookie`]), keeps the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
-//!   and 303 to the path. A request that isn't let in, can't be read or
-//!   isn't a `GET` doesn't spend the code; one that is does, also when its
+//!   and 303 to the path; or, when another preview had the listener, or this
+//!   browser hasn't the cookies of this one, 200 with a page that has the browser clear what
+//!   another stored (`Clear-Site-Data: "storage"`, which WebKit ignores on
+//!   a redirect) and goes on to the path in its own place in the history
+//!   ([`go_on`]). A request that isn't let in, can't be read, isn't a `GET`
+//!   or that another origin's page makes, but to open it whole
+//!   ([`from_elsewhere`]), doesn't spend the code; one that is does, also when its
 //!   port, checked again then, is refused. Spent or late, it still takes the
 //!   browser that has the cookies of that same preview to its page, which
 //!   they open already. Refused for
@@ -38,9 +47,10 @@
 //!   [`KEY_COOKIE`], a WebSocket's too: without it, or with another key,
 //!   404 with nothing forwarded and nothing opened (checked once let in and
 //!   its `Origin` checked, before its preview is read); 409 when none is
-//!   chosen. The preview is the first [`COOKIE`] value the gateway signed
-//!   ([`Target::of`], checked in constant time); one it didn't sign is
-//!   passed over. Once its preview is chosen, a request that fetches a
+//!   chosen. The preview is the first value of the listener's [`COOKIE`] the
+//!   gateway signed ([`Target::of`], checked in constant time); one it didn't
+//!   sign is passed over, and it must be the one the listener has now, else
+//!   409 too. Once its preview is chosen, a request that fetches a
 //!   service worker ([`fetches_service_worker`]: a `Service-Worker`
 //!   header, any value) gets 403 with nothing forwarded and nothing opened:
 //!   a worker registered at the gateway's root would see and answer every
@@ -52,7 +62,7 @@
 //!   `http://localhost:<port>`, no header that says otherwise
 //!   (`Tailscale-*`, `X-Forwarded-*`, `Forwarded`), none of what the
 //!   owner's own proxy adds of who signed in ([`PROXY_HEADERS`],
-//!   [`PROXY_COOKIE_STARTS`]), no [`COOKIE`] nor
+//!   [`PROXY_COOKIE_STARTS`]), no [`COOKIE`] of any listener nor
 //!   [`KEY_COOKIE`] (other cookies stay), no `If-None-Match` nor
 //!   `If-Modified-Since` on a `GET` or `HEAD` (what the browser stored may
 //!   be another preview's; any other method's say when to write, and stay),
@@ -93,22 +103,28 @@
 //! [`COOKIE`] of their own for a path of theirs, which the browser would
 //! send first: they can't sign it. A request
 //! that names an `Origin` other than the gateway's own as the browser sees
-//! it (the scheme `X-Forwarded-Proto` says, else `http`, and its `Host`)
-//! gets 403, a WebSocket's too. Never previewed (403): port 0, phone
-//! access's port and the gateway's own, so it never forwards to itself or
+//! it (the scheme `X-Forwarded-Proto` says, else `http`, and its `Host`; or
+//! `null` when the browser says `Sec-Fetch-Site: same-origin`)
+//! gets 403, a WebSocket's too; so does one the browser says another origin
+//! made (`Sec-Fetch-Site`), a page at another listener's address too, which is
+//! the same site and gets its cookies sent, but for a whole page opened from
+//! there, not loaded ahead ([`from_elsewhere`]). Never previewed (403): port 0, phone
+//! access's port and those the gateway serves on, so it never forwards to itself or
 //! around phone access's prefix. A machine other than this one
 //! ([`crate::hub::THIS`]) gets 404, before anything is forwarded. A proxy's
 //! request (another host's URL, `CONNECT`, `*`) and a header value that
 //! isn't UTF-8 get 400.
 //!
-//! Limits: [`CONNECTIONS`] at once, apart from phone access's: one more
+//! Limits: [`CONNECTIONS`] at once on each of its ports, apart from phone
+//! access's, so a page that uses up its own leaves the others theirs: one more
+//! waits its turn, and only past [`WAITING`] of those, or [`WAIT`],
 //! gets 503 with `Retry-After: 1` and is closed (past [`REFUSING`] such
 //! answers under way, closed at once), and the server's log says so once
 //! for each burst, which ends only once a connection is taken with at most
 //! [`REARM`] open; a request's head within phone access's read deadline (a
 //! later one on a kept connection begins within [`KEEP_IDLE`]), with as
-//! many headers and bytes (431 past them), and a target whose
-//! escapes decode as UTF-8 (400 otherwise); a body whose length can't be
+//! many headers and bytes (431 past them); a target goes on byte for byte,
+//! but one of the gateway's own must decode as UTF-8 (400 otherwise); a body whose length can't be
 //! told (both framings, another coding, differing lengths) gets 400, and an
 //! upgrade carries none; the dev server reached within [`CONNECT_DEADLINE`]
 //! on `127.0.0.1` or `::1`, answering HTTP/1.x with a head of at most
@@ -139,6 +155,8 @@
 //! Closing, what the client still sends is read and dropped for up to
 //! [`LINGER`], so the answer isn't lost to a reset.
 
+mod pages;
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -149,14 +167,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
+use pi_rpc::remote::phone_serve::gateway_ports;
 use pi_rpc::remote::proxy::WebProxy;
+use pi_rpc::remote::relay::OpenPage;
 use ring::hmac;
 use serde_json::json;
+
+use self::pages::Pages;
 
 use crate::hub::THIS;
 use crate::web::{self, Door, Listener, Request, Slot};
 
-/// The port the gateway listens on unless told another.
+/// The port the gateway listens on unless told another; the next three too
+/// ([`gateway_ports`]).
 pub const DEFAULT_PORT: u16 = 47474;
 
 /// Why this machine's port isn't opened as a page: a service of its own has
@@ -184,11 +207,12 @@ pub enum Reason {
     Pairing,
     Devices,
     DevicesUnread,
+    Elsewhere,
     Stopping,
 }
 
 impl Reason {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::NotLetIn,
         Self::Code,
         Self::Request,
@@ -205,6 +229,7 @@ impl Reason {
         Self::Pairing,
         Self::Devices,
         Self::DevicesUnread,
+        Self::Elsewhere,
         Self::Stopping,
     ];
 
@@ -222,8 +247,9 @@ impl Reason {
                 404,
                 "This link wasn't opened: a link opens once, within a minute of being made, and \
                  this one was used already (an app that previews links does that too), is older, \
-                 or was made before this machine last started sharing links. Open it again from \
-                 where it came from, or make another with `gentle-shell-server link`.",
+                 gave its address up to another page, or was made before this machine last \
+                 started sharing links. Open it again from where it came from, or make another \
+                 with `gentle-shell-server link`.",
             ),
             Self::Request => (
                 "request",
@@ -269,7 +295,8 @@ impl Reason {
             Self::Links => (
                 "links",
                 403,
-                "This link wasn't opened: its port is the one links open through, never a page's.",
+                "This link wasn't opened: its port is one of those links open through, never a \
+                 page's.",
             ),
             Self::Tailnet => (
                 "tailnet",
@@ -298,6 +325,12 @@ impl Reason {
                 "This link wasn't opened: which port the desktop app's device hub has can't be \
                  read (devices/hub.json in the app's data), so no port is opened.",
             ),
+            Self::Elsewhere => (
+                "elsewhere",
+                403,
+                "This link wasn't opened: it opens only as a page of its own, never inside \
+                 another nor before you open it.",
+            ),
             Self::Stopping => (
                 "stopping",
                 403,
@@ -323,8 +356,10 @@ impl Reason {
 /// Why a request isn't served: which [`Reason`], and in detail.
 type Refused = (Reason, String);
 
-/// The cookie that names the preview: `<machine>:<port>:<signature>`, the
-/// signature the gateway's key's ([`Target::cookie`]).
+/// How the cookies that name a listener's preview begin; `_<listener>`
+/// follows ([`cookie_name`]), since the browser sends each listener those of
+/// all: `<machine>:<port>:<signature>`, the signature the gateway's key's
+/// ([`Target::cookie`]).
 const COOKIE: &str = "__gentle_target";
 
 /// The cookie that carries the gateway's key ([`Gate::key`]), which every
@@ -390,11 +425,21 @@ const LINK_LIFE: Duration = Duration::from_secs(60);
 /// oldest.
 const LINKS: usize = 64;
 
-/// The most connections served at once, spliced ones included.
+/// The most connections each of its ports serves at once, spliced ones
+/// included.
 const CONNECTIONS: usize = 128;
 
-/// The most connections past [`CONNECTIONS`] being told so (503) at once;
-/// more are closed at once.
+/// The most connections past [`CONNECTIONS`] that wait for one to end at
+/// each of its ports: with those, two browsers with the 250 requests at once
+/// that Go's HTTP/2, `tailscale serve`'s, lets each make, a connection for
+/// each.
+const WAITING: usize = 384;
+
+/// How long one waits; then, or past [`WAITING`], it is told so (503).
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The most connections being told so at once; one more waits for that, or,
+/// past [`WAITING`], is closed at once.
 const REFUSING: usize = 16;
 
 /// The connections open at or below which a connection taken ends a burst
@@ -467,11 +512,16 @@ type Cut = Arc<dyn Fn() + Send + Sync>;
 /// The gateway listening.
 pub struct Running {
     pub port: u16,
+    /// The ports it serves on: that one and those of the next three it could
+    /// take.
+    pub listeners: Vec<u16>,
+    /// The rest of those, each with why it doesn't.
+    pub left_out: Vec<(u16, String)>,
     /// Phone access's port, which it never forwards to.
     pub phone: u16,
     /// The proxy settings it lets in by: it is served again when they change.
     pub proxy: WebProxy,
-    /// What makes links to it; they die with it.
+    /// What makes links to it, at whichever address; they die with it.
     pub gate: Arc<Gate>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -480,7 +530,7 @@ pub struct Running {
 
 impl Running {
     /// Stop listening and cut every spliced connection: once this returns,
-    /// nothing listens on its port.
+    /// nothing listens on its ports.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         for thread in self.threads {
@@ -490,11 +540,14 @@ impl Running {
     }
 }
 
-/// The gateway bound to its port, not serving yet.
+/// The gateway bound to its ports, not serving yet.
 pub struct Bound {
     port: u16,
     key: String,
-    listeners: Vec<Listener>,
+    pages: Pages,
+    /// Each port's.
+    listeners: Vec<(u16, Vec<Listener>)>,
+    left_out: Vec<(u16, String)>,
 }
 
 /// The one address besides loopback the owner's `proxy` reaches this machine
@@ -508,13 +561,34 @@ pub fn address(proxy: &WebProxy) -> Option<IpAddr> {
 /// Take `port` for the gateway: on the address `proxy` names ([`address`]),
 /// else on `127.0.0.1` and, when the machine has it, `::1`, failing when
 /// another program holds either. It lets in with the key kept in
-/// `<state>/gateway-key` for whom `proxy` lets in ([`web::secret`]).
+/// `<state>/gateway-key` for whom `proxy` lets in ([`web::secret`]). The
+/// next ones ([`gateway_ports`]) alike, but one that can't be taken is left
+/// out.
 pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
     let what = "the preview gateway's key";
     let (key, changed) = web::secret(state, web::GATEWAY_KEY, &proxy.identity(), what)?;
     if changed {
         eprintln!("preview gateway: its key changed with who is let in; open links again");
     }
+    let mut listeners = vec![(port, listen(port, proxy)?)];
+    let mut left_out = Vec::new();
+    for port in gateway_ports(port).skip(1) {
+        match listen(port, proxy) {
+            Ok(taken) => listeners.push((port, taken)),
+            Err(error) => left_out.push((port, format!("{error:#}"))),
+        }
+    }
+    Ok(Bound {
+        port,
+        key,
+        pages: Pages::load(state, proxy.identity()),
+        listeners,
+        left_out,
+    })
+}
+
+/// Take `port`, as [`bind`] says.
+fn listen(port: u16, proxy: &WebProxy) -> Result<Vec<Listener>> {
     let mut listeners = Vec::new();
     let own = address(proxy);
     let first = own.unwrap_or(Ipv4Addr::LOCALHOST.into());
@@ -529,11 +603,7 @@ pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
         // Polled, so a stop needs no caller to wake it.
         listener.0.set_nonblocking(true)?;
     }
-    Ok(Bound {
-        port,
-        key,
-        listeners,
-    })
+    Ok(listeners)
 }
 
 /// Take `::1`'s `port` too, when the machine has it.
@@ -559,59 +629,96 @@ fn listen_on_ipv6(port: u16, listeners: &mut Vec<Listener>) -> Result<()> {
 impl Bound {
     /// Serve this machine's pages beside phone access on `phone`, letting in
     /// whom it does with `proxy` and `local` (`--web-local`), and never on a
-    /// port `own` says is this machine's own. Failing, nothing it started is
-    /// left listening.
+    /// port `own` says is this machine's own, nor on one of those itself but
+    /// its first. Failing, nothing it started is left listening.
     pub fn serve(self, phone: u16, local: bool, proxy: &WebProxy, own: OwnPort) -> Result<Running> {
-        // The owner's proxy serves it under a name of its own.
-        let door = WebProxy {
-            host: proxy.gateway_host.clone(),
-            ..proxy.clone()
-        };
-        let gate = Arc::new(Gate {
-            port: self.port,
-            phone,
-            own,
-            door: Door::new(local, door),
-            key: self.key,
+        let own = Arc::new(own);
+        let book = Arc::new(Mutex::new(Book {
+            pages: self.pages,
             links: Links::default(),
-            answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
-            body_idle: limit("BODY", BODY_IDLE),
-        });
-        let open = Arc::new(AtomicUsize::new(0));
-        let busy = Arc::new(Busy::default());
+        }));
+        let hosts = proxy.gateway_hosts();
+        // While the device hub's port can't be read, one stays: the hub would
+        // hold it.
+        let mut left_out = self.left_out;
+        let (listeners, _): (Vec<_>, Vec<_>) =
+            self.listeners
+                .into_iter()
+                .partition(|(port, _)| match own(*port) {
+                    Some((reason, why))
+                        if *port != self.port
+                            && !matches!(reason, Reason::DevicesUnread | Reason::Stopping) =>
+                    {
+                        left_out.push((*port, format!("port {port} isn't used: {why}")));
+                        false
+                    }
+                    _ => true,
+                });
+        left_out.sort();
+        let ports: Vec<u16> = listeners.iter().map(|(port, _)| *port).collect();
+        let gate = |listener: u16| {
+            // The owner's proxy serves each under a name of its own.
+            let at = usize::from(listener - self.port);
+            let door = WebProxy {
+                host: hosts.get(at).map(ToString::to_string),
+                ..proxy.clone()
+            };
+            Arc::new(Gate {
+                port: listener,
+                ports: ports.clone(),
+                phone,
+                own: own.clone(),
+                door: Door::new(local, door),
+                key: self.key.clone(),
+                book: book.clone(),
+                answer_deadline: limit("ANSWER", ANSWER_DEADLINE),
+                body_idle: limit("BODY", BODY_IDLE),
+            })
+        };
         let mut running = Running {
             port: self.port,
+            listeners: ports.clone(),
+            left_out,
             phone,
             proxy: proxy.clone(),
-            gate: gate.clone(),
+            gate: gate(self.port),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
             spliced: Arc::default(),
         };
-        for listener in self.listeners {
-            let (gate, stop, open, busy, spliced) = (
-                gate.clone(),
-                running.stop.clone(),
-                open.clone(),
-                busy.clone(),
-                running.spliced.clone(),
-            );
-            let spawned = std::thread::Builder::new()
-                .name("gateway".into())
-                .spawn(move || accept(&listener, &gate, &stop, &open, &busy, &spliced));
-            match spawned {
-                Ok(thread) => running.threads.push(thread),
-                Err(error) => {
-                    running.stop();
-                    return Err(error).context("could not serve the preview gateway");
+        for (port, listeners) in listeners {
+            let gate = gate(port);
+            let open = Arc::new(AtomicUsize::new(0));
+            let busy = Arc::new(Busy::default());
+            for listener in listeners {
+                let (gate, stop, open, busy, spliced) = (
+                    gate.clone(),
+                    running.stop.clone(),
+                    open.clone(),
+                    busy.clone(),
+                    running.spliced.clone(),
+                );
+                let spawned = std::thread::Builder::new()
+                    .name("gateway".into())
+                    .spawn(move || accept(&listener, &gate, &stop, &open, &busy, &spliced));
+                match spawned {
+                    Ok(thread) => running.threads.push(thread),
+                    Err(error) => {
+                        running.stop();
+                        return Err(error).context("could not serve the preview gateway");
+                    }
                 }
             }
         }
+        let ports: Vec<String> = running.listeners.iter().map(u16::to_string).collect();
         eprintln!(
             "preview gateway: listening on {} port {}",
             address(proxy).unwrap_or(Ipv4Addr::LOCALHOST.into()),
-            running.port
+            ports.join(", ")
         );
+        for (_, why) in &running.left_out {
+            eprintln!("preview gateway: {why}");
+        }
         Ok(running)
     }
 }
@@ -630,6 +737,8 @@ fn now() -> Moment {
 struct Link {
     /// What names it: 64 hex digits (256 random bits).
     code: String,
+    /// The one listener it opens at.
+    listener: u16,
     target: Target,
     path: String,
     /// It is late once either clock gets here: a time of day set back never
@@ -638,22 +747,28 @@ struct Link {
     spent: bool,
 }
 
+impl Link {
+    fn in_time(&self, now: Moment) -> bool {
+        now.0 < self.until.0 && now.1 < self.until.1
+    }
+}
+
 /// The links made and not forgotten yet, oldest first: at most [`LINKS`], in
 /// memory only. Those that no longer open stay among them, for the browser
 /// that opened one before.
 #[derive(Default)]
-struct Links(Mutex<VecDeque<Link>>);
+struct Links(VecDeque<Link>);
 
 impl Links {
-    /// Keep a link to `path` on `target`, made `now`; its code.
-    fn make(&self, target: Target, path: &str, now: Moment) -> Result<String> {
+    /// Keep a link to `path` on `target` at `listener`, made `now`; its code.
+    fn make(&mut self, listener: u16, target: Target, path: &str, now: Moment) -> Result<String> {
         let code = crate::local::token()?;
-        let mut links = self.0.lock().unwrap();
-        if links.len() == LINKS {
-            links.pop_front();
+        if self.0.len() == LINKS {
+            self.0.pop_front();
         }
-        links.push_back(Link {
+        self.0.push_back(Link {
             code: code.clone(),
+            listener,
             target,
             path: path.to_string(),
             until: (now.0 + LINK_LIFE, now.1 + LINK_LIFE),
@@ -662,30 +777,143 @@ impl Links {
         Ok(code)
     }
 
-    /// What the link with `code` opens at `now`, which spends it: nothing
-    /// when it was spent or is late, unless the browser already `has` its
-    /// target.
-    fn open(&self, code: &str, now: Moment, has: Option<&Target>) -> Option<(Target, String)> {
-        let mut links = self.0.lock().unwrap();
-        let link = links
+    /// What the link with `code` opens at `listener`, its own, at `now`,
+    /// which spends it, and whether it opened it: spent before or late, it
+    /// doesn't, and is nothing unless the browser already `has` its target.
+    fn open(
+        &mut self,
+        code: &str,
+        listener: u16,
+        now: Moment,
+        has: Option<&Target>,
+    ) -> Option<(Target, String, bool)> {
+        let link = self
+            .0
             .iter_mut()
-            .find(|link| web::same_secret(code, &link.code))?;
-        let in_time = now.0 < link.until.0 && now.1 < link.until.1;
-        let opens = !std::mem::replace(&mut link.spent, true) && in_time;
-        (opens || has == Some(&link.target)).then(|| (link.target.clone(), link.path.clone()))
+            .find(|link| web::same_secret(code, &link.code) && link.listener == listener)?;
+        let opens = !std::mem::replace(&mut link.spent, true) && link.in_time(now);
+        (opens || has == Some(&link.target))
+            .then(|| (link.target.clone(), link.path.clone(), opens))
+    }
+
+    /// The page of the last link that would still open at `listener` `now`.
+    fn waiting(&self, listener: u16, now: Moment) -> Option<&Target> {
+        let mut links = self.0.iter().rev();
+        links
+            .find(|link| link.listener == listener && !link.spent && link.in_time(now))
+            .map(|link| &link.target)
     }
 }
 
-/// Who gets in, which ports are never previewed, and the links made.
+/// Which page each listener has, and the links made: one for them all.
+struct Book {
+    pages: Pages,
+    links: Links,
+}
+
+impl Book {
+    /// Which of the `published` addresses, each its listener's, a link to
+    /// `target` opens at: that of the page on `replace`, whose link, not
+    /// opened yet, opens nothing any more; none given, the one `target` has,
+    /// else a free one, else the only one there is. An address is held for a
+    /// page from when its link is made, for as long as that would open. None:
+    /// why, and the pages that have them when every one is.
+    fn place(
+        &mut self,
+        target: &Target,
+        published: &[(u16, String)],
+        replace: Option<u16>,
+        now: Moment,
+    ) -> Result<usize, NoLink> {
+        let has: Vec<Option<Target>> = published
+            .iter()
+            .map(|(listener, _)| {
+                let waiting = self.links.waiting(*listener, now);
+                waiting.or(self.pages.get(*listener)).cloned()
+            })
+            .collect();
+        let find = |wanted: Option<&Target>| has.iter().position(|page| page.as_ref() == wanted);
+        let its_own = find(Some(target));
+        if let Some(replace) = replace {
+            if let Some(at) = its_own {
+                let (port, address) = (target.port, &published[at].1);
+                let why = format!(
+                    "the page on port {port} has an address already, {address}: leave --replace out"
+                );
+                return Err(why.into());
+            }
+            let on = |page: &Option<Target>| page.as_ref().is_some_and(|page| page.port == replace);
+            let at = has.iter().position(on).ok_or_else(|| {
+                format!(
+                    "no address links open at has a page on port {replace} to replace: leave \
+                     --replace out"
+                )
+            })?;
+            let listener = published[at].0;
+            let links = &mut self.links.0;
+            links.retain(|link| link.listener != listener || link.spent);
+            return Ok(at);
+        }
+        if let Some(at) = its_own.or_else(|| find(None)) {
+            return Ok(at);
+        }
+        if published.len() == 1 {
+            return Ok(0);
+        }
+        let pages = has.iter().flatten().zip(published);
+        Err(NoLink::full(
+            pages
+                .map(|(page, (_, url))| OpenPage {
+                    port: page.port,
+                    url: url.clone(),
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// Why there is no link, and the pages that have every address, when that is
+/// why.
+pub struct NoLink {
+    pub why: String,
+    pub pages: Vec<OpenPage>,
+}
+
+impl From<String> for NoLink {
+    fn from(why: String) -> Self {
+        let pages = Vec::new();
+        Self { why, pages }
+    }
+}
+
+impl NoLink {
+    fn full(pages: Vec<OpenPage>) -> Self {
+        let mut why = "every address links open at has a page:\n".to_string();
+        for page in &pages {
+            why.push_str(&format!("  port {} at {}\n", page.port, page.url));
+        }
+        let one = pages.first().map_or(0, |page| page.port);
+        why.push_str(&format!(
+            "Say which one gives its address up: --replace={one}, for one"
+        ));
+        Self { why, pages }
+    }
+}
+
+/// Who gets in at one listener, which ports are never previewed, and, shared
+/// by all, which page each has and the links made.
 pub struct Gate {
+    /// Its listener's.
     port: u16,
+    /// Every one the gateway serves on.
+    ports: Vec<u16>,
     phone: u16,
-    own: OwnPort,
+    own: Arc<OwnPort>,
     door: Door,
     /// The secret it lets in with: 64 hex digits, owner-only in
     /// `<state>/gateway-key`.
     key: String,
-    links: Links,
+    book: Arc<Mutex<Book>>,
     /// How long a dev server may take to begin its answer once its request
     /// is all sent: [`ANSWER_DEADLINE`].
     answer_deadline: Duration,
@@ -695,29 +923,31 @@ pub struct Gate {
 
 impl Gate {
     /// The address that opens `path` on this machine's `port` once
-    /// ([`Links`]), at the gateway's public `address`
-    /// (`https://<host>[:<port>]`), asked only when it can be opened; why
-    /// there is none.
+    /// ([`Links`]), at one of the public addresses `published` says the
+    /// listeners have (`https://<host>[:<port>]`), asked only when it can be
+    /// opened, `replace` as [`Book::place`] says; why there is none.
     pub fn link(
         &self,
         port: u16,
         path: &str,
-        address: impl FnOnce() -> Result<String, String>,
-    ) -> Result<String, String> {
+        replace: Option<u16>,
+        published: impl FnOnce() -> Result<Vec<(u16, String)>, String>,
+    ) -> Result<String, NoLink> {
         if !on_the_preview(path) {
-            return Err(
-                "a link's path must be one on the page's server: it starts with one /".into(),
-            );
+            let why = "a link's path must be one on the page's server: it starts with one /";
+            return Err(why.to_string().into());
         }
         let target = Target {
             machine: THIS.into(),
             port,
         };
         self.previewable(&target).map_err(|(_, why)| why)?;
-        let address = address()?;
-        let code = self
+        let published = published()?;
+        let mut book = self.book.lock().unwrap();
+        let (listener, address) = &published[book.place(&target, &published, replace, now())?];
+        let code = book
             .links
-            .make(target, path, now())
+            .make(*listener, target, path, now())
             .map_err(|error| format!("could not make a link: {error:#}"))?;
         Ok(format!("{address}{OPEN}?code={code}"))
     }
@@ -739,9 +969,10 @@ impl Gate {
             port if port == self.phone => {
                 Some((Reason::PhoneAccess, "it is phone access's".into()))
             }
-            port if port == self.port => {
-                Some((Reason::Links, "it is the one links open through".into()))
-            }
+            port if self.ports.contains(&port) => Some((
+                Reason::Links,
+                "it is one of those links open through".into(),
+            )),
             port => (self.own)(port),
         };
         if let Some((reason, why)) = own {
@@ -826,11 +1057,12 @@ struct Target {
 }
 
 impl Target {
-    /// Its [`COOKIE`] value: [`Self::named`], then `:` and its signature
-    /// with the gateway's `key` ([`signer`]), in lowercase hex.
-    fn cookie(&self, key: &str) -> String {
-        let named = self.named();
-        let signature = hmac::sign(&signer(key), named.as_bytes());
+    /// Its [`COOKIE`] value at `listener`: `<machine>:<port>`, then `:` and
+    /// the signature of that there ([`signed_at`]) with the gateway's `key`
+    /// ([`signer`]), in lowercase hex.
+    fn cookie(&self, listener: u16, key: &str) -> String {
+        let named = format!("{}:{}", self.machine, self.port);
+        let signature = hmac::sign(&signer(key), signed_at(listener, &named).as_bytes());
         let hex: String = signature
             .as_ref()
             .iter()
@@ -839,33 +1071,46 @@ impl Target {
         format!("{named}:{hex}")
     }
 
-    /// What its [`COOKIE`] value names and signs: `<machine>:<port>`.
-    fn named(&self) -> String {
-        format!("{}:{}", self.machine, self.port)
-    }
-
-    /// The preview `request`'s [`COOKIE`] names: the first of its values
-    /// signed with the gateway's `key` and well formed, in the order sent.
+    /// The preview `request`'s cookie of `listener` names: the first of its
+    /// values signed with the gateway's `key` and well formed, in the order sent.
     /// One it didn't sign (a previewed page's script can set one for a path
     /// of its own, which the browser sends first) is passed over.
-    fn of(request: &Request, key: &str) -> Option<Self> {
+    fn of(request: &Request, listener: u16, key: &str) -> Option<Self> {
         let signer = signer(key);
-        cookies(request, COOKIE).find_map(|value| Self::signed(value, &signer))
+        cookies(request, &cookie_name(listener))
+            .find_map(|value| Self::signed(value, listener, &signer))
     }
 
-    /// The preview a [`COOKIE`] `value` names, when `signer` signed it and
-    /// it is only as [`Self::cookie`] writes it.
-    fn signed(value: &str, signer: &hmac::Key) -> Option<Self> {
+    /// The preview a [`COOKIE`] `value` names, when `signer` signed it for
+    /// `listener` and it is only as [`Self::cookie`] writes it.
+    fn signed(value: &str, listener: u16, signer: &hmac::Key) -> Option<Self> {
         let (named, signature) = value.rsplit_once(':')?;
         let (machine, port) = named.rsplit_once(':')?;
         let signature = signature_bytes(signature)?;
         // In constant time.
-        hmac::verify(signer, named.as_bytes(), &signature).ok()?;
+        hmac::verify(signer, signed_at(listener, named).as_bytes(), &signature).ok()?;
         Some(Self {
             machine: machine.to_string(),
             port: port.parse().ok()?,
         })
     }
+}
+
+/// The name of `listener`'s [`COOKIE`].
+fn cookie_name(listener: u16) -> String {
+    format!("{COOKIE}_{listener}")
+}
+
+/// Whether the cookie called `name` is one of the gateway's own, whichever
+/// listener's.
+fn is_own_cookie(name: &[u8]) -> bool {
+    name == KEY_COOKIE.as_bytes() || name.starts_with(COOKIE.as_bytes())
+}
+
+/// What the signature of a [`COOKIE`] value that says `named` covers: the
+/// listener too, so it is worth nothing at another.
+fn signed_at(listener: u16, named: &str) -> String {
+    format!("{listener}:{named}")
 }
 
 /// What signs a [`COOKIE`] value: HMAC-SHA256 keyed by the gateway's `key`
@@ -1051,6 +1296,19 @@ fn nothing_yet(error: &std::io::Error) -> bool {
     )
 }
 
+/// Whether `client` left already, or sends no more, as [`watch`] tells it:
+/// what it sent and nobody read yet keeps it there.
+fn gone(client: &TcpStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let left = match client.peek(&mut [0u8; 1]) {
+        Ok(came) => came == 0,
+        Err(error) => !nothing_yet(&error),
+    };
+    client.set_nonblocking(false).is_err() || left
+}
+
 /// Watch `watched`'s client until its answer is all passed on: once it
 /// leaves (its connection closed, or no more to send from it: a client that
 /// half-closes meanwhile is taken as gone, as a closed one can't be told
@@ -1093,7 +1351,9 @@ fn watch(watched: &Watch, cut: &dyn Fn(), deadline: Duration, tick: Duration) {
             Err(error) if !nothing_yet(&error) => {}
             // What it sent, unread: there; looked at again in a while.
             Ok(_) => {
-                std::thread::sleep(tick);
+                let state = watched.state.lock().unwrap();
+                let going = |state: &mut Watched| !state.over;
+                drop(watched.changed.wait_timeout_while(state, tick, going));
                 continue;
             }
             // Nothing within the tick: still there.
@@ -1106,9 +1366,12 @@ fn watch(watched: &Watch, cut: &dyn Fn(), deadline: Duration, tick: Duration) {
     }
 }
 
-/// How the gateway stands past its cap, [`CONNECTIONS`].
+/// How a port of the gateway stands past its cap, [`CONNECTIONS`].
 #[derive(Default)]
 struct Busy {
+    /// The connections waiting for another to end, the oldest first, each
+    /// since when.
+    waiting: Mutex<VecDeque<(TcpStream, SocketAddr, Instant)>>,
     /// The connections past it being told so.
     refusing: Arc<AtomicUsize>,
     /// Whether this burst past it was logged: until a connection is taken
@@ -1117,14 +1380,14 @@ struct Busy {
 }
 
 impl Busy {
-    /// Tell `client`, one connection past the cap, to come back in a
+    /// Tell `client`, whose turn didn't come, to come back in a
     /// second, on a thread of its own; past [`REFUSING`] of those under
     /// way, close it at once. Only the first of a burst is logged.
     fn refuse(&self, client: TcpStream) {
         if !self.said.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "preview gateway: busy, {CONNECTIONS} connections at once: answering 503 \
-                 until one ends"
+                "preview gateway: busy, {CONNECTIONS} connections at once and none ended for \
+                 those that wait: answering 503 until one ends"
             );
         }
         let slot = Slot(self.refusing.clone());
@@ -1197,6 +1460,10 @@ fn request_line(client: &mut TcpStream) -> Vec<u8> {
     came
 }
 
+/// Take `listener`'s connections and serve them in the order they came, at
+/// most [`CONNECTIONS`] at once with those of the port's other listener
+/// (`open`, `busy`): one more waits its turn for up to [`WAIT`], on no thread
+/// of its own.
 fn accept(
     listener: &Listener,
     gate: &Arc<Gate>,
@@ -1205,31 +1472,74 @@ fn accept(
     busy: &Busy,
     spliced: &Arc<Spliced>,
 ) {
+    let wait = limit("WAIT", WAIT);
     while !stop.load(Ordering::SeqCst) {
-        let Ok((socket, peer)) = listener.0.accept() else {
-            std::thread::sleep(web::ACCEPT_PAUSE);
-            continue;
+        let came = listener.0.accept();
+        let mut waiting = busy.waiting.lock().unwrap();
+        let quiet = match came {
+            Ok((socket, peer)) => {
+                waiting.push_back((socket, peer, Instant::now()));
+                None
+            }
+            Err(error) => Some(error),
         };
-        // Past the cap, told so.
-        let slot = Slot(open.clone());
-        let before = open.fetch_add(1, Ordering::SeqCst);
-        if before >= CONNECTIONS {
-            drop(slot);
+        // Only added to under the lock.
+        while open.load(Ordering::SeqCst) < CONNECTIONS
+            && let Some((socket, peer, _)) = waiting.pop_front()
+        {
+            let slot = Slot(open.clone());
+            busy.taken(open.fetch_add(1, Ordering::SeqCst) + 1);
+            if socket.set_nonblocking(false).is_err() {
+                continue;
+            }
+            let (gate, stop, spliced) = (gate.clone(), stop.clone(), spliced.clone());
+            let _ = std::thread::Builder::new()
+                .name("gateway-request".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    serve(socket, peer, &gate, &stop, &spliced);
+                });
+        }
+        if waiting.len() > WAITING
+            && let Some((socket, ..)) = waiting.pop_back()
+        {
             busy.refuse(socket);
-            continue;
         }
-        busy.taken(before + 1);
-        if socket.set_nonblocking(false).is_err() {
-            continue;
+        while busy.refusing.load(Ordering::SeqCst) < REFUSING
+            && let Some((socket, ..)) = waiting.pop_front_if(|(.., since)| since.elapsed() >= wait)
+        {
+            busy.refuse(socket);
         }
-        let (gate, stop, spliced) = (gate.clone(), stop.clone(), spliced.clone());
-        let _ = std::thread::Builder::new()
-            .name("gateway-request".into())
-            .spawn(move || {
-                let _slot = slot;
-                serve(socket, peer, &gate, &stop, &spliced);
-            });
+        drop(waiting);
+        if let Some(error) = quiet {
+            until_one_comes(&listener.0, &error);
+        }
     }
+}
+
+/// Wait for a connection to `listener`, which had none as `error` says, for
+/// [`web::ACCEPT_PAUSE`] at most, and no longer than it takes one to come: the
+/// system keeps only 128 not taken yet and refuses the rest, fewer than a page
+/// opens at once.
+fn until_one_comes(listener: &TcpListener, error: &std::io::Error) {
+    #[cfg(unix)]
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        use std::os::fd::AsRawFd as _;
+        let mut coming = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pause = web::ACCEPT_PAUSE.as_millis() as libc::c_int;
+        // SAFETY: one initialized pollfd, of a listener open throughout.
+        if unsafe { libc::poll(&mut coming, 1, pause) } >= 0 {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (listener, error);
+    // Any other error would come back at once.
+    std::thread::sleep(web::ACCEPT_PAUSE);
 }
 
 /// Answer with the status and why, as JSON.
@@ -1415,8 +1725,10 @@ fn answer(
     let request = &request;
     if let Err(why) = gate.door.admit(peer.ip(), request) {
         eprintln!(
-            "preview gateway: refused {} {}: {why}",
-            request.method, request.path
+            "preview gateway: refused {} {}: {}",
+            web::for_log(&request.method),
+            web::for_log(&request.path),
+            web::for_log(&why)
         );
         turn_away(client, &request.target, (Reason::NotLetIn, why));
         return Next::Close(None);
@@ -1443,6 +1755,14 @@ fn answer(
             failed(client, (404, "not found".into()));
         }
         None => return proxy(client, request, rest, persistent, gate, stop, spliced),
+        // A page's goes on as sent: only its own need it read.
+        Some(_) if request.undecoded => {
+            turn_away(
+                client,
+                &request.target,
+                (Reason::Request, web::BAD_TARGET.into()),
+            );
+        }
         Some(_) if request.method != "GET" => {
             let why = "that method is not served there".to_string();
             turn_away(client, &request.target, (Reason::Method, why));
@@ -1451,9 +1771,9 @@ fn answer(
             let _ = web::reply(client, 200, &json!({"ok": true}));
         }
         Some("open") => match open(request, gate) {
-            Ok((target, path)) => {
+            Ok(opened) => {
                 let secure = gate.scheme(request) == "https";
-                let _ = see_other(client, &target, &path, &gate.key, secure);
+                let _ = go_on(client, &opened, gate.port, &gate.key, secure);
             }
             Err(refused) => turn_away(client, &request.target, refused),
         },
@@ -1493,19 +1813,45 @@ fn finish(client: &TcpStream) {
     }
 }
 
+/// What a link opens.
+struct Opened {
+    target: Target,
+    path: String,
+    /// The browser may keep what another page stored at this address.
+    clear: bool,
+}
+
 /// `GET /__gentle/open`: the preview its code's link chooses and where to go
-/// on it ([`Links::open`]), its port checked as it stands now.
-fn open(request: &Request, gate: &Gate) -> Result<(Target, String), Refused> {
+/// on it ([`Links::open`]), its port checked as it stands now. The address is
+/// that page's from then on; a link spent or late only takes the browser to
+/// the page while it still is.
+fn open(request: &Request, gate: &Gate) -> Result<Opened, Refused> {
+    if from_elsewhere(request) {
+        return Err((Reason::Elsewhere, NOT_ITS_OWN.to_string()));
+    }
     let has = gate
         .keyed(request)
-        .then(|| Target::of(request, &gate.key))
+        .then(|| Target::of(request, gate.port, &gate.key))
         .flatten();
-    let (target, path) = request
-        .query("code")
-        .and_then(|code| gate.links.open(code, now(), has.as_ref()))
-        .ok_or((Reason::Code, "not found".to_string()))?;
+    let not_found = || (Reason::Code, "not found".to_string());
+    let code = request.query("code").ok_or_else(not_found)?;
+    // One step for who makes a link meanwhile ([`Gate::link`]), or it could be
+    // given this address. [`Gate::own`] never waits for the book.
+    let mut book = gate.book.lock().unwrap();
+    let link = book.links.open(code, gate.port, now(), has.as_ref());
+    let (target, path, opens) = link.ok_or_else(not_found)?;
     gate.previewable(&target)?;
-    Ok((target, path))
+    if !opens && book.pages.get(gate.port) != Some(&target) {
+        return Err(not_found());
+    }
+    let changed = book.pages.put(gate.port, &target);
+    Ok(Opened {
+        // Without the cookies of this same page (those of the session go
+        // first), what is stored there may be another's.
+        clear: changed || has.as_ref() != Some(&target),
+        target,
+        path,
+    })
 }
 
 /// Whether `path` stays on the preview as a redirect's `Location`: absolute,
@@ -1517,43 +1863,96 @@ fn on_the_preview(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-/// 303 to `path`, with `target` kept in [`COOKIE`] and the gateway's `key`
-/// in [`KEY_COOKIE`], sent back only over HTTPS when `secure`.
-fn see_other(
+/// Take the browser to the path of what was `opened` at `listener`, its
+/// target kept in [`COOKIE`] and the gateway's `key` in [`KEY_COOKIE`], sent
+/// back only over HTTPS when `secure`: with a 303, or, when what another page
+/// stored there is to be cleared (but the cookies: those are the whole
+/// host's), with a page that goes on at once, taking its own place in the
+/// history, since WebKit clears nothing on a redirect.
+fn go_on(
     stream: &mut impl Write,
-    target: &Target,
-    path: &str,
+    opened: &Opened,
+    listener: u16,
     key: &str,
     secure: bool,
 ) -> std::io::Result<()> {
     let secure = if secure { "; Secure" } else { "" };
-    let head = format!(
-        "HTTP/1.1 303 See Other\r\nLocation: {path}\r\n\
-         Set-Cookie: {COOKIE}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
+    let (first, page) = if opened.clear {
+        let path = opened
+            .path
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        (
+            "200 OK\r\nClear-Site-Data: \"storage\"\r\nContent-Type: text/html; charset=utf-8"
+                .to_string(),
+            format!("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url={path}\">"),
+        )
+    } else {
+        let to = format!("303 See Other\r\nLocation: {}", opened.path);
+        (to, String::new())
+    };
+    let answer = format!(
+        "HTTP/1.1 {first}\r\n\
+         Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Lax\r\n\
          Set-Cookie: {KEY_COOKIE}={key}; Path=/; HttpOnly; SameSite=Lax{secure}\r\n\
-         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        target.cookie(key)
+         Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        cookie_name(listener),
+        opened.target.cookie(listener, key),
+        page.len()
     );
-    stream.write_all(head.as_bytes())?;
+    stream.write_all(answer.as_bytes())?;
     stream.flush()
+}
+
+/// Why what another origin's page asks for isn't served.
+const NOT_ITS_OWN: &str = "the gateway answers only its own pages";
+
+/// Whether `request`'s header `name` says `wanted`.
+fn says(request: &Request, name: &str, wanted: &str) -> bool {
+    let said = request.header(name);
+    said.is_some_and(|said| said.trim().eq_ignore_ascii_case(wanted))
+}
+
+/// Whether the browser says (`Sec-Fetch-*`) that a page of another origin made
+/// `request`, but for a whole page opened from there; or that it loads it
+/// before anyone opens it (`Sec-Purpose`: a prefetch, a prerender) and not
+/// from the gateway's own page: Chromium says `none` of another origin's.
+fn from_elsewhere(request: &Request) -> bool {
+    let site = |site| says(request, "sec-fetch-site", site);
+    let whole =
+        says(request, "sec-fetch-mode", "navigate") && says(request, "sec-fetch-dest", "document");
+    let ahead = request.header("sec-purpose").is_some();
+    (site("same-site") || site("cross-site")) && !whole || ahead && !site("same-origin")
 }
 
 /// Whether `request`, when it names an `Origin`, comes from a page of the
 /// gateway itself as the browser sees it: `scheme` ([`Gate::scheme`]) and
-/// its `Host`.
+/// its `Host`; or `null`, which a page that hides its address
+/// (`Referrer-Policy: no-referrer`) sends of its own forms too, when the
+/// browser says it is the same origin: a sandboxed frame's never is. Nor from
+/// a page of another origin, which another listener's is, on the same site
+/// ([`from_elsewhere`]).
 fn same_origin(request: &Request, scheme: &str) -> Result<(), String> {
+    let refused = || Err(NOT_ITS_OWN.to_string());
+    if from_elsewhere(request) {
+        return refused();
+    }
     let Some(origin) = request.header("origin") else {
         return Ok(());
     };
     let host = request.header("host").unwrap_or_default().trim();
-    if !host.is_empty()
-        && origin
-            .trim()
-            .eq_ignore_ascii_case(&format!("{scheme}://{host}"))
+    let hidden = origin.trim() == "null" && says(request, "sec-fetch-site", "same-origin");
+    if hidden
+        || !host.is_empty()
+            && origin
+                .trim()
+                .eq_ignore_ascii_case(&format!("{scheme}://{host}"))
     {
         Ok(())
     } else {
-        Err("the gateway answers only its own pages".into())
+        refused()
     }
 }
 
@@ -1581,7 +1980,16 @@ fn proxy(
         failed(client, (404, "not found".into()));
         return Next::Close(None);
     }
-    let Some(target) = Target::of(request, &gate.key) else {
+    let target = Target::of(request, gate.port, &gate.key);
+    if let Some(target) = &target
+        && let Err((reason, why)) = gate.previewable(target)
+    {
+        failed(client, (reason.status(), why));
+        return Next::Close(None);
+    }
+    // Not a page this address no longer has: another took it since.
+    let has = |target: &Target| gate.book.lock().unwrap().pages.get(gate.port) == Some(target);
+    let Some(target) = target.filter(has) else {
         let _ = web::send(
             client,
             409,
@@ -1591,10 +1999,6 @@ fn proxy(
         );
         return Next::Close(None);
     };
-    if let Err((reason, why)) = gate.previewable(&target) {
-        failed(client, (reason.status(), why));
-        return Next::Close(None);
-    }
     if fetches_service_worker(request) {
         failed(
             client,
@@ -1615,6 +2019,10 @@ fn proxy(
             return Next::Close(None);
         }
     };
+    // Given up while it waited its turn: a cancelled POST must not arrive late.
+    if gone(client) {
+        return Next::Close(None);
+    }
     let preview = match gate.reach(&target) {
         Ok(preview) => preview,
         Err(error) => {
@@ -2046,11 +2454,7 @@ fn beyond_its_page(name: &str, value: &[u8]) -> bool {
     let pair = pair.strip_prefix(b"=").unwrap_or(pair);
     let cookie = pair.split(|byte| *byte == b'=').next();
     let cookie = cookie.unwrap_or_default().trim_ascii();
-    ORIGIN_WIDE.contains(&name)
-        || (name == "set-cookie"
-            && [COOKIE, KEY_COOKIE]
-                .iter()
-                .any(|own| own.as_bytes() == cookie))
+    ORIGIN_WIDE.contains(&name) || (name == "set-cookie" && is_own_cookie(cookie))
 }
 
 /// Add the header `name` with `value`, as it is, to `head`.
@@ -2340,7 +2744,7 @@ fn forward_head(request: &Request, port: u16, identity: Option<&str>) -> String 
                         let name = name.trim();
                         let proxys = behind_proxy
                             && PROXY_COOKIE_STARTS.iter().any(|own| name.starts_with(own));
-                        !pair.is_empty() && !proxys && ![COOKIE, KEY_COOKIE].contains(&name)
+                        !pair.is_empty() && !proxys && !is_own_cookie(name.as_bytes())
                     })
                     .collect::<Vec<_>>();
                 if kept.is_empty() {
@@ -2422,8 +2826,8 @@ mod tests {
              X-Forwarded-For: 100.101.1.2\r\nForwarded: for=100.101.1.2;proto=https\r\n\
              IF-NONE-MATCH: \"a\"\r\nIf-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT\r\n\
              X-Forward: kept\r\nIf-Match: \"b\"\r\n\
-             Origin: https://box.tail1.ts.net:8443\r\nCookie: a=1; __gentle_target=this:5173\r\n\
-             cookie: __gentle_target=x:1; __gentle_key=k\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
+             Origin: https://box.tail1.ts.net:8443\r\nCookie: a=1; __gentle_target_47474=this:5173\r\n\
+             cookie: __gentle_target_47474=x:1; __gentle_key=k\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
              Accept: text/html\r\nAccept-Encoding: gzip\r\n\r\n",
         );
         assert_eq!(
@@ -2487,12 +2891,12 @@ mod tests {
         );
     }
 
-    /// `named` (`<machine>:<port>`) signed with [`KEY`], computed
+    /// `named` (`<machine>:<port>`) signed at 47474 with [`KEY`], computed
     /// here apart from [`Target::cookie`]: HMAC-SHA256 keyed by the key's
     /// text, in lowercase hex, after a `:`.
     fn signed(named: &str) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA256, KEY.as_bytes());
-        let signature = hmac::sign(&key, named.as_bytes());
+        let signature = hmac::sign(&key, format!("47474:{named}").as_bytes());
         let hex: String = signature
             .as_ref()
             .iter()
@@ -2505,26 +2909,31 @@ mod tests {
     /// with its key, and written back the same.
     #[test]
     fn the_preview_is_read_from_its_cookie_only_as_the_gateway_signed_it() {
-        let of =
-            |cookies: &str| Target::of(&request(&format!("GET / HTTP/1.1\r\n{cookies}\r\n")), KEY);
+        let of = |cookies: &str| {
+            Target::of(
+                &request(&format!("GET / HTTP/1.1\r\n{cookies}\r\n")),
+                47474,
+                KEY,
+            )
+        };
         let this = Target {
             machine: "this".into(),
             port: 5173,
         };
-        // HMAC-SHA256 of `this:5173` keyed by KEY's text, as any HMAC tool
+        // HMAC-SHA256 of `47474:this:5173` keyed by KEY's text, as any HMAC tool
         // computes it.
-        let signature = "bca4d4801600d30c1218c4e8b62ad4338c3ffd93e03b7a61c41233521d97cf36";
-        assert_eq!(this.cookie(KEY), format!("this:5173:{signature}"));
-        assert_eq!(this.cookie(KEY), signed("this:5173"));
+        let signature = "10eef083b31c51231018235f50ce156709372567955b96007e527a4ac60fa8bd";
+        assert_eq!(this.cookie(47474, KEY), format!("this:5173:{signature}"));
+        assert_eq!(this.cookie(47474, KEY), signed("this:5173"));
         assert_eq!(
             of(&format!(
-                "Cookie: a=1;__gentle_target=this:5173:{signature} ; b=2\r\n"
+                "Cookie: a=1;__gentle_target_47474=this:5173:{signature} ; b=2\r\n"
             )),
             Some(this.clone())
         );
         assert_eq!(
             of(&format!(
-                "Cookie: a=1\r\ncookie: __gentle_target=this:5173:{signature}\r\n"
+                "Cookie: a=1\r\ncookie: __gentle_target_47474=this:5173:{signature}\r\n"
             )),
             Some(this.clone())
         );
@@ -2543,11 +2952,11 @@ mod tests {
             format!("this:5173:{}", signature.to_ascii_uppercase()),
             format!("this:5173:{signature}:{signature}"),
             "this:5173:".to_string(),
-            this.cookie(&other_key),
+            this.cookie(47474, &other_key),
         ];
         for forged in &tampered {
             assert_eq!(
-                of(&format!("Cookie: __gentle_target={forged}\r\n")),
+                of(&format!("Cookie: __gentle_target_47474={forged}\r\n")),
                 None,
                 "{forged}"
             );
@@ -2555,8 +2964,8 @@ mod tests {
         // Only forged ones, however many: none.
         assert_eq!(
             of(&format!(
-                "Cookie: __gentle_target={}\r\n",
-                tampered.join("; __gentle_target=")
+                "Cookie: __gentle_target_47474={}\r\n",
+                tampered.join("; __gentle_target_47474=")
             )),
             None
         );
@@ -2569,16 +2978,16 @@ mod tests {
         for forged in &tampered {
             assert_eq!(
                 of(&format!(
-                    "Cookie: __gentle_target={forged}; __gentle_target={}\r\n",
-                    this.cookie(KEY)
+                    "Cookie: __gentle_target_47474={forged}; __gentle_target_47474={}\r\n",
+                    this.cookie(47474, KEY)
                 )),
                 Some(this.clone()),
                 "{forged}"
             );
             assert_eq!(
                 of(&format!(
-                    "Cookie: __gentle_target={forged}\r\nCookie: __gentle_target={}\r\n",
-                    this.cookie(KEY)
+                    "Cookie: __gentle_target_47474={forged}\r\nCookie: __gentle_target_47474={}\r\n",
+                    this.cookie(47474, KEY)
                 )),
                 Some(this.clone()),
                 "{forged}"
@@ -2586,9 +2995,9 @@ mod tests {
         }
         assert_eq!(
             of(&format!(
-                "Cookie: __gentle_target={}; __gentle_target={}\r\n",
-                other.cookie(KEY),
-                this.cookie(KEY)
+                "Cookie: __gentle_target_47474={}; __gentle_target_47474={}\r\n",
+                other.cookie(47474, KEY),
+                this.cookie(47474, KEY)
             )),
             Some(other)
         );
@@ -2597,10 +3006,13 @@ mod tests {
         for none in [
             String::new(),
             "Cookie: a=1\r\n".into(),
-            format!("Cookie: __gentle_target={}\r\n", signed("this")),
-            format!("Cookie: __gentle_target={}\r\n", signed("this:x")),
-            format!("Cookie: __gentle_target={}\r\n", signed("this:70000")),
-            format!("Cookie: x__gentle_target={}\r\n", this.cookie(KEY)),
+            format!("Cookie: __gentle_target_47474={}\r\n", signed("this")),
+            format!("Cookie: __gentle_target_47474={}\r\n", signed("this:x")),
+            format!("Cookie: __gentle_target_47474={}\r\n", signed("this:70000")),
+            format!(
+                "Cookie: x__gentle_target_47474={}\r\n",
+                this.cookie(47474, KEY)
+            ),
         ] {
             assert_eq!(of(&none), None, "{none}");
         }
@@ -2609,11 +3021,15 @@ mod tests {
     fn gate() -> Gate {
         Gate {
             port: 47474,
+            ports: vec![47474, 47475, 47476, 47477],
             phone: 47472,
-            own: Box::new(|_| None),
+            own: Arc::new(Box::new(|_| None)),
             door: Door::new(true, WebProxy::default()),
             key: KEY.into(),
-            links: Links::default(),
+            book: Arc::new(Mutex::new(Book {
+                pages: Pages::load(Path::new("/nonexistent"), WebProxy::default().identity()),
+                links: Links::default(),
+            })),
             answer_deadline: ANSWER_DEADLINE,
             body_idle: BODY_IDLE,
         }
@@ -2629,39 +3045,91 @@ mod tests {
             machine: "this".into(),
             port,
         };
-        let links = Links::default();
+        let links = std::cell::RefCell::new(Links::default());
+        let open = |code: &str, now, has: Option<&Target>| {
+            let opened = links.borrow_mut().open(code, 47474, now, has);
+            opened.map(|(target, path, _)| (target, path))
+        };
         let now = super::now();
-        let make = |path: &str| links.make(target(5173), path, now).unwrap();
+        let make = |path: &str| {
+            let mut links = links.borrow_mut();
+            links.make(47474, target(5173), path, now).unwrap()
+        };
         let page = |path: &str| Some((target(5173), path.to_string()));
 
         let once = make("/a");
-        assert_eq!(links.open(&once[..63], now, None), None);
-        assert_eq!(links.open(&once, now, Some(&target(3000))), page("/a"));
-        assert_eq!(links.open(&once, now, None), None);
-        assert_eq!(links.open(&once, now, Some(&target(3000))), None);
-        assert_eq!(links.open(&once, now, Some(&target(5173))), page("/a"));
+        assert_eq!(open(&once[..63], now, None), None);
+        assert_eq!(open(&once, now, Some(&target(3000))), page("/a"));
+        assert_eq!(open(&once, now, None), None);
+        assert_eq!(open(&once, now, Some(&target(3000))), None);
+        assert_eq!(open(&once, now, Some(&target(5173))), page("/a"));
 
         let (last, late) = (make("/b"), make("/c"));
         let minute = Duration::from_secs(60);
         let end = (now.0 + minute, now.1 + minute);
         let tick = Duration::from_millis(1);
         let before = (end.0 - tick, end.1 - tick);
-        assert_eq!(links.open(&last, before, None), page("/b"));
-        assert_eq!(links.open(&late, end, None), None);
-        assert_eq!(links.open(&late, end, Some(&target(5173))), page("/c"));
+        assert_eq!(open(&last, before, None), page("/b"));
+        assert_eq!(open(&late, end, None), None);
+        assert_eq!(open(&late, end, Some(&target(5173))), page("/c"));
 
         // Asleep, only the time of day goes on.
-        assert_eq!(links.open(&make("/e"), (now.0, end.1), None), None);
+        assert_eq!(open(&make("/e"), (now.0, end.1), None), None);
         // Set back, it doesn't make the link last longer, nor end sooner.
         let back = now.1 - minute;
-        assert_eq!(links.open(&make("/f"), (end.0, back), None), None);
-        assert_eq!(links.open(&make("/g"), (before.0, back), None), page("/g"));
+        assert_eq!(open(&make("/f"), (end.0, back), None), None);
+        assert_eq!(open(&make("/g"), (before.0, back), None), page("/g"));
 
         let made: Vec<String> = (0..65).map(|_| make("/d")).collect();
-        assert_eq!(links.open(&made[0], now, Some(&target(5173))), None);
+        assert_eq!(open(&made[0], now, Some(&target(5173))), None);
         for code in &made[1..] {
-            assert_eq!(links.open(code, now, None), page("/d"));
+            assert_eq!(open(code, now, None), page("/d"));
         }
+    }
+
+    /// While a link opens, its port still looked at, its address is free for
+    /// no link made meanwhile.
+    #[test]
+    fn an_address_is_given_to_no_other_page_while_its_link_opens() {
+        let (looked, looking) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let mut gate = gate();
+        // As a slow look at the port the link opens.
+        gate.own = Arc::new(Box::new(move |port| {
+            if port == 5173 {
+                looked.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+            None
+        }));
+        let of = |port| Target {
+            machine: THIS.into(),
+            port,
+        };
+        let code = {
+            let links = &mut gate.book.lock().unwrap().links;
+            links.make(47474, of(5173), "/", now()).unwrap()
+        };
+        let published = vec![
+            (47474, "https://a".to_string()),
+            (47475, "https://b".into()),
+        ];
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                let asked = format!("GET {OPEN}?code={code} HTTP/1.1\r\n\r\n");
+                open(&request(&asked), &gate).is_ok()
+            });
+            looking.recv().unwrap();
+            let making = scope.spawn(|| gate.link(3000, "/", None, || Ok(published)).ok().unwrap());
+            // Time to take the address, if it could.
+            std::thread::sleep(Duration::from_millis(300));
+            go.send(()).unwrap();
+            assert!(opening.join().unwrap());
+            let link = making.join().unwrap();
+            assert!(link.starts_with("https://b/"), "{link}");
+        });
+        assert_eq!(gate.book.lock().unwrap().pages.get(47474), Some(&of(5173)));
     }
 
     /// Every reason has a name of its own, which finds it back, and a page
@@ -2817,6 +3285,20 @@ mod tests {
         thread.join().unwrap();
         drop(near);
         assert_eq!(cut(&cuts, &watched), (0, None));
+
+        // Over with the next request come already: ended at once, not a tick
+        // later, with the files it holds.
+        let (mut near, far) = pair();
+        let watched = Watch::new(far, false);
+        near.write_all(b"GET /next HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::scope(|scope| {
+            let watching = scope.spawn(|| watch(&watched, &|| {}, long, Duration::from_secs(5)));
+            std::thread::sleep(tick * 3);
+            let over = Instant::now();
+            watched.over();
+            watching.join().unwrap();
+            assert!(over.elapsed() < Duration::from_secs(2), "{over:?}");
+        });
 
         // Its body being sent: not looked at; its leaving seen once sent.
         let (near, far) = pair();
@@ -3133,12 +3615,14 @@ mod tests {
         // Out of the ports the system hands out, so no one takes it between.
         let port = (0..1000)
             .map(|step| 13_000 + ((std::process::id() + step) % 2_000) as u16)
-            .find(|port| bind(*port, &dir, &proxy).is_ok_and(|bound| bound.listeners.len() == 2))
+            .find(|port| {
+                bind(*port, &dir, &proxy).is_ok_and(|bound| bound.listeners[0].1.len() == 2)
+            })
             .expect("a free port");
         let again = |free: &mut dyn FnMut()| {
             web::while_forked(free, || {
                 bind(port, &dir, &proxy)
-                    .map(|bound| bound.listeners.len())
+                    .map(|bound| bound.listeners[0].1.len())
                     .map_err(|error| format!("{error:#}"))
             })
         };

@@ -220,14 +220,16 @@ impl Terminal {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        let files = crate::service::open_files_before();
         // SAFETY: between fork and exec, the hook only makes syscalls
-        // (setsid, ioctl) and reads errno on failure. No allocation, locks or
-        // shared state. Command has already installed the slave as fd 0.
+        // (setsid, ioctl, setrlimit) and reads errno on failure. No allocation,
+        // locks or shared state. Command has already installed the slave as fd 0.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 // TIOCSCTTY's type differs between systems (macOS: u32).
                 if libc::setsid() == -1
                     || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+                    || files.is_some_and(|files| libc::setrlimit(libc::RLIMIT_NOFILE, &files) == -1)
                 {
                     return Err(io::Error::last_os_error());
                 }

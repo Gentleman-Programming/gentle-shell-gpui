@@ -194,12 +194,17 @@
 //!   ([`super::proxy::WebProxy`]); `"shareLinks":bool`, alike, opens the
 //!   pages this machine serves from the owner's other devices, or no longer;
 //!   answered `hosting`, whose `web` is [`WebStatus`], with how the preview
-//!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`,
-//!   [`GatewayStatus`]; left out by servers from before it).
+//!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`
+//!   and, when it has any, `ports` and `leftOut`, [`GatewayStatus`]; left out by servers
+//!   from before it).
 //!   `{"type":"page_link","id":"…","port":5173,"path":"/docs"}` (`path`
 //!   optional, `/` without it) makes a link that opens that page once,
 //!   within a minute, answered `page_link` with its `url`, or `error` with
-//!   why there is none.
+//!   why there is none; when that is that every address has a page already,
+//!   with those too, `"pages":[{"port":3000,"url":"https://…"}]`
+//!   ([`OpenPage`]), one of whose ports, as `"replace"` when asked again,
+//!   gives its address up (`error` when none of them is on it, or the page
+//!   asked for has an address already).
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -703,11 +708,13 @@ pub enum DeviceMessage {
         reach: String,
     },
     Devices,
-    /// Make a link to `path` on what this machine serves on `port`.
+    /// Make a link to `path` on what this machine serves on `port`, in the
+    /// place of the page on `replace` when given.
     PageLink {
         id: String,
         port: u16,
         path: String,
+        replace: Option<u16>,
     },
     Revoke {
         key: String,
@@ -1865,34 +1872,64 @@ pub struct WebStatus {
 /// sharing links is switched on (`enabled`), on which port, whether it
 /// serves (`on`), and why it doesn't although it is switched on (phone
 /// access doesn't serve, its port is taken, or is phone access's too).
+/// While it serves, on which ports (`ports`: that one first, and those of the
+/// next ones it could take), and which of the next ones it doesn't serve on, each with why
+/// (`leftOut`: `[{"port","why"}]`; not said when none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayStatus {
     pub enabled: bool,
     pub port: u16,
     pub on: bool,
     pub error: Option<String>,
+    pub ports: Vec<u16>,
+    pub left_out: Vec<(u16, String)>,
 }
 
 impl GatewayStatus {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut gateway = json!({
             "enabled": self.enabled,
             "port": self.port,
             "on": self.on,
             "error": self.error,
-        })
+        });
+        if !self.ports.is_empty() {
+            gateway["ports"] = json!(self.ports);
+        }
+        if !self.left_out.is_empty() {
+            let left_out = self.left_out.iter();
+            gateway["leftOut"] = left_out
+                .map(|(port, why)| json!({"port": port, "why": why}))
+                .collect();
+        }
+        gateway
     }
 
     /// `web`'s `gateway`; `None` when it isn't one.
     fn parse(gateway: &Value) -> Option<Self> {
+        let port = |port: &Value| u16::try_from(port.as_u64()?).ok().filter(|port| *port > 0);
+        let first = port(&gateway["port"])?;
+        let on = gateway["on"].as_bool()?;
         Some(Self {
             enabled: gateway["enabled"].as_bool()?,
-            port: gateway["port"]
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0)?,
-            on: gateway["on"].as_bool()?,
+            port: first,
+            on,
             error: gateway["error"].as_str().map(str::to_string),
+            ports: gateway["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(port)
+                .collect(),
+            left_out: gateway["leftOut"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|left| {
+                    let port = u16::try_from(left["port"].as_u64()?).ok()?;
+                    Some((port, left["why"].as_str()?.to_string()))
+                })
+                .collect(),
         })
     }
 }
@@ -2398,6 +2435,14 @@ impl DeviceMessage {
                 path: match &message["path"] {
                     Value::Null => "/".into(),
                     path => path.as_str().ok_or("path must be text")?.to_string(),
+                },
+                replace: match &message["replace"] {
+                    Value::Null => None,
+                    port => Some(
+                        port.as_u64()
+                            .and_then(|port| u16::try_from(port).ok())
+                            .ok_or("replace must be a port number")?,
+                    ),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -3143,9 +3188,13 @@ pub fn share_links(on: bool) -> Value {
 }
 
 /// `page_link`, to a server: make a link to `path` on what its machine
-/// serves on `port`.
-pub fn page_link(id: &str, port: u16, path: &str) -> Value {
-    json!({"type": "page_link", "id": id, "port": port, "path": path})
+/// serves on `port`, in the place of the page on `replace` when given.
+pub fn page_link(id: &str, port: u16, path: &str, replace: Option<u16>) -> Value {
+    let mut link = json!({"type": "page_link", "id": id, "port": port, "path": path});
+    if let Some(replace) = replace {
+        link["replace"] = json!(replace);
+    }
+    link
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3331,6 +3380,27 @@ pub fn pairing(id: &str, link: &str) -> Value {
 /// `page_link`, from a server: the address of the link asked for as `id`.
 pub fn page_link_made(id: &str, url: &str) -> Value {
     json!({"type": "page_link", "id": id, "url": url})
+}
+
+/// A page that has one of the addresses links open at: its port, and that
+/// address, `https://<host>[:<port>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPage {
+    pub port: u16,
+    pub url: String,
+}
+
+/// `error`, from a server: why there is no link for `page_link` `id`, and
+/// the `pages` that have every address, when that is why.
+pub fn page_link_refused(id: &str, why: &str, pages: &[OpenPage]) -> Value {
+    let mut refused = error(&json!({"id": id}), why);
+    if !pages.is_empty() {
+        let pages = pages.iter();
+        refused["pages"] = pages
+            .map(|page| json!({"port": page.port, "url": page.url}))
+            .collect();
+    }
+    refused
 }
 
 /// `devices`, from a server: its paired devices, oldest first.
@@ -3932,14 +4002,36 @@ mod tests {
         }
         // A link to a page, at its root unless told.
         for (asked, at) in [
-            (page_link("l1", 5173, "/docs"), "/docs"),
+            (page_link("l1", 5173, "/docs", None), "/docs"),
             (json!({"type": "page_link", "id": "l1", "port": 5173}), "/"),
         ] {
             assert!(matches!(
                 DeviceMessage::parse(&asked),
-                Ok(DeviceMessage::PageLink { id, port: 5173, path }) if id == "l1" && path == at
+                Ok(DeviceMessage::PageLink { id, port: 5173, path, replace: None })
+                    if id == "l1" && path == at
             ));
         }
+        assert!(matches!(
+            DeviceMessage::parse(&page_link("l1", 5173, "/", Some(3000))),
+            Ok(DeviceMessage::PageLink {
+                replace: Some(3000),
+                ..
+            })
+        ));
+        // No link: why, and the open pages when that is why.
+        let open = [OpenPage {
+            port: 3000,
+            url: "https://box:8444".into(),
+        }];
+        assert_eq!(
+            page_link_refused("l1", "all taken", &open),
+            json!({"type": "error", "id": "l1", "message": "all taken",
+                "pages": [{"port": 3000, "url": "https://box:8444"}]})
+        );
+        assert_eq!(
+            page_link_refused("l1", "no", &[]),
+            json!({"type": "error", "id": "l1", "message": "no"})
+        );
         // Behind the owner's own proxy, checked as it is read.
         let proxy = super::super::proxy::WebProxy {
             identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
@@ -3970,6 +4062,7 @@ mod tests {
             json!({"type": "page_link", "id": "l1"}),
             json!({"type": "page_link", "id": "l1", "port": 70000}),
             json!({"type": "page_link", "id": "l1", "port": 5173, "path": 1}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "replace": 70000}),
         ] {
             assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
         }
@@ -4006,20 +4099,29 @@ mod tests {
                 port: 47474,
                 on: true,
                 error: None,
+                ports: vec![47474, 47475],
+                left_out: Vec::new(),
             }),
         };
-        assert_eq!(
-            serving.to_json()["gateway"],
-            json!({"enabled": true, "port": 47474, "on": true, "error": null})
-        );
+        let mut said = json!({"enabled": true, "port": 47474, "on": true, "error": null,
+            "ports": [47474, 47475]});
+        assert_eq!(serving.to_json()["gateway"], said);
         let hosting = json!({"type": "hosting", "web": serving.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
+        let mut one_taken = serving.clone();
+        one_taken.gateway.as_mut().unwrap().left_out = vec![(47476, "taken".into())];
+        said["leftOut"] = json!([{"port": 47476, "why": "taken"}]);
+        assert_eq!(one_taken.to_json()["gateway"], said);
+        let hosting = json!({"type": "hosting", "web": one_taken.to_json()});
+        assert_eq!(WebStatus::parse(&hosting), Some(one_taken));
         let taken = WebStatus {
             gateway: Some(GatewayStatus {
                 enabled: true,
                 port: 47474,
                 on: false,
                 error: Some("could not listen on 127.0.0.1 port 47474".into()),
+                ports: Vec::new(),
+                left_out: Vec::new(),
             }),
             ..serving.clone()
         };

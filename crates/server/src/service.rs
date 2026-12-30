@@ -14,7 +14,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use pi_rpc::remote::phone_serve::{GatewayRoute, gateway_route};
+use pi_rpc::remote::phone_serve::{
+    GATEWAY_LISTENERS, GatewayRoute, gateway_ports, gateway_routes, https_ports_to,
+};
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::{Connection, plain, relay};
 use serde_json::json;
@@ -86,6 +88,54 @@ const INSTALLED_PATH: &str = "GENTLE_SHELL_SERVER_PATH";
 /// what `run` does before serving.
 pub fn use_installed_path() {
     pi_rpc::set_path_fallback(std::env::var_os(INSTALLED_PATH));
+}
+
+/// The files the server may have open: the links gateway alone takes some 8
+/// for each of the 128 connections of its 4 ports, and one for each of the 384
+/// that wait at each. A program starts with 256
+/// on macOS, 1024 on Linux.
+#[cfg(unix)]
+const OPEN_FILES: libc::rlim_t = 8192;
+
+/// The limit the server started with, once [`raise_open_files`] changed it.
+#[cfg(unix)]
+static OPEN_FILES_BEFORE: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
+
+/// Let this process open [`OPEN_FILES`] files, or as many as its hard limit
+/// allows, never fewer than it could: what `run` does before serving. What it
+/// starts inherits that, but for terminals ([`open_files_before`]). The hard
+/// limit isn't asked for itself: on macOS it may be none at all, more than the
+/// kernel gives a process.
+#[cfg(unix)]
+pub fn raise_open_files() {
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: it only writes the struct it is given.
+    let mut done = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) } == 0;
+    let wanted = OPEN_FILES.min(before.rlim_max);
+    if done && before.rlim_cur < wanted {
+        let raised = libc::rlimit {
+            rlim_cur: wanted,
+            ..before
+        };
+        // SAFETY: it only reads the struct it is given.
+        done = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0;
+        if done {
+            let _ = OPEN_FILES_BEFORE.set(before);
+        }
+    }
+    if !done {
+        let error = std::io::Error::last_os_error();
+        eprintln!("could not raise how many files the server may have open: {error}");
+    }
+}
+
+/// The limit of open files the server started with; none when it still has it.
+#[cfg(unix)]
+pub(crate) fn open_files_before() -> Option<libc::rlimit> {
+    OPEN_FILES_BEFORE.get().copied()
 }
 
 /// Whether the process starting the server runs inside an SSH session.
@@ -413,7 +463,9 @@ pub fn status(paths: &Paths) -> Result<()> {
 /// `tailscale serve` publishes the gateway (and `link`, which makes them),
 /// else the command that does, or
 /// why there is none: it doesn't serve, its route is unsafe, or what
-/// `tailscale serve` publishes can't be read; behind the owner's own proxy,
+/// `tailscale serve` publishes can't be read; then the commands for its other
+/// listeners, and which it doesn't use, with what turns off the routes that
+/// still reach those; behind the owner's own proxy,
 /// what to forward ([`proxied_links`]). It fails when no server answers, and
 /// never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
@@ -450,24 +502,95 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
         Some(relay::GatewayStatus {
             error: Some(error), ..
         }) => println!("Links to this machine's pages are not available: {error}"),
-        Some(gateway) if let Some(text) = proxied_links(&web.proxy, gateway.port) => {
-            println!("{text}");
+        Some(gateway) if gateway.ports.is_empty() => {}
+        Some(gateway) => {
+            println!("{}", links_text(&web.proxy, &gateway.ports));
+            // Behind the owner's own proxy links have other names, which
+            // Tailscale's routes get no cookies of.
+            let serve = (!gateway.left_out.is_empty()
+                && proxied_links(&web.proxy, &gateway.ports).is_none())
+            .then(|| crate::tailnet::Tailscale::find()?.serve_status())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            for (port, why) in &gateway.left_out {
+                println!("Not used for links: {why}");
+                for (https, alone) in https_ports_to(&serve, *port) {
+                    let how = if alone {
+                        format!("turn that off with `tailscale serve --https={https} off`")
+                    } else {
+                        "that port serves other things too, so look at `tailscale serve status` \
+                         and turn off only its route to /"
+                            .to_string()
+                    };
+                    println!(
+                        "  Tailscale Serve still sends it what comes to HTTPS port {https}, the \
+                         cookies that open your pages too: {how}"
+                    );
+                }
+            }
         }
-        Some(gateway) => match links_address(&web.proxy, gateway.port) {
-            Ok(url) => println!(
-                "Links to this machine's pages open at {url}. `gentle-shell-server link PORT \
-                 [PATH]` makes one."
-            ),
-            Err(why) => println!("{why}"),
-        },
     }
     Ok(())
 }
 
+/// What `phone-url` says of links, the gateway serving on `listeners` behind
+/// `proxy`: where they open, or what publishes the first; then what publishes
+/// the rest.
+fn links_text(proxy: &WebProxy, listeners: &[u16]) -> String {
+    if let Some(text) = proxied_links(proxy, listeners) {
+        return text;
+    }
+    let routes = match published_gateway(listeners) {
+        Ok(routes) => routes,
+        Err(why) => return why,
+    };
+    let urls: Vec<String> = routes.iter().filter_map(GatewayRoute::url).collect();
+    let mut others: Vec<_> = listeners.iter().zip(&routes).collect();
+    let mut text = if urls.is_empty() {
+        others.remove(0);
+        unpublished(&routes[0], listeners[0])
+    } else {
+        format!(
+            "Links to this machine's pages open at {}. `gentle-shell-server link PORT [PATH]` \
+             makes one.",
+            urls.join(", ")
+        )
+    };
+    if urls.is_empty() && routes[0].command(listeners[0]).is_none() {
+        return text;
+    }
+    let commands: String = others
+        .iter()
+        .filter(|(_, route)| route.url().is_none())
+        .filter_map(|(listener, route)| Some(format!("\n  {}", route.command(**listener)?)))
+        .collect();
+    if !commands.is_empty() {
+        text.push_str(&format!(
+            "\nTo keep more than one page open at once, run this too for each more you want, up \
+             to {GATEWAY_LISTENERS} in all:{commands}"
+        ));
+    }
+    for (listener, route) in others {
+        match route {
+            GatewayRoute::Unsafe => text.push_str(&format!(
+                "\nNot used for links: Tailscale Serve reaches port {listener} by a route that \
+                 isn't its alone over private HTTPS; look for it in `tailscale serve status`"
+            )),
+            GatewayRoute::Foreground { https } => text.push_str(&format!(
+                "\nNot used for links: a foreground `tailscale serve` has HTTPS port {https}, \
+                 the one port {listener} opens on, until it stops"
+            )),
+            GatewayRoute::Published { .. } | GatewayRoute::Missing { .. } => {}
+        }
+    }
+    text
+}
+
 /// `link`: the address that opens `path` on what this machine serves on
-/// `port`, on another device of its owner's, once and within a minute; or
+/// `port`, on another device of its owner's, once and within a minute, in the
+/// place of the page on `replace` when given; or
 /// why there is none. It fails when no server answers, and never starts one.
-pub fn link(paths: &Paths, port: u16, path: &str) -> Result<()> {
+pub fn link(paths: &Paths, port: u16, path: &str, replace: Option<u16>) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
             "no server runs here ({error:#}); `gentle-shell-server start --web --web-gateway` \
@@ -475,7 +598,7 @@ pub fn link(paths: &Paths, port: u16, path: &str) -> Result<()> {
         )
     })?;
     let id = "link";
-    connection.send(&relay::page_link(id, port, path))?;
+    connection.send(&relay::page_link(id, port, path, replace))?;
     let message = answer_to(&connection, id, LINK_DEADLINE)
         .ok_or_else(|| anyhow!("the server did not make a link"))?;
     let Some(url) = message["url"].as_str() else {
@@ -498,50 +621,81 @@ fn answer_to(connection: &Connection, id: &str, deadline: Duration) -> Option<se
     }
 }
 
-/// Where links open for the owner's other devices, the gateway on `port`
-/// behind `proxy`: its public host for links, else where `tailscale serve`
-/// publishes it; without either, what to do for it.
-pub(crate) fn links_address(proxy: &WebProxy, port: u16) -> Result<String, String> {
-    if let Some(host) = &proxy.gateway_host {
-        return Ok(format!("https://{host}"));
+/// Where links open for the owner's other devices, each of the gateway's
+/// `listeners` (its first always among them) behind `proxy`: its public host
+/// for links, else where `tailscale serve` publishes it; with none anywhere,
+/// what to do for it.
+pub(crate) fn links_addresses(
+    proxy: &WebProxy,
+    listeners: &[u16],
+) -> Result<Vec<(u16, String)>, String> {
+    let hosts = hosts_of(proxy, listeners);
+    if !hosts.is_empty() {
+        let hosts = hosts.into_iter();
+        return Ok(hosts
+            .map(|(listener, host)| (listener, format!("https://{host}")))
+            .collect());
     }
-    if let Some(needs) = proxied_links(proxy, port) {
+    if let Some(needs) = proxied_links(proxy, listeners) {
         return Err(needs);
     }
-    // No command: it could replace what already uses its port.
-    let route = published_gateway(port).map_err(|error| {
-        format!(
-            "Links to this machine's pages are not available: what Tailscale Serve publishes \
-             on this machine can't be read ({error:#}), so neither their address nor a free HTTPS port for \
-             them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
-             then run `gentle-shell-server phone-url` again."
-        )
-    })?;
-    match (route.url(), route.command(port)) {
-        (Some(url), _) => Ok(url),
-        (None, Some(command)) => Err(format!(
+    let routes = published_gateway(listeners)?;
+    let published: Vec<_> = listeners
+        .iter()
+        .zip(&routes)
+        .filter_map(|(listener, route)| Some((*listener, route.url()?)))
+        .collect();
+    if published.is_empty() {
+        return Err(unpublished(&routes[0], listeners[0]));
+    }
+    Ok(published)
+}
+
+/// The public hosts for links in `proxy`, each with its listener, of those
+/// the gateway serves on.
+fn hosts_of<'a>(proxy: &'a WebProxy, listeners: &[u16]) -> Vec<(u16, &'a str)> {
+    gateway_ports(listeners[0])
+        .zip(proxy.gateway_hosts())
+        .filter(|(listener, _)| listeners.contains(listener))
+        .collect()
+}
+
+/// What to do for the gateway on `listener` to be published, `route` being
+/// none that can be used.
+fn unpublished(route: &GatewayRoute, listener: u16) -> String {
+    if let GatewayRoute::Foreground { https } = route {
+        return format!(
+            "Links to this machine's pages are not available: a foreground `tailscale serve` \
+             (one without --bg, running in some terminal) has HTTPS port {https}, the one they \
+             open on. Stop that one, then run `gentle-shell-server phone-url` again; leave the \
+             routes `tailscale serve status` lists besides it as they are."
+        );
+    }
+    match route.command(listener) {
+        Some(command) => format!(
             "For links to this machine's pages (what your projects and agents serve), \
              run this once too:\n  {command}"
-        )),
-        (None, None) => Err(
+        ),
+        None => {
             "Links to this machine's pages are not available: Tailscale Serve reaches \
              the gateway they open through by a route that isn't its alone over private HTTPS (another path on its port, \
-             plain HTTP, Funnel or a foreground `tailscale serve`), or its configuration \
+             plain HTTP, or Funnel), or its configuration \
              can't be read. Look for it in `tailscale serve status`, turn it off \
              (`tailscale serve --https=<port> off`), then run `gentle-shell-server \
              phone-url` again."
-                .into(),
-        ),
+                .into()
+        }
     }
 }
 
 /// What `phone-url` says of links behind the owner's own `proxy`, the gateway
-/// on `port`: where the proxy forwards the host it has for them, or that it
+/// on `listeners`: where the proxy forwards the hosts it has for them, or that it
 /// needs one. None when `tailscale serve` can publish it: it reaches loopback,
 /// and names who is behind it with no other header than its own.
-fn proxied_links(proxy: &WebProxy, port: u16) -> Option<String> {
+fn proxied_links(proxy: &WebProxy, listeners: &[u16]) -> Option<String> {
     let address = crate::gateway::address(proxy);
-    let Some(host) = &proxy.gateway_host else {
+    let hosts = hosts_of(proxy, listeners);
+    if hosts.is_empty() {
         let served = address.is_none()
             && proxy
                 .identity_header
@@ -552,15 +706,30 @@ fn proxied_links(proxy: &WebProxy, port: u16) -> Option<String> {
              proxy: give it with the other proxy settings, as --web-gateway-host or in Desktop."
                 .to_string()
         });
-    };
-    let behind = std::net::SocketAddr::from((
-        address.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
-        port,
-    ));
+    }
+    let address = address.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    let forwarded: Vec<String> = hosts
+        .iter()
+        .enumerate()
+        .map(|(at, (listener, host))| {
+            let on = if at == 0 {
+                " on your reverse proxy"
+            } else {
+                ""
+            };
+            let behind = std::net::SocketAddr::from((address, *listener));
+            format!("https://{host}/{on} to http://{behind}/")
+        })
+        .collect();
+    let urls: Vec<String> = hosts
+        .iter()
+        .map(|(_, host)| format!("https://{host}/"))
+        .collect();
     Some(format!(
-        "For links to this machine's pages, forward https://{host}/ on your reverse proxy to \
-         http://{behind}/ too. They open at https://{host}/ through your proxy; \
-         `gentle-shell-server link PORT [PATH]` makes one."
+        "For links to this machine's pages, forward {} too. They open at {} through your proxy; \
+         `gentle-shell-server link PORT [PATH]` makes one.",
+        forwarded.join(" and "),
+        urls.join(", ")
     ))
 }
 
@@ -674,16 +843,27 @@ fn phone_url_error_text(web: &relay::WebStatus) -> Option<String> {
     })
 }
 
-/// Where `tailscale serve` publishes the gateway on `gateway` now, on this
+/// Where `tailscale serve` publishes each of the gateway's `listeners` now, on this
 /// machine's current MagicDNS name (`tailscale status`)
-/// ([`gateway_route`]); without that name nowhere, to publish on a port
+/// ([`gateway_routes`]); without that name nowhere, to publish on ports
 /// nothing uses. Why, when Tailscale doesn't say: whatever it publishes, and
-/// on which ports, isn't known.
-fn published_gateway(gateway: u16) -> Result<GatewayRoute> {
-    let tailscale = crate::tailnet::Tailscale::find()
-        .map_err(|_| anyhow!("its tailscale CLI was not found"))?;
-    let host = tailscale.status()?.name.unwrap_or_default();
-    Ok(gateway_route(&tailscale.serve_status()?, gateway, &host))
+/// on which ports, isn't known, so there is no command either, which could
+/// replace it.
+fn published_gateway(listeners: &[u16]) -> Result<Vec<GatewayRoute>, String> {
+    let read = || -> Result<Vec<GatewayRoute>> {
+        let tailscale = crate::tailnet::Tailscale::find()
+            .map_err(|_| anyhow!("its tailscale CLI was not found"))?;
+        let host = tailscale.status()?.name.unwrap_or_default();
+        Ok(gateway_routes(&tailscale.serve_status()?, listeners, &host))
+    };
+    read().map_err(|error| {
+        format!(
+            "Links to this machine's pages are not available: what Tailscale Serve publishes \
+             on this machine can't be read ({error:#}), so neither their address nor a free HTTPS port for \
+             them is known. Check Tailscale (`tailscale status`, `tailscale serve status`), \
+             then run `gentle-shell-server phone-url` again."
+        )
+    })
 }
 
 /// How the server says phone access stands.
@@ -1812,19 +1992,19 @@ mod tests {
             ))
         };
         let own = named("X-Email", Some("links.example.com"));
-        assert_eq!(proxied_links(&own, 47474), forwarded("127.0.0.1:47474"));
+        assert_eq!(proxied_links(&own, &[47474]), forwarded("127.0.0.1:47474"));
         // On another box: the address phone access listens on.
         let apart = WebProxy {
             bind: Some("fd00::5".parse().unwrap()),
             trusted: vec!["fd00::6".parse().unwrap()],
             ..own
         };
-        assert_eq!(proxied_links(&apart, 8080), forwarded("[fd00::5]:8080"));
+        assert_eq!(proxied_links(&apart, &[8080]), forwarded("[fd00::5]:8080"));
         let needs = "Links to this machine's pages need a public host of their own on your \
                      reverse proxy: give it with the other proxy settings, as \
                      --web-gateway-host or in Desktop.";
         assert_eq!(
-            proxied_links(&named("X-Email", None), 47474).as_deref(),
+            proxied_links(&named("X-Email", None), &[47474]).as_deref(),
             Some(needs)
         );
         assert_eq!(
@@ -1833,14 +2013,14 @@ mod tests {
                     gateway_host: None,
                     ..apart
                 },
-                47474
+                &[47474]
             )
             .as_deref(),
             Some(needs)
         );
         // `tailscale serve` publishes it.
         for served in [WebProxy::default(), named("tailscale-user-login", None)] {
-            assert_eq!(proxied_links(&served, 47474), None);
+            assert_eq!(proxied_links(&served, &[47474]), None);
         }
     }
 
