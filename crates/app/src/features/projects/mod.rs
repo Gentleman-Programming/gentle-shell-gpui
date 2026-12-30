@@ -991,10 +991,11 @@ impl ProjectsView {
             self.editing.as_ref().map(|e| e.target),
             Some(EditTarget::Rename(target)) if target == id
         );
-        let icon = if node.is_project {
-            IconName::Folder
+        // A node with children is a folder; without any, a sheet.
+        let (icon, kind) = if node.is_project || node.has_children {
+            (IconName::Folder, "folder")
         } else {
-            IconName::File
+            (IconName::File, "file")
         };
         let element_id = SharedString::from(format!("projects-row-{id}"));
         let hint = self.drop_hint(id);
@@ -1038,7 +1039,11 @@ impl ProjectsView {
                     this.toggle(id, cx);
                 })),
         )
-        .child(Icon::new(icon).small().text_color(ui::muted()));
+        .child(
+            div()
+                .debug_selector(move || format!("projects-row-icon-{kind}-{id}"))
+                .child(Icon::new(icon).small().text_color(ui::muted())),
+        );
         if renaming {
             return shell.children(self.render_name_field(cx));
         }
@@ -2084,6 +2089,28 @@ mod tests {
             (Some(Status::NotStarted), None)
         );
         assert_eq!(circles(cx, project), [true, false, false, false]);
+    }
+
+    #[gpui::test]
+    fn a_node_becomes_a_folder_once_it_has_a_child(cx: &mut TestAppContext) {
+        let store = Store::in_memory().unwrap();
+        let project = store.add_project("Alpha", None).unwrap();
+        let task = store.add_node(project, "Task").unwrap();
+        let (view, cx) = host(cx, Some(store));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(project, cx)));
+        let selector = |kind: &str, id: i64| -> &'static str {
+            Box::leak(format!("projects-row-icon-{kind}-{id}").into_boxed_str())
+        };
+        assert!(bounds(cx, selector("folder", project)).is_some());
+        assert!(bounds(cx, selector("file", task)).is_some());
+        assert!(bounds(cx, selector("folder", task)).is_none());
+        // Adding a child turns the sheet into a folder.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.start_new(Some(task), window, cx)));
+        commit(&view, "Child", cx);
+        // The project is open since before: the task's new icon is on screen.
+        assert!(bounds(cx, selector("folder", task)).is_some());
+        assert!(bounds(cx, selector("file", task)).is_none());
+        assert_eq!(rows(&view, cx), ["Alpha", "Task", "Child"]);
     }
 
     #[gpui::test]
