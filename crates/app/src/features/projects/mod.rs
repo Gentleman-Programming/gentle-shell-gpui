@@ -1465,14 +1465,26 @@ const CIRCLE_GAP: Pixels = px(4.);
 const CIRCLE_RING: Pixels = px(1.5);
 
 /// The color of each status circle by its position: white, yellow, green
-/// and red, from the app's semantic tokens.
+/// and red, from the app's semantic tokens, each at the brightness chosen
+/// for it (a share of the token's color, so it still follows the theme).
 fn status_color(status: Status) -> Hsla {
     match status {
-        Status::NotStarted => ui::fg().opacity(SOFT_WHITE),
-        Status::InProgress => ui::champagne(),
-        Status::Finished => ui::success(),
-        Status::Cancelled => ui::danger(),
+        Status::NotStarted => dim(ui::fg(), 0.96).opacity(SOFT_WHITE),
+        Status::InProgress => dim(ui::warning(), 0.71),
+        Status::Finished => dim(ui::success(), 0.75),
+        Status::Cancelled => dim(ui::danger(), 0.77),
     }
+}
+
+/// `color` with its light scaled to `factor` (its alpha kept).
+fn dim(color: Hsla, factor: f32) -> Hsla {
+    let rgba = color.to_rgb();
+    Hsla::from(Rgba {
+        r: rgba.r * factor,
+        g: rgba.g * factor,
+        b: rgba.b * factor,
+        a: rgba.a,
+    })
 }
 
 /// One status circle of the node `id` for `status`: a ring in that status's
