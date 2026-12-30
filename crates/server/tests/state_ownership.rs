@@ -1,29 +1,56 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
+struct GuardedChild(Child);
+
+impl GuardedChild {
+    fn wait_bounded(&mut self) -> ExitStatus {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < until, "child did not exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for GuardedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Server {
     dir: PathBuf,
-    child: Child,
+    child: GuardedChild,
 }
 
 impl Server {
     fn start(dir: PathBuf) -> Self {
-        let child = command(&dir, "run")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = GuardedChild(
+            command(&dir, "run")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut server = Self { dir, child };
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             assert!(
-                server.child.try_wait().unwrap().is_none(),
+                server.child.0.try_wait().unwrap().is_none(),
                 "server exited during startup"
             );
             let status = command(&server.dir, "status").output().unwrap();
+            assert!(status.status.success(), "status command failed: {status:?}");
             if !String::from_utf8_lossy(&status.stdout).starts_with("not running") {
                 break;
             }
@@ -37,8 +64,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = command(&self.dir, "stop").output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -85,6 +110,7 @@ fn rejected_server_does_not_modify_active_state() {
         );
     }
     let status = command(&dir, "status").output().unwrap();
+    assert!(status.status.success(), "status command failed: {status:?}");
     assert!(!String::from_utf8_lossy(&status.stdout).starts_with("not running"));
     drop(server);
     let _ = std::fs::remove_dir_all(root);
@@ -101,8 +127,8 @@ fn independent_directories_and_restart_after_stop_and_crash() {
     drop(server);
     assert!(first.join("server.lock").exists());
     let mut restarted = Server::start(first.clone());
-    restarted.child.kill().unwrap();
-    restarted.child.wait().unwrap();
+    restarted.child.0.kill().unwrap();
+    restarted.child.wait_bounded();
     // Avoid sending stop to the replacement through the dead process's fixture.
     drop(restarted);
     let replacement = Server::start(first);
@@ -122,11 +148,13 @@ fn concurrent_server_processes_have_one_owner() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                command(&dir, "run")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap()
+                GuardedChild(
+                    command(&dir, "run")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
             })
         })
         .collect();
@@ -140,7 +168,7 @@ fn concurrent_server_processes_have_one_owner() {
         if let Some((index, status)) = children
             .iter_mut()
             .enumerate()
-            .find_map(|(index, child)| child.try_wait().unwrap().map(|status| (index, status)))
+            .find_map(|(index, child)| child.0.try_wait().unwrap().map(|status| (index, status)))
         {
             assert!(!status.success(), "contender unexpectedly succeeded");
             break index;
@@ -149,21 +177,22 @@ fn concurrent_server_processes_have_one_owner() {
         std::thread::sleep(Duration::from_millis(25));
     };
     let winner = 1 - loser;
-    assert!(children[winner].try_wait().unwrap().is_none());
+    assert!(children[winner].0.try_wait().unwrap().is_none());
     loop {
         let status = command(&root, "status").output().unwrap();
+        assert!(status.status.success(), "status command failed: {status:?}");
         if !String::from_utf8_lossy(&status.stdout).starts_with("not running") {
             break;
         }
         assert!(
-            children[winner].try_wait().unwrap().is_none(),
+            children[winner].0.try_wait().unwrap().is_none(),
             "winner exited during startup"
         );
         assert!(Instant::now() < until, "winner did not start");
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(command(&root, "stop").output().unwrap().status.success());
-    assert!(children[winner].wait().unwrap().success());
+    assert!(children[winner].wait_bounded().success());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -171,39 +200,78 @@ fn concurrent_server_processes_have_one_owner() {
 fn failed_tailnet_initialization_never_publishes_endpoint() {
     let root = std::env::temp_dir().join(format!("gss-ownership-tailnet-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    // The server binary is not Tailscale; its `status` cannot produce the
-    // JSON expected by tailnet initialization. It uses this isolated directory.
-    let mut child = command(&root, "run")
-        .arg("--tailnet")
-        .env("GENTLE_SHELL_TAILSCALE", SERVER)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch = Scratch(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = root.join("ownership_tailnet.rs");
+    let executable = root.join(if cfg!(windows) {
+        "fixture.exe"
+    } else {
+        "fixture"
+    });
+    std::fs::write(&fixture, include_str!("fixtures/ownership_tailnet.rs")).unwrap();
+    let compiled = Command::new("rustc")
+        .args(["--edition=2024", "-o"])
+        .arg(&executable)
+        .arg(&fixture)
+        .env(
+            "GSS_OWNERSHIP_ADDRESS",
+            listener.local_addr().unwrap().to_string(),
+        )
+        .output()
         .unwrap();
+    assert!(
+        compiled.status.success(),
+        "fixture compilation failed: {compiled:?}"
+    );
+    let mut child = GuardedChild(
+        command(&root, "run")
+            .arg("--tailnet")
+            .env("GENTLE_SHELL_TAILSCALE", &executable)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let endpoint = root.join(if cfg!(unix) {
         "server.sock"
     } else {
         "server.port"
     });
-    let until = Instant::now() + Duration::from_secs(20);
-    loop {
-        if endpoint.exists() {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("endpoint published before failing tailnet initialization");
+    let until = Instant::now() + Duration::from_secs(8);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "server exited before status"
+                );
+                assert!(Instant::now() < until, "status fixture did not connect");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("fixture accept failed: {error}"),
         }
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "tailnet initialization did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut ready = [0];
+    stream.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, [b'R']);
+    assert!(!endpoint.exists(), "endpoint published during status");
+    stream.write_all(b"F").unwrap();
+    assert!(!child.wait_bounded().success());
     assert!(!endpoint.exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

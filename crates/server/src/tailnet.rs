@@ -154,10 +154,22 @@ impl Tailscale {
         // own on Windows (`CREATE_NO_WINDOW`, from `pi_rpc::command`): the
         // listener spawns one of these on every request, and the screen would
         // flicker with them while a phone is connected.
-        let mut command = pi_rpc::command(&self.program);
-        // The server's CLI may be relative to its inherited working directory.
+        // Resolve explicit relative paths before the child changes directory, but
+        // leave bare names to the operating system's PATH lookup.
         #[cfg(windows)]
-        command.current_dir(std::env::current_dir().context("reading server working directory")?);
+        let program = if self
+            .program
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+            || self.program.has_root()
+        {
+            std::path::absolute(&self.program).context("resolving Tailscale CLI path")?
+        } else {
+            self.program.clone()
+        };
+        #[cfg(not(windows))]
+        let program = &self.program;
+        let mut command = pi_rpc::command(program.as_os_str());
         // Its complaints go to the server's log.
         command
             .args(args)
@@ -295,6 +307,132 @@ impl Policy {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // This entry point is run only by the parent below, in its own process.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_tailnet_fixture_child() {
+        let program = PathBuf::from(std::env::var_os("GSS_FIXTURE_PROGRAM").unwrap());
+        let tailscale = Tailscale { program };
+        let status = tailscale.status().unwrap();
+        assert_eq!(status.owner, Some(7));
+        assert_eq!(status.owner_login, "fixture@example.invalid");
+        assert_eq!(status.addresses, ["100.101.1.2".parse::<IpAddr>().unwrap()]);
+        let caller = tailscale
+            .whois("100.101.1.3:1234".parse().unwrap())
+            .unwrap();
+        assert_eq!(caller.user, 7);
+        assert_eq!(caller.login, "fixture@example.invalid");
+        assert_eq!(caller.node, "fixture");
+        assert!(!caller.tagged);
+        assert_eq!(
+            tailscale
+                .whois("100.101.1.4:1234".parse().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "Tailscale did not name the caller's user"
+        );
+        assert_eq!(
+            tailscale
+                .whois("100.101.1.5:1234".parse().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "tailscale whois failed; see the server's log"
+        );
+        assert_eq!(
+            tailscale
+                .whois("100.101.1.6:1234".parse().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "tailscale whois did not print JSON"
+        );
+        for (mode, expected) in [
+            ("exit", "tailscale status failed; see the server's log"),
+            ("invalid", "tailscale status did not print JSON"),
+            (
+                "stopped",
+                "Tailscale is not connected here (it is \"Stopped\"); run `tailscale up`",
+            ),
+        ] {
+            // This child is isolated from the test runner and its other tests.
+            unsafe { std::env::set_var("GSS_FIXTURE_STATUS", mode) };
+            assert_eq!(tailscale.status().unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tailnet_fixture_neutral_directory() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gss-tailnet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _scratch = Scratch(dir.clone());
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let name = format!(
+            "gss-tailnet-fixture-{}-{}.exe",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let exe = dir.join(&name);
+        let fixture = dir.join("tailnet_fixture.rs");
+        std::fs::write(
+            &fixture,
+            include_str!("../tests/fixtures/tailnet_fixture.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&exe)
+            .arg(&fixture)
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+        let neutral = pi_rpc::neutral_dir().expect("neutral directory required");
+        let run = |program: &Path, cwd: &Path| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tailnet::tests::windows_tailnet_fixture_child",
+                    "--ignored",
+                ])
+                .current_dir(&work)
+                .env("GSS_FIXTURE_PROGRAM", program)
+                .env("GSS_FIXTURE_EXE", &exe)
+                .env("GSS_FIXTURE_CWD", cwd)
+                .env("PATH", std::env::join_paths([&dir]).unwrap())
+                .output()
+                .unwrap()
+        };
+        for program in [
+            &exe,
+            &PathBuf::from(format!(r"..\{name}")),
+            &PathBuf::from(&name),
+        ] {
+            let output = run(program, neutral);
+            assert!(output.status.success(), "{program:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "child test did not run: {program:?}: {output:?}"
+            );
+        }
+    }
 
     fn status(tags: Value) -> Value {
         json!({

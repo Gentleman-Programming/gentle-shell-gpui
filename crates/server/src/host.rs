@@ -2089,15 +2089,21 @@ impl Server {
         let mut hello = self::hello(self.terminals.is_some());
         #[cfg(not(unix))]
         let mut hello = self::hello(false);
-        let role = wire::machine_list(self.role.lock().unwrap().list());
-        hello["host"] = role["host"].clone();
-        hello["hostMoved"] = role["hostMoved"].clone();
+        {
+            let role = self.role.lock().unwrap();
+            let list = wire::machine_list(role.list());
+            hello["host"] = list["host"].clone();
+            hello["hostMoved"] = list["hostMoved"].clone();
+            if cfg!(windows) && via == Via::Local {
+                hello["firstHostRecovery"] = json!(true);
+                if let Some(epoch) = role.recovery_epoch() {
+                    hello["firstHostRecoveryEpoch"] = json!(epoch);
+                }
+            }
+        }
         hello["instance"] = json!(self.instance);
         // `restart` with `ifIdle` (wire::supports_restart_if_idle).
         hello["restartIfIdle"] = json!(true);
-        if cfg!(windows) && via == Via::Local {
-            hello["firstHostRecovery"] = json!(true);
-        }
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -6038,6 +6044,122 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn legacy_role_notifications_require_readable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct Scratch(PathBuf, std::fs::Permissions);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+
+        let name = format!("role-notify-{}", saved::new_id());
+        let server = test_server(&name, None);
+        std::fs::create_dir(&server.paths.dir).unwrap();
+        let dir = &server.paths.dir;
+        let scratch = Scratch(dir.clone(), std::fs::metadata(dir).unwrap().permissions());
+        let mut peers = Vec::new();
+        for number in 1..=2 {
+            let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+            peers.push(Connection::plain(Stream::Unix(peer), "test".into()).unwrap());
+            let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+            server.state.lock().unwrap().clients.push(Client {
+                number,
+                connection: Arc::new(accepted),
+                attached: Vec::new(),
+                held: HashSet::new(),
+                asked_idle_timeout: false,
+                asked_close_asleep: false,
+                via: Via::Local,
+                exec_turn: Arc::default(),
+                image_asks: None,
+            });
+        }
+        let machine =
+            json!({"name":"studio", "host":"studio", "port":22, "fingerprint":"ssh://studio"});
+        let expected =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[machine]});
+        let barrier = || {
+            for client in &server.state.lock().unwrap().clients {
+                client
+                    .connection
+                    .send(&json!({"type":"test_barrier"}))
+                    .unwrap();
+            }
+        };
+        let denied = |command: Value| {
+            assert!(server.handle(1, &command));
+            barrier();
+            for (index, peer) in peers.iter().enumerate() {
+                let event = plain::first_message(peer, HELLO_DEADLINE).expect("ordered reply");
+                if index == 0 {
+                    assert_eq!(event["type"], "error");
+                    assert_eq!(
+                        plain::first_message(peer, HELLO_DEADLINE).unwrap(),
+                        json!({"type":"test_barrier"})
+                    );
+                } else {
+                    assert_eq!(event, json!({"type":"test_barrier"}));
+                }
+            }
+        };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        match std::fs::File::open(dir) {
+            Ok(_) => {
+                eprintln!(
+                    "skipping write-only directory test: directory read permission is bypassed"
+                );
+                return;
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        }
+        denied(json!({"type":"make_host", "machines":[machine]}));
+        assert!(!server.role.lock().unwrap().list().host);
+        assert!(!dir.join("machines.json").exists());
+        std::fs::set_permissions(dir, scratch.1.clone()).unwrap();
+        assert!(server.handle(1, &json!({"type":"make_host", "machines":[machine]})));
+        barrier();
+        for peer in &peers {
+            let mut found = false;
+            loop {
+                let event = plain::first_message(peer, HELLO_DEADLINE).expect("role notification");
+                if event["type"] == "test_barrier" {
+                    break;
+                }
+                if event["type"] == "machines" {
+                    assert_eq!(event, expected);
+                    assert!(!found);
+                    found = true;
+                } else {
+                    assert_eq!(event["type"], "hosting");
+                }
+            }
+            assert!(found);
+        }
+        let file = dir.join("machines.json");
+        let before = std::fs::read(&file).unwrap();
+        let disk: Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(disk["host"], expected["host"]);
+        assert_eq!(disk["hostMoved"], expected["hostMoved"]);
+        assert_eq!(disk["machines"], expected["machines"]);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        denied(json!({"type":"put_machines", "machines":[]}));
+        denied(json!({"type":"step_down", "host":"other"}));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(
+            wire::machine_list(server.role.lock().unwrap().list()),
+            expected
+        );
+        std::fs::set_permissions(dir, scratch.1.clone()).unwrap();
+        drop(peers);
+        drop(server);
+        drop(scratch);
+    }
+
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
     const NOTIFY_CHILD_MODE: &str = "GSS_TEST_NOTIFY_CHILD_MODE";
     const NOTIFY_TEST: &str = "host::tests::ownership_covers_notify_writer_after_shutdown";
@@ -6129,6 +6251,22 @@ mod tests {
         for mode in ["panic", "timeout"] {
             let mut child = NotifyChild::new(mode);
             let dir = child.dir.clone();
+            let startup_deadline = Instant::now() + Duration::from_secs(60);
+            while !dir.join("writer-reached").exists() {
+                if let Some(status) = child.child.as_mut().unwrap().try_wait().unwrap() {
+                    // The child can write the marker immediately before exiting.
+                    assert!(
+                        dir.join("writer-reached").exists(),
+                        "{mode} exited before reaching writer: {status}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < startup_deadline,
+                    "{mode} did not reach writer"
+                );
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
             let (status, timed_out) = child.wait(Duration::from_secs(5));
             assert!(
                 dir.join("writer-reached").exists(),
@@ -6549,6 +6687,50 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    #[test]
+    fn first_host_hello_recovery_boundary() {
+        let name = format!("first-host-hello-{}", saved::new_id());
+        #[cfg(unix)]
+        let server = test_server(&name, None);
+        #[cfg(not(unix))]
+        let server = test_server(&name);
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        {
+            let mut role = server.role.lock().unwrap();
+            role.resolve_or_cancel("old").unwrap();
+            std::fs::write(
+                server.paths.dir.join("machines.json"),
+                r#"{"host":false,"hostMoved":null,"machines":[]}"#,
+            )
+            .unwrap();
+            *role = Role::load(&server.paths.dir);
+            assert!(role.recovery_epoch().is_some());
+        }
+        for via in [
+            Via::Local,
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert_eq!(hello["restartIfIdle"], true, "{via:?}: {hello}");
+            let offered = cfg!(windows) && via == Via::Local;
+            assert_eq!(
+                plain::supports_first_host_recovery(&hello),
+                offered,
+                "{via:?}: {hello}"
+            );
+            assert_eq!(
+                hello.get("firstHostRecoveryEpoch").is_some(),
+                offered,
+                "{via:?}: {hello}"
+            );
+            client.finish();
+            task.join().unwrap();
+        }
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
     }
 
     #[cfg(unix)]

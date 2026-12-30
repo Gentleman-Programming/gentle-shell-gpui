@@ -58,11 +58,12 @@ pub(crate) use machines::AddMachineError;
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
-    refresh_assignments, refresh_bots, refresh_sweep_settings, refresh_terminals,
-    refuse_bot_delete, request_assignment_run, request_bot_daily, request_bot_delete,
-    retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
-    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    SweepSetting, can_retry_first_host, can_stop_waiting_first_host, close_detached_terminal,
+    create_bot, follow_shell_folders, login_target, refresh_assignments, refresh_bots,
+    refresh_sweep_settings, refresh_terminals, refuse_bot_delete, request_assignment_run,
+    request_bot_daily, request_bot_delete, retry_first_host, set_sweep_setting, shell_focused,
+    shell_wrote, start_new_assignment, stop_waiting_first_host, submit_assignment,
+    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
 pub(crate) use machines::{
     CloseOutcome, activation, after_close, ask_session, listed_session, this_computer,
