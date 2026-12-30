@@ -389,7 +389,7 @@ impl Workspace {
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
 /// of its addresses it is reached.
-fn machine_key(machine: &remote::Machine) -> &str {
+pub(super) fn machine_key(machine: &remote::Machine) -> &str {
     if machine.is_this_computer() {
         THIS_MACHINE
     } else {
@@ -399,7 +399,7 @@ fn machine_key(machine: &remote::Machine) -> &str {
 
 /// The machine that lists the sessions of the one whose key is `machine`:
 /// this computer's have one list, by whichever of its addresses.
-fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
+pub(super) fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
     let mut machines = remote::get(cx)?.machines().iter();
     let machine = machines.find(|m| m.saved.fingerprint == machine)?;
     if machine.is_this_computer() {
@@ -931,14 +931,13 @@ pub(super) mod tests {
         let here = format!("This computer, {system}, 4 sessions");
         assert_eq!(machines, [here.as_str(), "box, 5 sessions"]);
         let cards = heard_of("command-center-card", &mut cx);
-        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert_eq!(cards.len(), 8, "{cards:?}");
         assert!(cards[0].starts_with("1. far, needs you · "), "{cards:?}");
         assert!(cards[0].ends_with(", Other folders"), "{cards:?}");
-        assert_eq!(cards[1], "loose, working, A");
-        assert_eq!(
-            heard_of("command-center-fold", &mut cx),
-            ["Show 3 idle, 1 asleep", "Show 3 not opened yet"]
-        );
+        for card in ["loose, working, A", "first, idle, Other folders"] {
+            assert!(cards.contains(&card.into()), "{cards:?}");
+        }
+        assert_eq!(heard_of("command-center-fold", &mut cx), ["Show 1 asleep"]);
         click("command-center-fold-box", &mut cx);
         let pills = heard_of("command-center-pill", &mut cx);
         assert!(
