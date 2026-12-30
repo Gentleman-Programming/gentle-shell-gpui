@@ -126,7 +126,8 @@
 //!
 //! Limits: [`CONNECTIONS`] at once on each of its ports, apart from phone
 //! access's, so a page that uses up its own leaves the others theirs: one more
-//! waits its turn, and only past [`WAITING`] of those, or [`WAIT`],
+//! waits its turn, let go within [`WATCH_TICK`] once it leaves
+//! ([`Waiting::left`]), and only past [`WAITING`] of those, or [`WAIT`],
 //! gets 503 with `Retry-After: 1` and is closed (past [`REFUSING`] such
 //! answers under way, closed at once), and the server's log says so once
 //! for each burst, which ends only once a connection is taken with at most
@@ -641,7 +642,8 @@ fn said_span(span: Duration) -> String {
 /// that never closes doesn't hold its place.
 const SPLICE_LEFT: Duration = Duration::from_secs(5);
 
-/// How often a client whose answer isn't all passed on is looked at.
+/// How often a client whose answer isn't all passed on is looked at, one that
+/// waits its turn too.
 const WATCH_TICK: Duration = Duration::from_secs(1);
 
 /// The longest answer head the dev server may send, and its most headers.
@@ -1741,9 +1743,8 @@ fn watch(watched: &Watch, cut: &dyn Fn(), deadline: Duration, tick: Duration) {
 /// How a port of the gateway stands past its cap, [`CONNECTIONS`].
 #[derive(Default)]
 struct Busy {
-    /// The connections waiting for another to end, the oldest first, each
-    /// since when.
-    waiting: Mutex<VecDeque<(TcpStream, SocketAddr, Instant)>>,
+    /// The connections waiting for another to end, the oldest first.
+    waiting: Mutex<VecDeque<Waiting>>,
     /// The connections past it being told so.
     refusing: Arc<AtomicUsize>,
     /// Whether this burst past it was logged: until a connection is taken
@@ -1751,11 +1752,41 @@ struct Busy {
     said: AtomicBool,
 }
 
+/// A connection waiting its turn.
+struct Waiting {
+    client: TcpStream,
+    peer: SocketAddr,
+    since: Instant,
+    /// What it sent, as far as it was looked at: where its request begins.
+    came: Vec<u8>,
+}
+
+impl Waiting {
+    /// Whether it left, or sends no more, which is the same here ([`watch`]);
+    /// never waiting for it. What it sent hides that, so it is taken and
+    /// kept, up to [`web::HEAD_LIMIT`]: one that sent more is taken as there.
+    fn left(&mut self) -> bool {
+        if self.client.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut chunk = [0u8; 4096];
+        while self.came.len() < web::HEAD_LIMIT {
+            match self.client.read(&mut chunk) {
+                Ok(0) => return true,
+                Ok(read) => self.came.extend_from_slice(&chunk[..read]),
+                Err(error) => return !nothing_yet(&error),
+            }
+        }
+        false
+    }
+}
+
 impl Busy {
-    /// Tell `client`, whose turn didn't come, to come back in a
+    /// Tell the client of `waiting`, whose turn didn't come, to come back in a
     /// second, on a thread of its own; past [`REFUSING`] of those under
     /// way, close it at once. Only the first of a burst is logged.
-    fn refuse(&self, client: TcpStream) {
+    fn refuse(&self, waiting: Waiting) {
+        let Waiting { client, came, .. } = waiting;
         if !self.said.swap(true, Ordering::SeqCst) {
             eprintln!(
                 "preview gateway: busy, {CONNECTIONS} connections at once and none ended for \
@@ -1772,7 +1803,7 @@ impl Busy {
             .name("gateway-busy".into())
             .spawn(move || {
                 let _slot = slot;
-                refuse(client);
+                refuse(client, came);
             });
     }
 
@@ -1787,11 +1818,11 @@ impl Busy {
 
 /// Answer `client` 503, with `Retry-After: 1`, and close it; one that asks
 /// to open a page, as [`turn_away`] does. It has [`LINGER`] to say what it
-/// asks for.
-fn refuse(mut client: TcpStream) {
+/// asks for, after what `came` of it already.
+fn refuse(mut client: TcpStream, came: Vec<u8>) {
     let _ = client.set_write_timeout(Some(LINGER));
     let why = "the preview gateway is busy: too many connections at once";
-    if opens(&target_of(&request_line(&mut client))) {
+    if opens(&target_of(&request_line(&mut client, came))) {
         if see_why(&mut client, Reason::Busy, why).is_ok() {
             finish(&client);
         }
@@ -1813,11 +1844,10 @@ fn refuse(mut client: TcpStream) {
     }
 }
 
-/// What `client` sends until its request's first line is whole, within
-/// [`LINGER`].
-fn request_line(client: &mut TcpStream) -> Vec<u8> {
+/// What `client` sends, `came` what arrived of it already, until its
+/// request's first line is whole, within [`LINGER`].
+fn request_line(client: &mut TcpStream, mut came: Vec<u8>) -> Vec<u8> {
     let until = Instant::now() + LINGER;
-    let mut came = Vec::new();
     let mut chunk = [0u8; 4096];
     while !came.trim_ascii_start().contains(&b'\n') && came.len() < web::HEAD_LIMIT {
         let left = until.saturating_duration_since(Instant::now());
@@ -1835,7 +1865,8 @@ fn request_line(client: &mut TcpStream) -> Vec<u8> {
 /// Take `listener`'s connections and serve them in the order they came, at
 /// most [`CONNECTIONS`] at once with those of the port's other listener
 /// (`open`, `busy`): one more waits its turn for up to [`WAIT`], on no thread
-/// of its own.
+/// of its own, and is let go once it left, looked at every [`WATCH_TICK`] and
+/// when its turn comes.
 fn accept(
     listener: &Listener,
     gate: &Arc<Gate>,
@@ -1845,23 +1876,37 @@ fn accept(
     spliced: &Arc<Spliced>,
 ) {
     let wait = limit("WAIT", WAIT);
+    let mut looked = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let came = listener.0.accept();
         let mut waiting = busy.waiting.lock().unwrap();
+        let now = Instant::now();
         let quiet = match came {
-            Ok((socket, peer)) => {
-                waiting.push_back((socket, peer, Instant::now()));
+            Ok((client, peer)) => {
+                waiting.push_back(Waiting {
+                    client,
+                    peer,
+                    since: now,
+                    came: Vec::new(),
+                });
                 None
             }
             Err(error) => Some(error),
         };
         // Only added to under the lock.
         while open.load(Ordering::SeqCst) < CONNECTIONS
-            && let Some((socket, peer, _)) = waiting.pop_front()
+            && let Some(mut next) = waiting.pop_front()
         {
+            // One that just came is served as ever, having waited for nothing.
+            if next.since < now && next.left() {
+                continue;
+            }
+            let Waiting {
+                client, peer, came, ..
+            } = next;
             let slot = Slot(open.clone());
             busy.taken(open.fetch_add(1, Ordering::SeqCst) + 1);
-            if socket.set_nonblocking(false).is_err() {
+            if client.set_nonblocking(false).is_err() {
                 continue;
             }
             let (gate, stop, spliced) = (gate.clone(), stop.clone(), spliced.clone());
@@ -1869,18 +1914,22 @@ fn accept(
                 .name("gateway-request".into())
                 .spawn(move || {
                     let _slot = slot;
-                    serve(socket, peer, &gate, &stop, &spliced);
+                    serve(client, came, peer, &gate, &stop, &spliced);
                 });
         }
+        if looked.elapsed() >= WATCH_TICK {
+            waiting.retain_mut(|one| !one.left());
+            looked = Instant::now();
+        }
         if waiting.len() > WAITING
-            && let Some((socket, ..)) = waiting.pop_back()
+            && let Some(last) = waiting.pop_back()
         {
-            busy.refuse(socket);
+            busy.refuse(last);
         }
         while busy.refusing.load(Ordering::SeqCst) < REFUSING
-            && let Some((socket, ..)) = waiting.pop_front_if(|(.., since)| since.elapsed() >= wait)
+            && let Some(late) = waiting.pop_front_if(|one| one.since.elapsed() >= wait)
         {
-            busy.refuse(socket);
+            busy.refuse(late);
         }
         drop(waiting);
         if let Some(error) = quiet {
@@ -1972,10 +2021,12 @@ enum Next {
     Close(Option<JoinHandle<()>>),
 }
 
-/// Answer the requests on `client`, one after another while each lets it
+/// Answer the requests on `client`, `came` what arrived of the first
+/// already, one after another while each lets it
 /// stay open, each checked as the first was; then close it.
 fn serve(
     mut client: TcpStream,
+    mut came: Vec<u8>,
     peer: SocketAddr,
     gate: &Gate,
     stop: &AtomicBool,
@@ -1986,7 +2037,6 @@ fn serve(
     let kept = spliced.add(stop, &client, Arc::new(|| {}));
     let mut sending = None;
     if kept.is_some() {
-        let mut came = Vec::new();
         let mut first = true;
         sending = loop {
             let asked = match next_request(&mut client, &mut came, first) {
@@ -3726,6 +3776,7 @@ mod tests {
             near.shutdown(Shutdown::Write).unwrap();
             serve(
                 far,
+                Vec::new(),
                 peer,
                 &gate,
                 &AtomicBool::new(false),
@@ -3767,6 +3818,64 @@ mod tests {
             format!("/?key={KEY} HTTP/1.1\r\nX-Key: {KEY}"),
         ] {
             assert!(!keyed(&bad), "{bad}");
+        }
+    }
+
+    /// One that waits its turn is there while its connection is, whether it
+    /// sent nothing, something or more than is kept, and what it sent is all
+    /// still to be read; it left once that is closed, or reset, whatever it
+    /// sent before.
+    #[test]
+    fn one_that_waits_is_there_until_it_leaves_and_loses_nothing_it_sent() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let pair = || {
+            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (client, peer) = listener.accept().unwrap();
+            let waiting = Waiting {
+                client,
+                peer,
+                since: Instant::now(),
+                came: Vec::new(),
+            };
+            (near, waiting)
+        };
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let (mut near, mut waiting) = pair();
+        assert!(!waiting.left(), "it sent nothing yet");
+        let sent: Vec<u8> = (0..40_000u32).map(|at| at as u8).collect();
+        near.write_all(&sent).unwrap();
+        until("what it sent is taken", &mut || {
+            assert!(!waiting.left());
+            waiting.came.len() >= web::HEAD_LIMIT
+        });
+        let mut all = std::mem::take(&mut waiting.came);
+        assert!(all.len() < web::HEAD_LIMIT + 4096, "{}", all.len());
+        waiting.client.set_nonblocking(false).unwrap();
+        let deadline = Some(Duration::from_secs(10));
+        waiting.client.set_read_timeout(deadline).unwrap();
+        let mut rest = vec![0; sent.len() - all.len()];
+        waiting.client.read_exact(&mut rest).unwrap();
+        all.append(&mut rest);
+        assert!(all == sent, "not as it was sent");
+
+        for (sends, reset) in [("", false), ("GET", false), ("GET", true)] {
+            let (mut near, mut waiting) = pair();
+            near.write_all(sends.as_bytes()).unwrap();
+            if reset {
+                // Closed with something unread, it is reset.
+                (&waiting.client).write_all(b"unread").unwrap();
+                near.set_read_timeout(deadline).unwrap();
+                near.peek(&mut [0]).unwrap();
+            }
+            drop(near);
+            until("it left", &mut || waiting.left());
         }
     }
 
