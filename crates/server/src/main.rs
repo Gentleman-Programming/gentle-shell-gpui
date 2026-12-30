@@ -100,7 +100,8 @@ Commands:
              Print a link that opens, on another device of yours, what this
              machine serves on PORT (at PATH, / by default); it opens once,
              within a minute; or why there is none: links aren't shared or
-             published, or the port is one of this machine's own services.
+             published, nothing answers on the port, or it is one of this
+             machine's own services.
              With --machine, what another machine of this host's list
              serves there, reached by SSH or Tailscale: ID as you added it
              (ssh://me@box, tailscale://box.tailnet.ts.net:47471)
