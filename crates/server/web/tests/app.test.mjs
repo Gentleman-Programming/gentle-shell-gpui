@@ -10735,6 +10735,27 @@ test('a notice opened in the conversation says only its own words, and how much 
   assert.match(ofClass(cut, 'tool-detail')[0].textContent, /^The first 400 of 401 linesline 0\n/);
 });
 
+// On the host's own computer `localhost` is right as it is: the way it always
+// opened stays while links are off, and only then.
+for (const [what, { machine, at = 'http://127.0.0.1:47472/', error }, direct] of [
+  ['links off, on the host itself', { error: LINKS_OFF }, true],
+  ['links off, on another device', { at: 'https://studio.example.ts.net/', error: LINKS_OFF }, false],
+  ['links off, a session of another machine', { machine: remote(), error: LINKS_OFF }, false],
+  ['nothing answers there', { error: 'nothing answers' }, false],
+]) {
+  test(`a local link the host refuses, ${what}: ${direct ? 'opens directly' : 'opens nothing'}`, async (t) => {
+    const v = await linksOf(t, { machine, link: () => answer({ error }) });
+    globalThis.location = { href: at };
+    t.after(() => { delete globalThis.location; });
+    await v.say('[app](http://localhost:5173/a?b#c)');
+    await v.links()[0].click();
+    await settled();
+    const [tab] = v.tabs;
+    assert.deepEqual([tab.sent, tab.closed], direct ? [['http://localhost:5173/a?b#c'], false] : [[], true]);
+    assert.equal(v.foot() === '', direct, v.foot());
+  });
+}
+
 test('what a conversation says of a local link is in line with its message box at every width', () => {
   const sides = /max\(var\(--gap\), calc\(\(100% - var\(--col\)\) \/ 2\)\)/;
   assert.equal(rule('.tx ~ .pages-foot').match(sides)?.[0], rule('.composer').match(sides)[0]);

@@ -6,7 +6,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
-import { outputLinks } from './links.js';
+import { localAddress, outputLinks } from './links.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 import * as rules from './profiles.js';
@@ -7297,7 +7297,7 @@ function pageOpener(known) {
   const refuse = (page, error, more) => say(h('p', { class: 'err', role: 'alert' }, ui('pages_refused', { page, error })), more && h('p', { class: 'hint' }, more));
 
   const linksOf = (machine) => ({ port, path, reason, address }) => {
-    if (!reason) open(linkedPage(port, machine, path));
+    if (!reason) open({ ...linkedPage(port, machine, path), local: `http://localhost:${port}${path}` });
     else if (!asking) refuse(address, pageReason(reason));
   };
 
@@ -7318,12 +7318,20 @@ function pageOpener(known) {
     } catch (failed) {
       if (asking !== ask) return;
       asking = null;
+      const off = failed.message.startsWith(LINKS_OFF);
+      // On the host's own computer its sessions' links are right as they are:
+      // with links off they open as they always did.
+      if (off && tab && page.local && !page.machine && localAddress(globalThis.location?.href)) {
+        tab.location.replace(page.local);
+        say();
+        return;
+      }
       tab?.close();
       if (failed.pages) {
         say();
         choose(page, failed.pages);
       } else if (replace && failed.message.includes(REPLACE_GONE)) say(h('p', { class: 'err', role: 'alert' }, ui('pages_changed', { page: name })));
-      else refuse(name, pageReason(failed.reason, failed.message), failed.message.startsWith(LINKS_OFF) && ui('pages_off_body'));
+      else refuse(name, pageReason(failed.reason, failed.message), off && ui('pages_off_body'));
       return;
     }
     if (asking !== ask) return;
