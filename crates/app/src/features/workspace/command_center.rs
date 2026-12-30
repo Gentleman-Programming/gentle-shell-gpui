@@ -924,6 +924,8 @@ impl Workspace {
             Entry::Tile { .. } => false,
             Entry::Title { named } => named,
         };
+        let nav = entry == Entry::Row
+            && self.is_nav_highlighted(&super::sidebars::NavRow::CommandCenter.key());
         h_flex()
             .id("command-center-entry")
             .debug_selector(|| "command-center-entry".into())
@@ -935,6 +937,7 @@ impl Workspace {
             .cursor_pointer()
             .map(|d| match entry {
                 Entry::Row => d
+                    .relative()
                     .mx_2()
                     .mb_1p5()
                     .h(rems(sidebars::parts::ROW / 16.))
@@ -967,6 +970,10 @@ impl Workspace {
             })
             .when(shown, |d| d.bg(ui::raised()))
             .hover(|d| d.bg(ui::surface_hover()))
+            .when(nav, |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })

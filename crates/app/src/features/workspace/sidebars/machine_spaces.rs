@@ -63,6 +63,17 @@ impl MachineList {
     }
 }
 
+/// One machine workspace as the sidebar draws it, with the sessions and
+/// shells listed inside it.
+pub(super) struct MachineSpaceView {
+    pub(super) w: usize,
+    pub(super) space: SavedMachineWorkspace,
+    pub(super) inside: MachineList,
+    pub(super) connected: bool,
+    pub(super) open: bool,
+    pub(super) bare: bool,
+}
+
 /// The workspaces on other machines, in their sidebar order, and the one
 /// being renamed.
 #[derive(Default)]
@@ -731,9 +742,30 @@ impl Workspace {
         saved: &SavedMachine,
         connection: &MachineState,
         listing: MachineList,
-        (query, machine_found): (&str, bool),
+        search: (&str, bool),
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, MachineList) {
+        let (views, flat) = self.machine_space_views(saved, connection, listing, search, cx);
+        let rows = views
+            .into_iter()
+            .map(|view| {
+                let state = (view.connected, view.open, view.bare);
+                self.machine_space_row(ix, view.w, saved, view.space, view.inside, state, cx)
+            })
+            .collect();
+        (rows, flat)
+    }
+
+    /// The visible machine workspaces under `saved` (row `ix`), their inward
+    /// listings and the machine's remaining flat list, without drawing them.
+    pub(super) fn machine_space_views(
+        &self,
+        saved: &SavedMachine,
+        connection: &MachineState,
+        listing: MachineList,
+        (query, machine_found): (&str, bool),
+        cx: &App,
+    ) -> (Vec<MachineSpaceView>, MachineList) {
         let spaces: Vec<SavedMachineWorkspace> = self
             .machine_spaces
             .list
@@ -774,7 +806,7 @@ impl Workspace {
         }
         let connected = *connection == MachineState::Connected;
         let known = listed_machine(machine, cx).is_some_and(|entry| entry.inventory_known());
-        let rows = spaces
+        let views = spaces
             .into_iter()
             .zip(nested)
             .enumerate()
@@ -791,11 +823,36 @@ impl Workspace {
                 // a machine that's away, or hasn't listed all it runs yet,
                 // can't tell.
                 let bare = known && machine_found && inside.is_empty();
-                let state = (connected, open, bare);
-                Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
+                Some(MachineSpaceView {
+                    w,
+                    space,
+                    inside,
+                    connected,
+                    open,
+                    bare,
+                })
             })
             .collect();
-        (rows, flat.matching(found))
+        (views, flat.matching(found))
+    }
+
+    /// A click on a machine workspace row: folds or unfolds it, unless its
+    /// name is being edited or a search shows it open.
+    pub(super) fn activate_machine_space_row(
+        &mut self,
+        machine: &str,
+        root: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let renaming = self
+            .machine_spaces
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.machine == machine && rename.root == root);
+        if renaming || self.searching(cx) {
+            return;
+        }
+        self.toggle_machine_space(machine, root, cx);
     }
 
     /// What `machine`'s section lists its session `info` under: the workspace
@@ -971,6 +1028,11 @@ impl Workspace {
         let tone = tone.filter(|_| !open);
         let indicator = super::tone_status(tone, cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        let nav_key = NavRow::MachineSpace {
+            machine: machine.clone(),
+            root: root.clone(),
+        }
+        .key();
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -978,6 +1040,7 @@ impl Workspace {
             .aria_description(super::folder_description(&space.root, tone, cx))
             .aria_expanded(open)
             .debug_selector(move || format!("machine-workspace-{ix}-{w}"))
+            .relative()
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -987,6 +1050,10 @@ impl Workspace {
             .rounded_md()
             .cursor_pointer()
             .hover(|d| d.bg(ui::surface_hover()))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
@@ -1143,6 +1210,7 @@ impl Workspace {
                     format!("{ix}-w{w}-{n}"),
                     at,
                     session.status,
+                    None,
                     None,
                     cx,
                 ));

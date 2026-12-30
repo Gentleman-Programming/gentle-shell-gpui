@@ -194,7 +194,7 @@ impl Workspace {
             .when(selected, |d| d.border_color(ui::petal().opacity(0.45)))
             .when(self.is_tab_highlighted(tab.id), |d| {
                 d.bg(ui::petal().opacity(0.18))
-                    .child(self.reveal_highlight(tab.space))
+                    .child(self.reveal_highlight(Some(tab.space)))
             })
             .when(!tab.shown && !selected, |d| {
                 d.hover(|s| s.bg(ui::surface_hover()))
@@ -334,6 +334,12 @@ impl Workspace {
                         Some(TabStatus::DoneUnseen) => ui::success(),
                         None => ui::muted(),
                     };
+                    let nav_key = NavRow::Split {
+                        tab: tab_id,
+                        pane,
+                        index,
+                    }
+                    .key();
                     h_flex()
                         .id(SharedString::from(format!(
                             "sidebar-split-{tab_id}-{index}"
@@ -350,6 +356,10 @@ impl Workspace {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(ui::raised()))
                         .hover(|d| d.bg(ui::surface_hover()))
+                        .when(self.is_nav_highlighted(&nav_key), |d| {
+                            d.bg(ui::petal().opacity(0.18))
+                                .child(self.reveal_highlight(Some(space)))
+                        })
                         .child(Icon::new(kind.icon()).small().text_color(color))
                         .child(
                             div()
@@ -371,27 +381,39 @@ impl Workspace {
                             )
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(pane) = pane {
-                                this.reveal_pane(pane, window, cx);
-                            } else if let Some(tab_index) = this
-                                .spaces
-                                .get(space)
-                                .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
-                            {
-                                if let TabState::Unbuilt(saved) =
-                                    &mut this.spaces[space].tabs[tab_index].state
-                                {
-                                    saved.focused = index;
-                                }
-                                this.spaces[space].active = tab_index;
-                                this.switch_workspace(space, window, cx);
-                            }
+                            this.activate_split_row(tab_id, index, pane, window, cx)
                         }))
                         .test_support()
                         .into_any_element()
                 },
             )
             .collect()
+    }
+
+    /// Show the split pane row under tab `tab_id`: its pane when built, else
+    /// the restored pane placeholder of its leaf at `index`.
+    pub(super) fn activate_split_row(
+        &mut self,
+        tab_id: usize,
+        index: usize,
+        pane: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = pane {
+            self.reveal_pane(pane, window, cx);
+        } else if let Some((space, tab_index)) =
+            self.spaces.iter().enumerate().find_map(|(space, s)| {
+                let tab_index = s.tabs.iter().position(|t| t.id == tab_id)?;
+                Some((space, tab_index))
+            })
+        {
+            if let TabState::Unbuilt(saved) = &mut self.spaces[space].tabs[tab_index].state {
+                saved.focused = index;
+            }
+            self.spaces[space].active = tab_index;
+            self.switch_workspace(space, window, cx);
+        }
     }
 
     /// A workspace as a 26 px row: `chevron` (open or closed) when it
@@ -423,6 +445,19 @@ impl Workspace {
             .cursor_pointer()
             .when(space.current, |d| d.bg(ui::raised()))
             .hover(|d| d.bg(ui::surface_hover()))
+            .when(
+                self.is_nav_highlighted(
+                    &NavRow::Workspace {
+                        index,
+                        id: space.id,
+                    }
+                    .key(),
+                ),
+                |d| {
+                    d.bg(ui::petal().opacity(0.18))
+                        .child(self.reveal_highlight(None))
+                },
+            )
             .when(!self.popups_open(), |d| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
