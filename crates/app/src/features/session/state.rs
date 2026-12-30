@@ -1287,11 +1287,21 @@ pub(in crate::features::session) mod desktop {
                     ConfigSupport::Unavailable
                 };
             }
-            match self.config.offers_config() {
-                None => ConfigSupport::NotReady,
-                Some(true) => ConfigSupport::Rpc,
-                Some(false) => ConfigSupport::Legacy,
+            match (self.step, self.config.offers_config()) {
+                (_, None) => ConfigSupport::NotReady,
+                (_, Some(false)) => ConfigSupport::Legacy,
+                (Step::Idle, Some(true)) => ConfigSupport::Unavailable,
+                (_, Some(true)) => ConfigSupport::Rpc,
             }
+        }
+
+        /// Refuse to queue a config request when the channel stopped after
+        /// capabilities arrived: nothing will pump the queue until a new probe.
+        fn guard_config(&self, method: DesktopMethod) -> Result<(), ConfigFailure> {
+            if matches!(self.step, Step::Idle | Step::Unavailable) && self.config.offers(method) {
+                return Err(ConfigFailure::Dropped);
+            }
+            Ok(())
         }
 
         /// Queue a `get_config`; [`Self::config_pump`] sends it.
@@ -1299,6 +1309,7 @@ pub(in crate::features::session) mod desktop {
             &mut self,
             store: ConfigStore,
         ) -> Result<ConfigTicket, ConfigFailure> {
+            self.guard_config(DesktopMethod::GetConfig)?;
             self.config.get(store)
         }
 
@@ -1308,6 +1319,7 @@ pub(in crate::features::session) mod desktop {
             write: ConfigWrite,
             expected_revision: String,
         ) -> Result<ConfigTicket, ConfigFailure> {
+            self.guard_config(DesktopMethod::SetConfig)?;
             self.config.set(write, expected_revision)
         }
 
@@ -1315,7 +1327,8 @@ pub(in crate::features::session) mod desktop {
         /// (`apply_profile`). Until the probe says so, or on a channel that
         /// stopped, it does not.
         pub(in crate::features::session) fn profile_apply_supported(&self) -> bool {
-            self.step != Step::Unavailable && self.config.offers_apply() == Some(true)
+            !matches!(self.step, Step::Idle | Step::Unavailable)
+                && self.config.offers_apply() == Some(true)
         }
 
         /// Queue an `apply_profile`; [`Self::config_pump`] sends it.
@@ -1323,6 +1336,7 @@ pub(in crate::features::session) mod desktop {
             &mut self,
             request: ProfileApply,
         ) -> Result<ConfigTicket, ConfigFailure> {
+            self.guard_config(DesktopMethod::ApplyProfile)?;
             self.config.apply_profile(request)
         }
 
@@ -1356,13 +1370,15 @@ pub(in crate::features::session) mod desktop {
         /// (`clear_profile_binding`). Until the probe says so, or on a
         /// channel that stopped, it does not.
         pub(in crate::features::session) fn binding_clear_supported(&self) -> bool {
-            self.step != Step::Unavailable && self.config.offers_clear_binding()
+            !matches!(self.step, Step::Idle | Step::Unavailable)
+                && self.config.offers_clear_binding()
         }
 
         /// Queue a `clear_profile_binding`; [`Self::config_pump`] sends it.
         pub(in crate::features::session) fn config_clear_binding(
             &mut self,
         ) -> Result<ConfigTicket, ConfigFailure> {
+            self.guard_config(DesktopMethod::ClearProfileBinding)?;
             self.config.clear_binding()
         }
 
@@ -4350,7 +4366,7 @@ pub(in crate::features::session) mod desktop {
                 Ok(self.enqueue(Op::ClearBinding))
             }
 
-            fn offers(&self, method: DesktopMethod) -> bool {
+            pub(in crate::features::session) fn offers(&self, method: DesktopMethod) -> bool {
                 self.capabilities
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.supports(method))
@@ -8860,6 +8876,23 @@ mod tests {
         let mut provisional = super::Provisional::Reading;
         provisional.read(None);
         assert_eq!(provisional, super::Provisional::Off);
+    }
+
+    #[test]
+    fn abandoned_channel_reports_unavailable_and_refuses_new_config_reads() {
+        let mut desktop = config_ready();
+        // Trigger a resync snapshot and expire it so the channel abandons back to Idle.
+        let sends = desktop.resync();
+        assert_eq!(sends.len(), 1);
+        let _ = desktop.expire(sends[0].generation);
+
+        assert_eq!(desktop.config_support(), ConfigSupport::Unavailable);
+        assert!(!desktop.profile_apply_supported());
+        assert!(!desktop.binding_clear_supported());
+        assert_eq!(
+            desktop.config_get(ConfigStore::Profiles),
+            Err(ConfigFailure::Dropped)
+        );
     }
 
     #[test]
