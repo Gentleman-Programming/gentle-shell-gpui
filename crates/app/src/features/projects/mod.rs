@@ -38,7 +38,15 @@ const KEY_CONTEXT: &str = "Projects && !Input";
 actions!(
     projects,
     [
-        Toggle, SelectPrev, SelectNext, NewChild, Rename, OpenFolder, Delete
+        Toggle,
+        SelectPrev,
+        SelectNext,
+        NewChild,
+        Rename,
+        OpenFolder,
+        Delete,
+        ChooseFolder,
+        RemoveFolder
     ]
 );
 
@@ -1052,6 +1060,48 @@ impl ProjectsView {
         cx.emit(ProjectsEvent::OpenFolder(PathBuf::from(folder)));
     }
 
+    /// Ask for a folder to link to the project `id` with the app's
+    /// directory prompt; cancelling changes nothing, and the folder chosen
+    /// goes through [`Self::folder_chosen`].
+    pub fn choose_folder(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = language::text(cx, "projects.choose_folder_prompt");
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = paths.await else {
+                return;
+            };
+            let picked = paths.pop();
+            let _ = this.update_in(cx, |this, _, cx| this.folder_chosen(id, picked, cx));
+        })
+        .detach();
+    }
+
+    /// Link the project `id` to `folder`, or unlink it (`None`), keeping the
+    /// selection and the expansion; an unknown project changes nothing.
+    pub fn folder_chosen(&mut self, id: i64, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        if store
+            .set_folder(
+                id,
+                folder
+                    .as_ref()
+                    .map(|path| path.to_string_lossy())
+                    .as_deref(),
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.reload(cx);
+    }
+
     fn select_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(id) = self.rows.get(ix).and_then(Row::id) else {
             return;
@@ -1118,6 +1168,25 @@ impl ProjectsView {
         }
     }
 
+    fn choose_folder_action(
+        &mut self,
+        _: &ChooseFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.selected;
+        if let Some(id) = id {
+            self.choose_folder(id, window, cx);
+        }
+    }
+
+    fn remove_folder_action(&mut self, _: &RemoveFolder, _: &mut Window, cx: &mut Context<Self>) {
+        let id = self.selected;
+        if let Some(id) = id {
+            self.folder_chosen(id, None, cx);
+        }
+    }
+
     fn delete_selected(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let id = self.selected;
         if let Some(id) = id {
@@ -1126,8 +1195,8 @@ impl ProjectsView {
     }
 
     /// The right-click menu for the row `id`: add a child (under the depth
-    /// limit), rename, a project's folder (open it once set),
-    /// delete. Items dispatch the pane's actions.
+    /// limit), rename, a project's folder (choose it, open it once set,
+    /// remove it), delete. Items dispatch the pane's actions.
     fn row_menu(&self, id: i64, menu: PopupMenu, cx: &App, rem_size: Pixels) -> PopupMenu {
         let item = |key: &'static str, icon: IconName, action: Box<dyn Action>| {
             PopupMenuItem::new(language::text(cx, key))
@@ -1159,6 +1228,25 @@ impl ProjectsView {
                 "projects.menu_open_folder",
                 IconName::FolderOpen,
                 Box::new(OpenFolder),
+            ))
+        } else {
+            menu
+        };
+        let menu = if node.is_project {
+            let key = if node.folder.is_some() {
+                "projects.menu_change_folder"
+            } else {
+                "projects.menu_choose_folder"
+            };
+            menu.item(item(key, IconName::FolderPlus, Box::new(ChooseFolder)))
+        } else {
+            menu
+        };
+        let menu = if node.is_project && node.folder.is_some() {
+            menu.item(item(
+                "projects.menu_remove_folder",
+                IconName::FolderMinus,
+                Box::new(RemoveFolder),
             ))
         } else {
             menu
@@ -1485,6 +1573,8 @@ impl ProjectsView {
             .on_action(cx.listener(Self::new_child))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::open_folder_action))
+            .on_action(cx.listener(Self::choose_folder_action))
+            .on_action(cx.listener(Self::remove_folder_action))
             .on_action(cx.listener(Self::delete_selected))
             .relative()
             .flex_1()
@@ -1940,6 +2030,45 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(alpha, cx)));
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), [PathBuf::from("/tmp/alpha")]);
+    }
+
+    /// A project's folder is chosen, changed and removed on the project
+    /// itself; Open folder follows it, and once removed it opens nothing.
+    #[gpui::test]
+    fn a_projects_folder_is_chosen_changed_and_removed(cx: &mut TestAppContext) {
+        let (store, [_, _, _, beta]) = seeded();
+        let (view, cx) = host(cx, Some(store));
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
+                if let ProjectsEvent::OpenFolder(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.folder_chosen(beta, Some(PathBuf::from("/tmp/beta")), cx)
+            })
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(beta, cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.folder_chosen(beta, Some(PathBuf::from("/tmp/web")), cx)
+            })
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(beta, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.folder_chosen(beta, None, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(beta, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            [PathBuf::from("/tmp/beta"), PathBuf::from("/tmp/web")]
+        );
+        // Collapsed as before: linking a folder changes no row.
+        assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
     }
 
     #[gpui::test]

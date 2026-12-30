@@ -251,6 +251,15 @@ impl Store {
         insert_project(&self.conn, name, folder)
     }
 
+    /// Link the project `id` to `folder`, or unlink it (`None`). An unknown
+    /// project is refused.
+    pub fn set_folder(&self, id: i64, folder: Option<&str>) -> Result<(), Error> {
+        not_found_if_empty(self.conn.execute(
+            "UPDATE projects SET folder = ?2 WHERE id = ?1",
+            params![id, folder],
+        )?)
+    }
+
     pub fn add_node(&self, parent: i64, name: &str) -> Result<i64, Error> {
         let name = checked_name(name)?;
         insert_node(&self.conn, parent, name)
@@ -1091,6 +1100,27 @@ mod tests {
         record(root, &theirs).unwrap();
         assert_eq!(Store::open_existing(&theirs).unwrap().map(|_| ()), None);
         assert_eq!(resolve(root).source, Source::Blank);
+    }
+
+    /// A project's folder can be set, changed and removed, and the tree
+    /// shows it; an unknown project is refused.
+    #[test]
+    fn a_projects_folder_is_set_changed_and_removed() {
+        let store = Store::in_memory().unwrap();
+        let id = store.add_project("Site", None).unwrap();
+        store.set_folder(id, Some("/srv/site")).unwrap();
+        assert_eq!(
+            store.tree().unwrap()[0].folder.as_deref(),
+            Some("/srv/site")
+        );
+        store.set_folder(id, Some("/srv/web")).unwrap();
+        assert_eq!(store.tree().unwrap()[0].folder.as_deref(), Some("/srv/web"));
+        store.set_folder(id, None).unwrap();
+        assert_eq!(store.tree().unwrap()[0].folder, None);
+        assert!(matches!(
+            store.set_folder(id + 1, None),
+            Err(Error::NotFound)
+        ));
     }
 
     /// A path the record can't hold (not UTF-8) is refused before anything
