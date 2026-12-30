@@ -335,7 +335,7 @@ mod tests {
             delete_blocker(false, &[Publisher::Pid(1), Publisher::Pid(2)], gone),
             Some(DeleteBlocker::Running)
         );
-        // S28: a publisher nothing could check is reported as unchecked, not
+        // A publisher nothing could check is reported as unchecked, not
         // as running; a provably live one still says it runs.
         assert_eq!(
             delete_blocker(false, &[Publisher::Unknown], |_| true),

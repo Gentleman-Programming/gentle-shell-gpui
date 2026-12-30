@@ -561,7 +561,7 @@ mod tests {
     /// `sessionDir` as Pi inside a WSL distro reads it, reached from this
     /// computer: a Linux path through the distro's share, `~` with the distro
     /// user's home (asked only when needed). Without that home `~` can't be
-    /// placed, and neither can a relative path (S26: relative to where Pi
+    /// placed, and neither can a relative path (relative to where Pi
     /// runs, which this computer doesn't know).
     #[test]
     fn a_wsl_session_dir_is_read_through_the_distro() {

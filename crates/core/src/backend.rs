@@ -695,7 +695,7 @@ mod tests {
         }
     }
 
-    /// S32: a WSL store keeps its conversation only when its folder opens
+    /// A WSL store keeps its conversation only when its folder opens
     /// on the same distro (case-insensitive, as `distro_path`); this
     /// computer's and a command's store never stop an open.
     #[test]
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(reported_agent_home("gentle-shell 5.3.0\npi 1.10.0\n"), None);
     }
 
-    /// S21: a distro's reported agent home is used only inside that distro's
+    /// A distro's reported agent home is used only inside that distro's
     /// own share: an absolute POSIX path maps into it; a share of another
     /// host or distro, a drive, a relative path or a `..` escape is none.
     #[test]

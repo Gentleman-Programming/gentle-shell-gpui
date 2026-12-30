@@ -1477,7 +1477,7 @@ mod tests {
         }
     }
 
-    /// S21: a home the distro's launcher reports outside that distro's own
+    /// A home the distro's launcher reports outside that distro's own
     /// share (another host's share, a drive, a relative path, another
     /// distro's share, a `..` escape) is no home from a completed probe, and
     /// this computer never checks it on disk.
@@ -1586,7 +1586,7 @@ mod tests {
     /// cooldown, never cached as none.
     #[test]
     fn an_unknown_login_path_leaves_a_distros_agent_home_unknown() {
-        // S25: where `gentle-shell` is isn't asked either: with the default
+        // Where `gentle-shell` is isn't asked either: with the default
         // PATH it may find another one (Windows' through interop) and refuse
         // a home the login PATH would find.
         let unasked =
@@ -1597,7 +1597,7 @@ mod tests {
         );
     }
 
-    /// S25: where `gentle-shell` is in a backend is kept only when it was
+    /// Where `gentle-shell` is in a backend is kept only when it was
     /// looked up on the backend's login PATH; with that PATH unknown the
     /// default PATH's answer is used once, never kept as the login PATH's.
     #[test]
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!(found.as_deref(), Some(own.as_str()));
     }
 
-    /// S29: a lookup made with a login PATH read before the cache was
+    /// A lookup made with a login PATH read before the cache was
     /// forgotten (an installation recheck, [`forget_paths`]) is returned to
     /// its caller but never kept: the next call looks `gentle-shell` up again.
     #[test]

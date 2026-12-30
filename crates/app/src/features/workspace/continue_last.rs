@@ -183,7 +183,7 @@ mod tests {
         (workspace, cx)
     }
 
-    /// S33: a session kept by a WSL distro's store whose folder would open
+    /// A session kept by a WSL distro's store whose folder would open
     /// on another backend is refused as a notification: no agent tab opens,
     /// the current workspace and its tabs stay, no workspace switches and no
     /// sidebar expands.
@@ -255,7 +255,7 @@ mod tests {
         );
     }
 
-    /// S33 preserved: a session owned by this computer opens as before, with
+    /// A session owned by this computer opens as before, with
     /// the same path and cwd.
     #[gpui::test]
     fn a_continued_local_session_opens_with_the_same_path_and_cwd(cx: &mut TestAppContext) {
@@ -283,7 +283,7 @@ mod tests {
         });
     }
 
-    /// S33 preserved: a session in its own distro's folder opens as before,
+    /// A session in its own distro's folder opens as before,
     /// with the same path and cwd.
     #[gpui::test]
     fn a_continued_session_in_its_own_distro_opens_with_the_same_path_and_cwd(

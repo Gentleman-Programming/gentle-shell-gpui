@@ -482,7 +482,7 @@ fn an_unresolved_session_dir_lists_nothing_from_the_default_store() {
     assert_eq!(store.files().len(), project.dir_names().len());
 }
 
-/// S26: a relative `sessionDir` in a WSL distro's home is relative to where
+/// A relative `sessionDir` in a WSL distro's home is relative to where
 /// Pi runs there, which this computer doesn't know: unresolved like a `~`
 /// that couldn't be placed, so nothing is listed from it nor from the
 /// default store.
@@ -1562,7 +1562,7 @@ fn another_sessions_unreadable_snapshot_does_not_block_the_delete() {
     assert!(path.exists());
 }
 
-/// S27: a snapshot too large to read (over Gentle Shell's 2 MiB bound) that
+/// A snapshot too large to read (over Gentle Shell's 2 MiB bound) that
 /// may be the session's own (`<id>.json`) can't prove its publisher gone,
 /// so it blocks the delete as unchecked; another plain id's is skipped.
 #[test]
@@ -1593,7 +1593,7 @@ fn an_oversized_snapshot_that_may_be_the_sessions_own_blocks_the_delete() {
     assert!(path.exists());
 }
 
-/// S28: a delete stopped because the publisher check couldn't complete
+/// A delete stopped because the publisher check couldn't complete
 /// says so, in its own words, not that the session is running.
 #[gpui::test]
 fn an_unchecked_publisher_says_the_check_failed(cx: &mut TestAppContext) {
@@ -1741,7 +1741,7 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
 }
 
-/// S31: two open tabs in different distros can report the same Linux path
+/// Two open tabs in different distros can report the same Linux path
 /// for different conversations; renaming one listed by its share path is
 /// refused instead of renaming the wrong tab, and nothing changes.
 #[gpui::test]
@@ -2277,7 +2277,7 @@ fn snapshot_of(id: &str, pid: u32) -> String {
     )
 }
 
-/// S22: a session kept by a WSL distro's store is also guarded by the
+/// A session kept by a WSL distro's store is also guarded by the
 /// Gentle Shells publishing in the app's own agent home (this computer's),
 /// which may run the same transcript through a shared session folder: a
 /// live or unprovable publisher there blocks the delete; a pid is trusted
@@ -2343,7 +2343,7 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
     assert!(path.exists());
 }
 
-/// S30: the final delete check checks the app's agent home as it is now,
+/// The final delete check checks the app's agent home as it is now,
 /// in addition to the store's home and the app home captured when the check
 /// first ran: a Gentle Shell publishing there only after the app home
 /// changed still blocks the delete and keeps the file.
@@ -2388,7 +2388,7 @@ fn a_delete_final_check_also_checks_the_app_home_it_has_now() {
     assert!(path.exists());
 }
 
-/// S23: an open tab's file as this computer spells it, through the backend
+/// An open tab's file as this computer spells it, through the backend
 /// of the tab's own folder: a tab in a WSL distro's folder names it as the
 /// distro does; a tab elsewhere, or not built yet, keeps it as it is.
 #[test]
@@ -2447,7 +2447,7 @@ fn an_open_tabs_file_reads_back_through_the_backend_it_runs_on(cx: &mut TestAppC
     );
 }
 
-/// S23: a rename finds the open WSL tab that shows the session listed by
+/// A rename finds the open WSL tab that shows the session listed by
 /// its share path through the Linux path the tab reports, and names it as
 /// the tab does (the spelling the tab's rename and title look for).
 #[test]
@@ -2459,7 +2459,7 @@ fn a_rename_finds_the_wsl_tab_showing_its_session_by_its_linux_path() {
     assert_eq!(tabs_showing(open, listed), vec![linux]);
 }
 
-/// S23: Continue last session skips a session an open WSL tab shows, which
+/// Continue last session skips a session an open WSL tab shows, which
 /// it reports by its Linux path, also when the workspace's own folder is
 /// this computer's: the tab's folder maps the path.
 #[test]
@@ -2497,7 +2497,7 @@ fn continue_last_session_maps_a_tab_through_its_own_folder() {
     );
 }
 
-/// S23: deleting a session listed by its WSL share path waits for the open
+/// Deleting a session listed by its WSL share path waits for the open
 /// tab in that distro's folder that reports it by its Linux path.
 #[gpui::test]
 fn an_open_wsl_tab_blocks_deleting_its_session_listed_by_share_path(cx: &mut TestAppContext) {
@@ -2558,7 +2558,7 @@ fn an_open_wsl_tab_blocks_deleting_its_session_listed_by_share_path(cx: &mut Tes
     assert_eq!(error, Some(format!("\u{201c}Fix\u{201d} {open_in_tab}")));
 }
 
-/// S24: the corrupt-snapshot name gate stays conservative. An id that isn't
+/// The corrupt-snapshot name gate stays conservative. An id that isn't
 /// a plain `[A-Za-z0-9_-]{1,128}` name gets a hashed snapshot name, so any
 /// unreadable snapshot may be its own and blocks; 128 plain characters is
 /// still a plain name (another's unreadable snapshot doesn't block, its own
@@ -2596,7 +2596,7 @@ fn the_corrupt_snapshot_name_gate_stays_conservative() {
     assert_eq!(check("A-b_9", "A-b_9.json"), unverified);
 }
 
-/// S32: a file row kept by a WSL distro's store whose recorded folder reads
+/// A file row kept by a WSL distro's store whose recorded folder reads
 /// back as a Windows folder (opening on another backend) is refused before
 /// any Open is emitted, and the reason names both backends.
 #[gpui::test]
@@ -2618,7 +2618,7 @@ fn a_distro_row_that_would_open_on_another_backend_is_refused(cx: &mut TestAppCo
     assert_eq!(error, Some(expected));
 }
 
-/// S32: opening through `open_from_file`'s result (the session and the home
+/// Opening through `open_from_file`'s result (the session and the home
 /// `find_session` returned) applies the same refusal.
 #[gpui::test]
 fn a_distro_session_found_by_id_that_would_open_on_another_backend_is_refused(
@@ -2650,7 +2650,7 @@ fn a_distro_session_found_by_id_that_would_open_on_another_backend_is_refused(
     assert_eq!(error, Some(expected));
 }
 
-/// S32 preserved: a distro-owned row whose cwd is in that distro's share
+/// A distro-owned row whose cwd is in that distro's share
 /// still opens on it, under either share spelling and any case of the name.
 #[gpui::test]
 fn a_distro_row_opens_in_its_own_distro_share_whatever_spelling(cx: &mut TestAppContext) {
@@ -2677,7 +2677,7 @@ fn a_distro_row_opens_in_its_own_distro_share_whatever_spelling(cx: &mut TestApp
     }
 }
 
-/// S32 preserved: a row owned by this computer never blocks its open.
+/// A row owned by this computer never blocks its open.
 #[gpui::test]
 fn a_row_kept_by_this_computer_opens_as_before(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -2704,7 +2704,7 @@ fn a_row_kept_by_this_computer_opens_as_before(cx: &mut TestAppContext) {
     assert_eq!(error, None);
 }
 
-/// S32 preserved: a row with no known home (store owner unknown) opens as
+/// A row with no known home (store owner unknown) opens as
 /// before.
 #[gpui::test]
 fn a_row_without_a_known_home_opens_as_before(cx: &mut TestAppContext) {
@@ -2730,7 +2730,7 @@ fn a_row_without_a_known_home_opens_as_before(cx: &mut TestAppContext) {
     assert_eq!(error, None);
 }
 
-/// S33: `project_sessions` reports the owner of the store it listed, not the
+/// `project_sessions` reports the owner of the store it listed, not the
 /// folder's backend. A store owned by a WSL distro lists a session in the
 /// workspace's own folder without refusal, while a lossy directory-name
 /// collision that reads back as a Windows folder is still owned by the
@@ -2802,7 +2802,7 @@ fn project_sessions_reports_the_store_owner_for_a_lossy_directory_collision(
     });
 }
 
-/// S34: the id check reads the file's header fresh from disk, so a
+/// The id check reads the file's header fresh from disk, so a
 /// replacement holding another conversation is detected.
 #[test]
 fn confirmed_file_reports_a_replacement_with_another_session_id() {
@@ -2819,7 +2819,7 @@ fn confirmed_file_reports_a_replacement_with_another_session_id() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
 }
 
-/// S34: a file that exists but no longer reads as a session is changed.
+/// A file that exists but no longer reads as a session is changed.
 #[test]
 fn confirmed_file_reports_a_file_that_is_no_longer_a_session() {
     let tmp = TempDir::new("delete-not-session");
@@ -2838,7 +2838,7 @@ fn confirmed_file_reports_a_file_that_is_no_longer_a_session() {
     }
 }
 
-/// S34 preserved: the same session with one more message appended is the
+/// The same session with one more message appended is the
 /// same conversation.
 #[test]
 fn confirmed_file_keeps_the_same_session_after_appended_messages() {
@@ -2850,7 +2850,7 @@ fn confirmed_file_keeps_the_same_session_after_appended_messages() {
     assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Same);
 }
 
-/// S34: a file that vanished is left for the trash move to report, as
+/// A file that vanished is left for the trash move to report, as
 /// before.
 #[test]
 fn confirmed_file_reports_a_missing_file_as_missing() {
@@ -2861,7 +2861,7 @@ fn confirmed_file_reports_a_missing_file_as_missing() {
     );
 }
 
-/// S34: the check reads straight from disk, so the summary cache cannot
+/// The check reads straight from disk, so the summary cache cannot
 /// hide a replacement with the same length and modified time.
 #[test]
 fn confirmed_file_ignores_the_summary_cache_for_a_same_length_and_mtime_replacement() {
@@ -2899,7 +2899,7 @@ fn confirmed_file_ignores_the_summary_cache_for_a_same_length_and_mtime_replacem
     assert_eq!(confirmed_file(&path, "abc"), ConfirmedFile::Changed);
 }
 
-/// S34: a delete confirmed for `abc` refuses when the path has been replaced
+/// A delete confirmed for `abc` refuses when the path has been replaced
 /// by another session `xyz`, and leaves the replacement file untouched.
 #[test]
 fn a_delete_refuses_a_file_replaced_by_another_session() {
@@ -2918,7 +2918,7 @@ fn a_delete_refuses_a_file_replaced_by_another_session() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
 }
 
-/// S34: a delete refuses when the confirmed file now holds something that
+/// A delete refuses when the confirmed file now holds something that
 /// is not a session, and leaves it untouched.
 #[test]
 fn a_delete_refuses_a_file_that_is_no_longer_a_session() {
@@ -2937,7 +2937,7 @@ fn a_delete_refuses_a_file_that_is_no_longer_a_session() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
 }
 
-/// S34: a path that can't be read now (here a folder stands for it) is not
+/// A path that can't be read now (here a folder stands for it) is not
 /// trashed either, and the reason is the read error, never that it holds
 /// another conversation.
 #[test]
@@ -2960,7 +2960,7 @@ fn a_delete_refuses_a_file_it_cannot_read_with_the_real_error() {
     assert!(path.is_dir(), "nothing was moved");
 }
 
-/// S34 preserved: the existing guard refusals win over the changed-file
+/// The existing guard refusals win over the changed-file
 /// check, and leave the replacement untouched.
 #[test]
 fn existing_delete_guards_win_over_a_replaced_file() {
@@ -3006,7 +3006,7 @@ fn existing_delete_guards_win_over_a_replaced_file() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
 }
 
-/// S34: the new refusal names the conversation first, like the other delete
+/// The new refusal names the conversation first, like the other delete
 /// refusals, with its own text.
 #[gpui::test]
 fn a_changed_delete_says_the_file_holds_another_conversation(cx: &mut TestAppContext) {
