@@ -31,6 +31,10 @@ function ui(name, vars = {}) {
   // In one pass: what a value says is never taken for a place or a pattern.
   return text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 }
+// One of the desktop's own texts, whose `{}` says where `value` goes.
+function shared(key, value = '') {
+  return ((words || botTexts)?.[key] ?? key).replace('{}', () => String(value));
+}
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -3611,6 +3615,27 @@ function thoughtOf(text, done = false) {
   return { type: 'thinking', done, cut, text: cut ? `${whole.slice(0, THOUGHT_LIMIT).replace(/[\uD800-\uDBFF]$/, '')}…` : whole };
 }
 
+// The tools that ask the person.
+const ASKS = new Set(['ask_user_choice', 'ask_user_question']);
+
+// Which block of a message says something to the person: its last text; else its
+// last thought, since some providers send there what the agent says before a
+// tool, after what it thought. -1 when none does.
+function saidAt({ blocks }) {
+  const last = (type) => blocks.findLastIndex((b) => b.type === type && b.text.trim());
+  return last('text') < 0 ? last('thinking') : last('text');
+}
+// The `api`s that send it so. They also leave `reasoning`, the tokens that went
+// on thinking, out when they don't know it: for others 0 may be that.
+const SPEAKS_IN_THOUGHTS = new Set(['anthropic-messages', 'claude-bridge']);
+// Whether that block may be a real thought: it isn't when it comes right after
+// another, or when no tokens went on thinking.
+function maybeThought(item) {
+  const at = saidAt(item);
+  return item.blocks[at]?.type === 'thinking'
+    && !(SPEAKS_IN_THOUGHTS.has(item.api) && (item.reasoning === 0 || item.blocks[at - 1]?.type === 'thinking'));
+}
+
 function diffCounts(diff) {
   let added = 0;
   let removed = 0;
@@ -3789,8 +3814,8 @@ export function showThoughts(shown) {
 }
 
 // What the agent thinks, or says between its tools (providers send both as a
-// thought): whole while it is being written (`live`), then its first lines,
-// and a tap shows the rest.
+// thought; what it says right before a question is drawn as text): whole while
+// it is being written (`live`), then its first lines, and a tap shows the rest.
 function thoughtRow(text, key, live, expanded, reveal) {
   const button = h('button', {
     class: 'thought', type: 'button', 'data-key': `thought-${key}`,
@@ -3818,6 +3843,26 @@ function focusedThought(region) {
 
 function focusThought(region, key) {
   if (key) [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key)?.focus({ preventScroll: true });
+}
+
+// Draws a message (`was`) as `node` has it, leaving in place the thoughts that
+// didn't change: a button taken out of the page between a press and its
+// release, even to be put back, gets no click.
+function redrawSay(was, node) {
+  const same = (a, b) => a.classList.contains('thought') && a.textContent === b.textContent
+    && ['data-key', 'aria-expanded'].every((name) => a.getAttribute(name) === b.getAttribute(name));
+  const drawn = [...was.children];
+  let at = 0;
+  for (const el of [...node.children]) {
+    const kept = drawn.findIndex((each, i) => i >= at && same(each, el));
+    if (kept < 0) {
+      was.insertBefore(el, drawn[at] ?? null);
+      continue;
+    }
+    for (const gone of drawn.slice(at, kept)) gone.remove();
+    at = kept + 1;
+  }
+  for (const gone of drawn.slice(at)) gone.remove();
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
@@ -3976,9 +4021,10 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
       };
       const shown = thoughtsShown();
+      const speech = item.spoke && !maybeThought(item) ? saidAt(item) : -1;
       item.blocks.forEach((b, i) => {
-        if (b.type === 'text') texts.push(b.text);
-        if (b.type !== 'thinking' || !shown || !b.text.trim()) return;
+        if (b.type === 'text' || i === speech) texts.push(b.text);
+        if (b.type !== 'thinking' || i === speech || !shown || !b.text.trim()) return;
         say();
         parts.push(thoughtRow(b.text.trim(), `${item.id}-${i}`, item.streaming && !b.done && i === item.blocks.length - 1, expanded, ctx.reveal));
       });
@@ -4021,6 +4067,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     tools: new Map(),
     streamIx: null,
     questions: new Map(), // id -> {req, busy, error, done, draft}
+    spoke: new Set(), // the messages said right before a question, by id (`keepSaid`)
     working: false,
     startedAt: null,
     loaded: false,
@@ -4106,10 +4153,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 
   // The agent's messages are named too, for the thoughts the reader opens in
   // them: by the snapshot's conversation and where it starts, so another one
-  // gives other names, and their place among themselves, which a notice only this
-  // page shows doesn't move. Those of earlier pages are below 0.
+  // gives other names, and by when each was written. Their place would not do: the
+  // agent drops an attempt that failed and was tried again, which this page
+  // still shows. It only names one without a time, below 0 in earlier pages.
   const says = (items) => items.filter((item) => item.kind === 'assistant').length;
-  const sayId = (n = says(c.items.slice(c.prepended))) => `say-${c.start}-${n}`;
+  const sayId = (time, n = says(c.items.slice(c.prepended))) => `say-${c.start}-${time ?? n}`;
 
   function userText(message) {
     const text = textOf(message.content);
@@ -4122,6 +4170,32 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return null;
   }
 
+  // What the agent said before the question at `at` stays in view: the last
+  // message of the turn that says something, else its last thought.
+  function keepSaid(at) {
+    let found = null;
+    for (let i = at - 1; i >= 0; i--) {
+      const item = c.items[i];
+      if (item.kind === 'user' || item.kind === 'worked' || item.streaming) break;
+      if (item.kind !== 'assistant' || saidAt(item) < 0 || (found && maybeThought(item))) continue;
+      found = item;
+      if (!maybeThought(item)) break;
+    }
+    if (!found || found.spoke) return;
+    found.spoke = true;
+    c.spoke.add(found.id);
+    touch(found);
+  }
+
+  // The same for every question among the items, just read. Which message a
+  // permission or a form came after, once answered, only this page knows.
+  function keepAllSaid() {
+    c.items.forEach((item, i) => {
+      if (c.spoke.has(item.id)) item.spoke = true;
+      else if (item.kind === 'tool' && ASKS.has(item.name)) keepSaid(i);
+    });
+  }
+
   // `kept` holds the questions from before a new snapshot: one still asked
   // keeps its sending/answered state and draft.
   function addQuestion(req, kept) {
@@ -4129,6 +4203,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const q = kept?.get(req.id);
     if (q) q.req = req;
     c.questions.set(req.id, q || { req, busy: false, error: '', done: false });
+    keepSaid(c.items.length);
   }
 
   // The items `messages` make, the first of them at place `at` of the
@@ -4147,7 +4222,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), api: m.api, reasoning: m.usage?.reasoning, streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4179,7 +4254,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       if (item.kind === 'shell' || item.kind === 'custom') item.id = `${item.kind}-${first + i}`;
     });
     let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
-    for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
+    for (const item of items) if (item.kind === 'assistant') item.id = sayId(item.time, say++);
     return items;
   }
 
@@ -4207,6 +4282,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     if (c.streamIx != null) c.streamIx += items.length;
     c.before = page?.historyBefore || null;
     c.page = null;
+    keepAllSaid();
   }
 
   function loadSnapshot(snap) {
@@ -4232,6 +4308,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       c.tools.set(item.id, item);
       noteTool(item);
     }
+    keepAllSaid();
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -4298,7 +4375,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(m.timestamp), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -4307,7 +4384,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const update = r.assistantMessageEvent || {};
         if (c.streamIx == null) {
           // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
+          push({ kind: 'assistant', id: sayId(r.message?.timestamp), blocks: [], streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         const item = c.items[c.streamIx];
@@ -4340,6 +4417,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         } else if (m.role === 'assistant' && c.streamIx != null) {
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
+          item.api = m.api;
+          item.reasoning = m.usage?.reasoning;
           item.streaming = false;
           item.error = assistantError(m);
           touch(item);
@@ -4358,6 +4437,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         } else {
           c.tools.set(r.toolCallId, push({ kind: 'tool', id: r.toolCallId, name: r.toolName, args: r.args || {}, status: 'running', output: '', images: [], details: null }));
         }
+        c.tools.get(r.toolCallId).startedAt = Date.now();
         remember(toolLatest(r.toolName, r.args));
         break;
       }
@@ -4373,6 +4453,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const tool = c.tools.get(r.toolCallId);
         if (tool) {
           tool.status = r.isError ? 'failed' : 'done';
+          // How long it took, unless it was running before this page saw it.
+          tool.ms = r.durationMs ?? (tool.startedAt ? Date.now() - tool.startedAt : 0);
           tool.output = textOf(r.result?.content);
           tool.images = imagesOf(r.result?.content);
           tool.details = r.result?.details || null;
@@ -4414,7 +4496,107 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
   }
 
-  return { c, loadSnapshot, applyRecord, answered, prepend };
+  return { c, loadSnapshot, applyRecord, answered, prepend, closeStream, settleTools };
+}
+
+// Past this many characters, what the agent wrote before calling a tool is an
+// answer to read, not a note on what it does next.
+const NOTE_MAX = 300;
+
+// What a tool step did, for a run's line.
+function stepKind(called) {
+  const name = String(called || '');
+  if (name === 'read') return 'read';
+  if (['grep', 'find', 'ls'].includes(name)) return 'search';
+  if (['edit', 'write'].includes(name)) return 'edit';
+  if (['bash', 'bash_background', 'monitor', 'codemode'].includes(name)) return 'command';
+  if (name.startsWith('subagent')) return 'delegate';
+  if (name.includes('search')) return 'search';
+  return name.startsWith('web') || name.includes('fetch') || name.includes('browser') ? 'web' : 'tool';
+}
+
+// The first sentence of a note as a title: no Markdown marks around it, no
+// closing stop. While it is still being written, only once the sentence is over.
+function opening(text, streaming) {
+  const [first, ...more] = text.trimStart().split('\n', 2);
+  const line = first.replace(/^[#>\-* ]+/, '');
+  const stop = /[.!?:…](?=\s)/.exec(line);
+  if (streaming && !stop && !more.length) return '';
+  return (stop ? line.slice(0, stop.index + 1) : line).replace(/\*\*|`/g, '').trim().replace(/[.:…]+$/, '').trimEnd();
+}
+
+// The last line of a thought that is only a bold heading ("**Checking the scroll**").
+function heading(text) {
+  if (!text.includes('**')) return '';
+  return text.split('\n').reverse().map((line) => /^\*\*(.+)\*\*$/.exec(line.trim())?.[1].trim())
+    .find((inner) => inner && !inner.includes('**')) ?? '';
+}
+
+// The runs of steps among `items`: the tools an agent calls and the short notes
+// it writes between them, which one line stands for. The rules are the desktop
+// app's (crates/core/src/transcript/steps.rs), but for a message being written,
+// which the desktop shows once it is over and the phone as it comes: past
+// NOTE_MAX it is out of the run at once, and for what is said right before a
+// question, never in one. Each covers the items from `start`
+// up to `end`. The `live` one, the last while the turn is `running`, has the
+// `title` of what goes on: the agent's own words ({said}), else the latest {step},
+// else null. A finished one has the `counts` of its steps by kind, in first-seen order.
+export function stepRuns(items, thinking, running) {
+  // A failed step, one with pictures and a live card stay in view.
+  const step = (item) => item.kind === 'tool' && item.status !== 'failed' && !item.images?.length && item.name !== 'gentle_ui';
+  // A character takes one place or two.
+  const long = (text) => text.length > 2 * NOTE_MAX || [...text].length > NOTE_MAX;
+  const kept = (item) => item.spoke && (thinking || !maybeThought(item));
+  const note = (item) => item.kind === 'assistant' && !item.error && !kept(item) && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
+    && !long(item.blocks.map((b) => (b.type === 'text' ? b.text.trim() : '')).join(''));
+  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error) || kept(item)
+    || item.blocks.some((b) => (b.type === 'text' || (b.type === 'thinking' && thinking)) && b.text.trim());
+  const titleOf = (members) => {
+    const back = [...members].reverse();
+    const latest = (type, read) => {
+      for (const item of back) {
+        for (const b of item.kind === 'assistant' ? [...item.blocks].reverse() : []) {
+          const said = b.type === type && read(b.text, item.streaming);
+          if (said) return { said };
+        }
+      }
+      return null;
+    };
+    const last = back.find(step);
+    return latest('text', opening) ?? (thinking ? latest('thinking', heading) : null) ?? (last ? { step: last } : null);
+  };
+  const runs = [];
+  for (let start = 0, end; start < items.length; start = end + 1) {
+    end = start;
+    while (end < items.length && (step(items[end]) || note(items[end]) || !visible(items[end]))) end++;
+    const members = items.slice(start, end);
+    const steps = members.filter(step);
+    const shown = members.filter(visible).length;
+    if (running && end === items.length) {
+      if (shown) runs.push({ start, end, live: true, title: titleOf(members) });
+    } else if (steps.length && shown > 1) {
+      const counts = new Map();
+      for (const { name } of steps) counts.set(stepKind(name), (counts.get(stepKind(name)) ?? 0) + 1);
+      runs.push({ start, end, live: false, counts: [...counts] });
+    }
+  }
+  return runs;
+}
+
+// What a step at work is doing, as a title: a command's own description, else
+// its kind and what it works on ("Reading view.rs"). '' when there is nothing to name.
+function stepNow({ name, args }) {
+  const a = args || {};
+  const kind = stepKind(name);
+  if (kind === 'command' && typeof a.description === 'string' && a.description.trim()) return firstLine(a.description, 80);
+  let subject = toolSubject(name, a);
+  if (kind === 'read' || kind === 'edit') subject = basename(subject);
+  else if (kind === 'tool') subject = toolTitle(name);
+  else if (name === 'browser') {
+    const detail = [a.url, a.target, a.js, a.text].find((v) => typeof v === 'string' && v);
+    subject = firstLine([[a.op, a.tab].filter(Boolean).join(' '), detail].filter(Boolean).join(' · '));
+  }
+  return subject || kind === 'delegate' ? shared(`session.steps.now.${kind}`, subject) : '';
 }
 
 // The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
@@ -4439,7 +4621,7 @@ export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
   const meta = () => findSession(machineId, sessionId);
-  const { c, loadSnapshot, applyRecord, answered, prepend } = transcriptModel({
+  const { c, loadSnapshot, applyRecord, answered, prepend, closeStream, settleTools } = transcriptModel({
     session: () => meta().session,
     onLatest: (latest) => state.latest.set(key(machineId, sessionId), latest),
   });
@@ -4458,8 +4640,7 @@ export function conversation(machineId, sessionId) {
     queuedPhotos: false, // a photo sent from here may be in the queue
     stick: true, // the transcript follows its end until the reader scrolls up
   });
-  const expanded = new Set(); // the tool calls and thoughts the reader opened, by id
-  const collapsedTools = new Set(); // the runs of calls the reader folded, by their first
+  const expanded = new Set(); // the tool calls, thoughts and runs of steps the reader opened, by id
   // The composer bar: what the agent runs with, and what the session's
   // Gentle Shell extension reports (null: not asked yet; `desktop` false:
   // the session has no extension that answers).
@@ -4820,43 +5001,124 @@ export function conversation(machineId, sessionId) {
     if (!left && !frame) frame = requestAnimationFrame(flush);
   }
 
-  // Consecutive tool calls are one tight group: their position says where its
-  // card starts and ends, and a line above counts them.
-  function groupTools() {
-    for (const el of [...tx.children]) if (el.className === 'steps') el.remove();
-    const has = (el, name) => String(el.className).split(' ').includes(name);
-    const rows = [...tx.children].filter((el) => !el.hidden);
-    for (let i = 0; i < rows.length; i++) {
-      if (!has(rows[i], 'tool')) continue;
-      let end = i;
-      while (end + 1 < rows.length && has(rows[end + 1], 'tool')) end++;
-      const run = rows.slice(i, end + 1);
-      run.forEach((el, n) => el.setAttribute('data-pos', run.length === 1 ? 'only' : n === 0 ? 'first' : n === run.length - 1 ? 'last' : 'mid'));
-      if (run.length > 1) {
-        const running = run.filter((el) => has(el, 'running')).length;
-        const done = run.filter((el) => has(el, 'done')).length;
-        // A page can put earlier calls ahead of the one it was folded by.
-        const ids = (collapsedTools.size ? run : [run[0]]).map((el) => el.querySelector('.tool-detail')?.id || '');
-        const shut = ids.some((id) => collapsedTools.has(id));
-        for (const el of run) el.classList.toggle('collapsed', shut);
-        run[0].before(h('button', {
-          class: 'steps', type: 'button', 'aria-expanded': String(!shut),
-          onclick: () => {
-            if (shut) for (const id of ids) collapsedTools.delete(id);
-            else collapsedTools.add(ids[0]);
-            groupTools();
-            if (shut) reveal(run[0], run.at(-1));
-          },
-        }, h('span', { class: 'lbl' }, ui('steps', { n: run.length }), ' ',
-        h('span', { class: 'm' }, `· ${ui('steps_done', { n: done })}${running ? ` · ${ui('steps_running', { n: running })}` : ''}`)),
-        icon('chev', 'tw m')));
+  let lines = new Map(); // the line of each run of steps, by its first item's name
+
+  function runLine() {
+    const line = { label: h('span', { class: 'lbl' }), took: h('span', { class: 'took', 'aria-hidden': 'true' }) };
+    line.el = h('button', { class: 'steps', type: 'button', onclick: () => {
+      const open = !line.names.some((name) => expanded.has(name));
+      for (const name of line.names) {
+        if (open) expanded.add(name);
+        else expanded.delete(name);
       }
-      i = end;
+      drawRuns();
+      const rows = line.rows.filter((el) => !el.hidden);
+      if (open && rows.length) reveal(rows[0], rows.at(-1));
+      // Rows came or went between the reader and the end, with no scroll to say so.
+      if (!scrolls()) return;
+      measure();
+      c.stick = gap < 80;
+    } }, h('span', { class: 'flower', 'aria-hidden': 'true' }, '✿'), line.label, line.took, icon('chev', 'tw'));
+    return line;
+  }
+
+  // Each run of steps is one line, over its rows, which show once the reader
+  // opens it. From one record to the next the lines stay, and only what changed
+  // in them is written. Consecutive tool calls in sight are one tight group:
+  // their position says where its card starts and ends. `held` had the focus
+  // before the rows around it were taken out.
+  function drawRuns(held = document.activeElement) {
+    // Every step of a run knows its line: the run can lose its first, or split.
+    const known = new Map([...lines.values()].flatMap((line) => line.names.map((name) => [name, line])));
+    lines = new Map();
+    const taken = new Set();
+    const folded = new Set();
+    const heads = new Set();
+    for (const run of stepRuns(c.items, thoughtsShown(), c.working)) {
+      const members = c.items.slice(run.start, run.end);
+      if (!members[0].el) continue; // not drawn yet
+      const names = members.map((item) => `run-${item.id}`);
+      // An earlier page can put steps ahead of those it was known by. Of two
+      // runs that were one, the first keeps the line.
+      const line = names.map((name) => known.get(name)).find((each) => each && !taken.has(each)) ?? runLine();
+      taken.add(line);
+      lines.set(names[0], line);
+      heads.add(members[0]);
+      line.names = names;
+      line.rows = members.map((item) => item.el).filter(Boolean);
+      const open = names.some((name) => expanded.has(name));
+      // Those that joined an open run are open too, should it split.
+      if (open) for (const name of names) expanded.add(name);
+      else for (const item of members) folded.add(item);
+      drawLine(line, run, members, open);
+      if (members[0].el.previousElementSibling !== line.el) tx.insertBefore(line.el, members[0].el);
+    }
+    for (const line of new Set(known.values())) {
+      if (taken.has(line)) continue;
+      // Its steps joined another run: that one's line takes the focus.
+      const heir = line.el === held && [...taken].find((each) => line.names.some((name) => each.names.includes(name)));
+      line.el.remove();
+      if (heir) heir.el.focus({ preventScroll: true });
+    }
+    let card = [];
+    const deal = () => {
+      card.forEach((el, n) => {
+        const pos = card.length === 1 ? 'only' : n === 0 ? 'first' : n === card.length - 1 ? 'last' : 'mid';
+        if (el.getAttribute('data-pos') !== pos) el.setAttribute('data-pos', pos);
+      });
+      card = [];
+    };
+    for (const item of c.items) {
+      if (heads.has(item)) deal();
+      if (!item.el) continue;
+      item.el.classList.toggle('collapsed', folded.has(item));
+      if (item.el.hidden || folded.has(item)) continue;
+      if (item.el.classList.contains('tool')) card.push(item.el);
+      else deal();
+    }
+    deal();
+  }
+
+  function drawLine(line, run, members, open) {
+    const text = run.live
+      ? run.title?.said || (run.title && stepNow(run.title.step)) || shared('session.view.working')
+      : run.counts.map(([kind, n]) => shared(`session.steps.${kind}.${n === 1 ? 'one' : 'other'}`, n)).join(' · ');
+    if (line.text !== text) {
+      // A new element, so that a title that takes over another comes in.
+      const label = h('span', { class: run.live && line.text ? 'lbl next' : 'lbl' }, text);
+      line.label.replaceWith(label);
+      line.label = label;
+      line.text = text;
+    }
+    line.el.classList.toggle('live', run.live);
+    if (line.el.getAttribute('aria-expanded') !== String(open)) line.el.setAttribute('aria-expanded', String(open));
+    line.live = run.live;
+    if (run.live) return; // `tick` writes the turn's time
+    const ms = members.reduce((sum, item) => sum + (item.ms >= 50 ? item.ms : 0), 0);
+    const took = !ms ? '' : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : elapsed(ms);
+    if (line.took.textContent !== took) line.took.textContent = took;
+  }
+
+  // A thought folds once written, unless the reader is in the middle of it:
+  // folding it would take away what they read. It stays open until they tap it.
+  function keepRead(was, node) {
+    if (c.stick) return;
+    const view = tx.getBoundingClientRect();
+    const drawn = [...was.querySelectorAll('.thought')];
+    for (const el of node.querySelectorAll('.thought')) {
+      const name = el.getAttribute('data-key');
+      const before = drawn.find((each) => each.getAttribute('data-key') === name);
+      if (before?.getAttribute('aria-expanded') !== 'true' || el.getAttribute('aria-expanded') === 'true') continue;
+      const { top, bottom } = before.getBoundingClientRect();
+      if (bottom <= top || bottom <= view.top || top >= view.bottom) continue;
+      expanded.add(name.slice('thought-'.length));
+      el.setAttribute('aria-expanded', 'true');
     }
   }
 
   function flush() {
     frame = 0;
+    const held = document.activeElement;
     if (c.reset) {
       c.stick = true;
       const focused = focusedThought(tx);
@@ -4872,15 +5134,19 @@ export function conversation(machineId, sessionId) {
           const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
           for (const item of c.older) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
           drawEarlier();
-          groupTools();
+          drawRuns(held);
         });
       }
       tx.querySelector(':scope > .line.first')?.remove();
       for (const item of c.dirty) {
-        const node = renderItem(item, expanded, rctx);
+        let node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
+          keepRead(item.el, node);
           const focused = focusedThought(item.el);
-          item.el.replaceWith(node);
+          if (item.el.classList.contains('say') && node.classList.contains('say')) {
+            redrawSay(item.el, node);
+            node = item.el;
+          } else item.el.replaceWith(node);
           focusThought(node, focused);
         } else {
           tx.append(node);
@@ -4893,7 +5159,9 @@ export function conversation(machineId, sessionId) {
     if (c.replaced === 'loaded') c.replaced = null;
     if (!c.replaced) loading.remove();
     else if (tx.children[tx.children.length - 1] !== loading) tx.insertBefore(loading, null);
-    groupTools();
+    drawRuns(held);
+    // A line put back, or in another place, keeps the keyboard's focus.
+    if (held !== document.activeElement && [...lines.values()].some((line) => line.el === held)) held.focus({ preventScroll: true });
     drawChrome();
     nearTop();
   }
@@ -5045,6 +5313,7 @@ export function conversation(machineId, sessionId) {
   function tick() {
     takeUnsent();
     elapsedText.textContent = isWorking() && c.startedAt ? elapsed(Date.now() - c.startedAt) : '';
+    for (const line of lines.values()) if (line.live) line.took.textContent = elapsedText.textContent;
   }
 
   // -- actions
@@ -5826,6 +6095,8 @@ export function conversation(machineId, sessionId) {
         if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        closeStream(); // no more of it will come
+        settleTools();
         c.replaced = null;
         live.close();
         c.linked = true;
@@ -5860,6 +6131,9 @@ export function conversation(machineId, sessionId) {
     showBanner();
     if (c.loaded) {
       c.ended = true;
+      c.working = false;
+      closeStream();
+      settleTools();
       schedule();
     } else {
       c.gone = true;
