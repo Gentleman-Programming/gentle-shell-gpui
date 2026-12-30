@@ -2581,8 +2581,12 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run the user's Gentle Shell once, in print mode without a session, tools
 /// or thinking, on `asked`, with the tab's `model` when known; its stdout.
-/// Blocking; call off the UI thread.
+/// Blocking; call off the UI thread. Tests get none: the one installed here
+/// would ask a real model, rename their sessions and hold them while it answers.
 fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
     let spec = crate::features::backend::shell_spec(cwd).ok()?;
     let mut args = vec!["--print", "--no-session", "--no-tools", "--thinking", "off"];
     if let Some(model) = model {
