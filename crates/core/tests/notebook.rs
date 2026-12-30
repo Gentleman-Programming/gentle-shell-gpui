@@ -27,6 +27,8 @@ fn distinguishes_empty_notebooks_from_invalid_or_unsupported_input() {
     assert!(parse(r#"{"nbformat":4,"cells":[]}"#).unwrap().is_empty());
     for input in [
         "{",
+        "[4,[]]",
+        r#"{"nbformat":4,"cells":[["raw","",null,[]]]}"#,
         r#"{"nbformat":3,"cells":[]}"#,
         r#"{"nbformat":4,"cells":[{"cell_type":"unknown","source":""}]}"#,
         r#"{"nbformat":4,"cells":[{"cell_type":"code","source":["x",1]}]}"#,
@@ -43,11 +45,16 @@ fn bounds_buffer_size_cell_count_and_layout_even_for_small_files() {
     assert_eq!(parse(&(full + " ")).unwrap_err(), Error::TooLarge);
 
     let cell = r#"{"cell_type":"raw","source":""}"#;
-    let many = vec![cell; 501].join(",");
-    let tall = cell.replace("\"\"", &format!("\"{}\"", "\\n".repeat(10_000)));
-    let wide = cell.replace("\"\"", &format!("\"{}\"", "a".repeat(131_073)));
-    for contents in [many, tall, wide] {
-        let input = format!(r#"{{"nbformat":4,"cells":[{contents}]}}"#);
-        assert_eq!(parse(&input).unwrap_err(), Error::TooLarge);
+    let many = |cells| vec![cell; cells].join(",");
+    let filled = |text: &str, times| cell.replace("\"\"", &format!("\"{}\"", text.repeat(times)));
+    // The limit itself is accepted; one more is not. 4,999 breaks are 5,000 lines.
+    for (limit, over) in [
+        (many(500), many(501)),
+        (filled("\\n", 4_999), filled("\\n", 5_000)),
+        (filled("a", 131_072), filled("a", 131_073)),
+    ] {
+        let notebook = |cells| format!(r#"{{"nbformat":4,"cells":[{cells}]}}"#);
+        assert!(parse(&notebook(limit)).is_ok());
+        assert_eq!(parse(&notebook(over)).unwrap_err(), Error::TooLarge);
     }
 }

@@ -466,15 +466,21 @@ impl FileView {
                     just_saved: false,
                     banner: None,
                     notebook: None,
-                    _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            if let Some(edit) = &mut this.edit {
-                                edit.notebook = None;
+                    _changes: cx.subscribe_in(
+                        &editor,
+                        window,
+                        |this, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let edit = this.edit.as_mut();
+                                if edit.is_some_and(|edit| edit.notebook.take().is_some()) {
+                                    let focused = this.focus.contains_focused(window, cx);
+                                    this.refocus(focused, window, cx);
+                                }
+                                this.refresh_dirty(cx);
+                                this.schedule_preview(cx);
                             }
-                            this.refresh_dirty(cx);
-                            this.schedule_preview(cx);
-                        }
-                    }),
+                        },
+                    ),
                     _poll: Self::watch(path.clone(), asked, window, cx),
                     _flash: Task::ready(()),
                 });
@@ -3361,6 +3367,10 @@ Binary files a/logo.png and b/logo.png differ
             editor.update(cx, |_, cx| cx.emit(super::InputEvent::Change));
         });
         cx.update(|window, cx| {
+            assert!(
+                editor.focus_handle(cx).is_focused(window),
+                "the editor takes keys once a change closes the preview"
+            );
             view.update(cx, |view, cx| {
                 assert!(view.notebook().is_none());
                 view.toggle_notebook(window, cx);
