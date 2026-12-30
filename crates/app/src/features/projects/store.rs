@@ -724,17 +724,36 @@ fn renumber(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Every table of the latest schema.
+const TABLES: [&str; 6] = [
+    "projects",
+    "nodes",
+    "notes",
+    "note_images",
+    "note_files",
+    "examples",
+];
+
 /// Whether the database already has this app's tables: a schema version
-/// was set and the latest migration's table is there. Reading only; a file
-/// that can't be read as SQLite doesn't.
+/// was set and every table of the latest schema is there, the example with
+/// its `tree` column (a file that merely has a table of that name is not
+/// ours). Reading only; a file that can't be read as SQLite doesn't.
 fn carries_schema(conn: &Connection) -> bool {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap_or(0);
     version >= 1
+        && TABLES.iter().all(|table| {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
         && conn
             .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'examples'",
+                "SELECT 1 FROM pragma_table_info('examples') WHERE name = 'tree'",
                 [],
                 |_| Ok(()),
             )
@@ -1047,6 +1066,24 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 0, "not migrated by a look");
+    }
+
+    /// A file that carries the schema version and a table named `examples`
+    /// but not this app's tables is not ours: it counts as none, so the
+    /// pane doesn't pick a database it can't read.
+    #[test]
+    fn a_file_with_only_the_examples_table_name_is_not_ours() {
+        let scratch = Scratch::new("name-only");
+        let root = &scratch.0;
+        let theirs = scratch.0.join("elsewhere").join("lookalike.db");
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&theirs)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 4; CREATE TABLE examples(unrelated TEXT);")
+            .unwrap();
+        record(root, &theirs).unwrap();
+        assert_eq!(Store::open_existing(&theirs).unwrap().map(|_| ()), None);
+        assert_eq!(resolve(root).source, Source::Blank);
     }
 
     /// A path the record can't hold (not UTF-8) is refused before anything
