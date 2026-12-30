@@ -956,3 +956,30 @@ fn an_untouched_orchestrator_adds_no_effort_to_all_agents(cx: &mut TestAppContex
         })
     );
 }
+
+/// Two Profiles screens observing the same session (such as the composer's
+/// quick switch and the full Profiles screen) each take only their own config
+/// tickets so neither steals the other's answers and leaves it stuck loading.
+#[gpui::test]
+fn two_profiles_views_on_one_session_both_finish_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, connected(&view));
+
+    let first = profiles(&view, cx);
+    let second = profiles(&view, cx);
+    played.play(&view, cx, &studio, |_, cx| {
+        !first.read_with(cx, |s, _| s.is_loading()) && !second.read_with(cx, |s, _| s.is_loading())
+    });
+
+    for screen in [&first, &second] {
+        screen.read_with(cx, |screen, _| {
+            assert!(!screen.is_loading());
+            assert_eq!(screen.error(), None);
+            assert_eq!(
+                screen.listed(),
+                (vec!["openai".into(), "opensource".into()], Some("openai"),)
+            );
+        });
+    }
+}

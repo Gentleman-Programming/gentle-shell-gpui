@@ -270,6 +270,9 @@ pub struct ProfilesView {
     definitions: Option<(ReadTicket, bool)>,
     /// The `clear_profile_binding` in flight.
     clearing: Option<ConfigTicket>,
+    /// Position in the session's config change stream, so multiple observers
+    /// never steal each other's store change notifications.
+    config_changes_cursor: u64,
     /// A seed for a missing `profiles` store is being written.
     seeding: bool,
     /// The `profiles` store was read while other reads were in flight; the
@@ -341,6 +344,11 @@ impl ProfilesView {
     /// Why the screen shows no profiles, when it says so.
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Whether the screen is still waiting for its initial load.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
     }
 
     /// Whether the stores are read through the tab's Gentle Shell.
@@ -503,6 +511,9 @@ impl ProfilesView {
             .as_ref()
             .and_then(|s| s.read(cx).remote_machine().map(str::to_string));
         let machine_key = machine.clone();
+        let config_changes_cursor = session
+            .as_ref()
+            .map_or(0, |s| s.read(cx).config_change_cursor());
         let mut this = Self {
             env: None,
             cwd,
@@ -512,6 +523,7 @@ impl ProfilesView {
             local_loaded: false,
             definitions: None,
             clearing: None,
+            config_changes_cursor,
             seeding: false,
             profiles_moved: false,
             io_jobs: 0,
@@ -620,6 +632,9 @@ impl ProfilesView {
                 self.reload_files(cx);
             }
             ConfigSupport::Rpc => {
+                if let Some(session) = &self.session {
+                    self.config_changes_cursor = session.read(cx).config_change_cursor();
+                }
                 self.backend = Backend::Rpc(Box::new(Remote::new()));
                 self.reload_rpc(cx);
             }
@@ -738,12 +753,22 @@ impl ProfilesView {
                     self.reload(cx);
                 }
             }
-            Backend::Rpc(_) => {
+            Backend::Rpc(ref remote) => {
+                let mut open_tickets = remote.tickets();
+                if let Some(ticket) = self.clearing {
+                    open_tickets.push(ticket);
+                }
                 let (outcomes, changes) = session.update(cx, |session, _| {
-                    (
-                        session.take_config_outcomes(),
-                        session.take_config_changes(),
-                    )
+                    let outcomes = open_tickets
+                        .into_iter()
+                        .filter_map(|ticket| {
+                            session
+                                .take_config_outcome(ticket)
+                                .map(|outcome| (ticket, outcome))
+                        })
+                        .collect::<Vec<_>>();
+                    let changes = session.config_changes_since(&mut self.config_changes_cursor);
+                    (outcomes, changes)
                 });
                 for (ticket, outcome) in outcomes {
                     if self.clearing == Some(ticket) {

@@ -696,15 +696,20 @@ impl SessionView {
         Ok(ticket)
     }
 
-    /// The answers to config tickets since the last call (the Profiles
-    /// screen's to take).
-    pub(crate) fn take_config_outcomes(&mut self) -> Vec<(ConfigTicket, ConfigOutcome)> {
-        self.desktop.take_config_outcomes()
+    /// The answer to `ticket`, once, if it arrived.
+    pub(crate) fn take_config_outcome(&mut self, ticket: ConfigTicket) -> Option<ConfigOutcome> {
+        self.desktop.take_config_outcome(ticket)
     }
 
-    /// The stores that changed (or may have) since the last call.
-    pub(crate) fn take_config_changes(&mut self) -> Vec<ConfigChange> {
-        self.desktop.take_config_changes()
+    /// The current position in the config change stream, so a newly opened
+    /// screen only sees changes that arrive after it opened.
+    pub(crate) fn config_change_cursor(&self) -> u64 {
+        self.desktop.config_change_cursor()
+    }
+
+    /// The stores that changed (or may have) after `*cursor`, advancing `*cursor`.
+    pub(crate) fn config_changes_since(&self, cursor: &mut u64) -> Vec<ConfigChange> {
+        self.desktop.config_changes_since(cursor)
     }
 
     /// The Usage screen's snapshot of this session's subscription usage. Pure

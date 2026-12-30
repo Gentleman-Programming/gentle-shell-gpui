@@ -1411,7 +1411,30 @@ pub(in crate::features::session) mod desktop {
             self.config.outer(&mut self.session, generation, handled)
         }
 
+        /// The answer to `ticket`, once, if it arrived.
+        pub(in crate::features::session) fn take_config_outcome(
+            &mut self,
+            ticket: ConfigTicket,
+        ) -> Option<ConfigOutcome> {
+            self.config.take_outcome(ticket)
+        }
+
+        /// The current position in the config change stream, so a newly opened
+        /// screen only sees changes that arrive after it opened.
+        pub(in crate::features::session) fn config_change_cursor(&self) -> u64 {
+            self.config.change_cursor()
+        }
+
+        /// Store changes that arrived after `*cursor`, advancing `*cursor`.
+        pub(in crate::features::session) fn config_changes_since(
+            &self,
+            cursor: &mut u64,
+        ) -> Vec<ConfigChange> {
+            self.config.changes_since(cursor)
+        }
+
         /// The answers to config tickets since the last call.
+        #[cfg(test)]
         pub(in crate::features::session) fn take_config_outcomes(
             &mut self,
         ) -> Vec<(ConfigTicket, ConfigOutcome)> {
@@ -1419,6 +1442,7 @@ pub(in crate::features::session) mod desktop {
         }
 
         /// The stores that changed (or may have) since the last call.
+        #[cfg(test)]
         pub(in crate::features::session) fn take_config_changes(&mut self) -> Vec<ConfigChange> {
             self.config.take_changes()
         }
@@ -4190,6 +4214,12 @@ pub(in crate::features::session) mod desktop {
             ClearBinding,
         }
 
+        /// Cap on uncollected ticket outcomes so closed screens cannot leak
+        /// entries indefinitely.
+        const MAX_OUTCOMES: usize = 64;
+        /// Cap on retained store change events for cursor-based observers.
+        const MAX_CHANGES: usize = 64;
+
         #[derive(Debug, Default)]
         pub(in crate::features::session) struct Config {
             capabilities: Option<Capabilities>,
@@ -4202,7 +4232,12 @@ pub(in crate::features::session) mod desktop {
             /// Bumped per request, so an old timer cannot drop a newer one.
             generation: u64,
             outcomes: Vec<(ConfigTicket, ConfigOutcome)>,
-            changes: Vec<ConfigChange>,
+            /// Highest ticket ID evicted from `outcomes` under `MAX_OUTCOMES`,
+            /// so a live observer whose ticket was evicted still settles.
+            evicted_through: ConfigTicket,
+            changes: VecDeque<(u64, ConfigChange)>,
+            /// Monotonic sequence for `changes`, never rewound across resets.
+            next_change: u64,
             /// The profile Gentle Shell said it bound to this session: an
             /// `apply_profile` in `session` mode answered `applied`, or its
             /// `profile_applied` event. Only for a peer without
@@ -4490,28 +4525,92 @@ pub(in crate::features::session) mod desktop {
                     return;
                 }
                 for store in ConfigStore::ALL {
-                    let change = ConfigChange {
+                    self.push_change(ConfigChange {
                         store,
                         revision: None,
-                    };
-                    if !self.changes.contains(&change) {
-                        self.changes.push(change);
-                    }
+                    });
                 }
             }
 
+            /// The answer to `ticket`, once, if it arrived (or `Dropped` if
+            /// its entry was evicted under `MAX_OUTCOMES`).
+            pub(in crate::features::session) fn take_outcome(
+                &mut self,
+                ticket: ConfigTicket,
+            ) -> Option<ConfigOutcome> {
+                if let Some(index) = self.outcomes.iter().position(|(t, _)| *t == ticket) {
+                    return Some(self.outcomes.remove(index).1);
+                }
+                (ticket != OWN_READ
+                    && self.in_flight != Some(ticket)
+                    && ticket <= self.evicted_through)
+                    .then_some(ConfigOutcome::Failed(ConfigFailure::Dropped))
+            }
+
+            pub(in crate::features::session) fn change_cursor(&self) -> u64 {
+                self.next_change
+            }
+
+            /// Store changes recorded after `*cursor`, advancing `*cursor`.
+            /// If entries were evicted or cleared since `*cursor`, returns a
+            /// full revisionless refresh of every store so no observer misses
+            /// a change.
+            pub(in crate::features::session) fn changes_since(
+                &self,
+                cursor: &mut u64,
+            ) -> Vec<ConfigChange> {
+                if self.next_change == *cursor {
+                    return Vec::new();
+                }
+                let missed = self
+                    .changes
+                    .front()
+                    .is_none_or(|(oldest, _)| *oldest > cursor.saturating_add(1));
+                let out = if missed {
+                    ConfigStore::ALL
+                        .into_iter()
+                        .map(|store| ConfigChange {
+                            store,
+                            revision: None,
+                        })
+                        .collect()
+                } else {
+                    self.changes
+                        .iter()
+                        .filter(|(seq, _)| *seq > *cursor)
+                        .map(|(_, change)| change.clone())
+                        .collect()
+                };
+                *cursor = self.next_change;
+                out
+            }
+
+            #[cfg(test)]
             pub(in crate::features::session) fn take_outcomes(
                 &mut self,
             ) -> Vec<(ConfigTicket, ConfigOutcome)> {
                 std::mem::take(&mut self.outcomes)
             }
 
+            #[cfg(test)]
             pub(in crate::features::session) fn take_changes(&mut self) -> Vec<ConfigChange> {
-                std::mem::take(&mut self.changes)
+                self.changes.drain(..).map(|(_, change)| change).collect()
+            }
+
+            fn push_change(&mut self, change: ConfigChange) {
+                self.next_change += 1;
+                if self.changes.len() >= MAX_CHANGES {
+                    self.changes.pop_front();
+                }
+                self.changes.push_back((self.next_change, change));
             }
 
             fn answer(&mut self, ticket: ConfigTicket, outcome: ConfigOutcome) {
                 if ticket != OWN_READ {
+                    if self.outcomes.len() >= MAX_OUTCOMES {
+                        let (evicted, _) = self.outcomes.remove(0);
+                        self.evicted_through = self.evicted_through.max(evicted);
+                    }
                     self.outcomes.push((ticket, outcome));
                 }
             }
@@ -4639,7 +4738,7 @@ pub(in crate::features::session) mod desktop {
                                 // through these without a binding write.
                                 self.want_binding();
                             }
-                            self.changes.push(ConfigChange {
+                            self.push_change(ConfigChange {
                                 store: changed.store,
                                 revision: Some(changed.revision),
                             });
@@ -4658,13 +4757,10 @@ pub(in crate::features::session) mod desktop {
                                 self.session_profile = Some(applied.profile);
                             }
                             for store in APPLIED_STORES {
-                                let change = ConfigChange {
+                                self.push_change(ConfigChange {
                                     store,
                                     revision: None,
-                                };
-                                if !self.changes.contains(&change) {
-                                    self.changes.push(change);
-                                }
+                                });
                             }
                             self.want_binding();
                             Applied::default()
@@ -8759,5 +8855,102 @@ mod tests {
         let mut provisional = super::Provisional::Reading;
         provisional.read(None);
         assert_eq!(provisional, super::Provisional::Off);
+    }
+
+    #[test]
+    fn config_outcomes_are_isolated_per_ticket_and_changes_use_cursors() {
+        let mut desktop = config_ready();
+        let first = desktop.config_get(ConfigStore::Profiles).unwrap();
+        let second = desktop.config_get(ConfigStore::Pins).unwrap();
+
+        let pumped = desktop.config_pump();
+        let id1 = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_response_lines(
+            &id1,
+            profiles_state_json("sha256:r1", "sha256:w1"),
+        )));
+
+        let pumped = desktop.config_pump();
+        let id2 = pumped.sends[0].request.request_id().to_string();
+        let _ = desktop.config_apply(&desktop_widget(config_response_lines(
+            &id2,
+            json!({
+                "store": "pins",
+                "scope": "local+repo",
+                "readOnly": false,
+                "status": "ok",
+                "revision": "sha256:p1",
+                "value": {},
+                "layers": [{"source": "local", "status": "ok"}],
+                "writeTargets": [{"target": "local", "status": "ok", "writeRevision": "sha256:pw1"}]
+            }),
+        )));
+
+        // Taking the second ticket leaves the first intact for its own owner.
+        assert!(matches!(
+            desktop.take_config_outcome(second),
+            Some(ConfigOutcome::Read(state)) if state.store == ConfigStore::Pins
+        ));
+        assert_eq!(desktop.take_config_outcome(second), None);
+        assert!(matches!(
+            desktop.take_config_outcome(first),
+            Some(ConfigOutcome::Read(state)) if state.store == ConfigStore::Profiles
+        ));
+
+        // Two independent observers both see a config_changed event via their own cursors.
+        let mut cursor_a = desktop.config_change_cursor();
+        let mut cursor_b = desktop.config_change_cursor();
+        let _ = desktop.config_apply(&desktop_widget(config_changed_lines(
+            2,
+            "config_changed",
+            "profiles",
+            "sha256:r2",
+        )));
+        let seen_a = desktop.config_changes_since(&mut cursor_a);
+        let seen_b = desktop.config_changes_since(&mut cursor_b);
+        assert_eq!(seen_a.len(), 1);
+        assert_eq!(seen_a, seen_b);
+        assert!(desktop.config_changes_since(&mut cursor_a).is_empty());
+    }
+
+    #[test]
+    fn config_changes_since_recovers_after_eviction_and_reset_and_evicted_outcomes_settle() {
+        let mut desktop = config_ready();
+        let mut lagging = desktop.config_change_cursor();
+        // Push more than MAX_CHANGES (64) events so the oldest entries are evicted.
+        for seq in 2..=70u64 {
+            let _ = desktop.config_apply(&desktop_widget(config_changed_lines(
+                seq,
+                "config_changed",
+                "profiles",
+                &format!("sha256:r{seq}"),
+            )));
+        }
+        let recovered = desktop.config_changes_since(&mut lagging);
+        assert_eq!(recovered.len(), ConfigStore::ALL.len());
+        assert!(recovered.iter().all(|c| c.revision.is_none()));
+        assert!(desktop.config_changes_since(&mut lagging).is_empty());
+
+        // Reset clears the buffer while keeping next_change monotonic: a cursor
+        // behind next_change gets a full refresh, while a caught-up cursor gets nothing.
+        let mut caught_up = desktop.config_change_cursor();
+        let mut behind = caught_up - 1;
+        desktop.reset();
+        assert!(desktop.config_changes_since(&mut caught_up).is_empty());
+        let after_reset = desktop.config_changes_since(&mut behind);
+        assert_eq!(after_reset.len(), ConfigStore::ALL.len());
+        assert!(after_reset.iter().all(|c| c.revision.is_none()));
+
+        // Exceeding MAX_OUTCOMES (64) still settles an evicted ticket as Dropped.
+        let mut desktop = config_ready();
+        let oldest = desktop.config_get(ConfigStore::Profiles).unwrap();
+        for _ in 0..70 {
+            let _ = desktop.config_get(ConfigStore::Pins).unwrap();
+        }
+        desktop.reset();
+        assert_eq!(
+            desktop.take_config_outcome(oldest),
+            Some(ConfigOutcome::Failed(ConfigFailure::Dropped))
+        );
     }
 }

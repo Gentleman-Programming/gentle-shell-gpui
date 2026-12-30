@@ -46,6 +46,7 @@ enum Asked {
 pub(super) struct ShellConfig {
     stores: HashMap<ConfigStore, StoreSource>,
     tickets: HashMap<ConfigTicket, Asked>,
+    changes_cursor: u64,
     /// Asked while the tab's probe had not answered: asked again once it
     /// does.
     awaiting: bool,
@@ -194,6 +195,9 @@ impl SettingsView {
             ConfigSupport::Legacy | ConfigSupport::Unavailable => return,
         }
         self.shell_config.awaiting = false;
+        if self.shell_config.stores.is_empty() && self.shell_config.tickets.is_empty() {
+            self.shell_config.changes_cursor = session.read(cx).config_change_cursor();
+        }
         let stores: Vec<ConfigStore> = SETTINGS_STORES
             .into_iter()
             .filter(|store| self.shell_config.stores.get(store) != Some(&StoreSource::Files))
@@ -236,11 +240,18 @@ impl SettingsView {
         if self.shell_config.tickets.is_empty() && self.shell_config.stores.is_empty() {
             return;
         }
+        let open_tickets: Vec<ConfigTicket> = self.shell_config.tickets.keys().copied().collect();
         let (outcomes, changes) = session.update(cx, |session, _| {
-            (
-                session.take_config_outcomes(),
-                session.take_config_changes(),
-            )
+            let outcomes = open_tickets
+                .into_iter()
+                .filter_map(|ticket| {
+                    session
+                        .take_config_outcome(ticket)
+                        .map(|outcome| (ticket, outcome))
+                })
+                .collect::<Vec<_>>();
+            let changes = session.config_changes_since(&mut self.shell_config.changes_cursor);
+            (outcomes, changes)
         });
         let changed = !outcomes.is_empty() || !changes.is_empty();
         let mut adopted = false;

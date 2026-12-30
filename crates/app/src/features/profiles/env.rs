@@ -563,6 +563,20 @@ impl<K> Remote<K> {
         self.applying.is_some()
     }
 
+    /// Every ticket this screen is currently waiting on.
+    pub(super) fn tickets(&self) -> Vec<ConfigTicket> {
+        let mut tickets: Vec<ConfigTicket> = self
+            .reads
+            .keys()
+            .chain(self.writes.keys())
+            .copied()
+            .collect();
+        if let Some((ticket, _)) = &self.applying {
+            tickets.push(*ticket);
+        }
+        tickets
+    }
+
     /// Ask Gentle Shell to apply a saved profile. It starts only when no
     /// store write, Make default or other apply is open, and holds every
     /// store write until Gentle Shell answers, like Make default's files job.

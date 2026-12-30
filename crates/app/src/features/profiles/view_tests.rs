@@ -68,6 +68,7 @@ fn screen(file: ProfilesFile, window: &mut Window, cx: &mut Context<ProfilesView
         local_loaded: false,
         definitions: None,
         clearing: None,
+        config_changes_cursor: 0,
         seeding: false,
         profiles_moved: false,
         io_jobs: 0,
