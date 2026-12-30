@@ -271,6 +271,10 @@ pub struct ProjectsView {
     picked: bool,
     /// The whole tree, read again from the store after every change.
     tree: Vec<Project>,
+    /// The last read failed: the rows shown are the last good list, so a
+    /// change that replaces everything (Load example, Delete all) is refused
+    /// until a read says what the database holds.
+    unread: bool,
     expanded: HashSet<i64>,
     /// The row actions apply to.
     selected: Option<i64>,
@@ -346,6 +350,7 @@ impl ProjectsView {
             root: None,
             picked: false,
             tree: Vec::new(),
+            unread: false,
             expanded: HashSet::new(),
             selected: None,
             rows: Vec::new(),
@@ -358,13 +363,25 @@ impl ProjectsView {
         this
     }
 
-    /// Read the tree from the store again and drop what no longer exists.
+    /// Read the tree from the store again and drop what no longer exists. A
+    /// read that fails keeps the list shown and marks it unread.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.tree = self
-            .store
-            .as_ref()
-            .and_then(|store| store.tree().ok())
-            .unwrap_or_default();
+        match self.store.as_ref().map(Store::tree) {
+            Some(Ok(tree)) => {
+                self.tree = tree;
+                self.unread = false;
+            }
+            Some(Err(_)) => self.unread = true,
+            None => {
+                self.tree.clear();
+                self.unread = false;
+            }
+        }
+        if self.unread {
+            self.rebuild_rows();
+            cx.notify();
+            return;
+        }
         let tree = &self.tree;
         self.expanded
             .retain(|id| projects::depth_of(tree, *id).is_some());
@@ -829,7 +846,12 @@ impl ProjectsView {
     /// nothing ([`Self::delete_all_now`] is what it agrees to). An empty
     /// pane has nothing to do.
     pub fn delete_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.is_none() || self.tree.is_empty() {
+        if self.store.is_none() {
+            return;
+        }
+        // Read first: what is replaced is what the database holds now.
+        self.reload(cx);
+        if self.refuses_replacing(window, cx) || self.tree.is_empty() {
             return;
         }
         self.confirm(
@@ -863,6 +885,12 @@ impl ProjectsView {
         if self.store.is_none() {
             return;
         }
+        // Read first: an empty list is loaded without asking only once a read
+        // says the database is empty.
+        self.reload(cx);
+        if self.refuses_replacing(window, cx) {
+            return;
+        }
         if self.tree.is_empty() {
             self.load_example_now(cx);
             return;
@@ -875,6 +903,19 @@ impl ProjectsView {
             window,
             cx,
         );
+    }
+
+    /// Whether the pane refuses to replace its content because the list
+    /// can't be read: it says so once, here where there is a window.
+    fn refuses_replacing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.unread {
+            return false;
+        }
+        window.push_notification(
+            Notification::error(language::text(cx, "projects.read_failed")),
+            cx,
+        );
+        true
     }
 
     /// Load the example without asking.
@@ -924,16 +965,23 @@ impl ProjectsView {
     }
 
     /// Show the database at `path` from now on, remembering it in the
-    /// workspace's `tasks-db-path.json`: `true` once both happened. A file
-    /// that isn't a database, or a record that can't be written, says why
-    /// in a notice and changes nothing (`false`).
+    /// workspace's `tasks-db-path.json`: `true` once both happened. Only a
+    /// file that already carries this app's schema is taken, looked at
+    /// read-only first; any other file (not a database, or another program's
+    /// database) is left as it is and says why in a notice, as does a record
+    /// that can't be written (`false`).
     pub fn open_db_at(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let store = match Store::open(path.clone()) {
+        let store = match Store::open_existing(&path) {
+            Ok(Some(_)) => Store::open(path.clone()),
+            Ok(None) => Err(store::Error::NotOurs),
+            Err(error) => Err(error),
+        };
+        let store = match store {
             Ok(store) => store,
             Err(error) => return Self::open_db_failed(&error.to_string(), window, cx),
         };
@@ -2655,6 +2703,35 @@ mod tests {
         assert_eq!(view.read_with(cx, |view, _| view.tree.clone()).len(), 2);
     }
 
+    /// When the list can't be read (the database is locked), the rows shown
+    /// stay, and Load example neither loads nor asks: it says why and the
+    /// list behind the lock is still there once it reads again.
+    #[gpui::test]
+    fn a_failed_read_keeps_the_rows_and_load_example_replaces_nothing(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("unread");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let (view, cx) = workspace_pane(&root, cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        let lock = rusqlite::Connection::open(&local).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let toasts = cx.update(|window, cx| window.notifications(cx).len());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.load_example(window, cx)));
+        cx.run_until_parked();
+        assert!(!asking(cx), "nothing is replaced on an unread list");
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            toasts + 1,
+            "the failed read is said once"
+        );
+        drop(lock);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
+        assert_eq!(rows(&view, cx), ["Local"], "still there");
+        clean();
+    }
+
     #[gpui::test]
     fn load_example_fills_the_rows_with_the_example_tree(cx: &mut TestAppContext) {
         let (view, cx) = rooted_seeded(cx);
@@ -2895,6 +2972,51 @@ mod tests {
             std::fs::read(&garbage).unwrap(),
             b"not a database at all",
             "the picked file is as it was"
+        );
+        clean();
+    }
+
+    /// A pick of another program's SQLite file (version 0, its own table)
+    /// is refused without writing into it: no table of ours is added, its
+    /// schema version stays, and the list and the record stay.
+    #[gpui::test]
+    fn a_pick_of_another_programs_database_writes_nothing_into_it(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("pick-foreign");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let record = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::FILE);
+        std::fs::write(&record, gentle_core::tasks_db_path::to_text(&local)).unwrap();
+        let theirs = root.join("theirs.db");
+        drop(rusqlite::Connection::open(&theirs).unwrap());
+        let schema = |path: &std::path::Path| -> (i64, Vec<String>) {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            let tables = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (version, tables)
+        };
+        let (view, cx) = workspace_pane(&root, cx);
+        let toasts = cx.update(|window, cx| window.notifications(cx).len());
+        pick(&view, theirs.clone(), cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        assert_eq!(recorded(&root), Some(local));
+        assert_eq!(schema(&theirs), (0, Vec::<String>::new()), "not migrated");
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            toasts + 1,
+            "the refusal is said once"
         );
         clean();
     }

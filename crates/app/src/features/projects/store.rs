@@ -101,6 +101,9 @@ pub enum Error {
     File(String),
     /// The saved example can't be read back, by the parser's reason.
     Example(String),
+    /// The file is a database, but not this app's: it doesn't carry the
+    /// schema, so it is never opened for writing.
+    NotOurs,
 }
 
 /// The status of a project or node, stored by name so a later state can be
@@ -146,6 +149,10 @@ impl fmt::Display for Error {
                 write!(f, "{name} isn't a text file, so it can't be attached")
             }
             Self::Example(reason) => write!(f, "the example can't be read: {reason}"),
+            Self::NotOurs => write!(
+                f,
+                "it is not a Project Tasks database (it doesn't carry this app's schema)"
+            ),
         }
     }
 }

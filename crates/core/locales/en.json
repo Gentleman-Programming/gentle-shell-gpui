@@ -4093,6 +4093,7 @@
   "projects.open_db": "Open project tasks db",
   "projects.open_db_prompt": "Choose a project-tasks.db. The default file is {}",
   "projects.open_db_failed": "The database couldn't be opened: {}",
+  "projects.read_failed": "The list couldn't be read from its database, so nothing was replaced. Try again once it can be read.",
   "projects.delete_all_confirm_title": "Delete everything?",
   "projects.delete_all_confirm_why": "Every main task with its subtasks, statuses, notes, images and files is removed. This cannot be undone.",
   "projects.load_example_confirm_title": "Replace everything with the example?",

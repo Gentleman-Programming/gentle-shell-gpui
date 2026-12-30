@@ -4093,6 +4093,7 @@
   "projects.open_db": "Abrir base de datos de tareas del proyecto",
   "projects.open_db_prompt": "Elige un project-tasks.db. El archivo predeterminado es {}",
   "projects.open_db_failed": "No se pudo abrir la base de datos: {}",
+  "projects.read_failed": "No se pudo leer la lista de su base de datos, así que no se reemplazó nada. Vuelve a intentarlo cuando se pueda leer.",
   "projects.delete_all_confirm_title": "¿Eliminar todo?",
   "projects.delete_all_confirm_why": "Se quita cada tarea principal con sus subtareas, estados, notas, imágenes y archivos. Esto no se puede deshacer.",
   "projects.load_example_confirm_title": "¿Reemplazar todo con el ejemplo?",
