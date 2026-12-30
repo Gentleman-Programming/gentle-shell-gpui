@@ -409,7 +409,9 @@ fn launch_spec_in(
     // it on every session start. Agents run it with its self-update off,
     // unless the person set this variable themselves. What the agent runs
     // (its bash tool, `!command`) inherits it; terminal panes don't get it,
-    // so gentle-ai run by hand there updates as usual.
+    // so gentle-ai run by hand there updates as usual. A WSL or command
+    // backend (`remote_backend`) builds its own environment and doesn't get
+    // it, and under gentle-shell-server `inherited` is the server's.
     const NO_SELF_UPDATE: &str = "GENTLE_AI_NO_SELF_UPDATE";
     if inherited(NO_SELF_UPDATE).is_none() {
         env.push((NO_SELF_UPDATE.into(), "1".into()));
