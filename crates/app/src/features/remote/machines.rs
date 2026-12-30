@@ -716,6 +716,14 @@ impl Machine {
         self.state == State::Connected && self.listed
     }
 
+    /// Nothing more is awaited to know all it runs: it listed it, couldn't
+    /// list its terminals, or can't be reached.
+    pub(crate) fn resolved(&self) -> bool {
+        matches!(self.state, State::Unreachable(_) | State::Refused(_))
+            || self.inventory_known()
+            || (self.sessions_known() && self.terminals_error.is_some())
+    }
+
     /// All it runs is known: its sessions and, when it offers terminals,
     /// its shells, listed apart. Until then none listed doesn't mean none.
     pub(crate) fn inventory_known(&self) -> bool {
@@ -3732,6 +3740,14 @@ pub(crate) fn serve_machine(
 pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
     if let Some(machine) = machine(fingerprint, cx) {
         machine.state = state;
+    }
+}
+
+/// The machine whose key is `fingerprint` couldn't list its terminals.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_terminal_list(fingerprint: &str, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.terminals_error = Some("no answer".into());
     }
 }
 
