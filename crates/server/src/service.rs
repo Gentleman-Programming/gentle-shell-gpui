@@ -722,17 +722,32 @@ fn install_systemd(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
         "installed {}; the server runs now and at boot",
         unit.display()
     );
-    let linger = Command::new("loginctl")
-        .arg("enable-linger")
-        .status()
-        .is_ok_and(|status| status.success());
-    if !linger {
+    if !enable_linger() {
         println!(
             "To keep it running while you are logged out, run: sudo loginctl enable-linger {}",
             std::env::var("USER").unwrap_or_else(|_| "$USER".into())
         );
     }
     Ok(())
+}
+
+/// Let this account's units run while it is logged out. The account goes by
+/// ID: without one, logind takes the owner of the caller's login session or
+/// user unit, and `install` may run in neither (a WSL2 shell).
+#[cfg(unix)]
+fn enable_linger() -> bool {
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    let account = unsafe { libc::geteuid() }.to_string();
+    Command::new("loginctl")
+        .args(["enable-linger", &account])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Only systemd lingers; `install` never gets here on Windows.
+#[cfg(not(unix))]
+fn enable_linger() -> bool {
+    false
 }
 
 fn uninstall_systemd() -> Result<Option<String>> {
