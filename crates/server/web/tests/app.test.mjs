@@ -10723,3 +10723,14 @@ test('a local address a tool printed opens the page of the session’s machine, 
   }
   assert.deepEqual(v.asked, [2, 3, 4].map((port) => ({ machine: BOX, port, path: '/' })));
 });
+
+test('a notice opened in the conversation says only its own words, and how much is cut of a long one', async (t) => {
+  const v = await linksOf(t);
+  const long = Array.from({ length: 401 }, (_, i) => `line ${i}`).join('\n');
+  v.stream.fire('snapshot', { messages: ['short', long].map((content) => ({ role: 'custom', customType: 'gentle-ui.event', content, details: {} })) });
+  await settled();
+  const [short, cut] = ofClass(v.root, 'custom');
+  for (const row of [short, cut]) await byTag(row, 'BUTTON')[0].click();
+  assert.equal(ofClass(short, 'tool-detail')[0].textContent, 'short');
+  assert.match(ofClass(cut, 'tool-detail')[0].textContent, /^The first 400 of 401 linesline 0\n/);
+});

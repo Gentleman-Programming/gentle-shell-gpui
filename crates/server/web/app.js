@@ -3937,9 +3937,10 @@ function customRow(item, expanded, reveal, openLocal) {
     if (look.body === 'markdown') return detail.replaceChildren(h('div', { class: 'md' }, markdown(item.text, openLocal)));
     const lines = String(item.text).replace(/\n+$/, '').split('\n');
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
-    detail.replaceChildren(
+    detail.replaceChildren();
+    append(detail, [
       lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, `${look.body === 'tail' ? 'The last' : 'The first'} ${OUTPUT_LINES} of ${lines.length.toLocaleString()} lines`) : null,
-      h('pre', {}, look.body === 'tail' ? outputLinks(shown.join('\n'), openLocal) : shown.join('\n')));
+      h('pre', {}, look.body === 'tail' ? outputLinks(shown.join('\n'), openLocal) : shown.join('\n'))]);
   }
   const row = h('div', { class: 'tool custom' }, button, detail);
   show(expanded.has(key));
