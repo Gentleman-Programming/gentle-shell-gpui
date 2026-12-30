@@ -614,7 +614,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .shot-full { display: block; width: 100%; height: auto }
 /* The agent's words: plain, no bullet; the structure is the markdown's own. */
 .say { line-height: 1.55; padding: var(--gutter) var(--gutter) 0; min-width: 0 }
-.say > div { display: grid; gap: var(--gap); min-width: 0 }
+.say > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); min-width: 0 }
 .say > .thought + .thought, .say > .thought + .md, .say > .md + .thought { margin-top: var(--gap) }
 /* What the agent thinks or says between its tools: quieter than an answer. */
 .thought { display: grid; gap: 2px; width: 100%; min-height: 44px; min-width: 0; color: var(--muted); line-height: 1.5 }
@@ -740,7 +740,9 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .stopwrap .err { margin: 0 var(--section) var(--gutter) }
 
 /* Markdown as the desktop shows it */
-.md { display: grid; gap: var(--gap); min-width: 0 }
+/* One column no wider than its box: without it a long word widens the whole
+   answer, off screen, and a table in it has nothing left to scroll. */
+.md { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); min-width: 0 }
 .md .md-h { font-weight: 700; line-height: 1.3; margin-top: var(--gutter) }
 .md h3.md-h { font-size: 1.08rem }
 .md h4.md-h { font-size: 1rem }
@@ -749,8 +751,8 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .md hr { border: 0; border-top: 1px solid var(--edge); margin: var(--gutter) 0; width: 100% }
 .md a, .surface a { color: var(--petal); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere }
 .md del { color: var(--muted) }
-.md blockquote { margin: 0; padding: 2px 0 2px var(--inset); border-left: 3px solid color-mix(in srgb, var(--petal) 45%, transparent); color: var(--muted); display: grid; gap: var(--gap) }
-.md-list { padding-left: 1.35em; display: grid; gap: 3px; min-width: 0 }
+.md blockquote { margin: 0; padding: 2px 0 2px var(--inset); border-left: 3px solid color-mix(in srgb, var(--petal) 45%, transparent); color: var(--muted); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap) }
+.md-list { padding-left: 1.35em; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0 }
 ul.md-list { list-style: disc }
 ul.md-list ul.md-list { list-style: circle }
 ol.md-list { list-style: decimal }
@@ -762,6 +764,7 @@ ol.md-list { list-style: decimal }
 .cb, .ck { width: 18px; height: 18px; border-radius: var(--small-radius); border: 1.5px solid var(--line); display: grid; place-items: center; flex: none; color: var(--bg); line-height: 1; font-size: .75rem }
 .cb svg { width: .75rem; height: .75rem; stroke-width: 3 }
 .cb.on { background: var(--petal); border-color: var(--petal) }
+.md-list li.task > span:last-child { min-width: 0 }
 .md-list li.task.done > span:last-child { color: var(--muted) }
 .md .code { background: var(--well); border: 1px solid var(--edge); border-radius: var(--row-radius); overflow: hidden; min-width: 0 }
 .md .code .ch { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 0 4px 0 var(--inset); background: var(--surface); color: var(--muted); font: var(--tab-size) var(--mono) }
