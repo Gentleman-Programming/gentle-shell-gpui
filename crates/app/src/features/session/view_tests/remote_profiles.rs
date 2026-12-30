@@ -1058,3 +1058,37 @@ fn an_abandoned_channel_does_not_leave_profiles_stuck_loading(cx: &mut TestAppCo
         assert!(screen.error().is_some());
     });
 }
+
+/// A deferred `pending_resync` recorded while a supervision/subscription
+/// request was in flight must be flushed once that request settles (and when
+/// `sync_config` runs) so Profiles cannot deadlock waiting for `config_pump`.
+#[gpui::test]
+fn deferred_resync_does_not_deadlock_profiles_loading(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, connected(&view));
+
+    view.update(cx, |view, cx| {
+        let _ = view
+            .desktop
+            .session()
+            .issue(pi_rpc::desktop_rpc::DesktopMethod::ListJobs);
+        assert!(
+            view.desktop.resync().is_empty(),
+            "resync deferred while busy"
+        );
+        view.desktop.session().abandon();
+        view.apply_supervision(Default::default(), cx);
+    });
+
+    let screen = profiles(&view, cx);
+    played.play(&view, cx, &studio, listing(&screen));
+    screen.read_with(cx, |screen, _| {
+        assert!(!screen.is_loading());
+        assert_eq!(screen.error(), None);
+        assert_eq!(
+            screen.listed(),
+            (vec!["openai".into(), "opensource".into()], Some("openai"))
+        );
+    });
+}

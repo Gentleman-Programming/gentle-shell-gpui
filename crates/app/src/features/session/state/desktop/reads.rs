@@ -255,6 +255,7 @@ pub(in crate::features::session) struct Applied {
     pub(in crate::features::session) sends: Vec<Send>,
     pub(in crate::features::session) switched: bool,
     pub(in crate::features::session) retry: bool,
+    pub(in crate::features::session) answered: bool,
 }
 
 #[derive(Debug)]
@@ -318,6 +319,7 @@ impl Reads {
         if self.held {
             return Applied::default();
         }
+        let mut answered = false;
         while self.in_flight.is_none() && session.pending().is_none() {
             let Some(queued) = self.queue.pop_front() else {
                 break;
@@ -331,16 +333,23 @@ impl Reads {
                             request,
                             generation: self.generation,
                         }],
+                        answered,
                         ..Applied::default()
                     };
                 }
-                Err(error) => self.answer(
-                    queued.ticket,
-                    ReadOutcome::Failed(ReadFailure::Failure(error.to_string())),
-                ),
+                Err(error) => {
+                    answered = true;
+                    self.answer(
+                        queued.ticket,
+                        ReadOutcome::Failed(ReadFailure::Failure(error.to_string())),
+                    );
+                }
             }
         }
-        Applied::default()
+        Applied {
+            answered,
+            ..Applied::default()
+        }
     }
 
     /// Pi answered the outer `prompt` of the request in flight.

@@ -244,6 +244,11 @@ impl SessionView {
             cx.notify();
         }
         self.send_desktop(applied.sends, cx);
+        // A gap seen while a supervision request was in flight is due now that
+        // it settled or rolled back; otherwise `pending_resync` would block
+        // config and read pumps indefinitely.
+        let resync = self.desktop.flush_resync();
+        self.send_desktop(resync, cx);
     }
 
     /// Act on a subscription decision: say what failed through the tab's report
@@ -263,6 +268,11 @@ impl SessionView {
             cx.notify();
         }
         self.send_desktop(applied.sends, cx);
+        // A gap seen while a subscription request was in flight is due now that
+        // it settled or rolled back; otherwise `pending_resync` would block
+        // config and read pumps indefinitely.
+        let resync = self.desktop.flush_resync();
+        self.send_desktop(resync, cx);
     }
 
     /// Act on a design decision: say what failed (old Shells without the
@@ -320,8 +330,12 @@ impl SessionView {
         if !self.asks_on_its_own() {
             return;
         }
+        // Flush any deferred resync whose blocking request has already settled,
+        // so `pending_resync` can never stall the config/reads pumps.
+        let resync = self.desktop.flush_resync();
+        self.send_desktop(resync, cx);
         let applied = self.desktop.config_pump();
-        if !applied.sends.is_empty() || applied.report.is_some() {
+        if !applied.sends.is_empty() || applied.report.is_some() || applied.answered {
             self.apply_config(applied, cx);
         }
         if let Some(default) = self.desktop.sync_model_default() {

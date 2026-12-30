@@ -4155,6 +4155,7 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) sends: Vec<Send>,
             pub(in crate::features::session) report: Option<Report>,
             pub(in crate::features::session) profile_applied: bool,
+            pub(in crate::features::session) answered: bool,
         }
 
         /// Why a config request stopped, for the conversation. A documented
@@ -4413,6 +4414,7 @@ pub(in crate::features::session) mod desktop {
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
+                let mut answered = false;
                 while self.in_flight.is_none() && session.pending().is_none() {
                     let Some((ticket, op)) = self.queue.pop_front() else {
                         break;
@@ -4437,16 +4439,23 @@ pub(in crate::features::session) mod desktop {
                                     request,
                                     generation: self.generation,
                                 }],
+                                answered,
                                 ..Applied::default()
                             };
                         }
-                        Err(error) => self.answer(
-                            ticket,
-                            ConfigOutcome::Failed(ConfigFailure::Failure(error.to_string())),
-                        ),
+                        Err(error) => {
+                            answered = true;
+                            self.answer(
+                                ticket,
+                                ConfigOutcome::Failed(ConfigFailure::Failure(error.to_string())),
+                            );
+                        }
                     }
                 }
-                Applied::default()
+                Applied {
+                    answered,
+                    ..Applied::default()
+                }
             }
 
             /// Pi answered the outer `prompt` of the config request.

@@ -67,7 +67,7 @@ impl SessionView {
             return;
         }
         let applied = self.desktop.reads_pump();
-        if !applied.sends.is_empty() {
+        if !applied.sends.is_empty() || applied.answered {
             self.apply_reads(applied, cx);
         }
     }

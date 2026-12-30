@@ -612,9 +612,10 @@ impl ProfilesView {
         }
         match self.backend {
             Backend::Legacy => return self.reload_files(cx),
-            Backend::Rpc(_) => return self.reload_rpc(cx),
-            // Retry: what failed may have been passing.
-            Backend::Unserved { .. } => self.backend = Backend::Undecided,
+            Backend::Rpc(_) if self.error.is_none() => return self.reload_rpc(cx),
+            // Retry after an error: re-evaluate config_support() in case the
+            // session restarted, slept, or its channel changed.
+            Backend::Rpc(_) | Backend::Unserved { .. } => self.backend = Backend::Undecided,
             Backend::Undecided => {}
         }
         let support = match &self.session {
@@ -632,6 +633,8 @@ impl ProfilesView {
                 self.reload_files(cx);
             }
             ConfigSupport::Rpc => {
+                self.loading = true;
+                self.error = None;
                 if let Some(session) = &self.session {
                     self.config_changes_cursor = session.read(cx).config_change_cursor();
                 }
@@ -682,6 +685,8 @@ impl ProfilesView {
         let key = unserved_key(support, up);
         let reason = machine_text(cx, key, machine);
         self.backend = Backend::Unserved { support, up };
+        self.definitions = None;
+        self.clearing = None;
         self.loading = false;
         self.error = Some(match failure {
             Some(failure) if key == UNSERVED => format!("{} {reason}", failure.message()),
@@ -836,7 +841,9 @@ impl ProfilesView {
     /// (neither is a config store).
     fn reload_rpc(&mut self, cx: &mut Context<Self>) {
         self.reread(&SCREEN_STORES, cx);
-        self.read_agents(true, cx);
+        if self.is_rpc() && self.error.is_none() {
+            self.read_agents(true, cx);
+        }
     }
 
     /// The agent names (when `full`) and Pi's default orchestrator: Gentle
@@ -1018,15 +1025,18 @@ impl ProfilesView {
                 self.adopt_rpc(false, cx);
             }
             Landed::Conflict(_, store) => {
-                self.seeding = false;
-                self.say(
-                    format!(
-                        "{}{store}{}",
-                        language::text(cx, "profiles.error.conflict_prefix"),
-                        language::text(cx, "profiles.error.conflict_suffix")
-                    ),
-                    Tone::Bad,
+                let was_seeding = std::mem::take(&mut self.seeding);
+                let message = format!(
+                    "{}{store}{}",
+                    language::text(cx, "profiles.error.conflict_prefix"),
+                    language::text(cx, "profiles.error.conflict_suffix")
                 );
+                if was_seeding && !self.remote().is_some_and(|remote| remote.loading()) {
+                    self.loading = false;
+                    self.error = Some(message);
+                } else {
+                    self.say(message, Tone::Bad);
+                }
             }
             Landed::Busy(_, store) => {
                 if std::mem::take(&mut self.seeding) {
@@ -1088,6 +1098,8 @@ impl ProfilesView {
         if let Backend::Rpc(remote) = &mut self.backend {
             remote.forget();
         }
+        self.definitions = None;
+        self.clearing = None;
         self.seeding = false;
         // Another machine's files are not here to fall back to.
         if let Some(machine) = self.machine.clone() {
