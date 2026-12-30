@@ -12,8 +12,10 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible,
+    /// and hidden ones come back.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
 
@@ -77,6 +79,7 @@ impl Workspace {
         let profile = self.layout_profiles.current_mut();
         profile.tabs_visible = true;
         profile.tabs_sidebar_hidden = false;
+        profile.tabs_sidebar = workspaces::TabsSidebar::Automatic;
         profile.tab_layout = layout;
         profile.workspace_visible = layout == TabLayout::Vertical && !self.sidebar_compact;
         self.sidebar_compact = profile.navigation_compact();
@@ -384,6 +387,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Drop selected tabs that list under workspace `folded`, whose rows
+    /// a fold just hid: a tab stored in the selection's workspace can
+    /// list under another one (#1090), and the bulk actions on a visible
+    /// selected row must not reach a hidden tab. The caller keeps the
+    /// selection while an Accordion search still draws folded rows.
+    pub(super) fn drop_selected_listed_under(&mut self, folded: usize, cx: &App) {
+        let Some(sel) = self.tab_selection.clone() else {
+            return;
+        };
+        let listing = self.tab_listing(cx);
+        let Some(space) = self.spaces.get(sel.space) else {
+            return;
+        };
+        let Some(listed) = listing.get(sel.space) else {
+            return;
+        };
+        let existing: Vec<usize> = space
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| listed.get(*i).copied() != Some(folded))
+            .map(|(_, tab)| tab.id)
+            .collect();
+        let active = space.tabs.get(space.active).map(|tab| tab.id);
+        let fallback = match active {
+            Some(id) if existing.contains(&id) => Some(id),
+            _ => existing.first().copied(),
+        };
+        self.tab_selection = pruned_selection(&sel, &existing, fallback);
+    }
+
     /// A left click on a tab of the shown workspace. Modifiers decide before
     /// the click count, so a Cmd/Ctrl/Shift double-click never renames.
     /// `visible` are the tab ids shown (the sidebar's search filter), for
@@ -554,7 +588,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],
@@ -613,6 +647,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.home.is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -624,7 +659,7 @@ impl Workspace {
             });
             self.schedule_save(cx);
             cx.notify();
-        } else if space == self.current {
+        } else if space == self.current && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             self.schedule_save(cx);
@@ -949,15 +984,17 @@ pub(super) fn after_removal(space: &mut Space, index: usize) {
 
 /// A menu entry with the keys bound to `action` on its right, read when the
 /// menu opens (`ui::action_keys`).
-pub(super) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
+pub(crate) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         h_flex()
+            .debug_selector(|| format!("menu-{}", action.name()))
             .w_full()
             .gap_3()
             .justify_between()
             .child(label.clone())
             .when_some(ui::action_keys(action, None, cx), |d, keys| {
-                d.child(div().text_xs().text_color(ui::muted()).child(keys))
+                let keys = div().text_xs().text_color(ui::muted()).child(keys);
+                d.child(keys.debug_selector(|| format!("menu-{}-keys", action.name())))
             })
     })
 }
@@ -1427,6 +1464,12 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1638,6 +1681,9 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    asked: false,
+                    done_unseen: false,
+                    seen_run: 0,
                     todo: None,
                     _subscriptions: Vec::new(),
                 },

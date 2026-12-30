@@ -122,9 +122,9 @@ impl TabList {
 }
 
 impl Workspace {
-    /// The tab sidebar takes the keyboard. With horizontal tabs, the rail or
-    /// no room for the panel there is no list to browse: the palette lists
-    /// the tabs instead.
+    /// The tab sidebar takes the keyboard, back on screen when it was away.
+    /// With horizontal tabs, the rail or no room for the panel there is no
+    /// list to browse: the palette lists the tabs instead.
     pub(in super::super) fn on_browse_tabs(
         &mut self,
         _: &BrowseTabs,
@@ -133,6 +133,8 @@ impl Workspace {
     ) {
         let scale = f32::from(window.rem_size()) / 16.;
         let width = f32::from(window.viewport_size().width) / scale;
+        let choice = self.layout_profiles.current().tabs_sidebar;
+        self.need_tabs_sidebar(cx);
         let layout = self
             .responsive_plan(width, scale, std::time::Instant::now(), cx)
             .layout;
@@ -145,6 +147,9 @@ impl Workspace {
             && !layout.compact
             && layout.tabs.0 > 0.;
         if !listed {
+            if self.layout_profiles.current().tabs_sidebar != choice {
+                self.set_tabs_sidebar(choice, true, cx);
+            }
             self.open_palette(Category::Tabs, window, cx);
             return;
         }
@@ -1179,7 +1184,7 @@ mod tests {
             ws.spaces[2].project_group = Some("G".into());
         });
         ws.read_with(cx, |ws, cx| {
-            let names: Vec<_> = ws.workspace_rows().into_iter().map(|r| r.name).collect();
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
             assert_eq!(names, ["A", "C", "B"]);
             let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [11, 12, 31, 21, 22]);
@@ -1213,6 +1218,26 @@ mod tests {
         draw(cx);
         picker(&ws, cx);
         ws.read_with(cx, |ws, _| assert!(ws.tab_layout == TabLayout::Horizontal));
+    }
+
+    /// Hidden, the sidebar comes back to be browsed; with no room for the
+    /// list, the palette lists the tabs and it stays hidden.
+    #[::gpui::test]
+    fn browsing_brings_a_hidden_sidebar_back(cx: &mut TestAppContext) {
+        for (width, listed) in [(1600., true), (480., false)] {
+            let (ws, mut cx) = fixture(cx);
+            let cx = &mut cx;
+            cx.simulate_resize(size(px(width), px(800.)));
+            cx.update(|window, cx| ws.update(cx, |ws, cx| ws.toggle_tabs_sidebar(window, cx)));
+            draw(cx);
+            assert!(cx.debug_bounds("tabs-slide-row").is_none());
+            press(cx, "ctrl-alt-w");
+            assert_eq!(cx.debug_bounds("tabs-slide-row").is_some(), listed);
+            ws.read_with(cx, |ws, _| {
+                assert_eq!(ws.tab_list.browsing(), listed);
+                assert_eq!(ws.overlay.is_some(), !listed);
+            });
+        }
     }
 
     /// Over a screen the list cannot take the keyboard (the next render
@@ -1509,6 +1534,45 @@ mod tests {
         assert!(
             !selected.contains(&21) && !selected.contains(&22),
             "no tab stored in B is selected: {selected:?}"
+        );
+    }
+
+    /// Folding the workspace a selected tab lists under drops that tab
+    /// from the selection: its row is hidden, so the bulk actions on a
+    /// visible selected row must not reach it (#1090).
+    #[::gpui::test]
+    fn folding_a_workspace_drops_its_hidden_tabs_from_the_selection(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        let (_, b_root) = mismatch_roots(&ws, cx);
+        store_mismatched(&ws, cx, &b_root, 13, 0);
+        draw(cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, modifiers);
+            draw(cx);
+        };
+        click(cx, "sidebar-tab-0-0", Modifiers::default());
+        click(
+            cx,
+            "sidebar-tab-0-2",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let selected = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            let mut ids: Vec<usize> = ws.read_with(cx, |ws, _| ws.selected_tab_ids(0));
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(selected(&ws, cx), vec![11, 12, 13]);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_space(1, cx));
+        draw(cx);
+        assert_eq!(
+            selected(&ws, cx),
+            vec![11, 12],
+            "tab 13 lists under folded B, so it leaves the selection"
         );
     }
 
