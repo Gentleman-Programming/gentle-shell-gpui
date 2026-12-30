@@ -10401,7 +10401,8 @@ test('each machine says why it has no pages, in the phone’s words, and one tha
 
 test('a port typed by hand is the host’s, or of the machine chosen, which a new search never changes', async (t) => {
   let boxed = other('box');
-  const v = await pagesOn(t, 'en-x-pages-choose', { machines: () => answer({ machines: [boxed, other('cot')] }),
+  let listed = () => [boxed, other('cot')];
+  const v = await pagesOn(t, 'en-x-pages-choose', { machines: () => answer({ machines: listed() }),
     theirs: { [BOX]: () => answer({ pages: [], why: null }), 'ssh://me@cot': () => answer({ pages: [vite], why: null }) },
     link: ({ machine }) => (machine === BOX ? answer({ error: 'nothing answers on port 5173 of ssh://me@box', reason: 'no-answer' }) : answer({ url: LINK })) });
   const field = ofClass(v.root, 'pages-machine')[0];
@@ -10421,6 +10422,14 @@ test('a port typed by hand is the host’s, or of the machine chosen, which a ne
   await buttonNamed(v.root, 'Search again').click();
   await settled();
   assert.deepEqual([v.picker().value, v.choices().length], [BOX, 3]);
+  await v.type('5173');
+  await settled();
+  assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });
+  // Nor once it is out of the list, the last one there: the host says so.
+  listed = () => [];
+  await buttonNamed(v.root, 'Search again').click();
+  await settled();
+  assert.deepEqual([field.hidden, v.picker().value, v.choices()], [false, BOX, [['', 'studio'], [BOX, 'box']]]);
   await v.type('5173');
   await settled();
   assert.deepEqual(v.asked.at(-1), { machine: BOX, port: 5173, path: '/' });

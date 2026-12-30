@@ -2,7 +2,7 @@
 //! them ([`Hub::others`]), and the pages each says its projects serve
 //! ([`Hub::pages`]), asked over its connection.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pi_rpc::remote::relay as wire;
 use serde_json::Value;
@@ -49,7 +49,10 @@ impl Hub {
                 continue;
             };
             let (os, closed) = match self.other(id) {
-                Ok(link) => (link.seen.lock().unwrap().os.clone(), link.closed()),
+                Ok(link) => {
+                    let os = link.seen.lock().unwrap().os.clone();
+                    (os, link.closed())
+                }
                 Err(NoStream::Paired) => (None, Some(NoStream::Paired)),
                 // This one, by whichever address, or none to reach it by.
                 Err(_) => continue,
@@ -73,6 +76,7 @@ impl Hub {
     pub fn pages(&self, machine: &str, deadline: Duration) -> Result<Found, NoPages> {
         let link = self.other(machine).map_err(NoPages::Machine)?;
         let id = self.next("pages");
+        let asked = Instant::now();
         match link.ask_within(&id, &wire::pages(&id), deadline) {
             Ok(reply) => Ok(match wire::parse_pages(&reply) {
                 Some((pages, why)) => Found { pages, why },
@@ -84,6 +88,10 @@ impl Hub {
             Err(Failure::Unsupported(_)) => Err(NoPages::Machine(NoStream::TooOld)),
             Err(_) => Err(match link.closed() {
                 Some(why) => NoPages::Machine(why),
+                // Its connection was lost, and is back since.
+                None if asked.elapsed() < deadline => {
+                    NoPages::Machine(NoStream::OutOfReach(AWAY.into()))
+                }
                 None => NoPages::Late,
             }),
         }

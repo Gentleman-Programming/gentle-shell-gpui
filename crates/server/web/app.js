@@ -7382,12 +7382,14 @@ function pagesScreen() {
     const chosen = where.value || '';
     const open = others.filter(({ id, reason }) => !reason || reason === 'late' || id === chosen);
     const choices = [['', hostName()], ...open.map(({ id, name }) => [id, name])];
+    // Out of the list since: the host says so when it is asked for.
+    if (!choices.some(([id]) => id === chosen)) choices.push(JSON.parse(offered).find(([id]) => id === chosen));
     // Only when they change: it may be open under a finger.
     if (JSON.stringify(choices) === offered) return;
     offered = JSON.stringify(choices);
     where.replaceChildren(...choices.map(([value, name]) => h('option', { value }, name)));
-    where.value = choices.some(([value]) => value === chosen) ? chosen : '';
-    machine.hidden = !open.length;
+    where.value = chosen;
+    machine.hidden = choices.length === 1;
   }
 
   // What came of the last tap, in sight wherever the list is.
