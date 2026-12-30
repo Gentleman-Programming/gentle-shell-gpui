@@ -1443,12 +1443,13 @@ impl BrowserPanel {
             .unwrap_or_else(|| language::text(cx, profile.label_key()));
         h_flex()
             .id("browser-header")
+            .debug_selector(|| "browser-header".into())
             .min_h(rems(floating::HEADER / 16.))
             .flex_shrink_0()
             .px_2()
             .gap_1()
             .items_center()
-            .when(named, |header| header.flex_wrap())
+            .when(named, |header| header.flex_wrap().py_2().gap_y_2())
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
             // Only a floating card moves freely.
             .when(floating, |header| {
@@ -1546,7 +1547,9 @@ impl BrowserPanel {
                             .debug_selector(|| "browser-address".into())
                             .min_w_0()
                             .flex_1()
-                            .when(named, |address| address.w_0())
+                            // Zero, not a share of a row still being measured: its own
+                            // width would count, and send the buttons down.
+                            .when(named, |address| address.flex_basis(px(0.)))
                             .truncate()
                             .font_family(ui::mono())
                             .text_size(ui::code_rems(10.5))
@@ -1570,11 +1573,12 @@ impl BrowserPanel {
             .child(
                 // Buttons keep their mouse-down from starting a drag.
                 h_flex()
+                    .debug_selector(|| "browser-buttons".into())
                     .min_w_0()
-                    .when(named, |buttons| buttons.ml_auto())
                     .flex_wrap()
                     .justify_end()
                     .gap_0p5()
+                    .when(named, |buttons| buttons.ml_auto().gap_y_2())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.driven, |row| {
                         row.child(
@@ -1790,6 +1794,7 @@ impl BrowserPanel {
         self.surface
             .update(cx, |surface, _| surface.set_card(vec![card]));
         div()
+            .debug_selector(|| "browser-body".into())
             .flex_1()
             .min_h_0()
             .mx(px(floating::GRIP))
@@ -2300,6 +2305,90 @@ mod tests {
         let title = cx.debug_bounds("browser-title").unwrap().size.width;
         let address = cx.debug_bounds("browser-address").unwrap().size.width;
         assert!(address >= title - px(8.), "{title:?} {address:?}");
+    }
+
+    /// The buttons of another machine's page go to a second row only when
+    /// its title doesn't fit beside them, however long its address: that
+    /// one gets what is left. Two rows keep the header's space around and
+    /// between them, and the page starts below.
+    #[gpui::test]
+    fn a_machine_pages_buttons_wrap_only_for_its_title(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        cx.update(gpui_kit::init);
+        let long = format!("https://127.0.0.1:18445/docs?a=1{}", "&more=1".repeat(40));
+        for (docked, address) in [
+            (true, "https://127.0.0.1:18445/docs?a=1#menu"),
+            (true, &long),
+            (false, "https://127.0.0.1:18445/docs?a=1#menu"),
+            (false, &long),
+        ] {
+            cx.update(|cx| {
+                let layout = gentle_core::browser::CardLayout {
+                    docked,
+                    ..Default::default()
+                };
+                super::set_card_layout(layout, false, cx);
+            });
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new(address.into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: "box".into(),
+                    port: 5173,
+                    path: "/docs?a=1".into(),
+                };
+                panel.open_machine_page(page, address.into(), "", cx);
+                panel.surface.read(cx).went_to(address);
+                assert!(!panel.address(cx).is_empty());
+            });
+            for scale in [1., 1.5] {
+                let mut drawn = |width: f32| {
+                    cx.simulate_resize(size(px(width), px(700.)));
+                    // A floating card's area is known after a first draw.
+                    for _ in 0..2 {
+                        cx.update(|window, cx| {
+                            window.set_rem_size(px(16. * scale));
+                            window.refresh();
+                            let _ = window.draw(cx);
+                        });
+                    }
+                    [
+                        "browser-header",
+                        "browser-title",
+                        "browser-address",
+                        "browser-buttons",
+                        "browser-body",
+                    ]
+                    .map(|name| cx.debug_bounds(name).expect(name))
+                };
+                let (inner, gap) = (px(8. * scale), px(4. * scale));
+                let single = px(crate::shared::floating::HEADER * scale);
+                let whole = drawn(2400.)[3].size.width;
+                for width in [320., 440., 560., 700., 1000.] {
+                    let [header, title, text, buttons, body] = drawn(width);
+                    let at = format!(
+                        "docked {docked}, {width} at {scale}: {header:?} {title:?} {text:?} {buttons:?}"
+                    );
+                    let fits = title.right() + gap + whole + inner <= header.right();
+                    if header.size.width > px(550.) && scale == 1. {
+                        assert!(fits, "{at}");
+                    }
+                    if fits {
+                        assert!(buttons.top() < title.bottom(), "one row: {at}");
+                        assert!(text.right() <= buttons.left(), "{at}");
+                        assert_eq!(header.size.height, single, "{at}");
+                    } else {
+                        assert!(buttons.top() >= title.bottom() + inner, "{at}");
+                    }
+                    assert!(title.top() >= header.top() + inner, "{at}");
+                    assert!(header.bottom() >= buttons.bottom() + inner, "{at}");
+                    assert!(body.top() >= header.bottom(), "{at}: {body:?}");
+                    assert!(body.size.height > px(100.), "{at}: {body:?}");
+                }
+            }
+        }
     }
 
     /// The address of one use that opens another machine's page is forgotten
