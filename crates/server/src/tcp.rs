@@ -36,6 +36,8 @@
 //!   then ends once the port closes, saying it closed before taking all it
 //!   was sent ([`wire::TCP_PORT_CLOSED_EARLY`]), or, if the port neither
 //!   closes nor sends anything for [`LINGER`], saying why the write failed.
+//! - Closing (`tcp_close`): what the client sent before still goes to the
+//!   port, then the stream ends.
 //! - Ending: `tcp_closed` goes once per stream, after its last `tcp_data`
 //!   or `tcp_ack`, saying why: a clean end ([`wire::tcp_closed_cleanly`]:
 //!   `tcp_close`, the port closed it, before taking all it was sent too)
@@ -330,7 +332,8 @@ impl Streams {
             }
             DeviceMessage::TcpClose { stream } => {
                 let open = self.find(client, &stream).ok_or(NO_STREAM)?;
-                end(&self.open, &open, Some(wire::TCP_CLOSED));
+                // Its writer ends it, once the port took what is queued.
+                open.input.lock().unwrap().take().ok_or(NO_STREAM)?;
                 Ok(None)
             }
             _ => unreachable!("only stream messages reach the streams"),
@@ -535,7 +538,8 @@ fn read(registry: &Registry, open: &Arc<Open>, mut socket: TcpStream) {
 
 /// Write what the client sends to the port, in order, acknowledging it as
 /// the port takes it, until the stream ends or the port doesn't take a
-/// whole piece within [`WRITE_DEADLINE`]. A port that stopped taking data
+/// whole piece within [`WRITE_DEADLINE`]. Once the client closes the stream
+/// and the port took all it sent before, it ends it. A port that stopped taking data
 /// (a write fails) gets nothing more: what the client still sends is
 /// dropped (and acknowledged, so it never waits on it), and what the port
 /// sent before closing still goes, its reader ending the stream once the
@@ -555,7 +559,7 @@ fn write(
         let piece = match &refused {
             None => match queued.recv() {
                 Ok(piece) => piece,
-                Err(_) => return,
+                Err(_) => return end(registry, open, Some(wire::TCP_CLOSED)),
             },
             Some((since, why)) => {
                 if open.port_silent(*since, linger) {
@@ -565,7 +569,9 @@ fn write(
                 match queued.recv_timeout(linger.min(LINGER_STEP)) {
                     Ok(piece) => piece,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return end(registry, open, Some(wire::TCP_CLOSED));
+                    }
                 }
             }
         };

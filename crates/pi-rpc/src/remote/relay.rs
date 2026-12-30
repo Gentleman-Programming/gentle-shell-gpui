@@ -2731,8 +2731,8 @@ impl DeviceMessage {
             }
             "tcp_data" => {
                 let stream = id(message, "stream")?;
-                let data = tcp_chunk(&message["data"])
-                    .ok_or("data must be base64 of at most 16384 bytes")?;
+                let data =
+                    tcp_chunk(&message["data"]).ok_or("data must be base64 of 1 to 16384 bytes")?;
                 only_fields(message, 3, "tcp_data accepts only type, stream and data")?;
                 Self::TcpData { stream, data }
             }
@@ -2786,7 +2786,8 @@ fn tcp_ack_fields(message: &Value) -> Result<(String, usize), String> {
     Ok((stream, bytes))
 }
 
-/// `data` as one `tcp_data`'s bytes: base64 of at most [`TCP_CHUNK`].
+/// `data` as one `tcp_data`'s bytes: base64 of 1 to [`TCP_CHUNK`]. None
+/// would take no room in the window, so any number of them could wait.
 fn tcp_chunk(data: &Value) -> Option<Vec<u8>> {
     let text = data.as_str()?;
     if text.len() > TCP_CHUNK.div_ceil(3) * 4 {
@@ -2795,7 +2796,7 @@ fn tcp_chunk(data: &Value) -> Option<Vec<u8>> {
     BASE64
         .decode(text)
         .ok()
-        .filter(|data| data.len() <= TCP_CHUNK)
+        .filter(|data| (1..=TCP_CHUNK).contains(&data.len()))
 }
 
 fn terminal_dimension(message: &Value, field: &str) -> Result<u16, String> {
@@ -5776,15 +5777,19 @@ mod tests {
             ),
             (
                 json!({"type": "tcp_data", "stream": "s1", "data": too_long}),
-                "data must be base64 of at most 16384 bytes",
+                "data must be base64 of 1 to 16384 bytes",
+            ),
+            (
+                json!({"type": "tcp_data", "stream": "s1", "data": ""}),
+                "data must be base64 of 1 to 16384 bytes",
             ),
             (
                 json!({"type": "tcp_data", "stream": "s1", "data": "not base64!"}),
-                "data must be base64 of at most 16384 bytes",
+                "data must be base64 of 1 to 16384 bytes",
             ),
             (
                 json!({"type": "tcp_data", "stream": "s1", "data": [1, 2]}),
-                "data must be base64 of at most 16384 bytes",
+                "data must be base64 of 1 to 16384 bytes",
             ),
             (
                 json!({"type": "tcp_data", "stream": "", "data": "aGk="}),
@@ -5808,9 +5813,9 @@ mod tests {
         // A refusal names the stream it is about, never the data.
         let refused = json!({"type": "tcp_data", "stream": "s1", "data": "secret!"});
         assert_eq!(
-            error(&refused, "data must be base64 of at most 16384 bytes"),
+            error(&refused, "data must be base64 of 1 to 16384 bytes"),
             json!({"type": "error", "stream": "s1",
-                "message": "data must be base64 of at most 16384 bytes"})
+                "message": "data must be base64 of 1 to 16384 bytes"})
         );
         assert_eq!(
             error(&tcp_open("o1", 22), "no"),

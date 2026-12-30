@@ -386,7 +386,7 @@ fn the_owner_streams_bytes_both_ways_exactly() {
     assert_eq!(
         next(&client, "error"),
         json!({"type": "error", "stream": stream,
-            "message": "data must be base64 of at most 16384 bytes"})
+            "message": "data must be base64 of 1 to 16384 bytes"})
     );
     // Still open.
     send(&client, &stream, b"z");
@@ -788,6 +788,36 @@ fn a_client_that_does_not_acknowledge_gets_one_window_and_stays_answered() {
     wait_for("the port's connection closed", || {
         flooding.closed.load(Ordering::SeqCst) == 1
     });
+}
+
+/// What the client sent before `tcp_close` still reaches a port slow to read
+/// it, as with any connection closed after writing; then the stream ends.
+#[test]
+fn closing_a_stream_loses_nothing_sent_before() {
+    let scratch = Scratch::new("tail");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (told, came) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let mut all = Vec::new();
+        let _ = socket.read_to_end(&mut all);
+        told.send(all).unwrap();
+    });
+    let (client, _) = scratch.client();
+    let stream = open(&client, "t", port);
+    let data = pattern(0, WINDOW);
+    for piece in data.chunks(CHUNK) {
+        send(&client, &stream, piece);
+    }
+    client.send(&relay::tcp_close(&stream)).unwrap();
+    let all = came.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(all == data, "{} of {} bytes came", all.len(), data.len());
+    assert_eq!(
+        next(&client, "tcp_closed"),
+        json!({"type": "tcp_closed", "stream": stream, "reason": "closed"})
+    );
 }
 
 /// An upload larger than the window to a port that reads late arrives
