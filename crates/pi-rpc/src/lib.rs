@@ -36,7 +36,7 @@ pub use launch::{
     forget_cached, forget_versions, managed_install_root, output_within, path_probe,
     remote_backend, resolve_backend, resolve_backend_with, resolve_node, retry_failed_login_path,
     set_extensions, set_extra_path, set_login_path_file, set_path_fallback, set_system_prompt,
-    split_args, version_output, version_stderr,
+    set_trailing_path, split_args, version_output, version_stderr,
 };
 #[cfg(unix)]
 pub use process::foreground_cwd;

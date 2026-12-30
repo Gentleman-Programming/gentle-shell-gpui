@@ -1192,6 +1192,7 @@ fn served_launch(
         system_prompt: options.system_prompt.as_deref().map(text),
         extensions: options.extensions.iter().map(|file| text(file)).collect(),
         path: options.extra_path.iter().map(|dir| text(dir)).collect(),
+        path_after: options.trailing_path.iter().map(|dir| text(dir)).collect(),
     }
 }
 

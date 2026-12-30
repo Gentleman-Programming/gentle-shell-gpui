@@ -452,6 +452,9 @@ pub struct Launch {
     pub system_prompt: Option<String>,
     pub extensions: Vec<String>,
     pub path: Vec<String>,
+    /// Folders put last on the agent's PATH ([`crate::set_trailing_path`]);
+    /// an older server ignores the field.
+    pub path_after: Vec<String>,
 }
 
 impl Launch {
@@ -459,6 +462,7 @@ impl Launch {
     pub fn options(&self) -> crate::LaunchOptions {
         crate::LaunchOptions {
             extra_path: self.path.iter().map(PathBuf::from).collect(),
+            trailing_path: self.path_after.iter().map(PathBuf::from).collect(),
             system_prompt: self.system_prompt.as_ref().map(PathBuf::from),
             extensions: self.extensions.iter().map(PathBuf::from).collect(),
         }
@@ -470,6 +474,7 @@ impl Launch {
             "systemPrompt": self.system_prompt,
             "extensions": self.extensions,
             "path": self.path,
+            "pathAfter": self.path_after,
         })
     }
 
@@ -518,6 +523,7 @@ impl Launch {
             },
             extensions: texts("extensions", "extension")?,
             path: texts("path", "folder")?,
+            path_after: texts("pathAfter", "folder")?,
         })
     }
 }
@@ -4577,6 +4583,7 @@ mod tests {
             system_prompt: Some("/app/agent-instructions.md".into()),
             extensions: vec!["/app/extensions/gentle-ui.ts".into()],
             path: vec!["/app/toolchain/bin".into()],
+            path_after: vec!["/pnpm/nodejs/22/bin".into()],
         };
         let Ok(DeviceMessage::Open {
             launch: got,

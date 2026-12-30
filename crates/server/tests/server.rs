@@ -958,6 +958,7 @@ fn bot_run_rejects_a_restart_launch_override_before_detaching() {
         system_prompt: None,
         extensions: Vec::new(),
         path: Vec::new(),
+        path_after: Vec::new(),
     };
     client
         .send(&relay::restart(

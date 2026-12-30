@@ -470,6 +470,29 @@ fn npm_install(
     log: &Log,
     words: &Words,
 ) -> Result<(), String> {
+    npm_install_with(
+        prefix,
+        npm_plan,
+        log,
+        words,
+        toolchain_dir().as_deref(),
+        || {
+            refresh_paths();
+            pi_rpc::resolve_backend(&user_home()).ok()
+        },
+    )
+}
+
+/// [`npm_install`] with the app's toolchain folder `toolchain` and
+/// `resolve`, which refreshes the app's PATH and resolves the launcher.
+fn npm_install_with(
+    prefix: Option<PathBuf>,
+    npm_plan: Option<NpmPlan>,
+    log: &Log,
+    words: &Words,
+    toolchain: Option<&Path>,
+    resolve: impl Fn() -> Option<pi_rpc::LaunchSpec>,
+) -> Result<(), String> {
     let Some(plan) = npm_plan else {
         return Err(words.shell_no_npm.clone());
     };
@@ -497,11 +520,97 @@ fn npm_install(
     }
     log(words.shell_npm_installing.clone());
     run_logged(command, "npm install -g gentle-pi", log, words)?;
-    refresh_paths();
-    let spec = pi_rpc::resolve_backend(&user_home())
-        .map_err(|_| words.shell_installed_off_path.clone())?;
+    let spec = match resolve() {
+        Some(spec) => spec,
+        None => {
+            // npm linked the launcher into its prefix's bin folder, which no
+            // PATH lists (a pnpm-managed Node's `nodejs/<version>/bin`):
+            // remember it so the app's PATH carries it from now on.
+            let linked = plan
+                .destination
+                .as_ref()
+                .map(|destination| prefix_bin(destination.prefix(), cfg!(windows)))
+                .filter(|dir| path_can_hold(dir) && npm_launcher_in(dir).is_file());
+            let (Some(dir), Some(toolchain)) = (linked, toolchain) else {
+                return Err(words.shell_installed_off_path.clone());
+            };
+            let marker = toolchain.join(LAUNCHER_DIR_FILE);
+            // Kept to put back if the launcher still doesn't resolve; one
+            // that can't be read isn't taken for missing (and overwritten).
+            let earlier = match std::fs::read(&marker) {
+                Ok(earlier) => Some(earlier),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{} {}: {e}", words.error_read, marker.display())),
+            };
+            remember_launcher_dir(toolchain, &dir)
+                .map_err(|e| format!("{} {}: {e}", words.error_create, toolchain.display()))?;
+            match resolve() {
+                Some(spec) => spec,
+                None => {
+                    // The launcher is there but still doesn't resolve (on
+                    // Unix, one without execute permission): take the
+                    // folder back so later checks don't put it on the PATH,
+                    // and apply the PATH again without it.
+                    let restored = match earlier {
+                        Some(earlier) => std::fs::write(&marker, earlier),
+                        None => std::fs::remove_file(&marker),
+                    };
+                    let _ = resolve();
+                    // A marker that couldn't be put back is named, so the
+                    // user can fix it.
+                    return Err(match restored {
+                        Ok(()) => words.shell_installed_off_path.clone(),
+                        Err(e) => format!(
+                            "{}\n{}: {e}",
+                            words.shell_installed_off_path,
+                            marker.display()
+                        ),
+                    });
+                }
+            }
+        }
+    };
     log(format!("{} {}.", words.shell_at, spec.launcher.display()));
     Ok(())
+}
+
+/// The file in the toolchain folder naming the folder, outside every PATH,
+/// where Setup's `npm install -g` linked the launcher.
+const LAUNCHER_DIR_FILE: &str = "gentle-shell-dir";
+
+/// npm's launcher in a prefix's bin folder `dir`.
+fn npm_launcher_in(dir: &Path) -> PathBuf {
+    dir.join(if cfg!(windows) {
+        "gentle-shell.cmd"
+    } else {
+        "gentle-shell"
+    })
+}
+
+/// Whether `dir` can be a PATH entry: on Unix a folder holding `:` can't,
+/// and `join_paths` would refuse the whole PATH with it, dropping every
+/// other managed folder. On Windows `join_paths` quotes a folder holding
+/// `;` and refuses only `"`, which no file name holds.
+fn path_can_hold(dir: &Path) -> bool {
+    std::env::join_paths([dir]).is_ok()
+}
+
+fn remember_launcher_dir(toolchain: &Path, dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(toolchain)?;
+    std::fs::write(
+        toolchain.join(LAUNCHER_DIR_FILE),
+        dir.to_string_lossy().as_bytes(),
+    )
+}
+
+/// The folder Setup's npm install linked the launcher into outside every
+/// PATH ([`npm_install`]), while the launcher is still there and the PATH
+/// can hold the folder. Only an absolute folder: a relative one would be
+/// read against whatever folder an agent starts in.
+pub(super) fn remembered_launcher_dir(toolchain: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(toolchain.join(LAUNCHER_DIR_FILE)).ok()?;
+    let dir = PathBuf::from(text.trim());
+    (dir.is_absolute() && path_can_hold(&dir) && npm_launcher_in(&dir).is_file()).then_some(dir)
 }
 
 /// `gentle-shell upgrade` along the launcher's own channel, then the same
@@ -947,6 +1056,309 @@ mod tests {
         );
         let queries = std::fs::read_to_string(npm_dir.join("queries.log")).unwrap_or_default();
         assert_eq!(queries.lines().count(), 1, "{queries:?}");
+    }
+
+    /// A fake npm whose `prefix -g` prints `prefix` and whose install
+    /// succeeds, putting npm's launcher into `prefix`'s bin folder when
+    /// `links_launcher`.
+    fn installing_npm(dir: &Path, prefix: &Path, links_launcher: bool) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let bin = prefix_bin(prefix, cfg!(windows));
+        let script = if cfg!(windows) {
+            let link = if links_launcher {
+                format!(
+                    "if not exist \"{bin}\" mkdir \"{bin}\"\r\n> \"{bin}\\gentle-shell.cmd\" echo @echo gentle-shell 5.4.0\r\n",
+                    bin = bin.display()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "@echo off\r\nif \"%1\"==\"prefix\" goto prefix\r\n{link}exit /b 0\r\n:prefix\r\necho {}\r\nexit /b 0\r\n",
+                prefix.display()
+            )
+        } else {
+            let link = if links_launcher {
+                format!(
+                    "mkdir -p '{bin}'\nprintf '#!/bin/sh\\necho gentle-shell 5.4.0\\n' > '{bin}/gentle-shell'\nchmod 755 '{bin}/gentle-shell'\n",
+                    bin = bin.display()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"prefix\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\n{link}exit 0\n",
+                prefix.display()
+            )
+        };
+        let path = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// The launcher in the folders the app puts first on its PATH for
+    /// `toolchain` (what `refresh_paths` applies), as a launch.
+    fn resolve_in_toolchain(toolchain: &Path) -> Option<pi_rpc::LaunchSpec> {
+        let name = if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        };
+        let launcher = crate::features::setup::managed_dirs_in(toolchain)
+            .into_iter()
+            .chain(crate::features::setup::trailing_dirs_in(toolchain))
+            .map(|dir| dir.join(name))
+            .find(|launcher| launcher.is_file())?;
+        Some(pi_rpc::LaunchSpec {
+            program: launcher.clone(),
+            args: Vec::new(),
+            cwd: toolchain.to_path_buf(),
+            env: Vec::new(),
+            launcher,
+            bundled: None,
+        })
+    }
+
+    /// Runs Setup's npm install for a pnpm-managed Node whose global prefix
+    /// is `prefix` (outside every PATH), with the app's toolchain folder
+    /// `toolchain`, and returns the result and the log.
+    fn install_into_prefix(
+        dir: &Path,
+        prefix: &Path,
+        toolchain: &Path,
+        links_launcher: bool,
+    ) -> (Result<(), String>, Vec<String>) {
+        install_into_prefix_resolving(dir, prefix, toolchain, links_launcher, resolve_in_toolchain)
+    }
+
+    /// [`install_into_prefix`] with `resolve` standing in for the app's
+    /// launcher resolution.
+    fn install_into_prefix_resolving(
+        dir: &Path,
+        prefix: &Path,
+        toolchain: &Path,
+        links_launcher: bool,
+        resolve: impl Fn(&Path) -> Option<pi_rpc::LaunchSpec>,
+    ) -> (Result<(), String>, Vec<String>) {
+        let npm = installing_npm(&dir.join("pnpm-shims"), prefix, links_launcher);
+        let words = Words::english();
+        let InstallDecision { action, npm: plan } =
+            installation_action_with(None, &words, true, || Some(npm.clone())).unwrap();
+        let gentle_core::setup::InstallAction::Npm { prefix: chosen } = action else {
+            panic!("expected an npm install, got {action:?}");
+        };
+        assert_eq!(chosen.as_deref(), Some(prefix));
+        let lines = std::sync::Mutex::new(Vec::new());
+        let log = |line: String| lines.lock().unwrap().push(line);
+        let result = npm_install_with(chosen, plan, &log, &words, Some(toolchain), || {
+            resolve(toolchain)
+        });
+        (result, lines.into_inner().unwrap())
+    }
+
+    #[test]
+    fn install_finds_the_launcher_npm_linked_outside_the_path() {
+        let dir = TempDir::new("gs-npm-off-path");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        let (result, log) = install_into_prefix(&dir.path, &prefix, &toolchain, true);
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        let launcher = bin.join(if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            log.last(),
+            Some(&format!(
+                "{} {}.",
+                Words::english().shell_at,
+                launcher.display()
+            ))
+        );
+        // The folder is on the app's PATH now and after a restart (read
+        // again from the toolchain folder), so the check and every tab find
+        // it: last, after the user's PATH, never ahead of it.
+        let dirs = crate::features::setup::trailing_dirs_in(&toolchain);
+        assert!(dirs.contains(&bin), "{bin:?} not in {dirs:?}");
+        assert!(!crate::features::setup::managed_dirs_in(&toolchain).contains(&bin));
+        assert_eq!(
+            resolve_in_toolchain(&toolchain).map(|spec| spec.launcher),
+            Some(launcher.clone())
+        );
+        // Without the launcher there, the folder no longer joins the PATH.
+        std::fs::remove_file(&launcher).unwrap();
+        assert!(!crate::features::setup::trailing_dirs_in(&toolchain).contains(&bin));
+    }
+
+    /// A remembered folder that can't be read is not taken for missing: the
+    /// install stops and says so instead of overwriting it, or deleting it
+    /// on the way back.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_remembered_folder_is_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new("gs-npm-unreadable");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        let marker = toolchain.join(LAUNCHER_DIR_FILE);
+        std::fs::write(&marker, "/earlier/bin").unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read(&marker).is_ok() {
+            // Running as root: nothing is unreadable.
+            return;
+        }
+        let (result, _) = install_into_prefix(&dir.path, &prefix, &toolchain, true);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(&Words::english().error_read), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "/earlier/bin");
+    }
+
+    #[test]
+    fn install_without_the_launcher_in_the_prefix_is_still_off_the_path() {
+        let dir = TempDir::new("gs-npm-no-launcher");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        std::fs::create_dir_all(prefix_bin(&prefix, cfg!(windows))).unwrap();
+        let toolchain = dir.path.join("toolchain");
+        let (result, _) = install_into_prefix(&dir.path, &prefix, &toolchain, false);
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        assert!(!crate::features::setup::managed_dirs_in(&toolchain).contains(&bin));
+        assert!(
+            !toolchain.exists(),
+            "nothing is remembered in the toolchain folder"
+        );
+    }
+
+    /// A folder name holding the PATH separator, which `join_paths` refuses.
+    /// Unix only: on Windows `join_paths` quotes a folder holding `;`, and
+    /// the only character it refuses (`"`) can't be in a file name, so no
+    /// folder there is one the PATH cannot hold.
+    #[cfg(unix)]
+    fn unencodable_name() -> String {
+        "with:separator".to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_into_a_prefix_the_path_cannot_hold_is_still_off_the_path() {
+        let dir = TempDir::new("gs-npm-unencodable");
+        let prefix = dir.path.join(unencodable_name()).join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        let (result, _) = install_into_prefix(&dir.path, &prefix, &toolchain, true);
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        assert!(npm_launcher_in(&bin).is_file(), "npm linked the launcher");
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert!(
+            !toolchain.join(LAUNCHER_DIR_FILE).exists(),
+            "a folder the PATH cannot hold is not remembered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remembered_folder_the_path_cannot_hold_keeps_the_other_folders() {
+        let dir = TempDir::new("gs-npm-unencodable-marker");
+        let bin = dir.path.join(unencodable_name()).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        remember_launcher_dir(&toolchain, &bin).unwrap();
+        assert_eq!(remembered_launcher_dir(&toolchain), None);
+        assert!(crate::features::setup::trailing_dirs_in(&toolchain).is_empty());
+        let dirs = crate::features::setup::managed_dirs_in(&toolchain);
+        assert!(dirs.contains(&toolchain.join("bin")), "{dirs:?}");
+        assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
+    }
+
+    /// The launcher npm linked is there but the app still can't resolve it
+    /// (on Unix, a file without execute permission): the folder written for
+    /// it is taken back, so later checks don't put it on the PATH.
+    #[test]
+    fn a_launcher_that_still_does_not_resolve_leaves_no_folder_remembered() {
+        let dir = TempDir::new("gs-npm-unresolved");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        let (result, _) =
+            install_into_prefix_resolving(&dir.path, &prefix, &toolchain, true, |_| None);
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert!(
+            !toolchain.join(LAUNCHER_DIR_FILE).exists(),
+            "no folder is remembered"
+        );
+        assert_eq!(remembered_launcher_dir(&toolchain), None);
+    }
+
+    /// The same failure with a folder remembered by an earlier install
+    /// keeps that earlier folder.
+    #[test]
+    fn a_launcher_that_still_does_not_resolve_keeps_the_earlier_folder() {
+        let dir = TempDir::new("gs-npm-unresolved-earlier");
+        let earlier = dir.path.join("earlier").join("bin");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(npm_launcher_in(&earlier), "").unwrap();
+        let toolchain = dir.path.join("toolchain");
+        remember_launcher_dir(&toolchain, &earlier).unwrap();
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let (result, _) =
+            install_into_prefix_resolving(&dir.path, &prefix, &toolchain, true, |_| None);
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert_eq!(remembered_launcher_dir(&toolchain), Some(earlier));
+    }
+
+    /// On Windows `join_paths` quotes a folder holding `;`, so such a
+    /// folder is remembered and stays on the PATH.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_holding_a_semicolon_stays_on_the_windows_path() {
+        let dir = TempDir::new("gs-npm-semicolon");
+        let bin = dir.path.join("with;semicolon").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        assert!(path_can_hold(&bin));
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        remember_launcher_dir(&toolchain, &bin).unwrap();
+        assert_eq!(remembered_launcher_dir(&toolchain), Some(bin.clone()));
+        let dirs = crate::features::setup::trailing_dirs_in(&toolchain);
+        assert!(dirs.contains(&bin), "{dirs:?}");
+        assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
+    }
+
+    /// A remembered folder written as a relative path never joins the PATH:
+    /// it would be read against the folder each agent starts in.
+    #[test]
+    fn a_relative_remembered_folder_is_ignored() {
+        let dir = TempDir::new("gs-npm-relative");
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        // A launcher there, reached through the relative path from here, in
+        // a folder only this run of the test owns.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let relative = PathBuf::from(format!("gs-rel-bin-{}-{nanos}", std::process::id()));
+        let bin = std::env::current_dir().unwrap().join(&relative);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        std::fs::write(
+            toolchain.join(LAUNCHER_DIR_FILE),
+            relative.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let seen = remembered_launcher_dir(&toolchain);
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(seen, None);
     }
 
     #[test]
