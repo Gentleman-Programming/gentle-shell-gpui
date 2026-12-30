@@ -328,18 +328,27 @@ impl FileView {
             return;
         };
         let path = self.path.clone();
+        let kind = image_kind(&path);
         self.body = Body::Loading;
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_there(&root, &path, asked) })
+                .spawn(async move {
+                    match kind {
+                        Some(kind) => read_image_there(&root, &path, kind, asked)
+                            .map(|(image, size, _)| Shown::Image(image, size)),
+                        None => read_there(&root, &path, asked)
+                            .map(|(text, size, stamp)| Shown::Text(text, size, stamp)),
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let focused = this.focus.contains_focused(window, cx);
                 match read {
-                    Ok((text, size, stamp)) => {
+                    Ok(Shown::Text(text, size, stamp)) => {
                         this.show_text(text, size, Some(stamp), asked, window, cx)
                     }
+                    Ok(Shown::Image(image, size)) => this.show_image(image, size),
                     Err(notice) => this.show_notice(notice, cx),
                 }
                 this.refocus(focused, window, cx);
@@ -1872,6 +1881,12 @@ impl Render for FileView {
     }
 }
 
+/// Another machine's file once read there: its text, or its picture.
+enum Shown {
+    Text(String, u64, Stamp),
+    Image(Arc<Image>, u64),
+}
+
 /// Why a file or diff shows a notice instead of content.
 #[derive(Debug, Clone, PartialEq)]
 struct Notice {
@@ -2038,6 +2053,13 @@ fn text_of(bytes: Vec<u8>) -> Result<(String, u64), Notice> {
 fn read_image(path: &Path, kind: ImageKind, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
     let bytes = read_bytes(path, asked)?;
     let size = bytes.len() as u64;
+    let image = image_of(bytes, kind, size)?;
+    Ok((image, size))
+}
+
+/// The `size` bytes of an image file of its name's `kind` as GPUI shows
+/// them, or the binary notice for bytes that aren't that image.
+fn image_of(bytes: Vec<u8>, kind: ImageKind, size: u64) -> Result<Arc<Image>, Notice> {
     let (format, bytes) = match kind {
         ImageKind::Svg => (ImageFormat::Svg, bytes),
         ImageKind::Raster | ImageKind::Ico => {
@@ -2049,7 +2071,7 @@ fn read_image(path: &Path, kind: ImageKind, asked: bool) -> Result<(Arc<Image>, 
             (format, bytes)
         }
     };
-    Ok((Arc::new(Image::from_bytes(format, bytes)), size))
+    Ok(Arc::new(Image::from_bytes(format, bytes)))
 }
 
 /// `path` relative to `root`, with `/` (all of it outside `root`): on
@@ -2069,6 +2091,31 @@ fn relative_text(root: &Folder, path: &Path) -> String {
 /// [`read_text`] gives it. It reads at most [`FS_READ_LIMIT`]: past that
 /// nothing loads (no Load anyway). Nothing is read from this computer.
 fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, Stamp), Notice> {
+    let file = fetch_there(root, path, asked)?;
+    let stamp = stamp_of_there(&file);
+    let (text, size) = text_of(file.data)?;
+    Ok((text, size, stamp))
+}
+
+/// The image file `path`, of its name's `kind`, on another machine: read
+/// there as [`read_there`] reads, shown as here ([`image_of`]).
+fn read_image_there(
+    root: &Folder,
+    path: &Path,
+    kind: ImageKind,
+    asked: bool,
+) -> Result<(Arc<Image>, u64, Stamp), Notice> {
+    let file = fetch_there(root, path, asked)?;
+    let stamp = stamp_of_there(&file);
+    let image = image_of(file.data, kind, file.len)?;
+    Ok((image, file.len, stamp))
+}
+
+/// Another machine's file `path` read there through `root`'s machine, or
+/// the reason it can't be, as [`read_text`] gives it. It reads at most
+/// [`FS_READ_LIMIT`]: past that nothing loads (no Load anyway). Nothing is
+/// read from this computer.
+fn fetch_there(root: &Folder, path: &Path, asked: bool) -> Result<FsFile, Notice> {
     let unreadable = |why: String| {
         Notice::new(
             IconName::CircleAlert,
@@ -2086,9 +2133,7 @@ fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, S
     let limit = if asked { limits.hard } else { limits.soft };
     let file = machine.read(path, limit).map_err(unreadable)?;
     fits(file.len, limits, asked)?;
-    let stamp = stamp_of_there(&file);
-    let (text, size) = text_of(file.data)?;
-    Ok((text, size, stamp))
+    Ok(file)
 }
 
 /// Another machine's file `path`'s stamp there; `None` when it can't be read.
@@ -3216,6 +3261,38 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(image(&view, cx), None);
         let _ = fs::remove_dir_all(&dir);
     }
+    /// Another machine's image file (a remote tab's Files) shows its picture
+    /// from the bytes read there, as here: nothing of it is read from this
+    /// computer, whose disk has no such path.
+    #[gpui::test]
+    fn another_machines_image_shows_its_picture(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git::{self, Folder};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let here = temp_dir("machine-image");
+        fs::write(here.join("logo.png"), picture(image::ImageFormat::Png)).unwrap();
+        fs::write(here.join("icon.ico"), picture(image::ImageFormat::Ico)).unwrap();
+        let there = PathBuf::from(format!(
+            "/gs-viewer-image-nowhere-{}/app",
+            std::process::id()
+        ));
+        assert!(!there.exists());
+        let (machine, _heard) = git::tests::machine_at(&there, &here);
+        let root = Folder::on(machine, &there);
+        for (name, format) in [
+            ("logo.png", gpui_kit::ImageFormat::Png),
+            ("icon.ico", gpui_kit::ImageFormat::Png),
+        ] {
+            let (root, path) = (root.clone(), root.join(name));
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                super::FileView::machine_file(root, path, window, cx)
+            });
+            assert_eq!(image(&view, cx), Some(format), "{name}");
+        }
+        let _ = fs::remove_dir_all(&here);
+    }
+
     /// A pane's notice once loaded: its title and detail.
     fn notice(
         view: &gpui_kit::Entity<super::FileView>,
