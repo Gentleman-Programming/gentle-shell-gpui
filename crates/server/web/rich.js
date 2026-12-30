@@ -5,7 +5,7 @@
 // http(s) and mailto.
 
 import { h, icon } from './dom.js';
-import { linkTo, localAddress } from './links.js';
+import { linkTo, localAddress, localLink, onlyLocal } from './links.js';
 import { mermaidDiagram, diagramView } from './surfaces.js';
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)/;
@@ -256,8 +256,11 @@ export function inline(text, open) {
   let m;
   while ((m = re.exec(src))) {
     if (m.index > last) out.push(src.slice(last, m.index));
-    if (m[1] != null) out.push(h('code', {}, m[1]));
-    else if (m[2] != null) out.push(link(m[3], inline(m[2], localAddress(m[3]) ? false : null), open)); // its label opens nothing else
+    if (m[1] != null) {
+      const code = h('code', {}, m[1]);
+      const local = open && onlyLocal(m[1]);
+      out.push(local ? localLink(local, code, open) : code);
+    } else if (m[2] != null) out.push(link(m[3], inline(m[2], localAddress(m[3]) ? false : null), open)); // its label opens nothing else
     else if (m[4] != null) out.push(link(m[4], m[4], open));
     // `http://localhost:<port>` has a port to be filled in: it is no address.
     else if (m[5] != null) out.push(src.startsWith(':<', re.lastIndex) && localAddress(m[5]) ? m[5] : link(m[5], m[5], open));

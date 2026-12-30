@@ -179,3 +179,32 @@ test('a very long output, whatever it says, is read in no time', (t) => {
     assert.ok(performance.now() - began < 2000, JSON.stringify(piece));
   }
 });
+
+test('inline code that is all one local address opens as a link, still as code', (t) => {
+  withDom(t);
+  const opened = [];
+  const root = drawn(markdown('Run `http://localhost:5173/a?b=1#c`.\n\n- **`http://[::1]:2`**\n\n| `http://0.0.0.0:3` |\n| - |\n\n> # `http://127.0.0.1`', (local) => opened.push(local)));
+  assert.deepEqual(links(root).map((a) => [a.childNodes[0].tagName, a.textContent]),
+    [['CODE', 'http://localhost:5173/a?b=1#c'], ['CODE', 'http://[::1]:2'], ['CODE', 'http://0.0.0.0:3'], ['CODE', 'http://127.0.0.1']]);
+  for (const a of links(root)) {
+    assert.deepEqual([...a.attrs], [['role', 'link'], ['tabindex', '0']]);
+    a.fire('click');
+  }
+  assert.deepEqual(opened, [{ port: 5173, path: '/a?b=1#c' }, { port: 2, path: '/' }, { port: 3, path: '/' }, { port: 80, path: '/' }]);
+});
+
+test('any other code stays code, and in a link’s label it is no second link', (t) => {
+  withDom(t);
+  const code = (text, open = () => {}) => drawn(markdown(text, open));
+  for (const text of ['curl http://localhost:5173', 'http://localhost:5173 ', ' http://localhost:5173', 'http://localhost:5173/ -v', 'http://localhost:5173.', '"http://localhost:5173"',
+    'http://localhost:1,http://localhost:2', 'http://localhost:1 http://localhost:2', 'http://localhost:', 'http://localhost:<port>', 'http://localhost:${PORT}', 'localhost:5173',
+    'https://localhost:5173', 'http://app.localhost:1', 'http://me:pw@localhost:1', 'https://example.com', 'http://studio:5173']) {
+    const root = code(`\`${text}\``);
+    assert.deepEqual([links(root), all(root).filter((n) => n.tagName === 'CODE').map((n) => n.textContent)], [[], [text]], text);
+  }
+  assert.deepEqual(links(code('```\nhttp://localhost:5173\n```')), [], 'a code block');
+  assert.deepEqual(links(code('`http://localhost:5173`', null)), [], 'nobody to open it');
+  for (const [url, href] of [['http://localhost:2', null], ['https://example.com', 'https://example.com']]) {
+    assert.deepEqual(links(code(`[\`http://localhost:1\`](${url})`)).map((a) => a.getAttribute('href')), [href]);
+  }
+});

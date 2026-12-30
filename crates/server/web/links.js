@@ -58,6 +58,13 @@ const LONGEST = 2048;
 const HOST_ALONE = /^https?:\/\/(?:[^/?#:]+|\[::1\])$/i;
 const NO_PORT = new RegExp(String.raw`(?:${COLOR})*:(?:${COLOR})*[^\s\x1b]`, 'y');
 
+// The page of `text` when all of it is one local address that opens, or null.
+export function onlyLocal(text) {
+  const [found] = text.match(ADDRESS) || [];
+  const local = found === text && localAddress(text);
+  return local && !local.reason ? local : null;
+}
+
 // `text`, a tool's output, as strings and the links to its local addresses,
 // opened by `open`. Nothing else in it is one, and none of it is changed.
 export function outputLinks(text, open) {
