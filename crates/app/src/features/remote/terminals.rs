@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -62,8 +63,10 @@ pub(crate) enum TerminalRecord {
 }
 
 pub(crate) struct RelayTerminal {
-    connection: Connection,
+    connection: Rc<Connection>,
     id: String,
+    /// Opened leased: the relay ends it with this connection until kept.
+    leased: bool,
     serial: Cell<u64>,
     close: Cell<Option<u64>>,
     size: Cell<Option<(u16, u16)>>,
@@ -73,8 +76,9 @@ impl RelayTerminal {
     #[cfg(test)]
     pub(crate) fn for_test(connection: Connection, id: &str) -> Self {
         Self {
-            connection,
+            connection: Rc::new(connection),
             id: id.into(),
+            leased: false,
             serial: Cell::new(0),
             close: Cell::new(None),
             size: Cell::new(None),
@@ -83,6 +87,15 @@ impl RelayTerminal {
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// What keeps this terminal, opened leased, once a pane shows it;
+    /// `None` when it wasn't (the relay keeps it already).
+    pub(crate) fn keeper(&self) -> Option<Keeper> {
+        self.leased.then(|| Keeper {
+            connection: Rc::downgrade(&self.connection),
+            id: self.id.clone(),
+        })
     }
 
     pub(crate) fn incoming(&self) -> async_channel::Receiver<Value> {
@@ -127,6 +140,15 @@ impl RelayTerminal {
         Ok(())
     }
 
+    /// End the shell and close the connection in order: the
+    /// `terminal_close` goes out first (a dropped connection discards what
+    /// it hasn't written). Fails when the connection is already gone.
+    pub(crate) fn end_and_finish(self) -> Result<()> {
+        let ended = self.end();
+        self.connection.finish();
+        ended
+    }
+
     pub(crate) fn record(&self, message: &Value) -> Result<Option<TerminalRecord>> {
         let for_terminal = message["terminal"].as_str() == Some(&self.id);
         let id = message["id"].as_str().and_then(|id| {
@@ -169,12 +191,31 @@ impl RelayTerminal {
     }
 }
 
+/// Keeps a leased terminal ([`RelayTerminal::keeper`]) on the connection
+/// its pane holds, without holding that connection open.
+pub(crate) struct Keeper {
+    connection: Weak<Connection>,
+    id: String,
+}
+
+impl Keeper {
+    /// Tell the relay to keep the shell past this connection (no reply);
+    /// fails when the connection is gone, and the relay ended it.
+    pub(crate) fn keep(self) -> Result<()> {
+        let connection = self
+            .connection
+            .upgrade()
+            .context("the terminal's connection is gone")?;
+        connection.send(&json!({"type": "terminal_keep", "id": "keep", "terminal": self.id}))
+    }
+}
+
 /// Reached as the machine was added (SSH, the tailnet, paired); the new
 /// connection must also advertise the capability before receiving *any*
 /// terminal request.
-async fn connect((target, identity): Target, unavailable: String) -> Result<Connection> {
+async fn connect((target, identity): Target, unavailable: String) -> Result<(Connection, Value)> {
     let (connection, hello) = on_own_thread(move || reach(&target, identity.as_ref())).await?;
-    eligible(connection, &hello, &unavailable)
+    Ok((eligible(connection, &hello, &unavailable)?, hello))
 }
 
 fn eligible(connection: Connection, hello: &Value, unavailable: &str) -> Result<Connection> {
@@ -189,7 +230,7 @@ async fn connect_for_request(
     target: Target,
     unavailable: String,
     _cx: &mut gpui_kit::AsyncApp,
-) -> Result<Connection> {
+) -> Result<(Connection, Value)> {
     #[cfg(test)]
     if let Some((connection, hello)) = _cx.update(|cx| {
         if cx.has_global::<TestTerminalConnections>() {
@@ -198,7 +239,7 @@ async fn connect_for_request(
             None
         }
     }) {
-        return eligible(connection, &hello, &unavailable);
+        return Ok((eligible(connection, &hello, &unavailable)?, hello));
     }
     connect(target, unavailable).await
 }
@@ -208,7 +249,7 @@ pub(super) async fn list_terminals(
     unavailable: String,
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<Vec<TerminalInfo>> {
-    let connection = connect_for_request(target, unavailable, cx).await?;
+    let (connection, _) = connect_for_request(target, unavailable, cx).await?;
     let (deadline, silent) = reply_deadline(cx);
     let reply = request(
         &connection,
@@ -236,7 +277,7 @@ pub(super) async fn close_terminal(
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<()> {
     ensure!(valid_id(id), "invalid terminal id");
-    let connection = connect_for_request(target, unavailable, cx).await?;
+    let (connection, _) = connect_for_request(target, unavailable, cx).await?;
     let (deadline, silent) = reply_deadline(cx);
     let reply = request(
         &connection,
@@ -259,23 +300,44 @@ pub(crate) async fn start_terminal(
     unavailable: String,
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<RelayTerminal> {
-    let connection = connect_for_request(target, unavailable, cx).await?;
+    let (connection, _) = connect_for_request(target, unavailable, cx).await?;
     let (deadline, silent) = reply_deadline(cx);
-    start_on(connection, start, deadline, &silent).await
+    start_on(connection, start, false, deadline, &silent).await
 }
 
+/// [`start_terminal`] for a terminal an agent asked for: opened leased
+/// when the machine's server leases them, so a shell whose answer is lost
+/// with this connection is ended there; its [`RelayTerminal::keeper`]
+/// keeps it once a pane shows it.
+pub(crate) async fn start_leased_terminal(
+    target: Target,
+    start: StartTerminal,
+    unavailable: String,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Result<RelayTerminal> {
+    let (connection, hello) = connect_for_request(target, unavailable, cx).await?;
+    let (deadline, silent) = reply_deadline(cx);
+    let lease = plain::supports_terminal_lease(&hello);
+    start_on(connection, start, lease, deadline, &silent).await
+}
+
+/// Open or attach `start` on `connection`; an open with `lease` asks for
+/// a leased shell.
 async fn start_on(
     connection: Connection,
     start: StartTerminal,
+    lease: bool,
     deadline: impl Future<Output = ()>,
     silent: &str,
 ) -> Result<RelayTerminal> {
     let (message, answer, size) = match &start {
-        StartTerminal::Open { cwd, rows, cols } => (
-            json!({"type": "terminal_open", "id": "open", "cwd": cwd, "rows": rows, "cols": cols}),
-            "terminal_opened",
-            Some((*rows, *cols)),
-        ),
+        StartTerminal::Open { cwd, rows, cols } => {
+            let mut open = json!({"type": "terminal_open", "id": "open", "cwd": cwd, "rows": rows, "cols": cols});
+            if lease {
+                open["lease"] = json!(true);
+            }
+            (open, "terminal_opened", Some((*rows, *cols)))
+        }
         StartTerminal::Attach(terminal) => {
             ensure!(valid_id(terminal), "invalid terminal id");
             (
@@ -301,8 +363,9 @@ async fn start_on(
         ensure!(terminal == id, "the relay attached a different terminal");
     }
     Ok(RelayTerminal {
-        connection,
+        connection: Rc::new(connection),
         id: id.into(),
+        leased: lease && matches!(start, StartTerminal::Open { .. }),
         serial: Cell::new(0),
         close: Cell::new(None),
         size: Cell::new(size),
@@ -498,6 +561,7 @@ mod tests {
                     rows: 24,
                     cols: 80,
                 },
+                false,
                 std::future::pending(),
                 "silent",
             ),
@@ -623,6 +687,7 @@ mod tests {
         let late = run(start_on(
             desktop,
             open,
+            false,
             async {
                 smol::Timer::after(Duration::from_millis(50)).await;
             },
@@ -651,6 +716,7 @@ mod tests {
             start_on(
                 desktop,
                 StartTerminal::Attach("existing".into()),
+                false,
                 std::future::pending(),
                 "silent",
             ),

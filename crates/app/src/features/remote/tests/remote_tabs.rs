@@ -365,7 +365,7 @@ fn a_lost_connection_shows_reconnecting_and_reattaches_with_a_fresh_snapshot(
     until(cx, "the reattach", |cx| !reconnecting(&tab, cx));
     assert_eq!(
         server.seen("attach", cx),
-        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true})]
+        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true, "panes": true})]
     );
     assert_eq!(named(&tab, cx).as_deref(), Some("hello"));
 }
@@ -480,7 +480,7 @@ fn a_hidden_tab_holds_its_session_once_and_not_when_it_is_gone(cx: &mut TestAppC
         until(cx, "the barrier", |cx| {
             !server.seen("attach", cx).is_empty()
         });
-        assert_eq!(server.seen("attach", cx), [wire::paged_attach("s2")]);
+        assert_eq!(server.seen("attach", cx), [wire::desktop_attach("s2")]);
         server.seen("hold", cx)
     };
     let list = |title: &str| vec![hibernated(SESSION, "agent"), session("s2", title)];
@@ -534,7 +534,7 @@ fn assert_reattached(tab: &Entity<SessionView>, server: &mut Server, cx: &mut Vi
     });
     assert_eq!(
         server.seen("attach", cx),
-        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true})]
+        vec![json!({"type": "attach", "session": SESSION, "historyPaging": true, "panes": true})]
     );
 }
 
@@ -629,7 +629,7 @@ fn reconnect_with_closed(cx: &mut TestAppContext, closed: SessionInfo, expected:
 fn a_hidden_reconnect_does_not_wake_a_sleeping_session_closed_with_undo(cx: &mut TestAppContext) {
     let mut closed = hibernated(SESSION, "agent");
     closed.closed = true;
-    reconnect_with_closed(cx, closed, &[wire::paged_attach("s2")]);
+    reconnect_with_closed(cx, closed, &[wire::desktop_attach("s2")]);
 }
 
 #[gpui_kit::test]
@@ -639,7 +639,7 @@ fn a_hidden_reconnect_still_attaches_an_awake_session_closed_with_undo(cx: &mut 
     reconnect_with_closed(
         cx,
         closed,
-        &[wire::paged_attach(SESSION), wire::paged_attach("s2")],
+        &[wire::desktop_attach(SESSION), wire::desktop_attach("s2")],
     );
 }
 
@@ -663,5 +663,8 @@ fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppC
     until(cx, "the fallback attach and snapshot", |cx| {
         !server.seen("attach", cx).is_empty() && !tab.read_with(cx, |tab, _| tab.reconnecting())
     });
-    assert_eq!(server.seen("attach", cx), vec![wire::paged_attach(SESSION)]);
+    assert_eq!(
+        server.seen("attach", cx),
+        vec![wire::desktop_attach(SESSION)]
+    );
 }

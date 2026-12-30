@@ -119,6 +119,8 @@ impl Listener {
                 return Err(error);
             }
         };
+        // Closing the file isn't enough: a process being spawned has a copy.
+        let _ = bind_lock.unlock();
         Ok(Self {
             inner,
             token,
@@ -385,6 +387,45 @@ fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A child started with fork holds a copy of every descriptor until it
+    /// execs, the bind lock's included: publishing ends the bind all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_bind_ends_while_a_child_forked_during_it_waits_to_exec() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = std::env::temp_dir().join(format!("gss-bind-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+        // The child says it forked, then waits for the word to exec.
+        let (forked, mut forked_seen) = UnixStream::pair().unwrap();
+        let (mut go, go_seen) = UnixStream::pair().unwrap();
+        let mut command = std::process::Command::new("/usr/bin/true");
+        // SAFETY: between fork and exec the closure only writes and reads its
+        // own sockets, which allocates nothing.
+        unsafe {
+            command.pre_exec(move || {
+                (&forked).write_all(b"f")?;
+                (&go_seen).read_exact(&mut [0])?;
+                Ok(())
+            });
+        }
+        let mut child = None;
+        let listener = Listener::bind_with_hook(&paths, || {
+            child = Some(std::thread::spawn(move || command.status()));
+            forked_seen.read_exact(&mut [0]).unwrap();
+        });
+        let binding = bind_in_progress(&paths);
+        go.write_all(b"g").unwrap();
+        assert!(child.unwrap().join().unwrap().unwrap().success());
+        drop(listener.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!binding, "the bind still looks in progress");
+    }
 
     #[test]
     fn only_the_right_token_opens_the_door() {

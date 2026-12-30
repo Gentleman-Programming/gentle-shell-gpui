@@ -2919,6 +2919,7 @@ done"#;
                         done_unseen,
                         seen_run: 0,
                         todo: None,
+                        opened_by: None,
                         _subscriptions: Vec::new(),
                     },
                 );
@@ -4465,6 +4466,7 @@ exec /bin/cat >/dev/null
                             path: None,
                             session_file: None,
                             conversation: 0,
+                            opened_by: None,
                             title: "Terminal".into(),
                             running: false,
                             needs_you: false,

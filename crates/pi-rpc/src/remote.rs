@@ -47,6 +47,7 @@ pub mod images;
 pub mod intercom;
 pub mod local;
 mod pairing;
+pub mod pane;
 pub mod phone_serve;
 pub mod plain;
 pub mod proxy;
