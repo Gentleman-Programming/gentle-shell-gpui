@@ -44,6 +44,7 @@ pub mod agents;
 pub mod center;
 pub mod details;
 pub mod letters;
+pub mod pages;
 pub mod recent;
 pub mod streams;
 
@@ -276,6 +277,8 @@ struct Peer {
     relay: Connection,
     /// Its server opens its ports (`plain::runs_tcp`).
     tcp: bool,
+    /// Its server says its pages (`plain::lists_pages`).
+    pages: bool,
     bot_definitions: bool,
     bot_assignments: bool,
     bot_assignment_replies: bool,
@@ -379,6 +382,12 @@ impl Link {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "the machine's server is too old to say its theme".into(),
+                    ));
+                }
+                if message["type"] == "pages" && !peer.pages {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "the machine's server is too old to say its pages".into(),
                     ));
                 }
                 let allowed = match message["type"].as_str() {
@@ -1413,6 +1422,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 *link.connection.lock().unwrap() = Some(Peer {
                     relay: connection,
                     tcp: plain::runs_tcp(&hello),
+                    pages: plain::lists_pages(&hello),
                     bot_definitions: wire::supports_bot_definitions(&hello),
                     bot_assignments: wire::supports_bot_assignments(&hello),
                     bot_assignment_replies: hello["botAssignmentReplies"] == true,

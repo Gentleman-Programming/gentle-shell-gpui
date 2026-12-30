@@ -21,6 +21,9 @@ use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
 use serde_json::{Value, json};
 
+mod project;
+use project::ProjectServer;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A temporary home for the server's state and a stand-in agent; the
@@ -5923,87 +5926,6 @@ fn phone_pages(phone: u16, prefix: &str) -> Value {
     serde_json::from_str(&body(&answer)).unwrap()
 }
 
-/// A project's own web server, a process working in its folder: this test
-/// binary again, running [`project_server`]. It ends when dropped, or with
-/// this process (its stdin closes).
-struct ProjectServer {
-    child: std::process::Child,
-    port: u16,
-}
-
-/// The file in a folder that makes [`project_server`] serve there; `quiet` in
-/// it, it never answers.
-const SERVES: &str = "serves";
-
-impl ProjectServer {
-    fn start(folder: &std::path::Path, quiet: bool) -> Self {
-        std::fs::create_dir_all(folder).unwrap();
-        std::fs::write(folder.join(SERVES), if quiet { "quiet" } else { "" }).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["project_server", "--exact", "--nocapture"])
-            // An argument no page may show.
-            .arg("token=hunter2")
-            .current_dir(folder)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut server = Self { child, port: 0 };
-        let port = || {
-            std::fs::read_to_string(folder.join("port"))
-                .ok()?
-                .parse()
-                .ok()
-        };
-        wait_for("the project's server", Duration::from_secs(30), || {
-            port().is_some()
-        });
-        server.port = port().unwrap();
-        server
-    }
-}
-
-impl Drop for ProjectServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Not a test of its own: a [`ProjectServer`]'s process, in a folder with
-/// [`SERVES`]; nothing anywhere else.
-#[test]
-fn project_server() {
-    let Ok(how) = std::fs::read_to_string(SERVES) else {
-        return;
-    };
-    std::thread::spawn(|| {
-        let _ = std::io::stdin().read_to_end(&mut Vec::new());
-        std::process::exit(0);
-    });
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    std::fs::write(
-        "port.new",
-        listener.local_addr().unwrap().port().to_string(),
-    )
-    .unwrap();
-    std::fs::rename("port.new", "port").unwrap();
-    let mut open = Vec::new();
-    for socket in listener.incoming() {
-        let mut socket = socket.unwrap();
-        if how == "quiet" {
-            open.push(socket);
-            continue;
-        }
-        let (mut head, mut byte) = (Vec::new(), [0u8]);
-        while !head.ends_with(b"\r\n\r\n") && socket.read_exact(&mut byte).is_ok() {
-            head.push(byte[0]);
-        }
-        let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-    }
-}
-
 /// The routes of phone access to the pages are let in to as any other of its
 /// API: nobody else learns of a page nor gets a link.
 #[test]
@@ -6015,6 +5937,7 @@ fn only_who_phone_access_lets_in_gets_the_pages_or_a_link() {
     let client = serve(&scratch, phone, gateway, &[], &[("HOME", home)]);
     let prefix = prefix_of(&client);
     let (list, link) = ("GET /api/pages", "POST /api/page-link");
+    let (machines, theirs) = ("GET /api/page-machines", "GET /api/pages?machine=x");
     let sent = json!({"port": up, "path": "/"}).to_string();
     let json = "Content-Type: application/json\r\n";
     let other = format!("Tailscale-User-Login: you@example.com\r\n{json}");
@@ -6025,14 +5948,19 @@ fn only_who_phone_access_lets_in_gets_the_pages_or_a_link() {
     for (expected, asked, prefix, more) in [
         (403, list, &prefix, json),
         (403, link, &prefix, json),
+        (403, machines, &prefix, json),
+        (403, theirs, &prefix, json),
         (403, list, &prefix, &*other),
         (403, link, &prefix, &*other),
+        (403, machines, &prefix, &*other),
+        (404, machines, &nowhere, AS_OWNER),
         (404, list, &nowhere, AS_OWNER),
         (404, link, &nowhere, AS_OWNER),
         (403, link, &prefix, &*elsewhere),
         (403, link, &prefix, &*origin),
         (415, link, &prefix, plain),
         (405, "POST /api/pages", &prefix, AS_OWNER),
+        (405, "POST /api/page-machines", &prefix, AS_OWNER),
         (405, "GET /api/page-link", &prefix, AS_OWNER),
     ] {
         let answer = phone_says(phone, prefix, asked, more, &sent);

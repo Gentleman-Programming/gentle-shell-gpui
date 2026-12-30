@@ -75,6 +75,14 @@
 //!   ([`crate::pages_found`]), `{pages:[{project,command,port}],why}`:
 //!   `command` `null` when it isn't known, `why` some may be missing or all
 //!   are, else `null`. It may take up to 30 s.
+//! - `GET /api/page-machines`: the other machines of the host's list, in its
+//!   order, `{machines:[{id,name,os,reason}]}`: `reason` only when no page of
+//!   it opens now (`paired`, `out-of-reach`, `too-old`). None while no link
+//!   opens. It waits for none of them.
+//! - `GET /api/pages?machine=<id>`: the pages that one says its projects
+//!   serve, as above, within 8 s ([`crate::gateway::Gate::pages_of`]), and
+//!   `reason` when it couldn't be asked: those, `machine` (not in the list)
+//!   or `late`.
 //! - `POST /api/page-link` `{machine,port,path,replace}` (`machine` this one
 //!   without it, `path` `/`, `replace` optional), as `page_link`: `{url}`, which opens that page once and within a
 //!   minute through the gateway ([`crate::gateway::Gate::link`]), a secret
@@ -121,7 +129,7 @@ use pi_rpc::remote::proxy::{Identity, WebProxy};
 use serde_json::{Value, json};
 
 use crate::host::Server;
-use crate::hub::{Failure, Hub};
+use crate::hub::{Failure, Hub, THIS};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
 
@@ -1275,7 +1283,10 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
         ("POST", "/api/restart") => restart(hub, &request),
-        ("GET", "/api/pages") => pages(auth),
+        ("GET", "/api/pages") => pages(auth, &request),
+        ("GET", "/api/page-machines") => {
+            server(auth).map(|server| json!({"machines": server.page_machines()}))
+        }
         ("POST", "/api/page-link") => page_link(auth, &request),
         (
             _,
@@ -1293,7 +1304,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/session-details" | "/api/pages" | "/api/page-link")
+        | (_, "/api/session-details" | "/api/pages" | "/api/page-machines" | "/api/page-link")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
@@ -1756,16 +1767,20 @@ fn server(auth: &Auth) -> Result<Arc<Server>, (u16, String)> {
     auth.server.upgrade().ok_or_else(stopping)
 }
 
-/// `GET /api/pages`: the pages this machine's projects serve, and why some
-/// may be missing.
-fn pages(auth: &Auth) -> Answer {
-    let found = server(auth)?.find_pages();
-    let pages: Vec<Value> = found
-        .pages
-        .iter()
-        .map(|page| json!({"project": page.project, "command": page.command, "port": page.port}))
-        .collect();
-    Ok(json!({"pages": pages, "why": found.why}))
+/// `GET /api/pages[?machine=<id>]`: the pages the projects of this machine, or
+/// of another of the list, serve, and why some may be missing.
+fn pages(auth: &Auth, request: &Request) -> Answer {
+    let server = server(auth)?;
+    let (found, reason) = match request.query("machine") {
+        None | Some(THIS) => (server.find_pages(), None),
+        Some(machine) => server.pages_of(machine),
+    };
+    let pages: Vec<Value> = found.pages.iter().map(wire::ServedPage::to_json).collect();
+    let mut said = json!({"pages": pages, "why": found.why});
+    if let Some(reason) = reason {
+        said["reason"] = json!(reason);
+    }
+    Ok(said)
 }
 
 /// `POST /api/page-link` `{machine, port, path, replace}`: a link to that page,

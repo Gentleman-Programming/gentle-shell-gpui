@@ -10,7 +10,8 @@
 //! `"tcp": true` (it opens byte streams to its loopback ports for them,
 //! said to no one else, [`runs_tcp`]), `"linkMachines": true` (it makes
 //! links to pages of the machines of its list, said to them too,
-//! [`links_machines`]), `"terminalSessions": true`
+//! [`links_machines`]), `"pages": true` (it says which pages its projects
+//! serve, said to them too, [`lists_pages`]), `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
 //! [`supports_terminal_sessions`]), the system it runs on
 //! (`"os"`, [`server_os`]) and whether it keeps the machine list (`"host"`,
@@ -113,6 +114,13 @@ pub fn runs_tcp(hello: &Value) -> bool {
 /// instead.
 pub fn links_machines(hello: &Value) -> bool {
     hello["linkMachines"] == true
+}
+
+/// Whether the server whose `hello` this is says which pages its machine's
+/// projects serve, for this client (`pages`, `"pages": true`): one that
+/// doesn't say so answers "unknown message type".
+pub fn lists_pages(hello: &Value) -> bool {
+    hello["pages"] == true
 }
 
 /// Whether the server whose `hello` this is opens terminals for the
@@ -254,6 +262,16 @@ mod tests {
         assert!(!links_machines(&hello), "a server from before them");
         hello["linkMachines"] = json!(true);
         assert!(links_machines(&hello));
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_lists_its_pages() {
+        let mut hello = hello();
+        assert!(!lists_pages(&hello), "a server from before them");
+        hello["pages"] = json!("yes");
+        assert!(!lists_pages(&hello));
+        hello["pages"] = json!(true);
+        assert!(lists_pages(&hello));
     }
 
     #[test]

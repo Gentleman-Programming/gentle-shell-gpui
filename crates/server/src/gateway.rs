@@ -182,17 +182,23 @@ use pi_rpc::remote::phone_serve::gateway_ports;
 use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{OpenPage, PageAt};
 use ring::hmac;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use self::pages::Pages;
 
+use crate::hub::pages::NoPages;
 use crate::hub::streams::{NoStream, RemoteStream};
 use crate::hub::{Hub, THIS};
+use crate::pages_found::Found;
 use crate::web::{self, Door, Listener, Request, Slot};
 
 /// The port the gateway listens on unless told another; the next three too
 /// ([`gateway_ports`]).
 pub const DEFAULT_PORT: u16 = 47474;
+
+/// How long another machine has to say its pages: long enough for a busy one
+/// to look for them, and for someone to wait looking at the phone.
+const PAGES_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Why this machine's port isn't opened as a page: a service of its own has
 /// it. None for any other.
@@ -216,6 +222,14 @@ pub fn own_port(port: u16, phone: u16, links: &[u16], own: &OwnPort) -> Option<(
         return Some((Reason::Links, why.into()));
     }
     own(port)
+}
+
+/// Whether every port is refused now, as which one the desktop app's device
+/// hub has can't be read ([`Reason::DevicesUnread`]).
+pub fn opens_none(own: &OwnPort) -> bool {
+    // A service's own port gives its own reason: of these, at most three
+    // are one's (the tailnet's, the agents' and the pairing host's).
+    (1..=4).any(|port| matches!(own(port), Some((Reason::DevicesUnread, _))))
 }
 
 /// Why a link isn't opened, as the page that says so knows it: only its
@@ -472,6 +486,15 @@ fn no_stream(target: &Target, why: NoStream) -> Refused {
             format!("{machine} can't be reached: it did not answer in time"),
         ),
     }
+}
+
+/// [`no_stream`] for `machine` itself, whatever its port.
+fn no_machine(machine: &str, why: NoStream) -> Refused {
+    let target = Target {
+        machine: machine.into(),
+        port: 0,
+    };
+    no_stream(&target, why)
 }
 
 /// How the cookies that name a listener's preview begin; `_<listener>`
@@ -1179,12 +1202,46 @@ impl Gate {
         self.previewable(&here(port)).is_ok()
     }
 
-    /// Whether every port is refused now, as which one the desktop app's
-    /// device hub has can't be read ([`Reason::DevicesUnread`]).
+    /// Whether it opens no port of this machine now ([`opens_none`]).
     pub fn opens_none(&self) -> bool {
-        // A service's own port gives its own reason: of these, at most three
-        // are one's (the tailnet's, the agents' and the pairing host's).
-        (1..=4).any(|port| matches!((self.own)(port), Some((Reason::DevicesUnread, _))))
+        opens_none(&self.own)
+    }
+
+    /// The machines of `list`, the host's, but this one, in its order, as the
+    /// phone gets them: `id`, `name`, `os` once known, and the `reason` no
+    /// page of it opens now, if any.
+    pub fn machines(&self, list: &[Value]) -> Vec<Value> {
+        let Ok(hub) = self.hub() else {
+            return Vec::new();
+        };
+        let others = hub.others(list).into_iter().map(|other| {
+            let mut machine = json!({"id": other.id, "name": other.name, "os": other.os});
+            if let Some(why) = other.closed {
+                machine["reason"] = json!(no_machine(&other.id, why).0.code());
+            }
+            machine
+        });
+        others.collect()
+    }
+
+    /// The pages `machine`, another of the list, says its projects serve,
+    /// within [`PAGES_DEADLINE`]; why it didn't.
+    pub fn pages_of(&self, machine: &str) -> Result<Found, (Reason, String)> {
+        let found = self
+            .hub()
+            .map_err(NoPages::Machine)
+            .and_then(|hub| hub.pages(machine, PAGES_DEADLINE));
+        found.map_err(|why| match why {
+            NoPages::Machine(why) => no_machine(machine, why),
+            NoPages::Late => (
+                Reason::Late,
+                format!(
+                    "{} did not say its pages within {PAGES_DEADLINE:?}: ask again, or type the \
+                     port by hand",
+                    web::for_log(machine)
+                ),
+            ),
+        })
     }
 
     /// Whether `target` may be previewed; why not.

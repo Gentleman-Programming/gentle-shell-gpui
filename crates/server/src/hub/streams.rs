@@ -90,8 +90,9 @@ const LOST: &str = "the connection to that machine was lost";
 const UNANSWERED: &str = "that machine did not open the stream";
 
 /// Why a connection ended when its server said something of a stream that
-/// isn't as the relay says it.
-const MALFORMED: &str = "that machine's answer was malformed";
+/// isn't as the relay says it, or why its pages aren't known
+/// ([`super::pages`]).
+pub(super) const MALFORMED: &str = "that machine's answer was malformed";
 
 /// Why a stream's reader fails once the hub lets its machine go.
 const LET_GO: &str = "the hub no longer follows that machine";
@@ -141,7 +142,7 @@ impl NoStream {
 }
 
 /// `text` as a server said it, cut at [`SAID`] characters.
-fn said(text: &str) -> String {
+pub(super) fn said(text: &str) -> String {
     text.chars().take(SAID).collect()
 }
 
@@ -184,7 +185,7 @@ impl Hub {
         self.other(machine).map(drop)
     }
 
-    fn other(&self, machine: &str) -> Result<Arc<Link>, NoStream> {
+    pub(super) fn other(&self, machine: &str) -> Result<Arc<Link>, NoStream> {
         if machine == THIS {
             return Err(NoStream::Unknown);
         }

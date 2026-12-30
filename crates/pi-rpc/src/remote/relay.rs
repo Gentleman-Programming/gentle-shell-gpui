@@ -195,6 +195,10 @@
 //!   `{"type":"tcp_close","stream":"…"}` closes it. Each of these accepts
 //!   no other field. Every stream of a client closes when its connection
 //!   does.
+//! - To a server whose `hello` says `"pages": true`
+//!   ([`super::plain::lists_pages`]), from the same clients, refused alike:
+//!   `{"type":"pages","id":"…"}`, and no other field, asks which pages its
+//!   machine's projects serve, answered `pages`.
 //! - To a server, from a client on its own machine only, its pairing host
 //!   (paired devices, a phone's way in): `{"type":"host"}` asks how it
 //!   stands and `{"type":"host","enabled":true,"address":"0.0.0.0","port":47470}`
@@ -380,6 +384,10 @@
 //!   ([`TCP_CLOSED`], [`TCP_PORT_CLOSED`], [`TCP_PORT_CLOSED_EARLY`]: what
 //!   came is all the port sent) or a failure, any other reason
 //!   ([`tcp_closed_cleanly`]). Read with [`parse_tcp_reply`].
+//! - `{"type":"pages","id":"…","pages":[{"project":"coffee-shop","command":"vite","port":5173}],"why":null}`:
+//!   the pages asked for as `id` ([`ServedPage`]), on ports `tcp_open` takes,
+//!   and why some may be missing, or all are. Read with [`parse_pages`],
+//!   bounded.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed. An `attach`
 //!   refused because its backend stopped may also carry the same optional
@@ -472,6 +480,14 @@ pub const TCP_WINDOW: usize = 1024 * 1024;
 /// them: at most [`TCP_WINDOW`] less [`TCP_CHUNK`], so a sender waiting
 /// for room is always told once what it sent was taken.
 pub const TCP_ACK_STEP: usize = 64 * 1024;
+
+/// The most pages read of a `pages`: the first ones.
+pub const PAGES_LIMIT: usize = 100;
+
+/// The most characters read of a page's project or command, and of why some
+/// may be missing: the rest is cut.
+const PAGE_TEXT_LIMIT: usize = 200;
+const PAGES_WHY_LIMIT: usize = 600;
 
 /// Why a TCP stream ended (`tcp_closed`'s reason, or its reader's error)
 /// when more of its data came than its window allows.
@@ -797,6 +813,10 @@ pub enum DeviceMessage {
         reach: String,
     },
     Devices,
+    /// Which pages this machine's projects serve.
+    Pages {
+        id: String,
+    },
     /// Make a link to `path` on what `machine` of the list, or this one,
     /// serves on `port`, in the place of the page at `replace` when given.
     PageLink {
@@ -2622,6 +2642,11 @@ impl DeviceMessage {
                     Some(on) => Some(on.as_bool().ok_or("shareLinks must be true or false")?),
                 },
             },
+            "pages" => {
+                let id = id(message, "id")?;
+                only_fields(message, 2, "pages accepts only type and id")?;
+                Self::Pages { id }
+            }
             "page_link" => Self::PageLink {
                 id: id(message, "id")?,
                 machine: match &message["machine"] {
@@ -3451,6 +3476,69 @@ pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
 /// longer.
 pub fn share_links(on: bool) -> Value {
     json!({"type": "web", "shareLinks": on})
+}
+
+/// `pages`, to a server: which pages its machine's projects serve.
+pub fn pages(id: &str) -> Value {
+    json!({"type": "pages", "id": id})
+}
+
+/// A web server of one of a machine's projects, as another machine or the
+/// phone may see it: no process, folder nor command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedPage {
+    /// Its project's name.
+    pub project: String,
+    /// What it runs, by its short name (`vite`), when that is known.
+    pub command: Option<String>,
+    pub port: u16,
+}
+
+impl ServedPage {
+    pub fn to_json(&self) -> Value {
+        json!({"project": self.project, "command": self.command, "port": self.port})
+    }
+
+    /// Its texts cut at [`PAGE_TEXT_LIMIT`]; none when a field isn't as it
+    /// must be, any other one passed over.
+    fn parse(page: &Value) -> Option<Self> {
+        let project = page["project"].as_str().filter(|name| !name.is_empty())?;
+        let command = match &page["command"] {
+            Value::Null => None,
+            command => Some(cut(command.as_str()?, PAGE_TEXT_LIMIT)),
+        };
+        let port = page["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+        (port > 0).then(|| Self {
+            project: cut(project, PAGE_TEXT_LIMIT),
+            command,
+            port,
+        })
+    }
+}
+
+/// The first `limit` characters of `text`.
+fn cut(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// `pages`, from a server: those asked for as `id`, and why some may be
+/// missing.
+pub fn served_pages(id: &str, pages: &[ServedPage], why: Option<&str>) -> Value {
+    let pages: Vec<Value> = pages.iter().map(ServedPage::to_json).collect();
+    json!({"type": "pages", "id": id, "pages": pages, "why": why})
+}
+
+/// A `pages` message read back: its first [`PAGES_LIMIT`] good pages, a bad
+/// one left out alone, and why some may be missing, cut at
+/// [`PAGES_WHY_LIMIT`]; none for any other message.
+pub fn parse_pages(message: &Value) -> Option<(Vec<ServedPage>, Option<String>)> {
+    if message["type"] != "pages" {
+        return None;
+    }
+    let pages = message["pages"].as_array()?.iter();
+    let pages = pages.filter_map(ServedPage::parse).take(PAGES_LIMIT);
+    let why = message["why"].as_str().map(|why| cut(why, PAGES_WHY_LIMIT));
+    Some((pages.collect(), why))
 }
 
 /// `page_link`, to a server: make a link to `path` on what `machine` of its
@@ -5807,6 +5895,84 @@ mod tests {
                 panic!("{read:?} refused");
             };
             assert_eq!(parsed.path(), path);
+        }
+    }
+
+    /// A machine's pages are asked for with an id alone, and read back as
+    /// sent: each its project, command and port, never anything else it
+    /// carries. A bad one is left out alone, and neither how many there are
+    /// nor how long a text is goes past its bound.
+    #[test]
+    fn a_machine_s_pages_are_read_field_by_field_and_bounded() {
+        assert!(matches!(
+            DeviceMessage::parse(&pages("p1")),
+            Ok(DeviceMessage::Pages { id }) if id == "p1"
+        ));
+        for bad in [
+            json!({"type": "pages"}),
+            json!({"type": "pages", "id": "p1", "machine": "ssh://me@box"}),
+        ] {
+            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+        }
+        let page = |project: &str, command: Option<&str>, port| ServedPage {
+            project: project.into(),
+            command: command.map(str::to_string),
+            port,
+        };
+        let good = [page("shop", Some("vite"), 5173), page("docs", None, 65535)];
+        let sent = served_pages("p1", &good, Some("a folder doesn't answer"));
+        assert_eq!(
+            sent,
+            json!({"type": "pages", "id": "p1", "why": "a folder doesn't answer", "pages": [
+                {"project": "shop", "command": "vite", "port": 5173},
+                {"project": "docs", "command": null, "port": 65535}]})
+        );
+        let why = Some("a folder doesn't answer".to_string());
+        assert_eq!(parse_pages(&sent), Some((good.to_vec(), why)));
+
+        let read = |page: Value| {
+            let kept = json!({"project": "kept", "port": 1});
+            let sent = json!({"type": "pages", "pages": [page, kept], "why": 7});
+            let (mut pages, why) = parse_pages(&sent).unwrap();
+            assert_eq!((pages.pop(), why), (Some(page_kept()), None));
+            pages.pop()
+        };
+        fn page_kept() -> ServedPage {
+            ServedPage {
+                project: "kept".into(),
+                command: None,
+                port: 1,
+            }
+        }
+        for bad in [
+            json!("shop"),
+            json!({"command": "vite", "port": 1}),
+            json!({"project": "", "port": 1}),
+            json!({"project": 1, "port": 1}),
+            json!({"project": "shop", "command": ["vite"], "port": 1}),
+            json!({"project": "shop"}),
+            json!({"project": "shop", "port": "1"}),
+            json!({"project": "shop", "port": 0}),
+            json!({"project": "shop", "port": 65536}),
+        ] {
+            assert_eq!(read(bad.clone()), None, "{bad}");
+        }
+        let long = "é".repeat(PAGE_TEXT_LIMIT + 1);
+        let longest = &long[..PAGE_TEXT_LIMIT * 2];
+        assert_eq!(
+            read(json!({"project": long, "command": long, "port": 2, "pid": 7})),
+            Some(page(longest, Some(longest), 2))
+        );
+        let many = vec![good[0].clone(); PAGES_LIMIT + 1];
+        let sent = served_pages("p1", &many, Some(&"y".repeat(PAGES_WHY_LIMIT + 1)));
+        let (pages, why) = parse_pages(&sent).unwrap();
+        assert_eq!(pages.len(), PAGES_LIMIT);
+        assert_eq!(why, Some("y".repeat(PAGES_WHY_LIMIT)));
+        for other in [
+            json!({"type": "pages", "pages": 7}),
+            json!({"type": "error", "pages": []}),
+        ] {
+            assert_eq!(parse_pages(&other), None, "{other}");
         }
     }
 
