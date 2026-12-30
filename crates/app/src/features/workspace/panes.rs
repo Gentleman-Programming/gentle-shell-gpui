@@ -284,10 +284,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Another machine's agent: its files, pages and devices are there.
+        // Another machine's agent: its files, local servers and devices are
+        // there. A web page is the same from here.
         if session.read(cx).is_remote() {
             match event {
-                SessionEvent::OpenFile { .. } | SessionEvent::OpenWeb(_) => {
+                SessionEvent::OpenFile { .. } => {
+                    self.refuse_for_remote(Some(session), window, cx);
+                    return;
+                }
+                SessionEvent::OpenWeb(url) if gentle_core::web::loopback_url(url).is_some() => {
                     self.refuse_for_remote(Some(session), window, cx);
                     return;
                 }
@@ -348,10 +353,16 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
-            SessionEvent::RanSsh(to) => {
+            SessionEvent::UserWrote => {
                 if let Some((view, _)) = &self.command_center {
                     let key = SessionKey::Pane(id);
-                    view.update(cx, |view, cx| view.ran_ssh(&key, to, cx));
+                    view.update(cx, |view, cx| view.user_wrote(&key, cx));
+                }
+            }
+            SessionEvent::RanSsh { to, sessions } => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
                 }
             }
             SessionEvent::Settled { message, refused } => {
@@ -930,25 +941,25 @@ impl Workspace {
             } else {
                 crate::cli::default_cwd()
             };
-            window.push_notification(
-                Notification::warning(format!(
-                    "{} {}. {} {} {} {}",
-                    language::text(cx, "workspace.restore.missing.prefix"),
-                    saved.cwd.display(),
-                    language::text(
-                        cx,
-                        match saved.kind {
-                            PaneKind::History => "workspace.restore.missing.git",
-                            PaneKind::Tower => "workspace.restore.missing.tower",
-                            _ => "workspace.restore.missing.terminal",
-                        }
-                    ),
-                    language::text(cx, "workspace.restore.missing.opened_in"),
-                    instead.display(),
-                    language::text(cx, "workspace.restore.missing.instead")
-                )),
-                cx,
-            );
+            let note = Notification::warning(format!(
+                "{} {}. {} {} {} {}",
+                language::text(cx, "workspace.restore.missing.prefix"),
+                saved.cwd.display(),
+                language::text(
+                    cx,
+                    match saved.kind {
+                        PaneKind::History => "workspace.restore.missing.git",
+                        PaneKind::Tower => "workspace.restore.missing.tower",
+                        _ => "workspace.restore.missing.terminal",
+                    }
+                ),
+                language::text(cx, "workspace.restore.missing.opened_in"),
+                instead.display(),
+                language::text(cx, "workspace.restore.missing.instead")
+            ));
+            // At launch the shown tab is restored while the window is being
+            // built, before it has the root that shows notifications.
+            window.defer(cx, move |window, cx| window.push_notification(note, cx));
             instead
         };
         let id = match saved.kind {

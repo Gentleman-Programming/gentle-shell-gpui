@@ -275,10 +275,8 @@ pub enum Failure {
 
 struct Peer {
     relay: Connection,
-    /// Its server opens its ports (`plain::runs_tcp`).
+    /// Its server opens its ports, and says its pages (`plain::runs_tcp`).
     tcp: bool,
-    /// Its server says its pages (`plain::lists_pages`).
-    pages: bool,
     bot_definitions: bool,
     bot_assignments: bool,
     bot_assignment_replies: bool,
@@ -384,7 +382,7 @@ impl Link {
                         "the machine's server is too old to say its theme".into(),
                     ));
                 }
-                if message["type"] == "pages" && !peer.pages {
+                if message["type"] == "pages" && !peer.tcp {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "the machine's server is too old to say its pages".into(),
@@ -1243,7 +1241,7 @@ impl Hub {
     fn spawn(self: &Arc<Self>, id: String, name: String, target: Target) {
         let (wake, woken) = mpsc::channel();
         let link = Arc::new(Link {
-            pools: Arc::new(streams::Pools::of(&id)),
+            pools: Arc::new(streams::Pools::new()),
             id,
             name: Mutex::new(name),
             target,
@@ -1422,7 +1420,6 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 *link.connection.lock().unwrap() = Some(Peer {
                     relay: connection,
                     tcp: plain::runs_tcp(&hello),
-                    pages: plain::lists_pages(&hello),
                     bot_definitions: wire::supports_bot_definitions(&hello),
                     bot_assignments: wire::supports_bot_assignments(&hello),
                     bot_assignment_replies: hello["botAssignmentReplies"] == true,

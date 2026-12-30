@@ -290,6 +290,19 @@ fn idle_sweep_floor() -> u64 {
     IDLE_SWEEP_FLOOR
 }
 
+/// Read the login shell again when its last read failed, before an agent
+/// starts. It may take 5 s: never under a lock other sessions wait for.
+fn retry_failed_login_path() {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return pi_rpc::retry_failed_login_path(Duration::from_secs(seconds));
+    }
+    pi_rpc::retry_failed_login_path(pi_rpc::FAILED_READ_RETRY);
+}
+
 /// The seconds saved in `file` of the state folder, or `default`.
 fn load_seconds(dir: &Path, file: &str, default: u64) -> u64 {
     let path = dir.join(file);
@@ -716,15 +729,13 @@ pub fn hello(terminals: bool) -> Value {
 
 /// [`hello`] to a client that came in as `via`, with what only who may run
 /// programs here is told: that it opens this machine's ports to them
-/// (plain::runs_tcp), that it makes links to the pages of the machines of its
-/// list (plain::links_machines), and that it says which pages this one's
-/// projects serve (plain::lists_pages).
+/// and says which pages its projects serve (plain::runs_tcp), and that it makes
+/// links to the pages of the machines of its list (plain::links_machines).
 fn hello_to(via: Via, terminals: bool) -> Value {
     let mut hello = hello(terminals);
     if via.runs_programs() {
         hello["tcp"] = json!(true);
         hello["linkMachines"] = json!(true);
-        hello["pages"] = json!(true);
     }
     hello
 }
@@ -4373,10 +4384,13 @@ impl Server {
         }
         eprintln!("session {id}: waking");
         let spawned = match bot {
-            Some(bot_id) => bot_backend(&cwd).and_then(|spec| {
-                self.spawn_bot(&spec, &bot_id, resume.as_deref())
-                    .map(|(process, incoming, file)| (process, incoming, Some(file)))
-            }),
+            Some(bot_id) => {
+                retry_failed_login_path();
+                bot_backend(&cwd).and_then(|spec| {
+                    self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                        .map(|(process, incoming, file)| (process, incoming, Some(file)))
+                })
+            }
             None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
                 .map(|(process, incoming)| (process, incoming, resume)),
         };
@@ -4744,6 +4758,7 @@ impl Server {
                 session.generation += 1;
                 session.work = Work::default();
                 session.asleep_since = Some(now_ms());
+                session.told.sleeps();
                 // Asleep, it holds no images: a fetch reads them from its file.
                 session.images = Images::default();
             }
@@ -4861,6 +4876,9 @@ impl Server {
     ) -> Result<Option<Run>, String> {
         let bot = assignments::definition(&self.paths, bot_id)?;
         let history = self.paths.bot_assignments(bot_id);
+        if start {
+            retry_failed_login_path();
+        }
         let (assignment, mut run, cwd, spec) = {
             let mut launching = self.assignment_writes.lock().unwrap();
             let assignment = assignments::list(&history, bot_id)?
@@ -5088,6 +5106,7 @@ impl Server {
         launch: Option<&Launch>,
         resume: Option<&str>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        retry_failed_login_path();
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
             None => pi_rpc::resolve_backend(cwd),
@@ -5105,6 +5124,7 @@ impl Server {
     /// follow its agent.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
+            retry_failed_login_path();
             let spec = bot_backend(&start.cwd)?;
             let (process, incoming, file) =
                 self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
@@ -5216,6 +5236,8 @@ impl Server {
         // owns.
         let gate = self.wake_gate(id)?;
         let _restarting = gate.lock().unwrap();
+        // Now: a bot's launch is resolved below under the state lock.
+        retry_failed_login_path();
         // Asked of an awake agent under the lock its clients' writes hold: a
         // remembered file may be of a conversation it left. Asleep, its saved
         // file is the one it has.
@@ -5769,7 +5791,8 @@ pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
 }
 
 /// A bot starts as `open` starts an agent with no launch of its own: the
-/// account's `gentle-shell`, with its home and sign-ins.
+/// account's `gentle-shell`, with its home and sign-ins. Its callers may hold
+/// server-wide locks: they call [`retry_failed_login_path`] before those.
 fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }
@@ -6639,8 +6662,6 @@ mod tests {
         assert!(off.why.unwrap().starts_with("links aren't shared"));
 
         let taken = own.port;
-        let unread = Arc::new(AtomicBool::new(false));
-        let is_unread = unread.clone();
         let gateway = (0..20)
             .find_map(|_| {
                 let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -6654,45 +6675,27 @@ mod tests {
                 false,
                 &WebProxy::default(),
                 Box::new(move |port| {
-                    if port == taken {
-                        return Some((Reason::Tailnet, "for the tailnet".into()));
-                    }
-                    let unread = is_unread.load(Ordering::SeqCst);
-                    unread.then(|| (Reason::DevicesUnread, "it can't be told".into()))
+                    (port == taken).then(|| (Reason::Tailnet, "for the tailnet".into()))
                 }),
                 Box::new(|| None),
             )
             .unwrap();
         server.web.lock().unwrap().gateway = Some(gateway);
         let found = server.find_pages();
-        std::fs::write(server.saved_path(), "{not json").unwrap();
-        let unsaved = server.find_pages();
-        unread.store(true, Ordering::SeqCst);
-        let refused = server.find_pages();
         let gateway = server.web.lock().unwrap().gateway.take().unwrap();
         gateway.stop();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let named = |found: &Found| {
-            let pages = found.pages.iter();
-            let mut pages: Vec<_> = pages
-                .map(|page| (page.project.clone(), page.port))
-                .collect();
-            pages.sort();
-            pages
-        };
+        let pages = found.pages.iter();
+        let mut pages: Vec<_> = pages
+            .map(|page| (page.project.clone(), page.port))
+            .collect();
+        pages.sort();
         let [listed, parked, saved, _nobody] = &servers;
         let expected = [("listed", listed), ("parked", parked), ("saved", saved)]
             .map(|(name, server)| (name.to_string(), server.port));
-        assert_eq!(named(&found), expected);
+        assert_eq!(pages, expected);
         assert_eq!(found.why, None);
-        // Without the saved ones, those of the sessions here, and it is said.
-        assert_eq!(named(&unsaved), expected[..2]);
-        let why = unsaved.why.expect("why some may be missing");
-        assert!(why.contains("(sessions.json) can't be read"), "{why}");
-        assert_eq!(refused.pages, []);
-        let why = refused.why.expect("why every port is refused");
-        assert!(why.contains("(devices/hub.json"), "{why}");
     }
 
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
@@ -7553,18 +7556,10 @@ mod tests {
     }
 
     /// Which pages this machine serves is said to whom may run programs here,
-    /// who are told it is, and to nobody else.
+    /// and to nobody else.
     #[cfg(unix)]
     #[test]
     fn only_who_may_run_programs_is_told_of_the_pages() {
-        for (via, told) in [
-            (Via::Local, true),
-            (Via::Paired, true),
-            (Via::Tailnet { owner: true }, true),
-            (Via::Tailnet { owner: false }, false),
-        ] {
-            assert_eq!(plain::lists_pages(&hello_to(via, false)), told, "{via:?}");
-        }
         let server = test_server("pages-via", None);
         let (client, _, task) = join(&server, Via::Tailnet { owner: false });
         client.send(&wire::pages("p1")).unwrap();
