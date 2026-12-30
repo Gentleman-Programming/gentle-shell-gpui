@@ -202,31 +202,23 @@ fn phone_error_key(error: &PhoneError) -> &'static str {
 }
 
 /// The last check of a route to `target`, which finds a `T` (its URL) or
-/// fails with `E`: phone access's link ([`PhoneChecks`]), or where Serve
+/// fails: phone access's link ([`PhoneChecks`]), or where Serve
 /// publishes links and whether they are reached there ([`LinksSetup`]).
-struct RouteChecks<E, T = String> {
+#[derive(Default)]
+struct RouteChecks<T = String> {
     generation: u64,
-    probe: Option<RouteProbe<E, T>>,
+    probe: Option<RouteProbe<T>>,
 }
 
 /// The checks of phone access's link.
-type PhoneChecks = RouteChecks<PhoneError>;
+type PhoneChecks = RouteChecks;
 
-impl<E, T> Default for RouteChecks<E, T> {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            probe: None,
-        }
-    }
-}
-
-struct RouteProbe<E, T> {
+struct RouteProbe<T> {
     target: String,
-    result: Option<Result<T, E>>,
+    result: Option<Result<T, PhoneError>>,
 }
 
-impl<E, T> RouteChecks<E, T> {
+impl<T> RouteChecks<T> {
     fn start(&mut self, target: String) -> u64 {
         self.generation += 1;
         self.probe = Some(RouteProbe {
@@ -236,7 +228,7 @@ impl<E, T> RouteChecks<E, T> {
         self.generation
     }
 
-    fn for_target(&self, target: &str) -> Option<&RouteProbe<E, T>> {
+    fn for_target(&self, target: &str) -> Option<&RouteProbe<T>> {
         self.probe.as_ref().filter(|probe| probe.target == target)
     }
 
@@ -253,7 +245,7 @@ impl<E, T> RouteChecks<E, T> {
         }
     }
 
-    fn complete(&mut self, target: &str, generation: u64, result: Result<T, E>) -> bool {
+    fn complete(&mut self, target: &str, generation: u64, result: Result<T, PhoneError>) -> bool {
         if self.generation == generation
             && let Some(probe) = &mut self.probe
             && probe.target == target
@@ -266,7 +258,7 @@ impl<E, T> RouteChecks<E, T> {
     }
 }
 
-impl<E> RouteChecks<E> {
+impl RouteChecks {
     fn copy_url(&self, target: &str, generation: u64) -> Option<&str> {
         if self.generation != generation {
             return None;
@@ -661,9 +653,9 @@ pub(super) struct RemoteUi {
     phone_task: Option<Task<()>>,
     /// What Serve publishes of links: read once that shows, and again by each
     /// check.
-    links_setup: RouteChecks<PhoneError, GatewaySetup>,
+    links_setup: RouteChecks<GatewaySetup>,
     /// Whether the published addresses reach the gateway.
-    links_checks: RouteChecks<PhoneError, LinksAnswers>,
+    links_checks: RouteChecks<LinksAnswers>,
     links_task: Option<Task<()>>,
     /// One input per [`Field`], in its order.
     inputs: [Entity<InputState>; Field::ALL.len()],
