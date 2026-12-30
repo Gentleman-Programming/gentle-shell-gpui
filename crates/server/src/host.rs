@@ -4547,6 +4547,21 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
+        // A Linux service can find the launcher but miss its `env node`
+        // interpreter. Keep the resolved PATH first and bundled runtimes intact.
+        #[cfg(target_os = "linux")]
+        if spec.bundled.is_none()
+            && let Some(home) = paths::home().filter(|home| home.is_absolute())
+            && let Some((_, path)) = spec.env.iter_mut().find(|(key, _)| key == "PATH")
+        {
+            let bin = home.join(".local/bin");
+            if bin.join("node").is_file()
+                && !std::env::split_paths(path).any(|dir| dir == bin)
+                && let Ok(extended) = std::env::join_paths(std::env::split_paths(path).chain([bin]))
+            {
+                *path = extended;
+            }
+        }
         Self::apply_agent_env(&mut spec.env, launch);
         if let Some(file) = resume {
             spec.args.push("--session".into());

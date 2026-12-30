@@ -3581,6 +3581,49 @@ fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
     assert!(!tab.following());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn server_finds_env_node_in_local_bin_after_existing_paths() {
+    let scratch = Scratch::new("node");
+    let bin = scratch.0.join("bin");
+    let local = scratch.0.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    for tool in ["sed", "touch"] {
+        std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
+    }
+    // Run the shell stand-in through the same shebang as the npm launcher.
+    std::os::unix::fs::symlink("/bin/sh", local.join("node")).unwrap();
+    std::fs::write(
+        scratch.0.join("gentle-shell"),
+        STAND_IN
+            .replacen("#!/bin/sh", "#!/usr/bin/env node", 1)
+            .replace("${GENTLE_UI_MODE:-hello}", "\"$PATH\""),
+    )
+    .unwrap();
+    let started = scratch
+        .command("start")
+        .env("HOME", &scratch.0)
+        .env("SHELL", "/bin/false")
+        .env("PATH", &bin)
+        .env("GOBIN", &bin)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o", scratch.project().to_str().unwrap()))
+        .unwrap();
+    let opened = next(&client, "opened");
+    client
+        .send(&relay::attach(opened["session"].as_str().unwrap()))
+        .unwrap();
+    assert_eq!(
+        next(&client, "snapshot")["messages"][0]["content"],
+        format!("{}:{}", bin.display(), local.display())
+    );
+}
+
 #[test]
 fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
     let scratch = Scratch::new("life");
