@@ -340,7 +340,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     let connection = match join(socket) {
         Ok(connection) => connection,
-        // One that listens but doesn't answer (restoring slow bots) still
+        // One that listens but doesn't answer still
         // runs, and holds its lock.
         Err(error) if local::lock_held(paths) || local::bind_in_progress(paths) => {
             return Err(error);

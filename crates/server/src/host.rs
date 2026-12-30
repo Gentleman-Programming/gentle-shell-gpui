@@ -507,10 +507,6 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         }),
     });
     server.restore();
-    // Recover due intake before admitting clients, after the restore so a
-    // session it starts is not started again. What it queues starts once,
-    // through the owner's start path.
-    server.reconcile_activations();
     if let Err(error) = server.ensure_idle_worker(&mut server.state.lock().unwrap()) {
         eprintln!("could not start the idle session sweep: {error}");
     }
@@ -533,9 +529,13 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     }
     let (activation_stop, activation_wait) = mpsc::channel::<()>();
     let activation_server = server.clone();
-    let activation_task = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("bot-activations".into())
         .spawn(move || {
+            // Due intake first, after the restore so a session it starts is
+            // not started again. What it queues starts once, through the
+            // owner's start path. Clients don't wait for those agents.
+            activation_server.reconcile_activations();
             while activation_wait.recv_timeout(Duration::from_secs(60))
                 == Err(mpsc::RecvTimeoutError::Timeout)
             {
@@ -557,9 +557,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 drop(stop);
                 let _ = task.join();
             }
-            if let Ok(task) = activation_task {
-                let _ = task.join();
-            }
+            // The activations thread isn't waited for: an agent it is starting
+            // may take a minute, and is refused as the server is stopping.
             server.stop();
             break;
         }
@@ -1703,9 +1702,11 @@ impl Server {
         self.paths.dir.join("sessions.json")
     }
 
-    /// Start again the sessions saved by a previous run, with their ids and
+    /// Bring back the sessions saved by a previous run, with their ids and
     /// conversations. A failed ordinary restore is dropped as before. A bot
-    /// conversation is retained so a later server run can still resume it.
+    /// comes back asleep, since its agent may take long to start; one whose
+    /// conversation is gone is retained so a later server run can still
+    /// resume it.
     fn restore(self: &Arc<Self>) {
         let saved = match saved::read(&self.saved_path()) {
             Ok(saved) => saved,
@@ -1738,12 +1739,11 @@ impl Server {
                 )
             } else if !cwd.is_dir() {
                 Err(format!("its folder {} is gone", entry.cwd))
-            } else if entry.hibernated {
-                // Asleep when the server stopped: listed, and nothing of it
-                // starts until a client attaches to it or writes to it —
-                // unless it is a bot whose conversation is gone, which is not
-                // brought back either, on the rule the awake restore applies
-                // by starting it.
+            } else if entry.hibernated || entry.bot_id.is_some() {
+                // Asleep when the server stopped, or a bot: listed, and
+                // nothing of it starts until a client attaches to it or
+                // writes to it — unless it is a bot whose conversation is
+                // gone, which is not brought back.
                 if let Some(bot_id) = &entry.bot_id
                     && !resume.as_deref().is_some_and(|file| {
                         bot_conversation(self.legacy_bot_sessions(bot_id).as_deref(), file, true)
@@ -1769,7 +1769,7 @@ impl Server {
                 })
             };
             match started {
-                Ok(()) if entry.hibernated => {
+                Ok(()) if entry.hibernated || entry.bot_id.is_some() => {
                     eprintln!("session {}: restored, hibernated", entry.id)
                 }
                 Ok(()) => eprintln!("session {}: restored", entry.id),
@@ -1802,17 +1802,21 @@ impl Server {
         crate::uploads::sweep(&self.paths.dir, |id| known.iter().any(|known| known == id));
     }
 
-    /// List the saved session `entry` without starting its agent: it was
-    /// hibernated when this server last stopped, so it comes back asleep,
+    /// List the saved session `entry` without starting its agent: hibernated
+    /// when this server last stopped, or a bot's, it comes back asleep,
     /// its conversation ready and nothing of it running, until a client
     /// attaches to it or writes to it ([`Self::wake_locked`]).
     fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
         let mut state = self.state.lock().unwrap();
-        // A list from before `asleepSince`: a session sleeps once it has been
+        // Awake until the server stopped, it sleeps since now. A list from
+        // before `asleepSince`: a session sleeps once it has been
         // quiet for the idle timeout, so that long after its conversation was
         // last written. Without a conversation, all that is known is that it
         // sleeps now.
         let asleep_since = entry.asleep_since.unwrap_or_else(|| {
+            if !entry.hibernated {
+                return now_ms();
+            }
             let written = resume.as_ref().and_then(|file| {
                 let written = std::fs::metadata(file).ok()?.modified().ok()?;
                 written.duration_since(UNIX_EPOCH).ok()
@@ -1851,7 +1855,7 @@ impl Server {
             last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
-            // Nothing of it was interrupted: it was asleep.
+            // That marks an agent this server started again.
             restored: false,
             named: false,
             images: Images::default(),
@@ -2925,13 +2929,27 @@ impl Server {
                 } else {
                     "read a private bot assignment run"
                 })?;
-                let run = self.assignment_run(&bot_id, &assignment_id, start)?;
-                let (mut reply, _) = run_summary(&self.state.lock().unwrap(), run.as_ref());
-                reply["type"] = json!("bot_assignment_run");
-                reply["id"] = json!(id);
-                reply["botId"] = json!(bot_id);
-                reply["assignmentId"] = json!(assignment_id);
-                Ok(Some(reply))
+                let asked = json!({"type": "bot_assignment_start", "id": id});
+                let server = self.clone();
+                let answer = move || {
+                    let run = server.assignment_run(&bot_id, &assignment_id, start)?;
+                    let (mut reply, _) = run_summary(&server.state.lock().unwrap(), run.as_ref());
+                    reply["type"] = json!("bot_assignment_run");
+                    reply["id"] = json!(id);
+                    reply["botId"] = json!(bot_id);
+                    reply["assignmentId"] = json!(assignment_id);
+                    Ok::<_, String>(reply)
+                };
+                if !start {
+                    return Ok(Some(answer()?));
+                }
+                // On a thread of its own: its agent may take a minute to
+                // start, and the client's other requests don't wait for it.
+                self.answer_apart(number, "bot-start", move |_| {
+                    answer().unwrap_or_else(|reason| wire::error(&asked, &reason))
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not start the assignment: {error}")))
             }
             DeviceMessage::BotAssignmentReplyAppend { id, reply } => {
                 owner("append a private bot assignment reply")?;

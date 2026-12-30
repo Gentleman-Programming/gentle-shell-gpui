@@ -100,12 +100,13 @@ fn snapshot_deadline(seen: &Seen, session: &str) -> Duration {
 const FILE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long session `session`, as `seen` last listed it, has to answer a
-/// command of `kind`: one that fell asleep with a view open wakes first.
+/// command of `kind`: one that fell asleep with a view open wakes first, and
+/// a `restart` starts its agent again, a bot's within its start deadline.
 fn command_deadline(seen: &Seen, session: &str, kind: &str) -> Duration {
-    let base = if kind == "save_file" {
-        FILE_DEADLINE
-    } else {
-        ANSWER_DEADLINE
+    let base = match kind {
+        "save_file" => FILE_DEADLINE,
+        "restart" => wake_answer_deadline(),
+        _ => ANSWER_DEADLINE,
     };
     base.max(snapshot_deadline(seen, session))
 }
@@ -1203,7 +1204,8 @@ impl Hub {
         // A refusal carries the restart's id; a success has no answer of its
         // own, and a `detached` can be another client's close or restart. The
         // server takes a client's messages in order, so once it answers the
-        // `browse` sent next, a restart it did not refuse is done.
+        // `browse` sent next, a restart it did not refuse is done: that
+        // answer waits for the new agent.
         let viewer = &watching.viewer;
         let id = self.next("restart");
         let mut message = wire::restart_if_idle(session, cwd, file);
@@ -1215,7 +1217,12 @@ impl Hub {
             .send(&message)
             .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
         let after = self.next("browse");
-        let answered = viewer.ask(&after, &wire::browse(&after, ""));
+        let deadline = command_deadline(
+            &self.link(machine)?.seen.lock().unwrap(),
+            session,
+            "restart",
+        );
+        let answered = viewer.ask_within(&after, &wire::browse(&after, ""), deadline);
         if let Ok(error) = refused.try_recv() {
             return Err(refusal(&error));
         }
@@ -1731,6 +1738,8 @@ mod tests {
         assert!(command_deadline(&seen, "asleep", "save_file") >= FILE_DEADLINE);
         assert_eq!(command_deadline(&seen, "awake", "prompt"), ANSWER_DEADLINE);
         assert_eq!(command_deadline(&seen, "awake", "save_file"), FILE_DEADLINE);
+        // Restarted, an awake bot's agent starts again before the answer.
+        assert!(command_deadline(&seen, "awake", "restart") >= wake);
     }
 
     #[test]
