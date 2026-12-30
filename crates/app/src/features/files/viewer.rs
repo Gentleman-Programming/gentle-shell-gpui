@@ -33,8 +33,9 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{content_language, file_icon, human_size, mermaid};
+use super::{ImageKind, content_language, file_icon, human_size, image_kind, mermaid};
 use crate::features::git::{self, Folder};
+use crate::features::session::attachments::{sniff, to_png};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
 use crate::shared::ui;
@@ -58,6 +59,8 @@ enum Body {
     Loading,
     Code(Entity<EditorState>),
     Diff(Entity<DiffState>),
+    /// An image file, shown as its picture.
+    Image(Arc<Image>),
     Notice {
         icon: IconName,
         title: SharedString,
@@ -253,6 +256,10 @@ impl FileView {
             diff_wrap: None,
             remote: None,
         };
+        if previews_as_image(&this.path) {
+            this.load_image(false, window, cx);
+            return this;
+        }
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
         match read_text(&this.path, false) {
@@ -344,6 +351,10 @@ impl FileView {
 
     /// The file past its soft size limit: read off the UI thread, then shown.
     fn load_file_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if previews_as_image(&self.path) {
+            self.load_image(true, window, cx);
+            return;
+        }
         self.body = Body::Loading;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -362,6 +373,34 @@ impl FileView {
             });
         })
         .detach();
+    }
+
+    /// An image file read and decoded here, off the UI thread, then shown.
+    fn load_image(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.body = Body::Loading;
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { read_image(&path, asked) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let focused = this.focus.contains_focused(window, cx);
+                match read {
+                    Ok((image, size)) => this.show_image(image, size),
+                    Err(notice) => this.show_notice(notice, cx),
+                }
+                this.refocus(focused, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Show `image`, the file's `size` bytes, in place of content.
+    fn show_image(&mut self, image: Arc<Image>, size: u64) {
+        self.meta.size = Some(size);
+        self.body = Body::Image(image);
     }
 
     /// Content replaced the notice while the pane had focus: give it to
@@ -1741,6 +1780,19 @@ impl Render for FileView {
                     _ => code().into_any_element(),
                 }
             }
+            Body::Image(image) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    img(image.clone())
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element(),
             Body::Diff(state) => Diff::new(state)
                 .header_visible(false)
                 .hover_highlight(DiffHoverHighlight::Line)
@@ -1894,6 +1946,12 @@ impl Notice {
 /// The file as text with its size, or the reason it cannot be previewed;
 /// `asked` reads it past its soft size limit.
 fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
+    text_of(read_bytes(path, asked)?)
+}
+
+/// The file's bytes, or the reason they cannot be read: a folder, not a
+/// regular file, unreadable, or (unless `asked`) over its soft size limit.
+fn read_bytes(path: &Path, asked: bool) -> Result<Vec<u8>, Notice> {
     let unreadable = |e: std::io::Error| {
         Notice::new(
             IconName::CircleAlert,
@@ -1919,7 +1977,7 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
     fits(meta.len(), preview::FILE, asked)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes).map_err(unreadable)?;
-    text_of(bytes)
+    Ok(bytes)
 }
 
 /// The file opened for reading, waiting for no writer: a named pipe's
@@ -1958,20 +2016,32 @@ fn fits(len: u64, limits: Limits, asked: bool) -> Result<(), Notice> {
 /// A file's bytes as text with their size, or the notice for a binary one.
 fn text_of(bytes: Vec<u8>) -> Result<(String, u64), Notice> {
     let size = bytes.len() as u64;
-    let binary = || Notice {
-        size: Some(size),
-        ..Notice::new(
-            IconName::File,
-            "files.viewer.notice.binary",
-            Detail::Key("files.viewer.notice.binary_why"),
-        )
-    };
     if looks_binary(&bytes) {
-        return Err(binary());
+        return Err(binary_notice(size));
     }
     String::from_utf8(bytes)
         .map(|t| (t, size))
-        .map_err(|_| binary())
+        .map_err(|_| binary_notice(size))
+}
+
+/// Whether the pane shows `path` as a picture rather than as its text.
+fn previews_as_image(path: &Path) -> bool {
+    matches!(image_kind(path), Some(ImageKind::Raster))
+}
+
+/// The image file `path` as GPUI shows it with its size, or the reason it
+/// can't be: those of [`read_text`], then the binary notice for bytes that
+/// are no image. A format GPUI takes is kept as it is; BMP and TIFF become
+/// PNG, as for an attachment.
+fn read_image(path: &Path, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
+    let bytes = read_bytes(path, asked)?;
+    let size = bytes.len() as u64;
+    let bytes = match sniff(&bytes) {
+        Some(_) => bytes,
+        None => to_png(&bytes).unwrap_or(bytes),
+    };
+    let format = sniff(&bytes).ok_or_else(|| binary_notice(size))?;
+    Ok((Arc::new(Image::from_bytes(format, bytes)), size))
 }
 
 /// `path` relative to `root`, with `/` (all of it outside `root`): on
@@ -2048,6 +2118,18 @@ fn image_there(embedded: &EmbeddedImages, uri: &SharedUri) -> ImageSource {
     match local_target(Path::new(""), uri) {
         Some(_) => ImageSource::Image(Arc::new(Image::from_bytes(ImageFormat::Png, Vec::new()))),
         None => uri.clone().into(),
+    }
+}
+
+/// The notice for `size` bytes that are no text and no image this shows.
+fn binary_notice(size: u64) -> Notice {
+    Notice {
+        size: Some(size),
+        ..Notice::new(
+            IconName::File,
+            "files.viewer.notice.binary",
+            Detail::Key("files.viewer.notice.binary_why"),
+        )
     }
 }
 
@@ -3044,6 +3126,74 @@ Binary files a/logo.png and b/logo.png differ
         let _ = fs::remove_dir_all(dir.path());
     }
 
+    /// A file pane's image once loaded; its format, or `None` for other content.
+    fn image(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<gpui_kit::ImageFormat> {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.body {
+            super::Body::Image(image) => Some(image.format),
+            _ => None,
+        })
+    }
+
+    /// A 2×2 picture in `format`, as the `image` crate writes it.
+    fn picture(format: image::ImageFormat) -> Vec<u8> {
+        use std::io::Cursor;
+
+        let pixel = image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 160, 220, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixel)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// An image file selected here shows its picture, each format GPUI takes
+    /// as it is and BMP and TIFF as the PNG they become; a file named as an
+    /// image that doesn't decode one shows the binary notice, and a text
+    /// file with an image's extension among its letters is still text.
+    #[gpui::test]
+    fn image_files_show_their_picture(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::ImageFormat;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-file");
+        let shown = [
+            ("logo.png", image::ImageFormat::Png, ImageFormat::Png),
+            ("PHOTO.JPG", image::ImageFormat::Jpeg, ImageFormat::Jpeg),
+            ("a.gif", image::ImageFormat::Gif, ImageFormat::Gif),
+            ("a.webp", image::ImageFormat::WebP, ImageFormat::Webp),
+            ("a.bmp", image::ImageFormat::Bmp, ImageFormat::Png),
+            ("a.tiff", image::ImageFormat::Tiff, ImageFormat::Png),
+        ];
+        for (name, written, format) in shown {
+            let path = dir.join(name);
+            fs::write(&path, picture(written)).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+            assert_eq!(image(&view, cx), Some(format), "{name}");
+        }
+        let broken = dir.join("broken.png");
+        fs::write(&broken, b"not a picture at all").unwrap();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| super::FileView::open(broken.clone(), window, cx));
+        assert_eq!(image(&view, cx), None);
+        view.read_with(cx, |view, cx| match &view.body {
+            super::Body::Notice { title, .. } => assert_eq!(
+                title.to_string(),
+                crate::shared::language::text(cx, "files.viewer.notice.binary")
+            ),
+            _ => panic!("a file named as an image that isn't one is a notice"),
+        });
+        let text = dir.join("image.png.md");
+        fs::write(&text, "# image.png\n").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(text, window, cx));
+        assert_eq!(image(&view, cx), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
     /// A pane's notice once loaded: its title and detail.
     fn notice(
         view: &gpui_kit::Entity<super::FileView>,

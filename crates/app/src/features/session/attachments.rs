@@ -167,7 +167,7 @@ fn is_image_header(head: &[u8]) -> bool {
 /// clipboards hand over: Windows' Snipping Tool and Print Screen put a DIB
 /// (GPUI gives it as BMP), and some macOS and Linux copies are TIFF. `None`
 /// for anything else or bytes that don't decode.
-fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
     let format = image::guess_format(bytes).ok()?;
