@@ -174,7 +174,8 @@ impl SessionView {
     /// Start a tab without a backend on its conversation. A session this
     /// machine's server still runs is followed again, on a fresh snapshot:
     /// restarting its agent would end its jobs and helpers. A start that
-    /// failed asks for what it did: to follow it, or for a new agent.
+    /// failed asks for what it did: to follow it (unless its agent ended
+    /// meanwhile), or for a new agent.
     fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.backend.status, BackendStatus::Exited(_)) {
             self.attach_served = crate::features::remote::serves(self.served.as_deref(), cx);
@@ -484,6 +485,7 @@ impl SessionView {
         }
         self.shown_attachment = None;
         self.backend.started = true;
+        let failed = matches!(self.backend.status, BackendStatus::Failed(_));
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
@@ -636,7 +638,7 @@ impl SessionView {
                     anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (mut spec, runs_on, mut resume, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -659,10 +661,20 @@ impl SessionView {
             let started = match launch {
                 Some(launch) => {
                     let asked = this.update(cx, |this, cx| {
+                        let listed = listed_here(served.as_deref(), cx).filter(|_| attach);
+                        // Its agent ended meanwhile: followed, it would only
+                        // be refused. Asked now, when the list is known.
+                        let ended = listed.as_ref().is_some_and(|session| {
+                            session.activity == Some(pi_rpc::remote::relay::Activity::Error)
+                        });
+                        let attach = attach && !(failed && ended);
                         // Saved without its file: its server lists it.
-                        if attach && launched.is_none() {
-                            launched = listed_file(served.as_deref(), cx);
+                        if launched.is_none()
+                            && let Some(file) = listed.and_then(|session| session.session_file)
+                        {
+                            launched = Some(PathBuf::from(&file));
                             this.backend.launching_session = launched.clone();
+                            resume = Some(file);
                         }
                         let resume = resume.as_deref();
                         this.open_here(served.as_deref(), attach, &folder, &launch, resume, cx)
@@ -1158,13 +1170,13 @@ async fn this_machine_up(
     }
 }
 
-/// The conversation file this machine's server lists its session `served` with.
-fn listed_file(served: Option<&str>, cx: &App) -> Option<PathBuf> {
+/// The session `served` as this machine's server lists it.
+fn listed_here(served: Option<&str>, cx: &App) -> Option<pi_rpc::remote::relay::SessionInfo> {
     let mut machines = crate::features::remote::get(cx)?.machines().iter();
     let here = machines.find(|machine| machine.saved.is_this_machine())?;
     let mut sessions = here.sessions.iter();
     let session = sessions.find(|session| Some(session.id.as_str()) == served)?;
-    session.session_file.as_ref().map(PathBuf::from)
+    Some(session.clone())
 }
 
 /// How long a tab waits for this machine's server before it says the
@@ -2648,6 +2660,66 @@ done"#;
                 let server = serve(vec![listed.clone()], cx);
                 view.update_in(cx, again);
                 assert_eq!(first_asked(&server, cx), "attach running");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session whose agent ended refuses to be followed: a retry starts it
+    /// again on its conversation, also when the list that says so comes after
+    /// the press. A first start still follows it, and so shows why it ended.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_retry_starts_again_the_session_whose_agent_ended(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+
+        let dir = temp_dir("retry-ended");
+        let name = "a_retry_starts_again_the_session_whose_agent_ended";
+        let Some((view, cx)) = tab_with_the_server_down(name, &dir, cx) else {
+            return;
+        };
+        let file = dir.join("one.jsonl");
+        let ended = SessionInfo {
+            activity: Some(Activity::Error),
+            session_file: Some(file.display().to_string()),
+            ..SessionInfo::named("ended", "ended")
+        };
+        // Saved with its file, or only with its session.
+        for saved in [Some(file.clone()), None] {
+            for (again, listed_first) in RETRIES.into_iter().zip([true, false]) {
+                let start =
+                    |view: &mut super::SessionView,
+                     window: &mut gpui_kit::Window,
+                     cx: &mut gpui_kit::Context<super::SessionView>| {
+                        view.session_file = None;
+                        view.follow_served(Some("ended".into()));
+                        view.backend.pending_session = saved.clone();
+                        view.start(window, cx);
+                    };
+                let server = serve(vec![ended.clone()], cx);
+                view.update_in(cx, start);
+                assert_eq!(first_asked(&server, cx), "attach ended");
+
+                server_down(cx);
+                view.update_in(cx, start);
+                fails_with(&view, "down.", cx);
+                let server = if listed_first {
+                    let server = serve(vec![ended.clone()], cx);
+                    view.update_in(cx, again);
+                    server
+                } else {
+                    cx.update(|_, cx| set_this_machine(MachineState::Connecting, cx));
+                    view.update_in(cx, again);
+                    cx.run_until_parked();
+                    let server = serve(vec![ended.clone()], cx);
+                    // It looks for its server again after a moment.
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(100));
+                    server
+                };
+                let restarts = format!("restart ended {}", file.display());
+                assert_eq!(first_asked(&server, cx), restarts);
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

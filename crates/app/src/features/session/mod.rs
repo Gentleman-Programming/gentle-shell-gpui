@@ -1000,6 +1000,9 @@ impl SessionView {
     /// ran it (the Sessions screen renamed it): the tab shows that name, which
     /// is the one its backend reads when it resumes the file.
     pub fn renamed_on_disk(&mut self, name: String, cx: &mut Context<Self>) {
+        // A start forgets the session's name: until the file is read again,
+        // or if that fails, the restored one shows.
+        self.restored_title = Some(name.clone());
         self.session_name = Some(name);
         self.sync_chrome(cx);
     }

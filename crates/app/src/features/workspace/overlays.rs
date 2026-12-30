@@ -1193,11 +1193,11 @@ impl Workspace {
     /// The Sessions screen named a conversation in its file: the tabs that
     /// show it without running it take that name (built ones at once, saved
     /// ones on their tab until built).
-    fn show_renamed(&mut self, files: &[PathBuf], name: &str, cx: &mut Context<Self>) {
+    pub(super) fn show_renamed(&mut self, files: &[PathBuf], name: &str, cx: &mut Context<Self>) {
         for session in self.sessions() {
             let shown = session
                 .read(cx)
-                .session_file()
+                .conversation_file()
                 .is_some_and(|file| files.contains(&file));
             if shown {
                 session.update(cx, |s, cx| s.renamed_on_disk(name.to_string(), cx));
