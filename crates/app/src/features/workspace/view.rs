@@ -4560,6 +4560,7 @@ exec /bin/cat >/dev/null
                 cx.emit(SessionsEvent::Open {
                     path: file.clone(),
                     cwd: root.clone(),
+                    owner: None,
                 })
             });
         });

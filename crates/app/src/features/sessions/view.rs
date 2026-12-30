@@ -40,14 +40,13 @@ pub(super) fn current_rows(current: Option<&Path>, sessions: &[SessionSummary]) 
         .collect()
 }
 
-/// `path`, a session file as this computer reads it, as the agent tab in
-/// `tab_cwd` reads it when it switches to it there (`switch_session
-/// {sessionPath}`): a file in the share of the WSL distro that folder is in
-/// (where its agent runs) as the distro spells it (`/home/…`); any other as
-/// it is.
-pub(super) fn session_path_for_tab(path: &Path, tab_cwd: &Path) -> PathBuf {
-    gentle_core::backend::Backend::for_folder(&tab_cwd.to_string_lossy())
-        .and_then(|distro| distro.distro_path(&path.to_string_lossy()))
+/// `path`, a session file as this computer reads it, as an agent tab that
+/// runs on `backend` reads it when it switches to it (`switch_session
+/// {sessionPath}`): a file in the share of its WSL distro as the distro
+/// spells it (`/home/…`), whatever folder the tab is in; any other as it is.
+pub(crate) fn session_path_for_tab(path: &Path, backend: &Backend) -> PathBuf {
+    backend
+        .distro_path(&path.to_string_lossy())
         .map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
@@ -540,7 +539,7 @@ impl SessionsView {
         }
     }
 
-    pub(super) fn open(
+    pub(crate) fn open(
         &mut self,
         session: &SessionSummary,
         owner: Option<&Backend>,
@@ -560,20 +559,21 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
-        if let Some(reason) = owner.and_then(|owner| super::other_backend_refusal(owner, &cwd, cx))
+        // The window decides again when it opens it: its tabs may change.
+        let receiver = super::receiver(self.session.as_ref(), &cwd, cx);
+        if let Some(reason) =
+            owner.and_then(|owner| super::open_refusal(owner, receiver.as_ref(), &cwd, cx))
         {
             self.error = Some(reason);
             cx.notify();
             return;
         }
-        // The active tab of this folder switches to it, and reads the path
-        // where its agent runs; a new tab converts it as it launches.
-        let path = if self.session.is_some() && cwd == self.cwd {
-            session_path_for_tab(&session.path, &self.cwd)
-        } else {
-            session.path.clone()
-        };
-        cx.emit(SessionsEvent::Open { path, cwd });
+        let path = session.path.clone();
+        cx.emit(SessionsEvent::Open {
+            path,
+            cwd,
+            owner: owner.cloned(),
+        });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the

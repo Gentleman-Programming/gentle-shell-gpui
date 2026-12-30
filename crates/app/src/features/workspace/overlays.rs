@@ -3,6 +3,7 @@
 //! device cards live in `stages.rs`.
 
 use super::*;
+use crate::features::sessions::{open_refusal, receiver, session_path_for_tab, tab_file_on_host};
 use crate::shared::language;
 
 /// The keymap pop-up: a new one replaces the previous one.
@@ -1063,9 +1064,9 @@ impl Workspace {
                         None => this.on_new_tab(&NewTab, window, cx),
                     }
                 }
-                SessionsEvent::Open { path, cwd } => {
+                SessionsEvent::Open { path, cwd, owner } => {
                     this.close_overlay(window, cx);
-                    this.open_conversation(path.clone(), cwd.clone(), window, cx);
+                    this.open_conversation(path.clone(), cwd.clone(), owner.clone(), window, cx);
                 }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
@@ -1086,18 +1087,22 @@ impl Workspace {
     /// agent in that folder switches to it; with none there (another
     /// project's, or the only agent was closed) it opens in a new agent tab.
     /// Of several tabs that have it, the one in front shows, else the first.
+    /// The agent that would take it is asked only when it runs where `owner`,
+    /// the backend whose store keeps it, keeps it, as it runs by then: a
+    /// notice says why not. `None` (not known) asks as if it did.
     pub(super) fn open_conversation(
         &mut self,
         path: PathBuf,
         cwd: PathBuf,
+        owner: Option<gentle_core::backend::Backend>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let front = self.focused_pane();
         let open = self.keyed_conversations(front, cx);
-        // Files compare as this computer spells them, each through its own
-        // folder: two distros may give one Linux path to different files.
-        let wanted = crate::features::sessions::tab_file_on_host(&path, Some(&cwd));
+        // Files compare as this computer spells them, each through where its
+        // agent runs: two distros may give one Linux path to different files.
+        let wanted = tab_file_on_host(&path, Some(&cwd));
         let open: Vec<(SessionKey, PathBuf)> = open
             .into_iter()
             .map(|(key, tab)| (key, tab.host_file(cx)))
@@ -1118,9 +1123,7 @@ impl Workspace {
         files.push(wanted.clone());
         let folder = cwd.clone();
         // Chosen now: the user may show another tab meanwhile.
-        let agent = self
-            .active_session()
-            .filter(|tab| *tab.read(cx).cwd() == cwd);
+        let agent = receiver(self.active_session().as_ref(), &cwd, cx);
         cx.spawn_in(window, async move |this, cx| {
             let resolved = cx
                 .background_executor()
@@ -1142,8 +1145,19 @@ impl Workspace {
                 let mut panes = this.panes.values();
                 let agent =
                     agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                let agent = receiver(agent.as_ref(), &cwd, cx);
+                if let Some(reason) = owner
+                    .as_ref()
+                    .and_then(|owner| open_refusal(owner, agent.as_ref(), &cwd, cx))
+                {
+                    window.push_notification(Notification::info(reason), cx);
+                    return;
+                }
                 match agent {
-                    Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
+                    Some(tab) => tab.update(cx, |s, cx| {
+                        let path = session_path_for_tab(&path, &s.credential_backend());
+                        s.open_session(path, cx)
+                    }),
                     None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
                 }
             });
@@ -1921,12 +1935,304 @@ mod tests {
             debian.update(cx, |s, _| s.launching_for_test(raw.clone()));
             ws.open_tab(PaneKind::Agent, folder("Ubuntu"), None, None, window, cx);
             let ubuntu = ws.active_session().unwrap();
-            ws.open_conversation(raw.clone(), folder("Ubuntu"), window, cx);
+            ws.open_conversation(raw.clone(), folder("Ubuntu"), None, window, cx);
             assert_eq!(ws.active_session(), Some(ubuntu));
             // Its own distro's tab does show it.
-            ws.open_conversation(raw, folder("Debian"), window, cx);
+            ws.open_conversation(raw, folder("Debian"), None, window, cx);
             assert_eq!(ws.active_session(), Some(debian));
         });
+    }
+
+    /// The Sessions screen over an agent tab of `C:\work`, whose agent is a
+    /// stand-in that writes what it reads to `read` in `dir`.
+    #[cfg(unix)]
+    struct Resuming {
+        dir: crate::TestDir,
+        workspace: Entity<Workspace>,
+        cx: VisualTestContext,
+        tab: Entity<crate::features::session::SessionView>,
+        /// How often [`Self::switched`] waited for the agent.
+        asked: usize,
+    }
+
+    #[cfg(unix)]
+    impl Resuming {
+        const FOLDER: &str = r"C:\work";
+        const FILE: &str = r"\\wsl.localhost\NoSuchGsUbuntu\home\me\sessions\a.jsonl";
+        const AGENT: &str = r#"PATH=/usr/bin:/bin
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1/read"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+done"#;
+
+        /// The distro that keeps [`Self::FILE`].
+        fn owner() -> gentle_core::backend::Backend {
+            gentle_core::backend::Backend::Wsl {
+                distro: "NoSuchGsUbuntu".into(),
+            }
+        }
+
+        /// A tab launched on `running`; `saved` is chosen afterwards.
+        fn new(
+            running: gentle_core::backend::Backend,
+            saved: gentle_core::backend::Backend,
+            cx: &mut TestAppContext,
+        ) -> Self {
+            cx.executor().allow_parking();
+            crate::features::backend::save(&running).unwrap();
+            let dir = crate::TestDir::new();
+            let (workspace, mut cx) = super::super::view::tests::workspace_window(cx);
+            let tab = cx.update(|window, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                workspace.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Agent, Self::FOLDER.into(), None, None, window, cx);
+                    ws.active_session().unwrap()
+                })
+            });
+            let spec = pi_rpc::LaunchSpec {
+                program: "/bin/sh".into(),
+                args: ["-c", Self::AGENT, "sh", &dir.0.to_string_lossy()]
+                    .map(String::from)
+                    .into(),
+                cwd: dir.0.clone(),
+                env: Vec::new(),
+                launcher: "/bin/sh".into(),
+                bundled: None,
+            };
+            tab.update_in(&mut cx, |tab, window, cx| {
+                tab.runs_on_for_test(running);
+                tab.start_stand_in(&spec, window, cx);
+            });
+            crate::features::backend::save(&saved).unwrap();
+            Self {
+                dir,
+                workspace,
+                cx,
+                tab,
+                asked: 0,
+            }
+        }
+
+        fn conversation(file: &str) -> gentle_core::sessions::SessionSummary {
+            gentle_core::sessions::SessionSummary {
+                path: file.into(),
+                id: "abc".into(),
+                cwd: Self::FOLDER.into(),
+                name: None,
+                first_message: Some("Fix".into()),
+                modified_ms: 0,
+                message_count: 1,
+                truncated: false,
+                model: None,
+            }
+        }
+
+        /// Choose `file`, kept by `owner`, in Sessions: why the screen, still
+        /// open, says it didn't open.
+        fn choose(&mut self, file: &str, owner: &gentle_core::backend::Backend) -> Option<String> {
+            let view = self.cx.update(|window, cx| {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.open_sessions(window, cx);
+                    let Some((Overlay::Sessions(view), _)) = &ws.overlay else {
+                        panic!("Sessions is open");
+                    };
+                    view.clone()
+                })
+            });
+            view.update(&mut self.cx, |view, cx| {
+                view.open(&Self::conversation(file), Some(owner), cx)
+            });
+            self.cx.run_until_parked();
+            let open = self
+                .workspace
+                .read_with(&self.cx, |ws, _| ws.overlay.is_some());
+            let error = view.read_with(&self.cx, |view, _| view.error_text().map(str::to_string));
+            assert_eq!(open, error.is_some(), "{error:?}");
+            error
+        }
+
+        /// The paths its agent was asked to switch to, once it read all it was
+        /// sent.
+        fn switched(&mut self) -> Vec<String> {
+            self.asked += 1;
+            let last = format!("last {}", self.asked);
+            self.tab
+                .update(&mut self.cx, |tab, cx| tab.rename(last.clone(), cx));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                self.cx.run_until_parked();
+                let read = std::fs::read_to_string(self.dir.0.join("read")).unwrap_or_default();
+                let lines = read
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+                let commands: Vec<_> = lines.collect();
+                if commands
+                    .iter()
+                    .any(|command| command["name"] == last.as_str())
+                {
+                    let switches = commands.iter();
+                    return switches
+                        .filter(|command| command["type"] == "switch_session")
+                        .map(|command| command["sessionPath"].as_str().unwrap().to_string())
+                        .collect();
+                }
+                assert!(std::time::Instant::now() < deadline, "the agent reads");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn notices(&mut self) -> usize {
+            use gpui_kit::component::WindowExt as _;
+            self.cx.update(|window, cx| window.notifications(cx).len())
+        }
+
+        fn tabs(&self) -> usize {
+            self.workspace
+                .read_with(&self.cx, |ws, _| ws.spaces[0].tabs.len())
+        }
+
+        /// What `key` says of a conversation of [`Self::owner`] that would
+        /// open on this computer.
+        fn refusal(&mut self, key: &'static str) -> Option<String> {
+            self.cx.update(|_, cx| {
+                let text = |key: &'static str| crate::shared::language::text(cx, key);
+                let here = gentle_core::backend::Backend::Local.label_text(&text);
+                let owner = Self::owner().label_text(&text);
+                let said = text(key).replace("{owner}", &owner);
+                Some(said.replace("{backend}", &here))
+            })
+        }
+    }
+
+    /// A tab launched on this computer stays there once the distro that keeps
+    /// the conversation is chosen for new ones: the open is refused, saying
+    /// so, and its agent is never asked for that conversation.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_of_another_backend_is_never_asked_for_a_distros_conversation(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::overlays::tests::a_tab_of_another_backend_is_never_asked_for_a_distros_conversation",
+        ) {
+            return;
+        }
+        use gentle_core::backend::Backend;
+        let mut at = Resuming::new(Backend::Local, Resuming::owner(), cx);
+        let error = at.choose(Resuming::FILE, &Resuming::owner());
+        assert_eq!(at.switched(), [] as [&str; 0]);
+        assert_eq!(error, at.refusal("sessions.error.other_backend_tab"));
+        assert_eq!(at.tabs(), 1);
+        // This computer's own conversation opens there as it is named.
+        let own = r"C:\Users\me\sessions\b.jsonl";
+        assert_eq!(at.choose(own, &Backend::Local), None);
+        assert_eq!(at.switched(), [own]);
+    }
+
+    /// The tab that is asked decides when it is asked: one that runs on
+    /// another backend by then refuses, with a notice, for the screen closed.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_open_is_decided_by_the_backend_its_tab_runs_on_when_it_is_asked(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::overlays::tests::an_open_is_decided_by_the_backend_its_tab_runs_on_when_it_is_asked",
+        ) {
+            return;
+        }
+        use gentle_core::backend::Backend;
+        let owner = Resuming::owner();
+        let mut at = Resuming::new(owner.clone(), owner.clone(), cx);
+        let before = at.notices();
+        at.cx.update(|window, cx| {
+            at.workspace.update(cx, |ws, cx| {
+                let folder = Resuming::FOLDER.into();
+                ws.open_conversation(Resuming::FILE.into(), folder, Some(owner), window, cx);
+            });
+            at.tab
+                .update(cx, |tab, _| tab.runs_on_for_test(Backend::Local));
+        });
+        at.cx.run_until_parked();
+        assert_eq!(at.switched(), [] as [&str; 0]);
+        assert_eq!((at.notices(), at.tabs()), (before + 1, 1));
+    }
+
+    /// A tab that runs in the distro that keeps the conversation takes it
+    /// whatever is chosen for new ones, named as that distro reads it, though
+    /// its folder is one of Windows'.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_distros_tab_in_a_windows_folder_is_asked_for_the_linux_path(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::overlays::tests::a_distros_tab_in_a_windows_folder_is_asked_for_the_linux_path",
+        ) {
+            return;
+        }
+        use gentle_core::backend::Backend;
+        let mut at = Resuming::new(Resuming::owner(), Backend::Local, cx);
+        assert_eq!(at.choose(Resuming::FILE, &Resuming::owner()), None);
+        assert_eq!(at.switched(), ["/home/me/sessions/a.jsonl"]);
+        assert_eq!(at.tabs(), 1);
+    }
+
+    /// With no tab of its folder, or one never launched, what is chosen for
+    /// new tabs decides.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_saved_backend_decides_for_a_tab_not_launched_yet(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::overlays::tests::the_saved_backend_decides_for_a_tab_not_launched_yet",
+        ) {
+            return;
+        }
+        use crate::features::session::SessionView;
+        use crate::features::sessions::SessionsView;
+        use gentle_core::backend::Backend;
+        let owner = Resuming::owner();
+        let mut at = Resuming::new(Backend::Local, Backend::Local, cx);
+        let refused = at.refusal("sessions.error.other_backend");
+
+        let choose_unlaunched = |at: &mut Resuming| {
+            at.cx.update(|window, cx| {
+                let folder = std::path::PathBuf::from(Resuming::FOLDER);
+                let tab = cx.new(|cx| SessionView::new(folder.clone(), None, window, cx, false));
+                let view =
+                    cx.new(|cx| SessionsView::new(folder, None, Some(tab), Vec::new(), window, cx));
+                view.update(cx, |view, cx| {
+                    let conversation = Resuming::conversation(Resuming::FILE);
+                    view.open(&conversation, Some(&Resuming::owner()), cx);
+                    view.error_text().map(str::to_string)
+                })
+            })
+        };
+        assert_eq!(choose_unlaunched(&mut at), refused);
+
+        let elsewhere = std::path::PathBuf::from(r"C:\other");
+        let open_elsewhere = |at: &mut Resuming| {
+            at.cx.update(|window, cx| {
+                at.workspace.update(cx, |ws, cx| {
+                    let owner = Some(Resuming::owner());
+                    let file = Resuming::FILE.into();
+                    ws.open_conversation(file, elsewhere.clone(), owner, window, cx);
+                })
+            });
+            at.cx.run_until_parked();
+        };
+        let before = at.notices();
+        open_elsewhere(&mut at);
+        assert_eq!((at.notices(), at.tabs()), (before + 1, 1));
+
+        crate::features::backend::save(&owner).unwrap();
+        assert_eq!(choose_unlaunched(&mut at), None);
+        open_elsewhere(&mut at);
+        assert_eq!((at.notices(), at.tabs()), (before + 1, 2));
+        let opened = at.workspace.read_with(&at.cx, |ws, _| {
+            let mut panes = ws.panes.values();
+            let pane = panes.find(|pane| pane.cwd == elsewhere).unwrap();
+            pane.session_file.clone()
+        });
+        assert_eq!(opened, Some(Resuming::FILE.into()));
+        assert_eq!(at.switched(), [] as [&str; 0]);
     }
 
     /// A screen over the workspace takes the keyboard from the pane beneath

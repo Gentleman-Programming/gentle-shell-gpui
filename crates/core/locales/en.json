@@ -4510,6 +4510,7 @@
   "sessions.error.file_not_found": "That session belongs to another project, and its file was not found to open it in a new tab.",
   "sessions.error.missing": "The session's file was not found. It may have been moved or deleted.",
   "sessions.error.other_backend": "That conversation belongs to {owner}, but its folder would open on “{backend}”, so it wasn't opened. Choose {owner} in Configuration › General › Where agents run and open it again, or use /resume in a terminal there.",
+  "sessions.error.other_backend_tab": "That conversation belongs to {owner}, but the agent tab of its folder runs on “{backend}”, so it wasn't opened. An open tab stays where it started: with {owner} chosen in Configuration › General › Where agents run, close that tab, or open a new one and select it, and open the conversation again. You can also use /resume in a terminal there.",
   "sessions.error.remote_down": "The connection to {machine}'s session is down, so its past conversations can't be listed. Reload once the tab is back.",
   "sessions.error.remote_not_reported": "{machine}'s Gentle Shell has not reported yet whether it lists its past conversations. Reload once the tab has finished connecting.",
   "sessions.error.remote_unserved": "{machine}'s Gentle Shell doesn't list or resume its past conversations for this app, so they can't be shown here; this computer's are never shown for it. Update gentle-pi on {machine}, or run /resume in a terminal there.",

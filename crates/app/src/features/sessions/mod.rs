@@ -48,6 +48,8 @@ mod summary;
 mod tests;
 mod view;
 
+pub(crate) use view::session_path_for_tab;
+
 /// What the session file at `path` is called, read from the file alone:
 /// its name, else its first prompt. `None` when it has neither or can't be
 /// read.
@@ -89,22 +91,74 @@ pub(crate) fn project_sessions(
     (sessions, backend, owner)
 }
 
-/// Why a conversation kept by a store owned by `owner` cannot open in `cwd`:
-/// its folder would run on another backend ([`Backend::keeps_conversation_on`]),
-/// naming both and how to open it there. `None` when it can open.
+/// The tab a conversation worked on in `cwd` opens in: `active`, the
+/// window's agent tab, when it works in that folder of this computer.
+/// `None`: a new tab.
+pub(crate) fn receiver(
+    active: Option<&Entity<SessionView>>,
+    cwd: &Path,
+    cx: &App,
+) -> Option<Entity<SessionView>> {
+    active
+        .filter(|tab| {
+            let tab = tab.read(cx);
+            !tab.is_remote() && tab.cwd() == cwd
+        })
+        .cloned()
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot open in
+/// `receiver` ([`receiver()`]), or, with none, in a new tab of `cwd`: its
+/// agent runs, or would start, on another backend. A tab launched already
+/// stays on the one it started with, so it takes other advice than one that
+/// starts on the saved choice. `None` when it can open.
+pub(crate) fn open_refusal(
+    owner: &gentle_core::backend::Backend,
+    receiver: Option<&Entity<SessionView>>,
+    cwd: &Path,
+    cx: &App,
+) -> Option<String> {
+    let Some(tab) = receiver.map(|tab| tab.read(cx)) else {
+        return other_backend_refusal(owner, cwd, cx);
+    };
+    let key = if tab.started() {
+        "sessions.error.other_backend_tab"
+    } else {
+        "sessions.error.other_backend"
+    };
+    refusal_on(owner, &tab.credential_backend(), key, cx)
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot open in a new
+/// tab of `cwd`: that folder would run on another backend
+/// ([`Backend::keeps_conversation_on`]), naming both and how to open it
+/// there. `None` when it can open.
+///
+/// [`Backend::keeps_conversation_on`]: gentle_core::backend::Backend::keeps_conversation_on
 pub(crate) fn other_backend_refusal(
     owner: &gentle_core::backend::Backend,
     cwd: &Path,
     cx: &App,
 ) -> Option<String> {
     let backend = crate::features::backend::for_tab(cwd);
-    if owner.keeps_conversation_on(&backend) {
+    refusal_on(owner, &backend, "sessions.error.other_backend", cx)
+}
+
+/// What `key` says of a conversation of `owner` that would open on `backend`;
+/// `None` when it can.
+fn refusal_on(
+    owner: &gentle_core::backend::Backend,
+    backend: &gentle_core::backend::Backend,
+    key: &'static str,
+    cx: &App,
+) -> Option<String> {
+    if owner.keeps_conversation_on(backend) {
         return None;
     }
     let owner_name = owner.label_text(&|key| crate::shared::language::text(cx, key));
     let backend_name = backend.label_text(&|key| crate::shared::language::text(cx, key));
     Some(
-        crate::shared::language::text(cx, "sessions.error.other_backend")
+        crate::shared::language::text(cx, key)
             .replace("{owner}", &owner_name)
             .replace("{backend}", &backend_name),
     )
@@ -187,12 +241,14 @@ fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json
 }
 
 pub enum SessionsEvent {
-    /// Resume `path`. When `cwd` is the tab's cwd send RPC
-    /// `switch_session {sessionPath: path}`; otherwise the session belongs to
-    /// another project and should open in a new tab rooted at `cwd`.
+    /// Resume `path`, as this computer spells it. The tab that works in
+    /// `cwd` switches to it ([`receiver`]); with none there it opens in a new
+    /// tab rooted at `cwd`. `owner`, the backend whose store keeps it (`None`:
+    /// not known), decides then whether it can ([`open_refusal`]).
     Open {
         path: PathBuf,
         cwd: PathBuf,
+        owner: Option<gentle_core::backend::Backend>,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
     NewSession,
@@ -215,20 +271,31 @@ pub struct OpenTab {
 }
 
 impl OpenTab {
-    /// The tab's file as this computer spells it ([`tab_file_on_host`]),
-    /// through the folder its agent works in when the tab is built; a saved
-    /// tab not built yet, and one closed meanwhile, keep it as it is.
+    /// The tab's file as this computer spells it ([`reported_on_host`]) when
+    /// the tab is built; a saved tab not built yet, and one closed meanwhile,
+    /// keep it as it is.
     pub(crate) fn host_file(&self, cx: &App) -> PathBuf {
         let tab = self.session.as_ref().and_then(|tab| tab.upgrade());
-        let cwd = tab.map(|tab| tab.read(cx).cwd().clone());
-        tab_file_on_host(&self.file, cwd.as_deref())
+        tab.map_or_else(
+            || self.file.clone(),
+            |tab| reported_on_host(&self.file, tab.read(cx)),
+        )
     }
 }
 
-/// `file`, a session file as the agent tab in `tab_cwd` reports it, as this
-/// computer spells it: a tab in a WSL distro's folder (where its agent
-/// runs, as `session_path_for_tab` approximates it) names it as that distro
-/// does (`/home/me/sessions/a.jsonl` is
+/// `file`, a session file as the agent of `tab` reports it, as this computer
+/// spells it: read by the backend that agent runs on, or starts on. One of
+/// another machine's session stays as it is.
+pub(crate) fn reported_on_host(file: &Path, tab: &SessionView) -> PathBuf {
+    if tab.is_remote() {
+        file.to_path_buf()
+    } else {
+        on_host(file, &tab.credential_backend())
+    }
+}
+
+/// `file`, a session file as work in the folder `tab_cwd` names it, as this
+/// computer spells it: a WSL distro's folder names it as that distro does (`/home/me/sessions/a.jsonl` is
 /// `\\wsl.localhost\<distro>\home\me\sessions\a.jsonl`); any other as it is.
 pub(crate) fn tab_file_on_host(file: &Path, tab_cwd: Option<&Path>) -> PathBuf {
     tab_cwd

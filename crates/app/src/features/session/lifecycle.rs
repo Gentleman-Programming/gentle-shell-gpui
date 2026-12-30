@@ -1080,6 +1080,12 @@ impl SessionView {
         });
     }
 
+    /// Its agent runs on `backend`, as a launch there leaves it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn runs_on_for_test(&mut self, backend: gentle_core::backend::Backend) {
+        self.runs_on = Some(backend);
+    }
+
     /// Ask the stand-in backend what a real one is asked once it is up.
     #[cfg(all(test, unix))]
     pub(crate) fn ask_stand_in(&mut self, cx: &mut Context<Self>) {

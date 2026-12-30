@@ -1076,7 +1076,7 @@ fn watch_open(
     let seen_closes = closes.clone();
     let subscription = cx.update(|_, cx| {
         cx.subscribe(view, move |_, event: &SessionsEvent, _| match event {
-            SessionsEvent::Open { path, cwd } => {
+            SessionsEvent::Open { path, cwd, .. } => {
                 seen_opens.borrow_mut().push((path.clone(), cwd.clone()))
             }
             SessionsEvent::Close => *seen_closes.borrow_mut() += 1,
@@ -1616,22 +1616,21 @@ fn an_unchecked_publisher_says_the_check_failed(cx: &mut TestAppContext) {
 }
 
 /// A file row from a WSL distro's share opened in the agent tab of its
-/// folder, which runs in that distro, is sent as the distro reads it
+/// folder, which runs in that distro wherever its folder is, is sent as the distro reads it
 /// (`/home/…`); any other path (this computer's, another distro's share, a
 /// tab on this computer) is sent as it is.
 #[test]
 fn a_distro_session_opened_in_its_folders_tab_is_sent_as_the_distro_reads_it() {
-    let tab = Path::new(r"\\wsl.localhost\Ubuntu\home\me\w");
+    let tab = gentle_core::backend::Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
     let file = r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent\sessions\--home-me-w--\a.jsonl";
     assert_eq!(
-        session_path_for_tab(Path::new(file), tab),
+        session_path_for_tab(Path::new(file), &tab),
         PathBuf::from("/home/me/.gentle-shell/agent/sessions/--home-me-w--/a.jsonl")
     );
     assert_eq!(
-        session_path_for_tab(
-            Path::new(r"\\wsl$\Ubuntu\home\me\s\a.jsonl"),
-            Path::new(r"\\wsl$\Ubuntu\home\me\w")
-        ),
+        session_path_for_tab(Path::new(r"\\wsl$\Ubuntu\home\me\s\a.jsonl"), &tab),
         PathBuf::from("/home/me/s/a.jsonl")
     );
     for native in [
@@ -1639,12 +1638,12 @@ fn a_distro_session_opened_in_its_folders_tab_is_sent_as_the_distro_reads_it() {
         r"\\wsl.localhost\Debian\home\me\s\a.jsonl",
     ] {
         assert_eq!(
-            session_path_for_tab(Path::new(native), tab),
+            session_path_for_tab(Path::new(native), &tab),
             PathBuf::from(native)
         );
     }
     assert_eq!(
-        session_path_for_tab(Path::new(file), Path::new(r"C:\w")),
+        session_path_for_tab(Path::new(file), &gentle_core::backend::Backend::Local),
         PathBuf::from(file)
     );
 }
@@ -1911,8 +1910,12 @@ impl AgentTab {
         file: &Path,
         cx: &mut VisualTestContext,
     ) -> Self {
-        let session =
-            cx.update(|window, cx| cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
+        let session = cx.update(|window, cx| {
+            cx.new(|cx| SessionView::new(cwd.clone(), None, window, cx, false))
+        });
+        if let Some(distro) = gentle_core::backend::Backend::for_folder(&cwd.to_string_lossy()) {
+            session.update(cx, |view, _| view.runs_on_for_test(distro));
+        }
         let tab = Self { dir, session };
         tab.start(cx);
         let file = file.to_path_buf();
@@ -2410,6 +2413,38 @@ fn an_open_tabs_file_reads_back_through_its_folders_distro() {
     ] {
         assert_eq!(tab_file_on_host(Path::new(file), cwd), PathBuf::from(file));
     }
+}
+
+/// The file of a tab whose agent runs in a distro is that distro's though
+/// its folder is one of Windows'; one that runs here names its own.
+#[cfg(unix)]
+#[gpui::test]
+fn an_open_tabs_file_reads_back_through_the_backend_it_runs_on(cx: &mut TestAppContext) {
+    use gentle_core::backend::Backend;
+    cx.update(gpui_kit::init);
+    let cx = cx.add_empty_window();
+    let host_file = |running: Backend, folder: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let session = cx.new(|cx| SessionView::new(folder.into(), None, window, cx, false));
+            session.update(cx, |view, _| view.runs_on_for_test(running));
+            let tab = OpenTab {
+                file: PathBuf::from("/home/me/sessions/a.jsonl"),
+                session: Some(session.downgrade()),
+            };
+            tab.host_file(cx)
+        })
+    };
+    let ubuntu = Backend::Wsl {
+        distro: "NoSuchGsUbuntu".into(),
+    };
+    assert_eq!(
+        host_file(ubuntu, r"C:\work", cx),
+        PathBuf::from(r"\\wsl.localhost\NoSuchGsUbuntu\home\me\sessions\a.jsonl")
+    );
+    assert_eq!(
+        host_file(Backend::Local, r"C:\work", cx),
+        PathBuf::from("/home/me/sessions/a.jsonl")
+    );
 }
 
 /// S23: a rename finds the open WSL tab that shows the session listed by

@@ -496,7 +496,7 @@ impl SessionsView {
                     let tab = weak.upgrade()?;
                     let tab = tab.read(cx);
                     let running = tab.running_conversation()?;
-                    let host = super::tab_file_on_host(&running.file, Some(tab.cwd()));
+                    let host = super::reported_on_host(&running.file, tab);
                     Some((weak.clone(), running, host))
                 }),
             })
@@ -577,9 +577,8 @@ impl SessionsView {
                 .and_then(|tab| tab.upgrade())
                 .is_some_and(|tab| {
                     let tab = tab.read(cx);
-                    tab.live_session_file().is_some_and(|file| {
-                        files.contains(&super::tab_file_on_host(file, Some(tab.cwd())))
-                    })
+                    tab.live_session_file()
+                        .is_some_and(|file| files.contains(&super::reported_on_host(file, tab)))
                 })
         })
     }
