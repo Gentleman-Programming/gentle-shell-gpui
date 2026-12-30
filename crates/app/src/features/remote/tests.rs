@@ -16,6 +16,7 @@ use super::{
 use crate::shared::themes;
 
 mod agents;
+mod links;
 mod machines;
 mod remote_tabs;
 

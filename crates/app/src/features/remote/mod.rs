@@ -37,6 +37,7 @@ use serde_json::Value;
 use crate::shared::{data_dir, qr::Qr, themes};
 
 mod agents;
+mod links;
 mod login;
 mod machines;
 mod runner;
