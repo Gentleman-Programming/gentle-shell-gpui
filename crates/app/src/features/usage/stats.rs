@@ -2,7 +2,8 @@
 //! cached by mtime and length, and the local UTC offset.
 
 use std::collections::HashMap;
-use std::io::BufRead as _;
+use std::fs::{DirEntry, FileType};
+use std::io::{BufRead as _, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -105,24 +106,54 @@ pub fn forget_sessions() {
     SESSION_RECORDS.clear();
 }
 
+fn directory_entries<'a>(
+    path: &Path,
+    optional: bool,
+    unreadable: &'a mut usize,
+) -> impl Iterator<Item = (DirEntry, FileType)> + use<'a> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            // Only absence is allowed, not an existing path that fails enumeration.
+            let absent = optional
+                && err.kind() == ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound);
+            if !absent {
+                *unreadable += 1;
+            }
+            None
+        }
+    };
+    entries.into_iter().flatten().filter_map(move |entry| {
+        match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
+            Ok(typed) => Some(typed),
+            Err(_) => {
+                *unreadable += 1;
+                None
+            }
+        }
+    })
+}
+
 fn load_sessions_in(
     cache: &FileCache<Option<SessionRecord>>,
     agent_home: &Path,
     max_bytes: u64,
 ) -> StatsData {
-    let mut dirs: Vec<_> = std::fs::read_dir(agent_home.join("sessions"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|entry| {
-            (
-                entry.path(),
-                entry.file_name().to_string_lossy().into_owned(),
-                true,
-            )
-        })
-        .collect();
+    let mut data = StatsData::default();
+    let mut dirs: Vec<_> =
+        directory_entries(&agent_home.join("sessions"), false, &mut data.unreadable)
+            .filter(|(_, kind)| kind.is_dir())
+            .map(|(entry, _)| {
+                (
+                    entry.path(),
+                    entry.file_name().to_string_lossy().into_owned(),
+                    true,
+                )
+            })
+            .collect();
     dirs.push((
         agent_home.join("gentle-agents").join("sessions"),
         "gentle-agents".into(),
@@ -130,20 +161,15 @@ fn load_sessions_in(
     ));
     let mut files = Vec::new();
     for (path, dir, has_parent_file) in dirs {
-        for child in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        for (child, kind) in directory_entries(&path, !has_parent_file, &mut data.unreadable) {
             let path = child.path();
-            if child.file_type().is_ok_and(|t| t.is_file())
-                && path.extension().is_some_and(|e| e == "jsonl")
-            {
+            if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
                 files.push((path, dir.clone(), has_parent_file));
             }
         }
     }
     files.sort();
-    let mut data = StatsData {
-        files: files.len(),
-        ..StatsData::default()
-    };
+    data.files = files.len();
     // The parent project's rank can differ from the retained transcript's.
     let mut by_id: HashMap<_, (usize, Option<(usize, i64)>)> = HashMap::new();
     for (path, dir, has_parent_file) in files {
@@ -345,6 +371,59 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_store_is_counted_without_losing_subagent_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-missing-parent-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let children = home.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&children).unwrap();
+        std::fs::write(
+            children.join("child.jsonl"),
+            r#"{"type":"session","id":"child"}"#,
+        )
+        .unwrap();
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(data.unreadable, 1);
+        assert_eq!((data.files, data.sessions.len()), (1, 1));
+        assert_eq!(data.sessions[0].id, "child");
+        assert!(!data.sessions[0].has_parent_file);
+        assert!(data.skipped_large.is_empty());
+    }
+
+    #[test]
+    fn invalid_optional_store_is_counted_without_losing_parent_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-invalid-subagents-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let parents = home.join("sessions/--project--");
+        std::fs::create_dir_all(&parents).unwrap();
+        std::fs::write(
+            parents.join("parent.jsonl"),
+            r#"{"type":"session","id":"parent"}"#,
+        )
+        .unwrap();
+        let agents = home.join("gentle-agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(agents.join("sessions"), "not a directory").unwrap();
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(data.unreadable, 1);
+        assert_eq!((data.files, data.sessions.len()), (1, 1));
+        assert_eq!(data.sessions[0].id, "parent");
+        assert!(data.sessions[0].has_parent_file);
+        assert!(data.skipped_large.is_empty());
+    }
+
+    #[test]
     fn stats_aggregate_over_synthetic_session_dir() {
         let root = std::env::temp_dir().join(format!(
             "gentle-usage-test-{}-{}",
@@ -406,6 +485,7 @@ mod tests {
 
         let data = load_sessions(&root, MAX_SESSION_BYTES);
         assert_eq!(data.files, 4, "only sessions/<dir>/*.jsonl");
+        assert_eq!(data.unreadable, 0, "the optional subagent store is absent");
         assert_eq!(data.sessions.len(), 2);
         assert!(data.skipped_large.is_empty());
 
