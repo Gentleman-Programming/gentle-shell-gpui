@@ -1527,6 +1527,27 @@ fn those_who_leave_while_they_wait_give_their_places_back() {
     assert_eq!(asked, expected);
 }
 
+/// What waited its whole turn is still heard before it is told so: the rest
+/// of its request's first line, sent after that, says that it opens a page.
+#[test]
+fn one_told_it_is_busy_after_waiting_is_still_heard() {
+    let scratch = Scratch::new("gwheard");
+    let gateway = free_port();
+    let wait = [("GENTLE_SHELL_SERVER_TEST_GATEWAY_WAIT_MS", "3000".into())];
+    let _client = serve(&scratch, free_port(), gateway, &["--web-local"], &wait);
+    let _held = Held::open(gateway, 128);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut opening = connect(gateway);
+    opening.write_all(b"GET /__gentle/op").unwrap();
+    // Looked at while it waited, then told: it has 2 s to say the rest.
+    std::thread::sleep(Duration::from_millis(3900));
+    opening
+        .write_all(b"en?code=a HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let answer = read_some(&mut opening, "\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 303 "), "{answer}");
+}
+
 /// Each listener has a cap of its own, and a line of its own for what waits
 /// past it: a page that uses up both at its address leaves the others theirs,
 /// and phone access and stopping go on as ever. Past the line, 503 at once.
