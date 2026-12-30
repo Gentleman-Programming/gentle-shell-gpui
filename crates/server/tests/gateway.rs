@@ -1375,11 +1375,139 @@ fn a_request_given_up_while_it_waits_never_reaches_the_page() {
     std::thread::sleep(Duration::from_millis(500));
     drop(ask("GET /gone", ""));
     drop(ask("POST /gone", "hi"));
+    // Its body not all read with its head.
+    drop(ask("POST /gone", &"x".repeat(12_000)));
     let _stays = ask("GET /stays", "");
     drop(held);
     let reached = upstream.next();
     assert!(reached.starts_with("GET /stays "), "{reached}");
     upstream.untouched();
+}
+
+/// What leaves while it waits its turn gives its place in the line back soon,
+/// long before its wait is over, its request sent or not: another gets in and
+/// is answered. What stays keeps its place and all it sent, whatever part of
+/// its request that is; one that says it sends no more is taken as gone, as
+/// while it is served.
+#[test]
+fn those_who_leave_while_they_wait_give_their_places_back() {
+    let scratch = Scratch::new("gwleave");
+    let gateway = free_port();
+    // None is let go for having waited long.
+    let wait = [("GENTLE_SHELL_SERVER_TEST_GATEWAY_WAIT_MS", "120000".into())];
+    let client = serve(&scratch, free_port(), gateway, &["--web-local"], &wait);
+    let key = key_of(&scratch);
+    let (listener, up) = bind_free();
+    // A page that answers nobody until told, then everyone. The system holds
+    // what it doesn't take: a test may have only 256 files open.
+    let (answer, answering) = mpsc::channel::<()>();
+    let (sent, asked) = mpsc::channel();
+    std::thread::spawn(move || {
+        let taken: Vec<_> = listener.incoming().take(40).collect();
+        let _ = answering.recv();
+        drop(taken);
+        for mut socket in listener.incoming().flatten() {
+            if let Some((head, body)) = read_request(&mut socket, &mut Vec::new()) {
+                let _ = sent.send((head.split(' ').nth(1).unwrap().to_string(), body));
+                let _ = socket.write_all(UPSTREAM_ANSWER);
+            }
+        }
+    });
+    open_page(&client, gateway, up);
+    let request = |line: &str, body: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nHost: 127.0.0.1:{gateway}\r\nCookie: {}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            cookies_of(&key, gateway, up),
+            body.len()
+        )
+    };
+    let ask = |sent: &str| {
+        let mut socket = connect(gateway);
+        socket.write_all(sent.as_bytes()).unwrap();
+        socket
+    };
+    // Whether it is told at once that there is no place.
+    let refused = |socket: &mut TcpStream| {
+        let wait = Some(Duration::from_millis(500));
+        socket.set_read_timeout(wait).unwrap();
+        let refused = socket.read(&mut [0u8; 1]).is_ok();
+        let wait = Some(Duration::from_secs(20));
+        socket.set_read_timeout(wait).unwrap();
+        refused
+    };
+    let served = Held::asking(gateway, 128, &request("GET /served", ""));
+    // These stay: with part of a head, and with more than is kept of it.
+    let begun = request("GET /begun", "");
+    let (first, rest) = begun.split_at(30);
+    let mut begun = ask(first);
+    let long: String = (0..8000).map(|at| format!("{at:05}")).collect();
+    let mut long_one = ask(&request("POST /long", &long));
+    let mut half = ask(&request("GET /half", ""));
+    half.shutdown(Shutdown::Write).unwrap();
+
+    let gone = request("GET /gone", "");
+    let mut leaving: Vec<Held> = (0..2).map(|_| Held::asking(gateway, 128, &gone)).collect();
+    leaving.push(Held::open(gateway, 120));
+    let mut more = Vec::new();
+    loop {
+        let mut socket = ask(&gone);
+        if refused(&mut socket) {
+            break;
+        }
+        more.push(socket);
+        assert!(more.len() < 32, "never full");
+    }
+    drop((leaving, more));
+
+    let left = Instant::now();
+    let mut stays = loop {
+        let mut socket = ask(&request("GET /stays", ""));
+        if !refused(&mut socket) {
+            break socket;
+        }
+        assert!(
+            left.elapsed() < Duration::from_secs(10),
+            "those who left keep their places"
+        );
+    };
+    assert_eq!(half.read(&mut [0u8; 1]).ok(), Some(0), "closed, unanswered");
+
+    answer.send(()).unwrap();
+    drop(served);
+    begun.write_all(rest.as_bytes()).unwrap();
+    for socket in [&mut begun, &mut long_one, &mut stays] {
+        let answer = read_some(socket, "\r\n\r\n");
+        assert!(answer.starts_with("HTTP/1.1 207 "), "{answer}");
+    }
+    let mut asked: Vec<(String, String)> = asked.try_iter().collect();
+    // Nor what nobody here asks: a program that looks at each port that opens.
+    asked.retain(|(path, _)| path != "/served" && path != "/");
+    asked.sort();
+    let expected = [("/begun", ""), ("/long", &long), ("/stays", "")];
+    let expected = expected.map(|(path, body)| (path.to_string(), body.to_string()));
+    assert_eq!(asked, expected);
+}
+
+/// What waited its whole turn is still heard before it is told so: the rest
+/// of its request's first line, sent after that, says that it opens a page.
+#[test]
+fn one_told_it_is_busy_after_waiting_is_still_heard() {
+    let scratch = Scratch::new("gwheard");
+    let gateway = free_port();
+    let wait = [("GENTLE_SHELL_SERVER_TEST_GATEWAY_WAIT_MS", "3000".into())];
+    let _client = serve(&scratch, free_port(), gateway, &["--web-local"], &wait);
+    let _held = Held::open(gateway, 128);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut opening = connect(gateway);
+    opening.write_all(b"GET /__gentle/op").unwrap();
+    // Looked at while it waited, then told: it has 2 s to say the rest.
+    std::thread::sleep(Duration::from_millis(3900));
+    opening
+        .write_all(b"en?code=a HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let answer = read_some(&mut opening, "\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 303 "), "{answer}");
 }
 
 /// Each listener has a cap of its own, and a line of its own for what waits
