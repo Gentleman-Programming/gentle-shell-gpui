@@ -606,6 +606,13 @@ pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
 }
 
+/// Share links between the owner's devices, or no longer; this machine's
+/// server keeps the choice, and opens them while phone access serves. Not
+/// connected, nothing changes.
+pub fn set_share_links(on: bool, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::share_links(on), cx);
+}
+
 /// Put phone access behind the owner's own proxy as `proxy` says (the
 /// default: back on `tailscale serve`); the server validates it, keeps it
 /// across restarts and answers `hosting`. The caller has validated it
@@ -624,6 +631,7 @@ pub fn web_proxy_from_text(
     identity_header: &str,
     owner: &str,
     host: &str,
+    gateway_host: &str,
 ) -> Result<WebProxy, String> {
     let text = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
     let bind = text(bind)
@@ -643,6 +651,7 @@ pub fn web_proxy_from_text(
         identity_header: text(identity_header),
         owner: text(owner),
         host: text(host).map(|host| host.to_ascii_lowercase()),
+        gateway_host: text(gateway_host).map(|host| host.to_ascii_lowercase()),
     };
     proxy.validate()?;
     Ok(proxy)

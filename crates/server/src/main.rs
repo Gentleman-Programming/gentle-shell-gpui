@@ -14,8 +14,9 @@
 //! owner (`tailnet.rs`). Made host, it keeps the owner's machine list
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
 //! `--web`, serves the phone on loopback for `tailscale serve`, or on
-//! one address for the owner's own reverse proxy (`web.rs`).
-//! From a
+//! one address for the owner's own reverse proxy (`web.rs`), and beside it
+//! the gateway that opens links to what projects serve on this machine
+//! (`gateway.rs`). From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
 //!
@@ -24,7 +25,8 @@
 //! gentle-shell-server start [OPTIONS]    serve in the background, unless one serves
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
-//! gentle-shell-server phone-url          how the phone reaches this machine
+//! gentle-shell-server phone-url          how the phone reaches this machine and its pages
+//! gentle-shell-server link PORT [PATH]   a link to a page this machine serves
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -41,6 +43,7 @@ mod earlier;
 mod engram;
 mod exec;
 mod files;
+mod gateway;
 mod history;
 mod host;
 mod hub;
@@ -80,7 +83,15 @@ Commands:
   status     Say whether a server runs, and list its sessions
   phone-url  Print the `tailscale serve` command that puts phone access on
              your tailnet (with its secret path), and the address to open
-             on your phone; or why the phone can't reach this machine
+             on your phone; then, while links are shared, where links to
+             this machine's pages open, or what to do to publish them, or
+             why they aren't available; or why the phone can't reach this
+             machine
+  link PORT [PATH]
+             Print a link that opens, on another device of yours, what this
+             machine serves on PORT (at PATH, / by default); it opens once,
+             within a minute; or why there is none: links aren't shared or
+             published, or the port is one of this machine's own services
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -118,22 +129,34 @@ Options (run, start, install):
   --web-owner=LOGIN           The login that header must carry
   --web-host=NAME             The public host name your proxy serves it as
                               (phone-url prints https://NAME/<secret>/)
+  --web-gateway[=PORT]        Share links between your devices: open on them
+                              the pages your agents and projects serve on
+                              this machine (port 47474 by default, not phone
+                              access's); needs phone access, and lets in only
+                              whom it does; phone-url says how to publish it
+  --web-gateway-host=NAME     Behind your own proxy, the public host name
+                              links open at; another than --web-host
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
 same way (Configuration > Remote access > Phone access), in
 <server state>/web.json: install saves the --web, --web-bind,
---web-trusted-proxy, --web-identity-header, --web-owner and --web-host it is
-given there, not in the service's command line, so a later change in Gentle
-Shell Desktop survives a restart; start passes them to the server it starts,
-which saves them, and changes nothing when a server already runs.
+--web-trusted-proxy, --web-identity-header, --web-owner, --web-host,
+--web-gateway and --web-gateway-host it is given there, not in the service's
+command line, so a later change in Gentle Shell Desktop survives a restart;
+start passes them to the server it starts, which saves them, and changes
+nothing when a server already runs.
+Sharing links is kept there too (Configuration > Remote access > Share links
+between my devices), off until switched on.
 
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell
 Desktop under Configuration > Remote access > Machines with ssh://user@host,
 or tailscale://host with --tailnet.
 ";
+
+const LINK_USAGE: &str = "usage: gentle-shell-server link PORT [PATH]";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
@@ -176,6 +199,20 @@ fn run(command: &str) -> anyhow::Result<()> {
         "stop" => service::stop(&paths),
         "status" => service::status(&paths),
         "phone-url" => service::phone_url(&paths),
+        "link" => {
+            // A path may come as bytes that are no text.
+            let given = std::env::args_os().skip(2).map(|given| given.into_string());
+            let given: Vec<String> = given
+                .collect::<Result<_, _>>()
+                .map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
+            let (port, path) = match given.as_slice() {
+                [port] => (port, "/"),
+                [port, path] => (port, path.as_str()),
+                _ => anyhow::bail!(LINK_USAGE),
+            };
+            let port = port.parse().map_err(|_| anyhow::anyhow!(LINK_USAGE))?;
+            service::link(&paths, port, path)
+        }
         "stdio" => bridge::stdio(&paths),
         "list" => match arguments().as_slice() {
             [] => service::list(&paths, false),

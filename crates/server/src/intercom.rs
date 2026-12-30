@@ -230,6 +230,11 @@ impl Intercom {
         }
     }
 
+    /// The port it serves on, whether it does now or not.
+    pub(crate) fn port(&self) -> u16 {
+        self.inner.lock().unwrap().port
+    }
+
     fn save(&self) -> Result<(), Failed> {
         let text = {
             let inner = self.inner.lock().unwrap();

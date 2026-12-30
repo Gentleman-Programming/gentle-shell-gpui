@@ -100,20 +100,22 @@ fn the_proxy_fields_become_settings_checked_like_the_server_will() {
         "Cf-Access-Authenticated-User-Email",
         "me@example.com",
         "Phone.Example.com",
+        " Links.Example.com",
     )
     .unwrap();
+    assert_eq!(proxy.gateway_host.as_deref(), Some("links.example.com"));
     assert_eq!(proxy.bind, Some("192.168.1.10".parse().unwrap()));
     let trusted: Vec<_> = proxy.trusted.iter().map(ToString::to_string).collect();
     assert_eq!(trusted, ["192.168.1.0/24", "10.0.0.5"]);
     assert_eq!(proxy.host.as_deref(), Some("phone.example.com"));
     // All fields empty is today's behavior.
     assert_eq!(
-        web_proxy_from_text("", " ", "", "", ""),
+        web_proxy_from_text("", " ", "", "", "", ""),
         Ok(pi_rpc::remote::proxy::WebProxy::default())
     );
     // What the model refuses is told as it says it, and not sent.
     let refused = |bind, trusted, header, owner, host| {
-        web_proxy_from_text(bind, trusted, header, owner, host).unwrap_err()
+        web_proxy_from_text(bind, trusted, header, owner, host, "").unwrap_err()
     };
     assert_eq!(
         refused("192.168.1.10", "", "", "", ""),
@@ -142,6 +144,7 @@ fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
         error: None,
         prefix: "secret".into(),
         proxy: Default::default(),
+        gateway: None,
     };
     assert_eq!(web_forward_url(&web), "http://127.0.0.1:8123/secret/");
     assert_eq!(web_public_url(&web), None);
@@ -151,6 +154,7 @@ fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
         "X-User",
         "me",
         "Phone.Example.com",
+        "",
     )
     .unwrap();
     assert_eq!(web_forward_url(&web), "http://192.168.1.10:8123/secret/");
@@ -158,7 +162,7 @@ fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
         web_public_url(&web).as_deref(),
         Some("https://phone.example.com/secret/")
     );
-    web.proxy = web_proxy_from_text("fd00::5", "fd00::/8", "X-User", "me", "").unwrap();
+    web.proxy = web_proxy_from_text("fd00::5", "fd00::/8", "X-User", "me", "", "").unwrap();
     assert_eq!(web_forward_url(&web), "http://[fd00::5]:8123/secret/");
 }
 
@@ -172,11 +176,12 @@ fn tailscale_serve_targets_the_address_phone_access_listens_on() {
         error: None,
         prefix: "secret".into(),
         proxy: Default::default(),
+        gateway: None,
     };
     assert_eq!(web_serve_target(&web), "http://127.0.0.1:47472/secret");
-    web.proxy = web_proxy_from_text("192.168.1.10", "10.0.0.0/8", "X-User", "me", "").unwrap();
+    web.proxy = web_proxy_from_text("192.168.1.10", "10.0.0.0/8", "X-User", "me", "", "").unwrap();
     assert_eq!(web_serve_target(&web), "http://192.168.1.10:47472/secret");
-    web.proxy = web_proxy_from_text("::1", "", "", "", "").unwrap();
+    web.proxy = web_proxy_from_text("::1", "", "", "", "", "").unwrap();
     assert_eq!(web_serve_target(&web), "http://[::1]:47472/secret");
     assert_eq!(
         web_forward_url(&web),
