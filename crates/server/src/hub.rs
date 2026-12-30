@@ -260,7 +260,7 @@ fn now_ms() -> u64 {
 type Pending = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
 
 /// Why the hub could not do what the phone asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     /// No such machine in the list, or one the hub doesn't reach.
     Unknown(String),
@@ -270,17 +270,6 @@ pub enum Failure {
     Refused(String),
     /// The connection does not advertise the API it needs (private bots, themes).
     Unsupported(String),
-}
-
-impl Failure {
-    fn reason(&self) -> &str {
-        match self {
-            Self::Unknown(why)
-            | Self::Unreachable(why)
-            | Self::Refused(why)
-            | Self::Unsupported(why) => why,
-        }
-    }
 }
 
 struct Peer {
@@ -320,7 +309,7 @@ impl Link {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.lock().unwrap().take();
         self.connection.lock().unwrap().take();
-        self.pools.close(streams::LET_GO);
+        self.pools.close();
     }
 
     /// Send `message`, which carries `id`, and wait for the message
@@ -425,6 +414,8 @@ pub struct Hub {
     /// This machine's name, read once, when first asked for.
     name: OnceLock<String>,
     links: Mutex<Vec<Arc<Link>>>,
+    /// The machines of the list only paired, which it doesn't reach.
+    paired: Mutex<HashSet<String>>,
     /// Told when what `machines` says may have changed.
     watchers: Mutex<Vec<mpsc::SyncSender<()>>>,
     /// The phone's attachments, so a command reuses one already open.
@@ -442,6 +433,7 @@ impl Hub {
             instance,
             name: OnceLock::new(),
             links: Mutex::default(),
+            paired: Mutex::default(),
             watchers: Mutex::default(),
             viewers: Mutex::default(),
             post: Mutex::default(),
@@ -460,6 +452,7 @@ impl Hub {
     /// Follow `machines`, the host's list now: a machine no longer in it is
     /// let go, a new one is connected.
     pub fn set_machines(self: &Arc<Self>, machines: &[Value]) {
+        *self.paired.lock().unwrap() = paired(machines);
         let wanted = wanted(machines);
         let mut new = Vec::new();
         {
@@ -1250,7 +1243,7 @@ impl Hub {
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             itself: AtomicBool::new(false),
-            pools: streams::Pools::new(streams::POOL_IDLE),
+            pools: Arc::default(),
         });
         self.links.lock().unwrap().push(link.clone());
         let hub = Arc::downgrade(self);
@@ -1297,6 +1290,14 @@ fn wanted(machines: &[Value]) -> Vec<(String, String, Target)> {
         wanted.push((id.to_string(), name, target));
     }
     wanted
+}
+
+/// The fingerprints of the machines of the list only paired: their key is the
+/// app's, so the hub reaches none of them.
+fn paired(machines: &[Value]) -> HashSet<String> {
+    let fingerprints = machines.iter().filter_map(|m| m["fingerprint"].as_str());
+    let paired = fingerprints.filter(|fingerprint| fingerprint.starts_with("SHA256:"));
+    paired.map(str::to_string).collect()
 }
 
 /// The fields of an assignment run a phone may see, when `run` is well formed:
