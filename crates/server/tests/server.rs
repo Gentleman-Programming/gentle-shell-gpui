@@ -927,6 +927,15 @@ fn an_assignment_started_again_while_it_starts_launches_once() {
         start
     };
     client.send(&start("first")).unwrap();
+    // Reserved, its agent starting: still queued to whoever lists it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !project.join("bot-launches").exists() {
+        assert!(std::time::Instant::now() < deadline, "nothing started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listed = run_request(&other, &assignment_list(&bot));
+    let queued = json!({"state": "queued", "sessionId": null, "sessionAvailable": false});
+    assert_eq!(listed["runs"][assignment["id"].as_str().unwrap()], queued);
     client.send(&start("again")).unwrap();
     other.send(&start("elsewhere")).unwrap();
     let runs = [&client, &client, &other].map(|client| next(client, "bot_assignment_run"));

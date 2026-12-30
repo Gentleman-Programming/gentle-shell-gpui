@@ -2895,11 +2895,17 @@ impl Server {
                 let assignments = crate::assignments::list(&path, &bot_id)?;
                 // Only read: a run that can't be read is left out, not the list.
                 let runs: Vec<_> = {
-                    let _read = self.assignment_writes.lock().unwrap();
+                    let launching = self.assignment_writes.lock().unwrap();
                     assignments
                         .iter()
                         .filter_map(|record| {
-                            Some((&record.id, assignments::run(&path, &record.id).ok()?))
+                            let run = assignments::run(&path, &record.id).ok()?;
+                            // Reserved, its agent still starting: it waits.
+                            let starting = launching.contains_key(&record.id)
+                                && run.as_ref().is_some_and(|run| {
+                                    matches!(run.outcome, Outcome::NotDelivered(_))
+                                });
+                            Some((&record.id, run.filter(|_| !starting)))
                         })
                         .collect()
                 };
@@ -4613,18 +4619,11 @@ impl Server {
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
     }
 
-    /// Start a session's agent as `start` says, then list and save it and
-    /// follow its agent.
-    fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
-        let (process, incoming) = if let Some(bot_id) = &start.bot_id {
-            let spec = bot_backend(&start.cwd)?;
-            let (process, incoming, file) =
-                self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
-            start.resume = Some(file);
-            (process, incoming)
-        } else {
-            Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?
-        };
+    /// Start an ordinary session's agent as `start` says, then list and save
+    /// it and follow its agent. A bot's starts with its assignment or wakes.
+    fn start(self: &Arc<Self>, start: Start) -> Result<(), String> {
+        let (process, incoming) =
+            Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?;
         let work = Work::track(&process);
         self.register(start, process, incoming, work)
     }
