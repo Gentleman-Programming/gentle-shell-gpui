@@ -3615,6 +3615,27 @@ function thoughtOf(text, done = false) {
   return { type: 'thinking', done, cut, text: cut ? `${whole.slice(0, THOUGHT_LIMIT).replace(/[\uD800-\uDBFF]$/, '')}…` : whole };
 }
 
+// The tools that ask the person.
+const ASKS = new Set(['ask_user_choice', 'ask_user_question']);
+
+// Which block of a message says something to the person: its last text; else its
+// last thought, since some providers send there what the agent says before a
+// tool, after what it thought. -1 when none does.
+function saidAt({ blocks }) {
+  const last = (type) => blocks.findLastIndex((b) => b.type === type && b.text.trim());
+  return last('text') < 0 ? last('thinking') : last('text');
+}
+// The `api`s that send it so. They also leave `reasoning`, the tokens that went
+// on thinking, out when they don't know it: for others 0 may be that.
+const SPEAKS_IN_THOUGHTS = new Set(['anthropic-messages', 'claude-bridge']);
+// Whether that block may be a real thought: it isn't when it comes right after
+// another, or when no tokens went on thinking.
+function maybeThought(item) {
+  const at = saidAt(item);
+  return item.blocks[at]?.type === 'thinking'
+    && !(SPEAKS_IN_THOUGHTS.has(item.api) && (item.reasoning === 0 || item.blocks[at - 1]?.type === 'thinking'));
+}
+
 function diffCounts(diff) {
   let added = 0;
   let removed = 0;
@@ -3793,8 +3814,8 @@ export function showThoughts(shown) {
 }
 
 // What the agent thinks, or says between its tools (providers send both as a
-// thought): whole while it is being written (`live`), then its first lines,
-// and a tap shows the rest.
+// thought; what it says right before a question is drawn as text): whole while
+// it is being written (`live`), then its first lines, and a tap shows the rest.
 function thoughtRow(text, key, live, expanded, reveal) {
   const button = h('button', {
     class: 'thought', type: 'button', 'data-key': `thought-${key}`,
@@ -4000,9 +4021,10 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
       };
       const shown = thoughtsShown();
+      const speech = item.spoke && !maybeThought(item) ? saidAt(item) : -1;
       item.blocks.forEach((b, i) => {
-        if (b.type === 'text') texts.push(b.text);
-        if (b.type !== 'thinking' || !shown || !b.text.trim()) return;
+        if (b.type === 'text' || i === speech) texts.push(b.text);
+        if (b.type !== 'thinking' || i === speech || !shown || !b.text.trim()) return;
         say();
         parts.push(thoughtRow(b.text.trim(), `${item.id}-${i}`, item.streaming && !b.done && i === item.blocks.length - 1, expanded, ctx.reveal));
       });
@@ -4045,6 +4067,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     tools: new Map(),
     streamIx: null,
     questions: new Map(), // id -> {req, busy, error, done, draft}
+    spoke: new Set(), // the messages said right before a question, by id (`keepSaid`)
     working: false,
     startedAt: null,
     loaded: false,
@@ -4147,6 +4170,32 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return null;
   }
 
+  // What the agent said before the question at `at` stays in view: the last
+  // message of the turn that says something, else its last thought.
+  function keepSaid(at) {
+    let found = null;
+    for (let i = at - 1; i >= 0; i--) {
+      const item = c.items[i];
+      if (item.kind === 'user' || item.kind === 'worked' || item.streaming) break;
+      if (item.kind !== 'assistant' || saidAt(item) < 0 || (found && maybeThought(item))) continue;
+      found = item;
+      if (!maybeThought(item)) break;
+    }
+    if (!found || found.spoke) return;
+    found.spoke = true;
+    c.spoke.add(found.id);
+    touch(found);
+  }
+
+  // The same for every question among the items, just read. Which message a
+  // permission or a form came after, once answered, only this page knows.
+  function keepAllSaid() {
+    c.items.forEach((item, i) => {
+      if (c.spoke.has(item.id)) item.spoke = true;
+      else if (item.kind === 'tool' && ASKS.has(item.name)) keepSaid(i);
+    });
+  }
+
   // `kept` holds the questions from before a new snapshot: one still asked
   // keeps its sending/answered state and draft.
   function addQuestion(req, kept) {
@@ -4154,6 +4203,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const q = kept?.get(req.id);
     if (q) q.req = req;
     c.questions.set(req.id, q || { req, busy: false, error: '', done: false });
+    keepSaid(c.items.length);
   }
 
   // The items `messages` make, the first of them at place `at` of the
@@ -4172,7 +4222,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', time: m.timestamp, blocks: blocksOf(m.content), api: m.api, reasoning: m.usage?.reasoning, streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4232,6 +4282,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     if (c.streamIx != null) c.streamIx += items.length;
     c.before = page?.historyBefore || null;
     c.page = null;
+    keepAllSaid();
   }
 
   function loadSnapshot(snap) {
@@ -4257,6 +4308,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       c.tools.set(item.id, item);
       noteTool(item);
     }
+    keepAllSaid();
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -4365,6 +4417,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         } else if (m.role === 'assistant' && c.streamIx != null) {
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
+          item.api = m.api;
+          item.reasoning = m.usage?.reasoning;
           item.streaming = false;
           item.error = assistantError(m);
           touch(item);
@@ -4482,7 +4536,8 @@ function heading(text) {
 // it writes between them, which one line stands for. The rules are the desktop
 // app's (crates/core/src/transcript/steps.rs), but for a message being written,
 // which the desktop shows once it is over and the phone as it comes: past
-// NOTE_MAX it is out of the run at once. Each covers the items from `start`
+// NOTE_MAX it is out of the run at once, and for what is said right before a
+// question, never in one. Each covers the items from `start`
 // up to `end`. The `live` one, the last while the turn is `running`, has the
 // `title` of what goes on: the agent's own words ({said}), else the latest {step},
 // else null. A finished one has the `counts` of its steps by kind, in first-seen order.
@@ -4491,9 +4546,10 @@ export function stepRuns(items, thinking, running) {
   const step = (item) => item.kind === 'tool' && item.status !== 'failed' && !item.images?.length && item.name !== 'gentle_ui';
   // A character takes one place or two.
   const long = (text) => text.length > 2 * NOTE_MAX || [...text].length > NOTE_MAX;
-  const note = (item) => item.kind === 'assistant' && !item.error && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
+  const kept = (item) => item.spoke && (thinking || !maybeThought(item));
+  const note = (item) => item.kind === 'assistant' && !item.error && !kept(item) && (item.streaming || item.blocks.some((b) => b.type === 'toolCall'))
     && !long(item.blocks.map((b) => (b.type === 'text' ? b.text.trim() : '')).join(''));
-  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error)
+  const visible = (item) => item.kind !== 'assistant' || item.streaming || Boolean(item.error) || kept(item)
     || item.blocks.some((b) => (b.type === 'text' || (b.type === 'thinking' && thinking)) && b.text.trim());
   const titleOf = (members) => {
     const back = [...members].reverse();

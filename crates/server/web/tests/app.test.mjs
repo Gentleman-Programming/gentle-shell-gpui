@@ -4777,6 +4777,151 @@ test('opening a line far above the end keeps the reader there while the work goe
   assert.equal(tx.scrollTop, 0, 'not taken to the end');
 });
 
+// What the agent says right before it asks. Some providers send it as text,
+// others as a thought after the real one, or alone (`reasoning` 0: it thought
+// nothing, if the provider's `api` leaves the count out when it has none).
+const MUSED = 'The change is ready, so they should see it first.';
+const TOLD = 'This is the **change**: one line in `view.rs`.';
+const asked = { role: 'user', timestamp: 1000, content: 'go on' };
+const thought = (text) => ({ type: 'thinking', thinking: text });
+const messageOf = (content, reasoning, timestamp = 2000, api = 'anthropic-messages') => ({ role: 'assistant', api, timestamp, content, usage: { output: 700, reasoning } });
+const asking = (id = 'q') => calling(id, 'ask_user_choice', { question: 'Apply it?' });
+const resulted = (...ids) => ids.map((toolCallId) => ({ role: 'toolResult', toolCallId, content: 'ok' }));
+const dialog = (extra = {}) => ({ type: 'extension_ui_request', id: 'd', method: 'select', title: 'Apply it?', options: ['Yes', 'No'], ...extra });
+const wordsInSight = (root) => inSight(root).flatMap((el) => classed(el, 'md')).map(textOf);
+const thoughtsInSight = (root) => inSight(root).flatMap((el) => classed(el, 'thought-text')).map(textOf);
+const PLAIN = 'This is the change: one line in view.rs.';
+async function askedOf(t, messages = [asked], questions = []) {
+  const env = conversationOf(t, { id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' });
+  const snapshot = async (list, waiting = [], isStreaming = true, sessionFile = '/s8.jsonl') => {
+    env.stream.fire('snapshot', { messages: list, state: { isStreaming, sessionFile }, questions: waiting });
+    await settle();
+  };
+  await snapshot(messages, questions);
+  return { ...env, snapshot };
+}
+async function saysLive(stream, message, request) {
+  stream.fire('record', { type: 'message_start', message: { ...message, content: [] } });
+  stream.fire('record', { type: 'message_end', message });
+  const { id, name, arguments: args } = message.content.at(-1);
+  starts(stream, id, name, args);
+  if (request) stream.fire('record', request);
+  await settle();
+}
+
+for (const [shape, content, reasoning] of [
+  ['as text', [thought(MUSED), texted(TOLD)], 40],
+  ['as a second thought', [thought(MUSED), thought(TOLD)], 40],
+  ['as its only thought, having thought nothing', [thought(TOLD)], 0],
+]) {
+  test(`what the agent says before a question stays in view, ${shape}: live, after a reconnection and once answered`, async (t) => {
+    const message = messageOf([...content, asking()], reasoning);
+    const { root, stream, snapshot } = await askedOf(t);
+    const holds = (when, more = []) => {
+      assert.deepEqual(wordsInSight(root), [PLAIN, ...more], when);
+      assert.ok(!thoughtsInSight(root).some((text) => text.includes('view.rs')), `${when}: not as a thought too`);
+    };
+    await saysLive(stream, message, dialog());
+    assert.equal(classed(root, 'ask').length, 1);
+    holds('live');
+    await snapshot([asked, message], [dialog()]);
+    assert.equal(classed(root, 'ask').length, 1);
+    holds('after a reconnection');
+    await buttonNamed(root, 'Yes').click();
+    stream.fire('resolved', { id: 'd' });
+    ends(stream, 'q');
+    speaks(stream, texted('Applied.'));
+    stream.fire('record', { type: 'agent_settled' });
+    await settle();
+    assert.equal(classed(root, 'ask').length, 0);
+    holds('once answered', ['Applied.']);
+    await snapshot([asked, message, ...resulted('q'), messageOf([texted('Applied.')], 0, 3000)], [], false);
+    holds('read again later', ['Applied.']);
+  });
+}
+
+for (const [method, extra] of [['confirm', { message: 'npm publish' }], ['input', {}], ['editor', { prefill: 'x' }]]) {
+  test(`what the agent says before a permission or a form (${method}) stays in view, once answered and after a reconnection too`, async (t) => {
+    const { root, stream, snapshot } = await askedOf(t);
+    const message = messageOf([thought(MUSED), thought(TOLD), calling('b', 'bash', { command: 'npm publish' })], 40);
+    await saysLive(stream, message, dialog({ method, ...extra }));
+    assert.equal(classed(root, 'ask').length, 1);
+    assert.deepEqual(wordsInSight(root), [PLAIN]);
+    stream.fire('resolved', { id: 'd' });
+    await snapshot([asked, message, ...resulted('b'), messageOf([calling('c', 'read')], 0, 3000)]);
+    assert.equal(classed(root, 'ask').length, 0);
+    assert.deepEqual(wordsInSight(root), [PLAIN]);
+  });
+}
+
+test('a question with no words in its message leaves in view the last ones before it, only of its turn', async (t) => {
+  const work = [messageOf([thought('Hm.'), thought('I read the notes.'), calling('a', 'read')], 5, 1500), ...resulted('a'),
+    messageOf([thought(MUSED), thought(TOLD), calling('b', 'read')], 5, 1600), ...resulted('b')];
+  const { root, snapshot } = await askedOf(t, [asked, ...work, messageOf([asking()], 0)], [dialog()]);
+  assert.deepEqual(wordsInSight(root), [PLAIN], 'the work before them stays in its line');
+  await snapshot([asked, ...work, { ...asked, timestamp: 1700 }, messageOf([asking()], 0)], [dialog()], true, '/other.jsonl');
+  assert.deepEqual(wordsInSight(root), [], 'said for what was asked before');
+});
+
+test('the words before a question of an earlier page are in view too', async (t) => {
+  const page = [asked, messageOf([thought(MUSED), thought(TOLD), asking()], 40), ...resulted('q')];
+  const { root, scrollTo, rest } = await compacted(t, { pages: [pageOf(page, null)] });
+  await scrollTo(0);
+  await rest();
+  assert.ok(wordsInSight(root).includes(PLAIN));
+});
+
+for (const [name, content, reasoning, api] of [
+  ['one tokens went on', [thought(MUSED)], 300],
+  ['one with no count', [thought(MUSED)], undefined],
+  ['one whose count of 0 may be none', [thought(MUSED)], 0, 'openai-completions'],
+  ['the last of a provider that sends only thoughts as such', [thought('Hm.'), thought(MUSED)], 300, 'openai-responses'],
+  ['one after another call', [thought('Hm.'), calling('c', 'read'), thought(MUSED)], 300],
+]) {
+  test(`what may be a real thought before a question stays in view as one, only when nothing was said and thoughts are on: ${name}`, async (t) => {
+    phoneStorage(t);
+    const { root, snapshot } = await askedOf(t);
+    let n = 0;
+    const another = (messages) => snapshot(messages, [dialog()], true, `/${n++}.jsonl`);
+    const maybe = messageOf([...content, asking()], reasoning, 2000, api);
+    for (const shown of [true, false]) {
+      app.showThoughts(shown);
+      for (const words of [[texted(TOLD)], [thought('Hm.'), thought(TOLD)]]) {
+        await another([asked, messageOf([...words, calling('b', 'read')], 10, 1500), ...resulted('b'), maybe]);
+        assert.deepEqual(wordsInSight(root), [PLAIN], `thoughts ${shown}`);
+        assert.ok(!thoughtsInSight(root).includes(MUSED));
+      }
+      await another([asked, maybe]);
+      assert.deepEqual(wordsInSight(root), []);
+      assert.equal(thoughtsInSight(root).includes(MUSED), shown);
+      if (!shown) assert.ok(!ofClass(root, 'tx')[0].textContent.includes(MUSED), 'nowhere');
+    }
+  });
+}
+
+test('two questions in a row, each after a lone thought, keep both in view, live and from a snapshot', async (t) => {
+  const { root, stream, snapshot } = await askedOf(t);
+  const first = messageOf([thought('Which one?'), asking('q1')], 300);
+  const second = messageOf([thought('And where?'), asking('q2')], undefined, 2100);
+  await saysLive(stream, first, dialog({ id: 'd1' }));
+  stream.fire('resolved', { id: 'd1' });
+  ends(stream, 'q1');
+  await saysLive(stream, second, dialog({ id: 'd2' }));
+  assert.deepEqual(thoughtsInSight(root), ['Which one?', 'And where?']);
+  await snapshot([asked, first, ...resulted('q1'), second], [dialog({ id: 'd2' })], true, '/other.jsonl');
+  assert.deepEqual(thoughtsInSight(root), ['Which one?', 'And where?']);
+});
+
+test('with no question what the agent says between its tools stays in its line', async (t) => {
+  const { root, stream } = await askedOf(t);
+  await saysLive(stream, messageOf([thought(MUSED), thought(TOLD), calling('a', 'read')], 40));
+  ends(stream, 'a');
+  await saysLive(stream, messageOf([texted(TOLD), calling('b', 'read')], 0, 2100), { type: 'extension_ui_request', id: 'n', method: 'setStatus' });
+  assert.deepEqual([wordsInSight(root), thoughtsInSight(root)], [[], []]);
+  await runLine(root).click();
+  assert.deepEqual([wordsInSight(root), thoughtsInSight(root)], [[PLAIN], [MUSED, TOLD]]);
+});
+
 test('the line is 44 px tall, its title gives way in a narrow box and its summary is never cut', () => {
   assert.match(rule('.steps'), /min-height: 44px/);
   assert.match(rule('.steps'), /flex: none/, 'a summary of two lines is not squeezed into one');
