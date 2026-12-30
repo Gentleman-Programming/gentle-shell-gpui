@@ -76,7 +76,7 @@ impl Workspace {
     /// Dock the Projects pane `view`, wired to the workspace as
     /// [`Self::ensure_sidebar_projects`] mounts it: "Open folder" shows the
     /// workspace of that folder ([`Self::show_folder`]), an image asked from
-    /// a note opens in a file pane ([`Self::notes_image_path`]) and a note's
+    /// a file a note asks for opens in a file pane ([`Self::notes_file_path`]) and a note's
     /// dialog becomes the workspace's modal ([`Self::show_project_notes`]).
     pub(super) fn mount_projects(
         &mut self,
@@ -92,15 +92,22 @@ impl Workspace {
                 ProjectsEvent::OpenFolder(folder) => {
                     this.show_folder(folder.clone(), window, cx);
                 }
-                // The image pane shows files: the note's image becomes one.
-                ProjectsEvent::OpenImage(bytes) => match Self::notes_image_path(bytes.clone()) {
-                    Ok(path) => this.open_file(path, window, cx),
-                    Err(error) => {
-                        let reason = language::text(cx, "projects.notes.image_open_failed")
-                            .replace("{}", &error.to_string());
-                        window.push_notification(Notification::error(reason), cx);
-                    }
-                },
+                // The image and file panes show files: the note's image or
+                // attached file becomes one.
+                ProjectsEvent::OpenImage(bytes) => this.open_note_file(
+                    "note.png".into(),
+                    bytes.clone(),
+                    "projects.notes.image_open_failed",
+                    window,
+                    cx,
+                ),
+                ProjectsEvent::OpenFile { name, bytes } => this.open_note_file(
+                    name.clone(),
+                    bytes.clone(),
+                    "projects.notes.file_open_failed",
+                    window,
+                    cx,
+                ),
                 ProjectsEvent::Notes { id, view } => {
                     this.show_project_notes(*id, view.clone(), &pane, window, cx)
                 }
@@ -143,22 +150,57 @@ impl Workspace {
                 NotesDialogEvent::OpenImage(bytes) => {
                     pane.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenImage(bytes.clone())));
                 }
+                // The file pane opens it, as the Files panel opens a clicked name.
+                NotesDialogEvent::OpenFile { name, bytes } => pane.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFile {
+                        name: name.clone(),
+                        bytes: bytes.clone(),
+                    })
+                }),
             },
         );
         self.show_overlay(Overlay::ProjectNotes(view), subscription, window, cx);
     }
 
-    /// `bytes` (a note's image, PNG) as a file the image pane can show: under
-    /// the OS temp directory, a new one per image (a pane keeps its file).
-    fn notes_image_path(bytes: Vec<u8>) -> std::io::Result<PathBuf> {
+    /// `bytes` from a note written as the file `name` and shown in a file
+    /// pane ([`Self::open_file`], the Files panel's path); `failed_key` is
+    /// the notice when the file can't be written.
+    fn open_note_file(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        failed_key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Self::notes_file_path(name, bytes) {
+            Ok(path) => self.open_file(path, window, cx),
+            Err(error) => {
+                let reason = language::text(cx, failed_key).replace("{}", &error.to_string());
+                window.push_notification(Notification::error(reason), cx);
+            }
+        }
+    }
+
+    /// `bytes` from a note as a file a pane can show: under the OS temp
+    /// directory, in a new folder per file (a pane keeps its file) so two
+    /// files never share a name, named after `name` (its file name only).
+    fn notes_file_path(name: String, bytes: Vec<u8>) -> std::io::Result<PathBuf> {
         let dir =
-            std::env::temp_dir().join(format!("gentle-shell-note-images-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gentle-shell-note-files-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        let name = std::time::SystemTime::now()
+        let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(std::io::Error::other)?
             .as_nanos();
-        let path = dir.join(format!("note-{name}.png"));
+        let name = std::path::Path::new(&name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "note.txt".to_string());
+        let path = dir.join(format!("{stamp}")).join(name);
+        // The per-file folder is new too, not only `dir`.
+        std::fs::create_dir_all(path.parent().expect("a file under its folder"))?;
         std::fs::write(&path, bytes)?;
         Ok(path)
     }
@@ -1902,6 +1944,81 @@ mod projects_dock_tests {
         std::fs::remove_file(&shown[0]).ok();
     }
 
+    /// A file attached to a note opens as a file pane too, under its own
+    /// name, with its text.
+    #[gpui_kit::test]
+    fn a_file_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        const TEXT: &[u8] = b"one\ntwo\n";
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let factories = PaneFactories::get(cx);
+                cx.set_global(PaneFactories {
+                    file: Some(Rc::new(|_, _, cx| crate::shared::pane::PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "steps.md".into()),
+                        unsaved: Some(Rc::new(|_| false)),
+                    })),
+                    ..factories
+                });
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, _)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFile {
+                        name: "../notes/steps.md".to_string(),
+                        bytes: TEXT.to_vec(),
+                    })
+                });
+            })
+        });
+        cx.run_until_parked();
+        let shown = workspace.read_with(&cx, |ws, _| {
+            ws.panes
+                .values()
+                .filter(|pane| pane.item.kind == PaneKind::File)
+                .filter_map(|pane| pane.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown.len(), 1, "one file pane shows the file");
+        assert_eq!(
+            shown[0].file_name().and_then(|name| name.to_str()),
+            Some("steps.md"),
+            "under its own name, never the folder it was named with: {}",
+            shown[0].display()
+        );
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), TEXT);
+        std::fs::remove_file(&shown[0]).ok();
+    }
+
+    /// The file written for a pane exists at the path handed to it, under
+    /// the note file's own name; two files of one name never share a path.
+    #[test]
+    fn a_note_file_is_written_and_readable_under_its_own_name() {
+        let path =
+            Workspace::notes_file_path("notes/steps.md".to_string(), b"one".to_vec()).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("steps.md")
+        );
+        assert!(
+            path.is_file(),
+            "{} exists before any pane opens it",
+            path.display()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        std::fs::remove_file(&path).ok();
+        let again = Workspace::notes_file_path("steps.md".to_string(), b"two".to_vec()).unwrap();
+        assert_ne!(again, path, "a new file per call");
+        assert_eq!(std::fs::read(&again).unwrap(), b"two");
+        std::fs::remove_file(&again).ok();
+    }
+
     // ── The Notes dialog, a modal over the window ──────────────────────────
 
     /// `selector`'s bounds once the window is drawn.
@@ -2034,6 +2151,103 @@ mod projects_dock_tests {
             (dialog, pane)
         });
         (dialog, pane.expect("the Projects pane is docked"))
+    }
+
+    /// The grip dragged by the mouse in the workspace's modal: the panel
+    /// grows by the drag, as the dialog does on its own.
+    #[gpui_kit::test]
+    fn dragging_the_dialog_s_resize_grip_in_the_workspace_resizes_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let dir = scratch("grip");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        open_notes(fixture.backend, &mut cx);
+        let before = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        let grip = drawn(&mut cx, "projects-notes-resize-bottom-right").expect("the grip is drawn");
+        let press = grip.center();
+        let moved = press + point(px(60.), px(40.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(4.), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let after = drawn(&mut cx, "projects-notes-panel").unwrap();
+        // Scaled window: the drag is rounded to the device pixel grid.
+        let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(2.);
+        assert!(
+            near(after.size.width - before.size.width, px(60.)),
+            "grows across: {:?}",
+            after.size.width - before.size.width
+        );
+        assert!(
+            near(after.size.height - before.size.height, px(40.)),
+            "grows down: {:?}",
+            after.size.height - before.size.height
+        );
+        // Its top-left corner stays: a corner grip grows away from it.
+        assert!(
+            near(after.origin.x, before.origin.x) && near(after.origin.y, before.origin.y),
+            "{} -> {before:?}",
+            after.origin
+        );
+    }
+
+    /// Opening again after a move and a resize shows the dialog at its
+    /// default size and place: nothing of a dialog is kept (S18).
+    #[gpui_kit::test]
+    fn a_reopened_dialog_opens_at_the_default_size_and_place(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let dir = scratch("default");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        open_notes(fixture.backend, &mut cx);
+        let first = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        // Moved by its title bar.
+        let title = drawn(&mut cx, "projects-notes-title").unwrap();
+        let press = title.center();
+        let moved = press + point(px(50.), px(30.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(5.), px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        // Then grown from its bottom-right corner.
+        let grip = drawn(&mut cx, "projects-notes-resize-bottom-right").unwrap();
+        let press = grip.center();
+        let grown = press + point(px(80.), px(60.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(5.), px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(grown, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(grown, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let changed = drawn(&mut cx, "projects-notes-panel").unwrap();
+        assert_ne!(changed.origin, first.origin, "it was moved");
+        assert!(changed.size.width > first.size.width, "it was resized");
+        // Closed, then opened again.
+        click(&mut cx, "projects-notes-cancel");
+        assert!(!notes_open(&fixture.workspace, &mut cx));
+        open_notes(fixture.backend, &mut cx);
+        let again = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        assert_eq!(again, first, "as it first opened, not as it was left");
     }
 
     /// Pressing a row's notes chip draws the dialog over the whole window,

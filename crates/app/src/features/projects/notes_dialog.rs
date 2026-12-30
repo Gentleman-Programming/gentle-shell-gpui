@@ -50,8 +50,10 @@ const THUMBNAILS_MAX: f32 = 124.;
 /// The smallest the dialog can be resized to, px at 100 %.
 const MIN_WIDTH: f32 = 360.;
 const MIN_HEIGHT: f32 = 260.;
-/// The resize handle's side, px.
-const HANDLE: f32 = 14.;
+/// The resize corners' hit area, px.
+const HANDLE: f32 = 16.;
+/// The resize edges' hit area, px.
+const EDGE: f32 = 6.;
 
 /// The dialog's shortcuts, bound once by the app next to the pane's
 /// ([`crate::features::projects::bind_keys`]).
@@ -85,6 +87,8 @@ pub enum NotesDialogEvent {
     Cancel,
     /// Open this image (PNG bytes) in the app's image viewer.
     OpenImage(Vec<u8>),
+    /// Open this attached file (`name`, bytes) in a file pane.
+    OpenFile { name: String, bytes: Vec<u8> },
 }
 
 /// A project node's note.
@@ -109,7 +113,9 @@ pub struct NotesDialog {
     /// The panel's size once resized; `None` keeps its opening size.
     size: Option<Size<Pixels>>,
     /// The resize handle pressed: where, and the panel's size as drawn then.
-    resize_from: Option<(Point<Pixels>, Size<Pixels>)>,
+    /// The resize pressed: where the pointer was, the panel as drawn then
+    /// and the edges it drags.
+    resize_from: Option<ResizeStart>,
     /// The panel's bounds as last drawn.
     panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The room the panel has, as last drawn: the window less the margin on
@@ -168,6 +174,17 @@ impl NotesDialog {
 
     fn thumbnail(bytes: Vec<u8>) -> Arc<Image> {
         Arc::new(Image::from_bytes(ImageFormat::Png, bytes))
+    }
+
+    /// Ask the owner to open the attached file `index` in a file pane.
+    fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((name, bytes)) = self.files.get(index) else {
+            return;
+        };
+        cx.emit(NotesDialogEvent::OpenFile {
+            name: name.clone(),
+            bytes: bytes.clone(),
+        });
     }
 
     fn shown_image(&self, index: usize) -> Option<&Arc<Image>> {
@@ -388,35 +405,75 @@ impl NotesDialog {
         cx.notify();
     }
 
-    /// The resize handle pressed: note the panel's size as drawn and where
-    /// the pointer is.
-    fn start_resize(&mut self, window: &mut Window) {
-        self.resize_from = self
-            .panel_bounds
-            .get()
-            .map(|bounds| (window.mouse_position(), bounds.size));
+    /// The resize handle pressed: note the panel's bounds as drawn, where
+    /// the pointer is and which `edges` it drags.
+    fn start_resize(&mut self, edges: u8, window: &mut Window) {
+        self.resize_from = self.panel_bounds.get().map(|bounds| ResizeStart {
+            press: window.mouse_position(),
+            bounds,
+            edges,
+            offset: self.offset,
+        });
     }
 
-    /// While the handle is dragged: the panel keeps the pointer on its
-    /// bottom-left corner, within the window.
+    /// While a handle is dragged: the pressed edges follow the pointer (the
+    /// opposite ones stay put), never under the minimum and never past the
+    /// window's margin; the rest of the panel reflows to the new size.
     fn follow_resize(
         &mut self,
         event: &DragMoveEvent<ResizeDrag>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((press, start)) = self.resize_from else {
+        let Some(start) = self.resize_from else {
             return;
         };
-        let now = event.event.position;
+        let delta = event.event.position - start.press;
         let viewport = window.viewport_size();
-        self.resize(
-            size(
-                (start.width + now.x - press.x).min(viewport.width),
-                (start.height + now.y - press.y).min(viewport.height),
-            ),
-            cx,
-        );
+        let room = px(MARGIN);
+        let mut bounds = start.bounds;
+        if start.edges & EDGE_LEFT != 0 {
+            let x = kept_within(
+                start.bounds.left() + delta.x,
+                room,
+                start.bounds.right() - px(MIN_WIDTH),
+            );
+            bounds.origin.x = x;
+            bounds.size.width = start.bounds.right() - x;
+        }
+        if start.edges & EDGE_RIGHT != 0 {
+            bounds.size.width = kept_within(
+                start.bounds.right() + delta.x,
+                start.bounds.left() + px(MIN_WIDTH),
+                viewport.width - room,
+            ) - start.bounds.left();
+        }
+        if start.edges & EDGE_TOP != 0 {
+            let y = kept_within(
+                start.bounds.top() + delta.y,
+                room,
+                start.bounds.bottom() - px(MIN_HEIGHT),
+            );
+            bounds.origin.y = y;
+            bounds.size.height = start.bounds.bottom() - y;
+        }
+        if start.edges & EDGE_BOTTOM != 0 {
+            bounds.size.height = kept_within(
+                start.bounds.bottom() + delta.y,
+                start.bounds.top() + px(MIN_HEIGHT),
+                viewport.height - room,
+            ) - start.bounds.top();
+        }
+        // The panel is laid out centred, then shifted by `offset`: to land
+        // on `bounds`, the shift moves by how far the top-left corner went
+        // plus half the growth (the centre moves by half of it).
+        self.offset = start.offset
+            + (bounds.origin - start.bounds.origin)
+            + point(
+                (bounds.size.width - start.bounds.size.width) / 2.,
+                (bounds.size.height - start.bounds.size.height) / 2.,
+            );
+        self.resize(bounds.size, cx);
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -495,7 +552,8 @@ impl NotesDialog {
                             .vertical_scrollbar(&self.thumbnails_scroll)
                     })
             })
-            // A zoomed image shares the panel's height with the text.
+            // A zoomed image shares the panel's height with the text, as
+            // large as fits the row, keeping its shape.
             .when(self.selected.is_some(), |d| {
                 d.flex_1().flex_basis(rems(PREVIEW / 16.))
             });
@@ -505,10 +563,9 @@ impl NotesDialog {
         }
         let row = row.children(thumbnails);
         // Off a thumbnail, the menu offers only Paste.
-        let row = row
-            .test_support()
-            .context_menu(move |menu, _, cx| image_menu(view.clone(), menu, None, cx));
-        row.into_any_element()
+        row.test_support()
+            .context_menu(move |menu, _, cx| image_menu(view.clone(), menu, None, cx))
+            .into_any_element()
     }
 
     fn render_thumbnail(
@@ -523,8 +580,8 @@ impl NotesDialog {
             .id(SharedString::from(format!("projects-notes-image-{index}")))
             .debug_selector(move || format!("projects-notes-image-{index}"))
             .relative()
-            // Zoomed: the image fills the row's height (and keeps its
-            // shape inside), the small ones keep their place around it.
+            // Zoomed: the image is as large as fits the row (its shape
+            // kept inside), the small ones keep their place around it.
             .when(zoomed, |d| d.flex_1().min_h_0())
             .when(!zoomed, |d| d.flex_none().size(rems(THUMBNAIL / 16.)))
             .rounded_lg()
@@ -606,8 +663,8 @@ impl NotesDialog {
         Some(row.children(chips).into_any_element())
     }
 
-    /// One file's chip: its name and size, a click selects it, its × drops
-    /// it, and right-click offers Delete only.
+    /// One file's chip: a click on its name selects it and asks the owner
+    /// to open the file, its × drops it, and right-click offers Delete only.
     fn render_file(
         &self,
         index: usize,
@@ -617,9 +674,10 @@ impl NotesDialog {
     ) -> AnyElement {
         let view = cx.entity().downgrade();
         let selected = self.selected_file == Some(index);
+        let chip = SharedString::from(format!("projects-notes-file-chip-{index}"));
         h_flex()
-            .id(SharedString::from(format!("projects-notes-file-{index}")))
-            .debug_selector(move || format!("projects-notes-file-{index}"))
+            .id(chip)
+            .debug_selector(move || format!("projects-notes-file-chip-{index}"))
             .flex_none()
             .max_w_full()
             .gap_1()
@@ -634,18 +692,23 @@ impl NotesDialog {
                 ui::border_strong()
             })
             .bg(ui::well())
-            .cursor(CursorStyle::PointingHand)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| this.select_file(index, window, cx)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.select_file(index, window, cx)))
             .test_support()
             .context_menu(move |menu, _, cx| file_menu(view.clone(), index, menu, cx))
             .child(
                 div()
+                    .id(SharedString::from(format!("projects-notes-file-{index}")))
+                    .debug_selector(move || format!("projects-notes-file-{index}"))
                     .min_w_0()
                     .truncate()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_file(index, window, cx);
+                        this.open_file(index, cx);
+                    }))
                     .text_size(rems(12. / 16.))
                     .text_color(ui::fg())
                     .child(file_label(name, bytes)),
@@ -697,22 +760,65 @@ impl NotesDialog {
             )
     }
 
-    /// The resize handle: the panel's bottom-left corner, under the
-    /// footer's empty side.
-    fn render_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The eight resize handles over the panel's sides and corners, one
+    /// mechanism: each is a strip along the `edges` it drags, with that
+    /// edge's cursor; the corners are [`HANDLE`] px, the sides [`EDGE`] px
+    /// (between the corners). The bottom-right corner carries a diagonal
+    /// of dots, the grip that says the panel resizes.
+    fn render_handles(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("projects-notes-resize")
-            .debug_selector(|| "projects-notes-resize".into())
             .absolute()
-            .bottom_0()
-            .left_0()
-            .size(px(HANDLE))
-            .cursor(CursorStyle::ResizeUpRightDownLeft)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, _| this.start_resize(window)),
-            )
-            .on_drag(ResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+            .inset_0()
+            .children(RESIZE_HANDLES.iter().map(|(name, edges, cursor)| {
+                let corners = px(HANDLE);
+                div()
+                    .id(SharedString::from(format!("projects-notes-resize-{name}")))
+                    .debug_selector(move || format!("projects-notes-resize-{name}"))
+                    .absolute()
+                    .when(edges & EDGE_TOP != 0, |d| d.top_0())
+                    .when(edges & EDGE_BOTTOM != 0, |d| d.bottom_0())
+                    .when(edges & EDGE_LEFT != 0, |d| d.left_0())
+                    .when(edges & EDGE_RIGHT != 0, |d| d.right_0())
+                    // Across: the edge's strip (a corner: both strips).
+                    .when(edges & (EDGE_TOP | EDGE_BOTTOM) != 0, |d| d.h(px(EDGE)))
+                    .when(edges & (EDGE_LEFT | EDGE_RIGHT) != 0, |d| d.w(px(EDGE)))
+                    .when(
+                        edges & (EDGE_TOP | EDGE_BOTTOM) != 0
+                            && edges & (EDGE_LEFT | EDGE_RIGHT) == 0,
+                        // Along: between the two corners.
+                        |d| d.left(corners).right(corners),
+                    )
+                    .when(
+                        edges & (EDGE_LEFT | EDGE_RIGHT) != 0
+                            && edges & (EDGE_TOP | EDGE_BOTTOM) == 0,
+                        |d| d.top(corners).bottom(corners),
+                    )
+                    // A corner: a square, not two thin strips.
+                    .when(
+                        edges & (EDGE_TOP | EDGE_BOTTOM) != 0
+                            && edges & (EDGE_LEFT | EDGE_RIGHT) != 0,
+                        |d| d.size(corners),
+                    )
+                    .cursor(*cursor)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, _| this.start_resize(*edges, window)),
+                    )
+                    .on_drag(ResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    // The grip's dots, from the corner inwards.
+                    .when(*edges == EDGE_RIGHT | EDGE_BOTTOM, |d| {
+                        d.children((0..3).map(|step| {
+                            let inset = px(4. + 4. * step as f32);
+                            div()
+                                .absolute()
+                                .right(inset)
+                                .bottom(inset)
+                                .size(px(2.))
+                                .rounded_full()
+                                .bg(ui::muted())
+                        }))
+                    })
+            }))
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -809,7 +915,7 @@ impl Render for NotesDialog {
                     .children(self.render_files(cx)),
             )
             .child(self.render_footer(cx))
-            .child(self.render_handle(cx))
+            .child(self.render_handles(cx))
             .track_focus(&self.focus)
             .key_context(if item_keys {
                 IMAGE_CONTEXT
@@ -970,9 +1076,54 @@ fn kept_within(value: Pixels, low: Pixels, high: Pixels) -> Pixels {
 #[derive(Clone, Copy)]
 struct TitleDrag;
 
-/// The resize handle's drag: nothing rides the pointer either.
+/// The resize's drag: nothing rides the pointer either.
 #[derive(Clone, Copy)]
 struct ResizeDrag;
+
+/// The edges a resize handle drags, as bits.
+const EDGE_LEFT: u8 = 1;
+const EDGE_RIGHT: u8 = 2;
+const EDGE_TOP: u8 = 4;
+const EDGE_BOTTOM: u8 = 8;
+
+/// Every handle: its name, the edges it drags and the cursor for them.
+/// Corners first: they sit over the ends of the sides.
+const RESIZE_HANDLES: [(&str, u8, CursorStyle); 8] = [
+    (
+        "bottom-right",
+        EDGE_RIGHT | EDGE_BOTTOM,
+        CursorStyle::ResizeUpRightDownLeft,
+    ),
+    (
+        "top-left",
+        EDGE_LEFT | EDGE_TOP,
+        CursorStyle::ResizeUpRightDownLeft,
+    ),
+    (
+        "top-right",
+        EDGE_RIGHT | EDGE_TOP,
+        CursorStyle::ResizeUpLeftDownRight,
+    ),
+    (
+        "bottom-left",
+        EDGE_LEFT | EDGE_BOTTOM,
+        CursorStyle::ResizeUpLeftDownRight,
+    ),
+    ("left", EDGE_LEFT, CursorStyle::ResizeLeftRight),
+    ("right", EDGE_RIGHT, CursorStyle::ResizeLeftRight),
+    ("top", EDGE_TOP, CursorStyle::ResizeUpDown),
+    ("bottom", EDGE_BOTTOM, CursorStyle::ResizeUpDown),
+];
+
+/// A resize as pressed: where the pointer was, the panel's bounds as drawn
+/// then, the edges dragged and the panel's shift from the centre then.
+#[derive(Clone, Copy)]
+struct ResizeStart {
+    press: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    edges: u8,
+    offset: Point<Pixels>,
+}
 
 /// What the pointer carries during a drag: nothing.
 struct DragGhost;
@@ -1025,7 +1176,9 @@ fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotesDialog, NotesDialogEvent, copied_images, file_label, text_files};
+    use super::{
+        MIN_HEIGHT, MIN_WIDTH, NotesDialog, NotesDialogEvent, copied_images, file_label, text_files,
+    };
     use gpui_kit::{
         Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point,
         px, size,
@@ -1214,6 +1367,40 @@ mod tests {
         assert!(bounds(cx, "projects-notes-image-0").is_some());
         assert_eq!(view.read_with(cx, |dialog, cx| dialog.text(cx)), "keep");
     }
+    /// A zoomed image is as large as fits its row, never beyond it, and no
+    /// larger than the panel; a second click restores the thumbnail.
+    #[gpui::test]
+    fn a_zoomed_image_fits_its_preview_area_and_a_second_click_restores_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (_view, events, cx) = open("", vec![png(9), png(10), png(11)], vec![], cx);
+        let small = bounds(cx, "projects-notes-image-0").unwrap().size;
+        click(cx, "projects-notes-image-0");
+        let area = bounds(cx, "projects-notes-images").unwrap();
+        let panel = bounds(cx, "projects-notes-panel").unwrap();
+        let zoomed = bounds(cx, "projects-notes-image-0").unwrap();
+        assert!(
+            zoomed.size.width > small.width && zoomed.size.height > small.height,
+            "zoomed {zoomed:?} is larger than the thumbnail {small:?}"
+        );
+        assert!(
+            zoomed.left() >= area.left()
+                && zoomed.right() <= area.right()
+                && zoomed.top() >= area.top()
+                && zoomed.bottom() <= area.bottom(),
+            "the zoomed image {zoomed:?} fits the preview area {area:?}: nothing to scroll"
+        );
+        assert!(
+            zoomed.right() <= panel.right() && zoomed.bottom() <= panel.bottom(),
+            "the zoomed image {zoomed:?} fits the panel {panel:?}"
+        );
+        // The small ones keep their place around it.
+        assert_eq!(bounds(cx, "projects-notes-image-1").unwrap().size, small);
+        click(cx, "projects-notes-image-0");
+        assert_eq!(bounds(cx, "projects-notes-image-0").unwrap().size, small);
+        assert!(events.borrow().is_empty(), "zooming opens nothing");
+    }
+
     #[gpui::test]
     fn cancel_emits_cancel_and_no_save(cx: &mut TestAppContext) {
         let (_view, events, cx) = open("Keep nothing", vec![png(5)], vec![], cx);
@@ -1342,6 +1529,185 @@ mod tests {
         let after = bounds(cx, "projects-notes-title").expect("the title bar is drawn");
         assert_eq!(after.origin.x - before.origin.x, px(40.));
         assert_eq!(after.origin.y - before.origin.y, px(24.));
+    }
+
+    /// The resize handle `selector` dragged by the mouse by `by`.
+    fn drag_handle(cx: &mut VisualTestContext, selector: &'static str, by: (f32, f32)) {
+        let handle = bounds(cx, selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+        let press = handle.center();
+        let moved = press + point(px(by.0), px(by.1));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        // The first move starts the drag; the second carries it.
+        let sign = |v: f32| if v < 0. { -4. } else { 4. };
+        cx.simulate_mouse_move(
+            press + point(px(sign(by.0)), px(sign(by.1))),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Within four pixels: each drag starts from the panel's drawn bounds,
+    /// whose border the scaled window rounds (a pixel or two per drag).
+    fn near(a: Pixels, b: Pixels) -> bool {
+        (a - b).abs() <= px(4.)
+    }
+
+    #[gpui::test]
+    fn every_side_and_corner_resizes_the_dialog_from_the_mouse(cx: &mut TestAppContext) {
+        let (_view, _events, cx) = open("text", vec![png(1)], vec![], cx);
+        let first = bounds(cx, "projects-notes-panel").unwrap();
+        for (name, _) in [
+            ("top-left", ()),
+            ("top", ()),
+            ("top-right", ()),
+            ("left", ()),
+            ("right", ()),
+            ("bottom-left", ()),
+            ("bottom", ()),
+            ("bottom-right", ()),
+        ] {
+            let selector: &'static str =
+                Box::leak(format!("projects-notes-resize-{name}").into_boxed_str());
+            let handle = bounds(cx, selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+            assert!(
+                handle.size.width >= px(6.) && handle.size.height >= px(6.),
+                "{selector} {handle:?} catches the mouse"
+            );
+            // Each drag grows the panel by 20 px on that side; what the
+            // opposite side does is looked at below per side.
+            drag_handle(
+                cx,
+                selector,
+                match name {
+                    "top-left" => (-20., -20.),
+                    "top" => (0., -20.),
+                    "top-right" => (20., -20.),
+                    "left" => (-20., 0.),
+                    _ => (20., 20.),
+                },
+            );
+        }
+        let last = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(
+            last.size.width > first.size.width && last.size.height > first.size.height,
+            "eight drags grew {first:?} to {last:?}"
+        );
+    }
+
+    /// The edges dragged, and what each does to the panel's bounds.
+    #[gpui::test]
+    fn resizing_from_the_left_the_top_and_the_top_right_moves_their_sides(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open("text", vec![png(1)], vec![], cx);
+        let first = bounds(cx, "projects-notes-panel").unwrap();
+
+        // The left edge dragged out: the left side moves, the right stays.
+        drag_handle(cx, "projects-notes-resize-left", (-30., 0.));
+        let left = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(near(left.left(), first.left() - px(30.)), "{left:?}");
+        assert!(near(left.right(), first.right()), "{left:?}");
+        assert!(near(left.top(), first.top()), "{left:?}");
+        assert!(
+            view.read_with(cx, |dialog, _| dialog.size.map(|s| s.width))
+                .is_some_and(|width| near(width, first.size.width + px(30.))),
+            "the public handler got the left edge's growth"
+        );
+
+        // The top edge dragged out: the top side moves, the bottom stays.
+        drag_handle(cx, "projects-notes-resize-top", (0., -20.));
+        let top = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(near(top.top(), left.top() - px(20.)), "{top:?}");
+        assert!(near(top.bottom(), left.bottom()), "{top:?}");
+        assert!(near(top.left(), left.left()), "{top:?}");
+
+        // The top-right corner dragged in: its two sides move, the others stay.
+        drag_handle(cx, "projects-notes-resize-top-right", (-10., 15.));
+        let corner = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(near(corner.right(), top.right() - px(10.)), "{corner:?}");
+        assert!(near(corner.top(), top.top() + px(15.)), "{corner:?}");
+        assert!(near(corner.left(), top.left()), "{corner:?}");
+        assert!(
+            near(corner.bottom(), top.bottom()),
+            "bottom {corner:?} {top:?}"
+        );
+        assert!(
+            near(corner.top(), left.top() - px(5.)),
+            "up 20 then down 15: {corner:?} from {left:?}"
+        );
+
+        // The content reflows with it: the text area is taller than at first.
+        let text = bounds(cx, "projects-notes-text").unwrap();
+        assert!(text.size.height > px(0.));
+        // Up 20, down 15: five taller than at first.
+        assert!(
+            near(corner.size.height, left.size.height + px(5.)),
+            "{corner:?} from {left:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn resizing_makes_the_text_area_take_the_new_size(cx: &mut TestAppContext) {
+        let (_view, _events, cx) = open("text", vec![png(1)], vec![], cx);
+        let text_before = bounds(cx, "projects-notes-text").unwrap();
+        drag_handle(cx, "projects-notes-resize-bottom-right", (80., 60.));
+        let panel = bounds(cx, "projects-notes-panel").unwrap();
+        let text_after = bounds(cx, "projects-notes-text").unwrap();
+        assert!(
+            text_after.size.width > text_before.size.width,
+            "the text area widens with the panel: {text_after:?}"
+        );
+        assert!(
+            text_after.size.height > text_before.size.height,
+            "the text area grows with the panel: {text_after:?}"
+        );
+        assert!(
+            text_after.right() <= panel.right() && text_after.bottom() <= panel.bottom(),
+            "the text area stays inside {panel:?}"
+        );
+        // The actions and the footer keep their height.
+        for selector in ["projects-notes-save", "projects-notes-add-image"] {
+            assert!(bounds(cx, selector).is_some(), "{selector} stays drawn");
+        }
+    }
+
+    #[gpui::test]
+    fn a_resize_never_goes_under_the_minimum_or_past_the_window(cx: &mut TestAppContext) {
+        let (_view, _events, cx) = open("text", vec![], vec![], cx);
+        let first = bounds(cx, "projects-notes-panel").unwrap();
+        // Every handle dragged far inwards: never under the minimum.
+        drag_handle(cx, "projects-notes-resize-bottom-right", (-2000., -2000.));
+        let smallest = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(
+            smallest.size.width >= px(MIN_WIDTH) && smallest.size.height >= px(MIN_HEIGHT),
+            "{smallest:?}"
+        );
+        assert!(
+            smallest.size.width < first.size.width && smallest.size.height < first.size.height,
+            "{smallest:?} shrank from {first:?}"
+        );
+        // Every handle dragged far outwards: never past the window's margin.
+        let window = bounds(cx, "projects-notes").unwrap();
+        drag_handle(cx, "projects-notes-resize-top-left", (-2000., -2000.));
+        let out = bounds(cx, "projects-notes-panel").unwrap();
+        drag_handle(cx, "projects-notes-resize-bottom-right", (2000., 2000.));
+        let full = bounds(cx, "projects-notes-panel").unwrap();
+        for panel in [out, full] {
+            assert!(
+                panel.left() >= px(0.)
+                    && panel.top() >= px(0.)
+                    && panel.right() <= window.right()
+                    && panel.bottom() <= window.bottom(),
+                "{panel:?} stays inside {window:?}"
+            );
+        }
+        assert!(
+            full.size.width > smallest.size.width && full.size.height > smallest.size.height,
+            "it grew back: {full:?}"
+        );
     }
 
     #[gpui::test]

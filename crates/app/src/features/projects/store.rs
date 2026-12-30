@@ -484,7 +484,7 @@ impl Store {
     }
 
     /// Whether a note worth marking is saved on `id`: text that isn't
-    /// blank, or an image. Without reading the images.
+    /// blank, an image or a file. Without reading their bytes.
     pub fn has_note(&self, id: i64) -> Result<bool, Error> {
         let text: Option<String> = self
             .conn
@@ -501,7 +501,15 @@ impl Store {
             params![id],
             |row| row.get(0),
         )?;
-        Ok(images != 0)
+        if images != 0 {
+            return Ok(true);
+        }
+        let files: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_files WHERE note_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(files != 0)
     }
 
     /// Replaces the note, in one transaction: its text, every image (each
@@ -1245,6 +1253,19 @@ mod tests {
         store.save_note(p, "", &[png(1)], &[]).unwrap();
         assert!(store.has_note(p).unwrap());
         assert!(!store.has_note(n).unwrap());
+    }
+
+    #[test]
+    fn a_note_is_marked_by_a_file_only() {
+        let store = Store::in_memory().unwrap();
+        let p = store.add_project("P", None).unwrap();
+        store
+            .save_note(p, "", &[], &[("a.txt".to_string(), b"a".to_vec())])
+            .unwrap();
+        assert!(store.has_note(p).unwrap());
+        // Once the file is gone, the note is empty again.
+        store.save_note(p, " \t", &[], &[]).unwrap();
+        assert!(!store.has_note(p).unwrap());
     }
 
     #[test]

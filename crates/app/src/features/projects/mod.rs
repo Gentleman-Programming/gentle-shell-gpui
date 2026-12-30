@@ -63,6 +63,8 @@ pub enum ProjectsEvent {
     OpenFolder(PathBuf),
     /// Show this image of a note (PNG bytes) in the workspace's image pane.
     OpenImage(Vec<u8>),
+    /// Show this attached file of a note (`name`, bytes) in a file pane.
+    OpenFile { name: String, bytes: Vec<u8> },
     /// Show the Notes dialog of the node `id` over the window: its owner
     /// hosts it and handles what it asks for.
     Notes { id: i64, view: Entity<NotesDialog> },
@@ -1118,14 +1120,18 @@ impl ProjectsView {
             .into_any_element()
     }
 
-    /// The row's Notes chip, marked (accented) when the node has a note; it
-    /// opens the note's dialog.
+    /// The row's Notes chip, marked (accented, in a marked wrapper) when the
+    /// node has a note; it opens the note's dialog.
     fn render_notes(&self, id: i64, has_note: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = if has_note {
             "projects.notes.has_note"
         } else {
             "projects.notes.open"
         };
+        let chip = ui::chip(
+            language::text(cx, "projects.notes.open"),
+            if has_note { ui::accent() } else { ui::muted() },
+        );
         div()
             .id(SharedString::from(format!("projects-notes-chip-{id}")))
             .debug_selector(move || format!("projects-notes-chip-{id}"))
@@ -1133,10 +1139,13 @@ impl ProjectsView {
             .cursor_pointer()
             .tooltip(move |window, cx| ui::tooltip(language::text(cx, key)).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.open_notes(id, cx)))
-            .child(ui::chip(
-                language::text(cx, "projects.notes.open"),
-                if has_note { ui::accent() } else { ui::muted() },
-            ))
+            .child(match has_note {
+                true => div()
+                    .debug_selector(move || format!("projects-notes-chip-{id}-marked"))
+                    .child(chip)
+                    .into_any_element(),
+                false => chip.into_any_element(),
+            })
             .into_any_element()
     }
 
@@ -1657,6 +1666,27 @@ mod tests {
             assert!(bounds(cx, selector).is_some(), "{selector} is drawn");
         }
         assert_eq!(marked(&view, cx), [false, true, false, false]);
+    }
+
+    /// A note with only files marks the row's chip, in its marked wrapper.
+    #[gpui::test]
+    fn the_notes_chip_is_marked_by_a_files_only_note(cx: &mut TestAppContext) {
+        let (store, ids) = seeded();
+        let [alpha, backend, _, _] = ids;
+        store
+            .save_note(backend, "", &[], &[("steps.md".into(), b"one".to_vec())])
+            .unwrap();
+        let (view, cx) = opened(cx, store, ids);
+        assert_eq!(marked(&view, cx), [false, true, false, false]);
+        let marked: &'static str =
+            Box::leak(format!("projects-notes-chip-{backend}-marked").into_boxed_str());
+        assert!(
+            bounds(cx, marked).is_some(),
+            "the chip with a note is marked"
+        );
+        let plain: &'static str =
+            Box::leak(format!("projects-notes-chip-{alpha}-marked").into_boxed_str());
+        assert!(bounds(cx, plain).is_none(), "a row without a note isn't");
     }
     /// Opening a node's notes hands its dialog, showing the saved note, to
     /// the owner: the pane doesn't host it.

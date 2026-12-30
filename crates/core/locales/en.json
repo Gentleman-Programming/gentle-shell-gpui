@@ -4109,6 +4109,7 @@
   "projects.notes.has_note": "Has a note",
   "projects.notes.save_failed": "The note couldn't be saved: {}",
   "projects.notes.image_open_failed": "The image couldn't be opened: {}",
+  "projects.notes.file_open_failed": "The file couldn't be opened: {}",
   "projects.notes.import_file": "Import file…",
   "projects.notes.file_prompt": "Choose a text file",
   "projects.notes.remove_file": "Remove",
