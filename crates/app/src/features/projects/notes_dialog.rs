@@ -47,6 +47,10 @@ const TEXT_HEIGHT: f32 = 168.;
 const PREVIEW: f32 = 240.;
 /// The most the thumbnails take before they scroll, px at 100 %.
 const THUMBNAILS_MAX: f32 = 124.;
+
+/// The opacity of the soft white (the foreground, less than full): the note
+/// text and the Not started status circle share it so they cannot drift.
+pub const SOFT_WHITE: f32 = 0.85;
 /// The smallest the dialog can be resized to, px at 100 %.
 const MIN_WIDTH: f32 = 360.;
 const MIN_HEIGHT: f32 = 260.;
@@ -526,7 +530,7 @@ impl NotesDialog {
                 Textarea::new(self.input.as_ref().expect("built on the first draw"))
                     .appearance(false)
                     // What is typed reads as a soft white, not the brightest text.
-                    .text_color(ui::fg().opacity(0.85))
+                    .text_color(ui::fg().opacity(SOFT_WHITE))
                     .size_full(),
             )
     }

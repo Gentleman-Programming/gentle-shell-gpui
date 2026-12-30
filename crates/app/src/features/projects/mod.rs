@@ -7,7 +7,7 @@ pub mod notes_dialog;
 mod store;
 pub use store::{Status, Store};
 
-use notes_dialog::NotesDialog;
+use notes_dialog::{NotesDialog, SOFT_WHITE};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -1078,12 +1078,12 @@ impl ProjectsView {
         .child(
             div()
                 .debug_selector(move || format!("projects-row-icon-{kind}-{id}"))
-                // A sheet takes the "Shortcuts" chip's color; a folder stays muted.
+                // A sheet takes the "Shortcuts" chip's idle color; a folder
+                // takes the foreground like a main task's name.
                 .child(Icon::new(icon).small().text_color(if kind == "file" {
-                    // The Shortcuts chip at rest (the leader chip).
-                    ui::accent()
+                    ui::info()
                 } else {
-                    ui::muted()
+                    ui::fg()
                 })),
         );
         if renaming {
@@ -1098,8 +1098,9 @@ impl ProjectsView {
                     .min_w_0()
                     .truncate()
                     .text_size(rems(13. / 16.))
-                    // A main task in the foreground, the rows under it softer.
-                    .text_color(if row.depth == 0 {
+                    // A main task, and every folder (a node with children), in
+                    // the foreground; the sheets under them softer.
+                    .text_color(if kind == "folder" {
                         ui::fg()
                     } else {
                         ui::muted()
@@ -1467,7 +1468,7 @@ const CIRCLE_RING: Pixels = px(1.5);
 /// and red, from the app's semantic tokens.
 fn status_color(status: Status) -> Hsla {
     match status {
-        Status::NotStarted => ui::muted(),
+        Status::NotStarted => ui::fg().opacity(SOFT_WHITE),
         Status::InProgress => ui::champagne(),
         Status::Finished => ui::success(),
         Status::Cancelled => ui::danger(),
