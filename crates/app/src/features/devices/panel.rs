@@ -321,8 +321,19 @@ impl DevicePanel {
     }
 
     /// `gentle-device close <query>`: close its tab, and shut it down.
-    pub fn close_query(&mut self, query: &str, shutdown: bool, cx: &mut Context<Self>) {
-        let device = self.hub.read(cx).find(query).cloned();
+    pub fn close_query(
+        &mut self,
+        query: &str,
+        shutdown: bool,
+        ios_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let device = self
+            .hub
+            .read(cx)
+            .find(query)
+            .filter(|device| !ios_only || device.platform == Platform::Ios)
+            .cloned();
         if let Some(device) = device {
             if let Some(index) = self
                 .tabs
