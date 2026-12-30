@@ -9206,6 +9206,23 @@ test('Command center: files that add up to too much once two drafts are joined a
   await c.tap('Remove b.zip');
 });
 
+test('Command center: taking a file out while a picked image is read keeps what was picked with it', async (t) => {
+  const c = clipOf(t, [doing('w', 'working')]);
+  await c.tap(c.row('w'));
+  await c.tap('Attach files');
+  await c.pick(doc('old.pdf'));
+  const Reader = globalThis.FileReader;
+  let read;
+  globalThis.FileReader = class { readAsDataURL(file) { const reader = new Reader(); reader.onload = () => { this.result = reader.result; this.onload(); }; read = () => reader.readAsDataURL(file); } };
+  await c.pick(doc('notes.txt', 8, 'text/plain'), { name: 'photo.png', type: 'image/png', size: 8 });
+  await c.tap('Remove old.pdf');
+  read();
+  await settled();
+  assert.deepEqual(c.attached(), ['', 'notes.txt8 B']);
+  await c.tap('Remove image 1');
+  await c.tap('Remove notes.txt');
+});
+
 test('Command center: an answer takes no files', async (t) => {
   const c = clipOf(t, [asks('a', 1, { id: 'qa', method: 'input' }), doing('w', 'working')]);
   assert.equal(buttonNamed(c.root, 'Attach files').hidden, false);

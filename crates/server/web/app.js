@@ -3135,7 +3135,7 @@ export function center(was) {
     if (drawn.get(thumbs) !== attached) {
       drawn.set(thumbs, attached);
       const without = (one) => () => {
-        setAttached(draftKey(), attached.filter((other) => other !== one));
+        setAttached(draftKey(), attachedTo(draftKey()).filter((other) => other !== one));
         drawInput();
       };
       refill(thumbs, [...attached.filter(isImage).map((image, at) => imageThumb(image, at + 1, without(image))),
