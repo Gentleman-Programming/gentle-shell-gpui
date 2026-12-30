@@ -53,8 +53,11 @@ mod intercom;
 mod local;
 mod login;
 mod notify;
+mod pages_found;
 mod pairing;
 mod paths;
+#[cfg(unix)]
+mod previews;
 mod push;
 mod role;
 mod rpc;

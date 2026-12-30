@@ -229,8 +229,8 @@ h1:focus { outline: none }
 .session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
 .session-page .pri { flex: 0 1 auto; min-width: 0 }
 .session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
-.session-menu { display: grid; grid-template-columns: repeat(6, minmax(44px, auto)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
-.session-menu a { flex-direction: column; padding: 4px 1px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
+.session-menu { display: grid; grid-template-columns: repeat(7, minmax(44px, auto)); margin: 0; padding: 3px 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu a { flex-direction: column; padding: 4px 0; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
 .session-menu a:focus-visible { outline-offset: -2px }
 .session-menu .tab-label { max-width: 100% }
 .session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
@@ -240,7 +240,7 @@ h1:focus { outline: none }
 .workspace-detail > .navbar { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; padding-inline: var(--gap); text-align: center }
 @media (min-width: 42rem) {
   .session-page .topbar, .workspace-detail > .navbar { order: -2 }
-  .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
+  .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); padding: 3px; gap: 2px }
   .session-menu a { flex-direction: row; gap: 4px; font-size: var(--tab-size) }
   .session-menu .tab-icon .ct { position: static }
 }
@@ -1043,6 +1043,16 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .models li span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .mhead { display: flex; align-items: center; gap: var(--gap) }
 .mhead svg { color: var(--muted) }
+
+/* Pages: the port by hand under the list, and what came of the last tap under
+   both, which scrolls rather than push them out. The host's words may bring a
+   command on a line of its own. */
+.pages-again { margin-top: var(--gap) }
+.pages-port { grid-template-columns: minmax(0, 7rem) minmax(0, 1fr) }
+.pages-port > .err, .pages-port > .btn { grid-column: 1 / -1 }
+.pages-foot { max-height: 50%; overflow-y: auto }
+.pages-foot > * { margin: 0; white-space: pre-line; overflow-wrap: anywhere }
+.pages-foot > p { padding-block: 0 }
 
 /* A wide screen: the same screens with the room used on purpose. The lists
    run in two columns, a conversation keeps its reading column, a folder

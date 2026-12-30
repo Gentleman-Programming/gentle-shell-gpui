@@ -63,6 +63,7 @@ use crate::hub::letters;
 use crate::hub::recent;
 use crate::images::{FileIndex, Images};
 use crate::local;
+use crate::pages_found::{self, Found};
 use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
 use crate::role::Role;
@@ -220,6 +221,14 @@ const NOT_HOST: &str = "this machine isn't the host: make it the host to serve p
 /// port taken) is tried again, until it serves, is switched off, the
 /// machine steps down or the server stops.
 const WEB_RETRY: Duration = Duration::from_secs(30);
+
+/// Why pages may be missing while the saved sessions can't be read.
+const SAVED_UNREAD: &str = "the saved sessions (sessions.json) can't be read, so the pages of \
+                            their projects may be missing";
+
+/// Why there are no pages while the gateway refuses every port.
+const HUB_UNREAD: &str = "which port the desktop app's device hub has can't be read \
+                          (devices/hub.json in the app's data), so no port is opened";
 
 /// How many of a session's records may wait for one client. One that falls
 /// this far behind is dropped: its connection closes.
@@ -556,6 +565,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         terminals,
         logins: Arc::default(),
         intercom: crate::intercom::Intercom::load(&paths.dir),
+        pages: Default::default(),
         web: Mutex::new(Web {
             switch: web_switch,
             proxy: web_proxy,
@@ -764,6 +774,8 @@ pub(crate) struct Server {
     logins: Arc<crate::login::Logins>,
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
+    /// The search for its projects' pages, while one is under way.
+    pages: Arc<pages_found::Search>,
     // Drop last: detached client workers and other fields may still write.
     _ownership: Option<Arc<std::fs::File>>,
 }
@@ -794,6 +806,19 @@ struct Web {
     gateway: Option<gateway::Running>,
     /// Why the gateway doesn't serve although links are shared.
     gateway_error: Option<String>,
+}
+
+impl Web {
+    /// Why no link opens while the gateway doesn't serve.
+    fn no_links(&self) -> String {
+        match &self.gateway_error {
+            Some(why) => format!("Links to this machine's pages are not available: {why}"),
+            None => "links aren't shared from this machine: start its server with \
+                     --web-gateway, or switch on Share links between my devices in \
+                     Gentle Shell Desktop under Configuration > Remote access"
+                .into(),
+        }
+    }
 }
 
 /// The tailnet listener: how it is switched, and while it listens, where.
@@ -2504,7 +2529,7 @@ impl Server {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local, &proxy)
+                    bound.serve(hub, Arc::downgrade(self), local, &proxy)
                 });
                 match started {
                     Ok(running) => {
@@ -2622,30 +2647,25 @@ impl Server {
     /// The public address that opens `path` on what this machine serves on
     /// `port`, once and within a minute, in the place of the page on
     /// `replace` when given ([`gateway::Gate::link`]); why there is none.
-    fn page_link(
+    /// `ready` may still refuse a port that may be opened, before the page
+    /// takes an address.
+    pub(crate) fn page_link(
         &self,
         port: u16,
         path: &str,
         replace: Option<u16>,
+        ready: impl FnOnce(u16) -> Result<(), String>,
     ) -> Result<String, gateway::NoLink> {
         let (gate, listeners, proxy) = {
             let web = self.web.lock().unwrap();
             let Some(on) = &web.gateway else {
-                let why = match &web.gateway_error {
-                    Some(why) => {
-                        format!("Links to this machine's pages are not available: {why}")
-                    }
-                    None => "links aren't shared from this machine: start its server with \
-                             --web-gateway, or switch on Share links between my devices in \
-                             Gentle Shell Desktop under Configuration > Remote access"
-                        .into(),
-                };
-                return Err(why.into());
+                return Err(web.no_links().into());
             };
             (on.gate.clone(), on.listeners.clone(), on.proxy.clone())
         };
         // Out of the lock: Tailscale may take its time.
         let link = gate.link(port, path, replace, || {
+            ready(port)?;
             crate::service::links_addresses(&proxy, &listeners)
         });
         // Its links died with it if it was stopped meanwhile.
@@ -2659,6 +2679,64 @@ impl Server {
             return Err(why.to_string().into());
         }
         link
+    }
+
+    /// The pages the projects of this machine's sessions serve, on ports the
+    /// gateway opens now ([`gateway::Gate::opens`]); none, and why, while it
+    /// doesn't serve, opens no port or when they can't be looked for; why some
+    /// may be missing. Ask from a thread that may wait, within a deadline: it
+    /// runs programs and asks ports, once for everyone who asks meanwhile,
+    /// with nothing locked.
+    pub(crate) fn find_pages(self: &Arc<Self>) -> Found {
+        let gate = {
+            let web = self.web.lock().unwrap();
+            match &web.gateway {
+                Some(on) => on.gate.clone(),
+                None => return Found::none(web.no_links()),
+            }
+        };
+        let (server, opening) = (Arc::downgrade(self), gate.clone());
+        let search = move || {
+            let Some(server) = server.upgrade() else {
+                return Found::none("this server is stopping");
+            };
+            let (folders, unread) = server.session_folders();
+            // It may take its time, or never end: the server isn't its to keep.
+            drop(server);
+            let opens = |port| opening.opens(port);
+            pages_found::search(|| folders, paths::home(), opens).and_why(unread)
+        };
+        let mut found = self.pages.shared(search);
+        // The search may be another's, begun when the gateway opened others.
+        found.pages.retain(|page| gate.opens(page.port));
+        if gate.opens_none() {
+            return Found::none(HUB_UNREAD);
+        }
+        found
+    }
+
+    /// The folders of this server's sessions: those listed (asleep or
+    /// stopped too), the bot sessions kept to resume, and those saved to
+    /// come back after a restart (`sessions.json`); why those saved aren't
+    /// there, when that can't be read.
+    fn session_folders(&self) -> (Vec<PathBuf>, Option<&'static str>) {
+        let mut folders: Vec<PathBuf> = {
+            let state = self.state.lock().unwrap();
+            let parked = state.parked_bots.iter();
+            state
+                .sessions
+                .iter()
+                .map(|session| session.cwd.clone())
+                .chain(parked.map(|(saved, _)| PathBuf::from(&saved.cwd)))
+                .collect()
+        };
+        match saved::read(&self.saved_path()) {
+            Ok(saved) => {
+                folders.extend(saved.into_iter().map(|entry| PathBuf::from(entry.cwd)));
+                (folders, None)
+            }
+            Err(_) => (folders, Some(SAVED_UNREAD)),
+        }
     }
 
     /// Which ports of this machine the gateway never opens besides phone
@@ -3674,7 +3752,7 @@ impl Server {
                 only_here("get a link to this machine's pages")?;
                 let server = self.clone();
                 self.answer_apart(number, "page-link", move |_| {
-                    match server.page_link(port, &path, replace) {
+                    match server.page_link(port, &path, replace, |_| Ok(())) {
                         Ok(url) => wire::page_link_made(&id, &url),
                         Err(no) => wire::page_link_refused(&id, &no.why, &no.pages),
                     }
@@ -6359,6 +6437,7 @@ mod tests {
             terminals,
             logins: Arc::default(),
             intercom: crate::intercom::Intercom::load(&paths.dir),
+            pages: Default::default(),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 proxy: WebProxy::default(),
@@ -6374,6 +6453,87 @@ mod tests {
             }),
             paths,
         })
+    }
+
+    /// A session `id` saved asleep in `cwd`.
+    #[cfg(unix)]
+    fn asleep_in(id: &str, cwd: &Path) -> Saved {
+        Saved {
+            id: id.into(),
+            title: id.into(),
+            cwd: cwd.to_str().unwrap().into(),
+            session_file: None,
+            launch: None,
+            bot_id: None,
+            hibernated: true,
+            asleep_since: None,
+        }
+    }
+
+    /// The pages found are the web servers in the folders of this server's
+    /// sessions, listed, kept to resume or only saved, on ports its gateway
+    /// opens; none while links aren't shared.
+    #[cfg(unix)]
+    #[test]
+    fn pages_are_found_in_every_session_s_project_on_ports_the_gateway_opens() {
+        use crate::previews::tests::DevServer;
+        let server = test_server("find-pages", None);
+        let dir = server.paths.dir.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = ["listed", "parked", "saved", "nobody"].map(|name| dir.join(name));
+        for project in &projects {
+            std::fs::create_dir_all(project).unwrap();
+        }
+        let [listed, parked, kept, _nobody] = &projects;
+        server.restore_hibernated(&asleep_in("a1", listed), listed.clone(), None);
+        let bot = (asleep_in("b1", parked), None);
+        server.state.lock().unwrap().parked_bots.push(bot);
+        let saved = json!([{"id": "c1", "title": "c1", "cwd": kept, "hibernated": true}]);
+        std::fs::write(server.saved_path(), saved.to_string()).unwrap();
+
+        let program = std::env::current_exe().unwrap();
+        let start = |cwd: &Path| DevServer::start(&program, cwd, &dir, true);
+        let own = start(listed);
+        let servers = projects.each_ref().map(|project| start(project));
+
+        let off = server.find_pages();
+        assert_eq!(off.pages, []);
+        assert!(off.why.unwrap().starts_with("links aren't shared"));
+
+        let taken = own.port;
+        let gateway = (0..20)
+            .find_map(|_| {
+                let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let port = free.local_addr().unwrap().port();
+                drop(free);
+                gateway::bind(port, &dir, &WebProxy::default()).ok()
+            })
+            .expect("no free port for the gateway")
+            .serve(
+                1,
+                false,
+                &WebProxy::default(),
+                Box::new(move |port| {
+                    (port == taken).then(|| (Reason::Tailnet, "for the tailnet".into()))
+                }),
+            )
+            .unwrap();
+        server.web.lock().unwrap().gateway = Some(gateway);
+        let found = server.find_pages();
+        let gateway = server.web.lock().unwrap().gateway.take().unwrap();
+        gateway.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let pages = found.pages.iter();
+        let mut pages: Vec<_> = pages
+            .map(|page| (page.project.clone(), page.port))
+            .collect();
+        pages.sort();
+        let [listed, parked, saved, _nobody] = &servers;
+        let expected = [("listed", listed), ("parked", parked), ("saved", saved)]
+            .map(|(name, server)| (name.to_string(), server.port));
+        assert_eq!(pages, expected);
+        assert_eq!(found.why, None);
     }
 
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";

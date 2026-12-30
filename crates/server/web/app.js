@@ -2,7 +2,7 @@
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
 // POSTs out (api/command, api/answer, api/open, api/restart, api/workspaces/create,
-// api/workspaces/rename, api/bot-create), plus api/browse.
+// api/workspaces/rename, api/bot-create, api/page-link), plus api/browse and api/pages.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -359,6 +359,7 @@ async function request(url, body) {
     error.status = response.status;
     error.code = data?.error?.code;
     error.refused = response.ok && typeof data?.error === 'string';
+    error.pages = data?.pages; // those that have every address (api/page-link)
     throw error;
   }
   return data;
@@ -1207,7 +1208,7 @@ const kept = new Map(); // what each entry's screen was left with, by its id
 function above(parts) {
   if (workspaceRoute(parts)) return '#/spaces';
   if (parts[0] === 'bots' && parts.length === 3) return '#/all-bots';
-  return parts[0] === 's' || ['machines', 'bots', 'all-bots', 'settings', 'stats'].includes(parts[0]) ? '#/' : null;
+  return parts[0] === 's' || ['machines', 'bots', 'all-bots', 'settings', 'stats', 'pages'].includes(parts[0]) ? '#/' : null;
 }
 
 // Mark the entry on screen the first time it is. One opened directly (a
@@ -1260,7 +1261,7 @@ function route(acknowledgedWorkspace) {
   }
   view?.leave?.();
   view = null;
-  let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
+  let lang = ['bots', 'all-bots', 'pages'].includes(parts[0]) ? botLang : 'en';
   if (workspace) {
     view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
     lang = botLang;
@@ -1275,6 +1276,7 @@ function route(acknowledgedWorkspace) {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
+  else if (parts[0] === 'pages') view = pagesScreen();
   else {
     // Any other address, `#/inbox` and `#/center` too: the Command center.
     view = parts[0] === 'spaces' && parts.length === 1 ? spacesScreen(was) : center(was);
@@ -1292,7 +1294,7 @@ function route(acknowledgedWorkspace) {
 function origin(at = routeParts(globalThis.location?.hash)) {
   const href = globalThis.history?.state?.from || above(at) || '#/';
   const parts = routeParts(href);
-  const name = { machines: ui('nav_machines'), stats: ui('nav_stats'), settings: ui('nav_settings') }[parts[0]];
+  const name = { machines: ui('nav_machines'), stats: ui('nav_stats'), pages: ui('nav_pages'), settings: ui('nav_settings') }[parts[0]];
   const label = workspaceRoute(parts) ? ui('workspace_back') : parts[0] === 'spaces' ? ui('back_to_spaces')
     : parts[0] === 's' ? ui('center_back_to', { name: sessionName(parts[1], parts[2]) })
       : ['bots', 'all-bots'].includes(parts[0]) ? (words || botTexts)?.['phone.bots.back'] : name ? ui('profiles_back_to', { name }) : ui('back_to_center');
@@ -2263,6 +2265,7 @@ export function sectionLinks(texts) {
     texts && sectionLink('#/all-bots', 'agents', texts['bots.title']),
     sectionLink('#/machines', 'server', ui('nav_machines'), { 'aria-label': ui('machines_label') }),
     sectionLink('#/stats', 'chart', ui('nav_stats'), { 'aria-label': ui('stats_label') }),
+    sectionLink('#/pages', 'desk', ui('nav_pages'), { 'aria-label': ui('pages_label') }),
     sectionLink('#/settings', 'gear', ui('nav_settings')),
   ].filter(Boolean);
 }
@@ -7215,6 +7218,183 @@ function statsScreen() {
   }
   draw();
   return { machines: draw, leave() { left = true; } };
+}
+
+// ---------------------------------------------------------------------------
+// Pages: the web servers the host's projects have running (api/pages), each
+// opened in a tab of its own by a link asked for on the tap (api/page-link).
+// Until it is used, or its minute ends, that link opens the page for whoever
+// is let in: it goes to its tab, or to the screen when there is none, and is
+// kept, logged and written in this app's history nowhere.
+
+const LINK_LASTS = 60_000;
+// How the host says that links aren't switched on, word for word.
+const LINKS_OFF = "links aren't shared from this machine";
+// What the host says to leave out when `replace` no longer fits, as its own
+// tests pin it: the one chosen gave its address up, or the page got one.
+const REPLACE_GONE = 'leave --replace out';
+
+const pageDetail = ({ command, port, path = '' }) => [command, `:${port}${path}`].filter(Boolean).join(' · ');
+const pageName = (page) => [page.project, pageDetail(page)].filter(Boolean).join(' · ');
+
+function pagesScreen() {
+  let left = false; // the screen was left: ignore what still comes back
+  let found = null; // {pages, why}, as last read
+  let error = '';
+  let looking = false;
+  let asking = null; // while a link is asked for: {tab}, the one waiting for it
+  let expiry = 0;
+  let sheet = null;
+  const list = h('div', {});
+  const foot = h('div', { class: 'foot pages-foot', hidden: true });
+  const wrong = h('p', { class: 'err', id: 'pages-port-wrong', role: 'alert' });
+  const text = { type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' };
+  const port = h('input', { ...text, inputmode: 'numeric', 'aria-describedby': 'pages-port-wrong' });
+  const path = h('input', { ...text, placeholder: '/' });
+  const byHand = h('form', { class: 'gform pages-port', novalidate: true, 'aria-labelledby': 'pages-by-hand', onsubmit: (event) => {
+    event.preventDefault();
+    const typed = port.value.trim();
+    const number = /^\d{1,5}$/.test(typed) ? Number(typed) : 0;
+    const good = number > 0 && number < 65536;
+    port.setAttribute('aria-invalid', String(!good));
+    wrong.textContent = good ? '' : ui('pages_port_wrong');
+    if (!good) {
+      port.focus();
+      return;
+    }
+    const at = path.value.trim();
+    open({ ...known(number), path: at && !at.startsWith('/') ? `/${at}` : at });
+  } },
+  h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('pages_port')), port),
+  h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('pages_path')), path),
+  wrong,
+  h('button', { class: 'btn primary', type: 'submit' }, ui('pages_open')));
+  screen.replaceChildren(navbar(ui('nav_pages')), h('main', {},
+    h('div', { class: 'scroll' }, list, h('h2', { class: 'label eyebrow', id: 'pages-by-hand' }, ui('pages_by_hand')), byHand),
+    foot));
+
+  const known = (number) => found?.pages.find((page) => page.port === number) || { port: number };
+
+  // Each search runs programs on the host: only on opening the screen and
+  // when asked again.
+  async function look() {
+    if (looking) return;
+    looking = true;
+    draw();
+    try {
+      const { pages, why } = await request('api/pages');
+      found = { pages, why };
+      error = '';
+    } catch (failed) {
+      error = failed.message;
+    }
+    looking = false;
+    if (!left) draw();
+  }
+
+  function nothing(why) {
+    const off = why?.startsWith(LINKS_OFF);
+    return h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('desk')),
+      h('h2', {}, ui(off ? 'pages_off_title' : why ? 'pages_unknown_title' : 'pages_empty_title')),
+      !why || off ? h('p', {}, ui(off ? 'pages_off_body' : 'pages_empty_body')) : null, why ? h('p', {}, why) : null);
+  }
+
+  function row(page) {
+    return h('li', {}, h('button', {
+      class: 'opt', type: 'button', 'aria-label': ui('pages_open_page', { page: pageName(page) }), 'data-key': `page-${page.port}`, onclick: () => open(page),
+    }, h('span', { class: 'oi' }, icon('desk')), h('span', { class: 'ol' }, h('b', {}, page.project), h('span', {}, pageDetail(page))), icon('chev', 'go')));
+  }
+
+  function draw() {
+    refill(list, [
+      looking ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_looking')) : null,
+      error && !looking ? h('p', { class: 'err', role: 'alert' }, ui('pages_failed', { error })) : null,
+      found?.pages.length ? [h('ul', { class: 'opts' }, found.pages.map(row)), found.why ? h('p', { class: 'hint' }, found.why) : null]
+        : found && !looking && !error ? nothing(found.why) : null,
+      found || error ? h('button', { class: 'btn sec small pages-again', type: 'button', 'data-key': 'pages-again', onclick: look }, ui('pages_again')) : null,
+    ]);
+  }
+
+  // What came of the last tap, in sight wherever the list is.
+  function say(...what) {
+    clearTimeout(expiry);
+    refill(foot, what);
+    foot.hidden = !what.length;
+  }
+
+  // Open `page`, in the place of the one on port `replace` when the owner
+  // chose it. Called in the tap itself: Safari opens no tab after a wait.
+  async function open(page, replace) {
+    if (asking) return;
+    const tab = window.open('', '_blank');
+    // The page never gets a way back to this one.
+    if (tab) tab.opener = null;
+    asking = { tab };
+    const name = pageName(page);
+    say(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('pages_asking', { page: name })));
+    let url;
+    try {
+      ({ url } = await request('api/page-link', { port: page.port, path: page.path || '/', replace }));
+    } catch (failed) {
+      if (left) return;
+      asking = null;
+      tab?.close();
+      if (failed.pages) {
+        say();
+        choose(page, failed.pages);
+      } else {
+        const changed = replace && failed.message.includes(REPLACE_GONE);
+        say(h('p', { class: 'err', role: 'alert' }, ui(changed ? 'pages_changed' : 'pages_refused', { page: name, error: failed.message })),
+          failed.message.startsWith(LINKS_OFF) && h('p', { class: 'hint' }, ui('pages_off_body')));
+      }
+      return;
+    }
+    if (left) return;
+    asking = null;
+    if (tab && !tab.closed) {
+      tab.location.replace(url);
+      say();
+    } else offer(page, url);
+  }
+
+  // The link to `page` for the owner's own tap, while it opens it.
+  function offer(page, url) {
+    const name = pageName(page);
+    const another = () => h('button', { class: 'btn sec', type: 'button', 'data-key': 'page-another', onclick: () => open(page) }, ui('pages_link_another'));
+    const over = () => say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_over', { page: name })), another());
+    say(h('p', { class: 'hint', role: 'status' }, ui('pages_link_ready')),
+      // After the tap, which still needs it.
+      h('a', { class: 'btn primary', href: url, target: '_blank', rel: 'noopener noreferrer', onclick: () => setTimeout(over, 0) }, ui('pages_link_open', { page: name })),
+      another());
+    expiry = setTimeout(over, LINK_LASTS);
+  }
+
+  // Every address has a page, those in `taken`: which one goes for `page`.
+  function choose(page, taken) {
+    const choice = ({ port: number, url }) => {
+      const old = known(number);
+      const name = old.project ? pageName(old) : ui('pages_port_named', { port: number });
+      const address = url.replace(/^https?:\/\//, '');
+      return h('li', {}, h('button', { class: 'opt', type: 'button', 'aria-label': ui('pages_replace', { page: name }), onclick: () => {
+        open(page, number);
+        sheet.close();
+      } }, h('span', { class: 'ol' }, h('b', {}, name), h('span', {}, address)), icon('chev', 'go')));
+    };
+    sheet = openSheet(ui('pages_full_title'), [
+      h('p', { class: 'msg' }, ui('pages_full_body', { page: pageName(page) })),
+      h('ul', { class: 'opts' }, taken.map(choice)),
+    ], { closeLabel: ui('workspace_dismiss'), lang: botLang });
+  }
+
+  look();
+  return {
+    leave() {
+      left = true;
+      clearTimeout(expiry);
+      asking?.tab?.close();
+      sheet?.close();
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

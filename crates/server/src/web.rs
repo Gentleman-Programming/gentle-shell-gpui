@@ -71,6 +71,15 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `GET /api/pages`: the pages this machine's projects serve
+//!   ([`crate::pages_found`]), `{pages:[{project,command,port}],why}`:
+//!   `command` `null` when it isn't known, `why` some may be missing or all
+//!   are, else `null`. It may take up to 30 s.
+//! - `POST /api/page-link` `{port,path,replace}` (`path` `/` without it,
+//!   `replace` optional): `{url}`, which opens that page once and within a
+//!   minute through the gateway ([`crate::gateway::Gate::link`]), a secret
+//!   until then; or `{error}`, with `pages` (`[{port,url}]`), those open,
+//!   when they have every address: one's port as `replace` has it go.
 //!
 //! Who gets in ([`admit`]): only connections from this machine or, behind
 //! the owner's own proxy, from its trusted proxies (`--web-trusted-proxy`),
@@ -102,13 +111,14 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use pi_rpc::remote::proxy::{Identity, WebProxy};
 use serde_json::{Value, json};
 
+use crate::host::Server;
 use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
@@ -456,10 +466,17 @@ pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
 }
 
 impl Bound {
-    /// Serve `hub`'s machines, admitting as `proxy` says; `local`: without
-    /// the header that names the owner too, from this machine
-    /// (`--web-local`). Failing, nothing it started is left listening.
-    pub fn serve(self, hub: Arc<Hub>, local: bool, proxy: &WebProxy) -> Result<Running> {
+    /// Serve `hub`'s machines, and the pages of this one, `server`'s,
+    /// admitting as `proxy` says; `local`: without the header that names the
+    /// owner too, from this machine (`--web-local`). Failing, nothing it
+    /// started is left listening.
+    pub fn serve(
+        self,
+        hub: Arc<Hub>,
+        server: Weak<Server>,
+        local: bool,
+        proxy: &WebProxy,
+    ) -> Result<Running> {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
@@ -468,6 +485,7 @@ impl Bound {
             door: Door::new(local, proxy.clone()),
             prefix: self.prefix.clone(),
             push,
+            server,
         });
         let open = Arc::new(AtomicUsize::new(0));
         let mut running = Running {
@@ -600,6 +618,8 @@ struct Auth {
     prefix: String,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
+    /// Whose pages it lists and links to.
+    server: Weak<Server>,
 }
 
 /// What Tailscale last said of this machine (why not, failed), and when it
@@ -1220,6 +1240,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
         ("POST", "/api/restart") => restart(hub, &request),
+        ("GET", "/api/pages") => pages(auth),
+        ("POST", "/api/page-link") => page_link(auth, &request),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -1236,7 +1258,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/session-details")
+        | (_, "/api/session-details" | "/api/pages" | "/api/page-link")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
@@ -1691,6 +1713,55 @@ fn restart(hub: &Hub, request: &Request) -> Answer {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
     }
+}
+
+/// The server whose pages these are.
+fn server(auth: &Auth) -> Result<Arc<Server>, (u16, String)> {
+    let stopping = || (503, "this server is stopping".to_string());
+    auth.server.upgrade().ok_or_else(stopping)
+}
+
+/// `GET /api/pages`: the pages this machine's projects serve, and why some
+/// may be missing.
+fn pages(auth: &Auth) -> Answer {
+    let found = server(auth)?.find_pages();
+    let pages: Vec<Value> = found
+        .pages
+        .iter()
+        .map(|page| json!({"project": page.project, "command": page.command, "port": page.port}))
+        .collect();
+    Ok(json!({"pages": pages, "why": found.why}))
+}
+
+/// `POST /api/page-link` `{port, path, replace}`: a link to that page of this
+/// machine, asked for and refused as `page_link` is by a client here; and
+/// refused while nothing answers there, so a mistyped port takes no address.
+fn page_link(auth: &Auth, request: &Request) -> Answer {
+    let mut ask = body(request)?;
+    ask["type"] = "page_link".into();
+    ask["id"] = "phone".into();
+    let ask = wire::DeviceMessage::parse(&ask).map_err(|why| (400, why))?;
+    let wire::DeviceMessage::PageLink {
+        port,
+        path,
+        replace,
+        ..
+    } = ask
+    else {
+        return Err((400, "expected port, path and replace".into()));
+    };
+    let link = server(auth)?.page_link(port, &path, replace, crate::gateway::answers);
+    Ok(match link {
+        Ok(url) => json!({"url": url}),
+        Err(no) if no.pages.is_empty() => json!({"error": no.why}),
+        Err(no) => {
+            let pages = no.pages.iter();
+            let pages: Vec<Value> = pages
+                .map(|page| json!({"port": page.port, "url": page.url}))
+                .collect();
+            json!({"error": no.why, "pages": pages})
+        }
+    })
 }
 
 fn browse(hub: &Hub, request: &Request) -> Answer {
@@ -2560,6 +2631,7 @@ mod tests {
             door: Door::new(true, named.clone()),
             prefix: "secret".into(),
             push: None,
+            server: Weak::new(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let open = Arc::new(AtomicUsize::new(0));

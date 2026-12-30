@@ -962,6 +962,24 @@ impl Gate {
         cookies(request, KEY_COOKIE).any(|given| self.is_key(given))
     }
 
+    /// Whether what this machine serves on `port` may be opened, by the rule
+    /// links are made and opened by.
+    pub fn opens(&self, port: u16) -> bool {
+        let target = Target {
+            machine: THIS.into(),
+            port,
+        };
+        self.previewable(&target).is_ok()
+    }
+
+    /// Whether every port is refused now, as which one the desktop app's
+    /// device hub has can't be read ([`Reason::DevicesUnread`]).
+    pub fn opens_none(&self) -> bool {
+        // A service's own port gives its own reason: of these, at most three
+        // are one's (the tailnet's, the agents' and the pairing host's).
+        (1..=4).any(|port| matches!((self.own)(port), Some((Reason::DevicesUnread, _))))
+    }
+
     /// Whether `target` may be previewed; why not.
     fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {
@@ -1011,10 +1029,7 @@ impl Gate {
 
     /// A connection to `target`'s port on this machine's loopback.
     fn reach(&self, target: &Target) -> Result<Preview, (u16, String)> {
-        let socket = connect(target.port).ok_or_else(|| {
-            let why = format!("nothing answers on port {} of this machine", target.port);
-            (502, why)
-        })?;
+        let socket = connect(target.port).ok_or_else(|| (502, no_answer(target.port)))?;
         let _ = socket.set_write_timeout(Some(web::WRITE_DEADLINE));
         let cloned = || {
             socket
@@ -2655,6 +2670,16 @@ fn connect(port: u16) -> Option<TcpStream> {
     .find_map(|address| TcpStream::connect_timeout(address, CONNECT_DEADLINE).ok())
 }
 
+/// That nothing answers on this machine's `port`.
+fn no_answer(port: u16) -> String {
+    format!("nothing answers on port {port} of this machine")
+}
+
+/// Whether something answers on this machine's `port`; why not.
+pub fn answers(port: u16) -> Result<(), String> {
+    connect(port).map(drop).ok_or_else(|| no_answer(port))
+}
+
 /// Whether `request` asks to switch protocols (a WebSocket): an `Upgrade`,
 /// and `upgrade` among its `Connection` options.
 fn upgrades(request: &Request) -> bool {
@@ -3036,6 +3061,19 @@ mod tests {
     }
 
     const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The pages found on this machine are only those a link can open.
+    #[test]
+    fn only_a_port_no_service_of_this_machine_has_opens() {
+        let gate = Gate {
+            own: Arc::new(Box::new(|port| {
+                (port == 47471).then(|| (Reason::Tailnet, "for the tailnet".into()))
+            })),
+            ..gate()
+        };
+        let opens = [0, 47471, 47472, 47474, 47477, 47478, 5173].map(|port| gate.opens(port));
+        assert_eq!(opens, [false, false, false, false, false, true, true]);
+    }
 
     /// A link opens once, until its minute ends, and then only for who has
     /// its target already; making more than are kept forgets the oldest.
