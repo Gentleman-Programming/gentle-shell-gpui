@@ -4125,7 +4125,7 @@
   "projects.status.cancelled": "Cancelled",
   "projects.status.some_not_started": "Has items not started",
   "projects.status.some_in_progress": "Has items in progress",
-  "projects.status.all_finished": "All items finished",
+  "projects.status.some_finished": "Has finished items",
   "projects.status.some_cancelled": "Has cancelled items",
   "projects.menu_delete": "Delete",
   "projects.move.other_project": "It can't move to another project.",

@@ -1420,7 +1420,7 @@ fn rollup_key(circle: Status) -> &'static str {
     match circle {
         Status::NotStarted => "projects.status.some_not_started",
         Status::InProgress => "projects.status.some_in_progress",
-        Status::Finished => "projects.status.all_finished",
+        Status::Finished => "projects.status.some_finished",
         Status::Cancelled => "projects.status.some_cancelled",
     }
 }
@@ -2045,7 +2045,7 @@ mod tests {
         set(&view, cx, subtask, Status::InProgress);
         both(cx, [false, true, false, false]);
         assert_eq!(circles(cx, subtask), [false, true, false, false]);
-        // Rule 3: every descendant finished.
+        // Rule 3: some descendant finished.
         set(&view, cx, subtask, Status::Finished);
         both(cx, [false, false, true, false]);
         assert_eq!(circles(cx, subtask), [false, false, true, false]);
@@ -2054,26 +2054,26 @@ mod tests {
         both(cx, [false, false, false, true]);
         assert_eq!(circles(cx, subtask), [false, false, false, true]);
 
-        // Two subtasks, one finished and one not started: the first circle,
-        // not the finished one.
+        // Two subtasks, one finished and one not started: the first circle
+        // and the finished one, each on its own.
         let second = added(&view, cx, task, "Second");
         set(&view, cx, subtask, Status::Finished);
-        both(cx, [true, false, false, false]);
+        both(cx, [true, false, true, false]);
         // All finished, seen two levels above.
         set(&view, cx, second, Status::Finished);
         both(cx, [false, false, true, false]);
         // A cancelled sibling task lights the fourth circle at its project only.
         let other = added(&view, cx, project, "Other");
         set(&view, cx, other, Status::Cancelled);
-        assert_eq!(circles(cx, project), [false, false, false, true]);
+        assert_eq!(circles(cx, project), [false, false, true, true]);
         assert_eq!(circles(cx, task), [false, false, true, false]);
         // Several at once: not started, finished and cancelled under one project.
         let third = added(&view, cx, task, "Third");
-        assert_eq!(circles(cx, project), [true, false, false, true]);
-        assert_eq!(circles(cx, task), [true, false, false, false]);
+        assert_eq!(circles(cx, project), [true, false, true, true]);
+        assert_eq!(circles(cx, task), [true, false, true, false]);
         // Deleting the cancelled one takes its circle with it.
         cx.update(|_, cx| view.update(cx, |view, cx| view.delete(other, cx)));
-        assert_eq!(circles(cx, project), [true, false, false, false]);
+        assert_eq!(circles(cx, project), [true, false, true, false]);
         // Moving the finished subtask under the not-started `Third` leaves
         // `Third` a parent: every leaf is finished, two levels up.
         drop_on(&view, cx, subtask, third, DropPlace::Into);
