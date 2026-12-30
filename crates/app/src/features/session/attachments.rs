@@ -163,15 +163,18 @@ fn is_image_header(head: &[u8]) -> bool {
         || head.starts_with(b"MM\0*")
 }
 
-/// A BMP or TIFF re-encoded as PNG, the formats providers don't take but
-/// clipboards hand over: Windows' Snipping Tool and Print Screen put a DIB
-/// (GPUI gives it as BMP), and some macOS and Linux copies are TIFF. `None`
-/// for anything else or bytes that don't decode.
+/// A BMP, TIFF or ICO re-encoded as PNG, the formats GPUI doesn't take but
+/// clipboards hand over (Windows' Snipping Tool and Print Screen put a DIB,
+/// GPUI gives it as BMP; some macOS and Linux copies are TIFF) and icon
+/// files are. `None` for anything else or bytes that don't decode.
 pub(crate) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
     let format = image::guess_format(bytes).ok()?;
-    if !matches!(format, image::ImageFormat::Bmp | image::ImageFormat::Tiff) {
+    if !matches!(
+        format,
+        image::ImageFormat::Bmp | image::ImageFormat::Tiff | image::ImageFormat::Ico
+    ) {
         return None;
     }
     let decoded = image::load_from_memory_with_format(bytes, format).ok()?;

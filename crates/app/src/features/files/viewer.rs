@@ -256,8 +256,8 @@ impl FileView {
             diff_wrap: None,
             remote: None,
         };
-        if previews_as_image(&this.path) {
-            this.load_image(false, window, cx);
+        if let Some(kind) = image_kind(&this.path) {
+            this.load_image(kind, false, window, cx);
             return this;
         }
         // Stat before reading: a write in between shows up as a change.
@@ -351,8 +351,8 @@ impl FileView {
 
     /// The file past its soft size limit: read off the UI thread, then shown.
     fn load_file_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if previews_as_image(&self.path) {
-            self.load_image(true, window, cx);
+        if let Some(kind) = image_kind(&self.path) {
+            self.load_image(kind, true, window, cx);
             return;
         }
         self.body = Body::Loading;
@@ -376,13 +376,19 @@ impl FileView {
     }
 
     /// An image file read and decoded here, off the UI thread, then shown.
-    fn load_image(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_image(
+        &mut self,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.body = Body::Loading;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_image(&path, asked) })
+                .spawn(async move { read_image(&path, kind, asked) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let focused = this.focus.contains_focused(window, cx);
@@ -2024,23 +2030,25 @@ fn text_of(bytes: Vec<u8>) -> Result<(String, u64), Notice> {
         .map_err(|_| binary_notice(size))
 }
 
-/// Whether the pane shows `path` as a picture rather than as its text.
-fn previews_as_image(path: &Path) -> bool {
-    matches!(image_kind(path), Some(ImageKind::Raster))
-}
-
-/// The image file `path` as GPUI shows it with its size, or the reason it
-/// can't be: those of [`read_text`], then the binary notice for bytes that
-/// are no image. A format GPUI takes is kept as it is; BMP and TIFF become
-/// PNG, as for an attachment.
-fn read_image(path: &Path, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
+/// The image file `path`, of its name's `kind`, as GPUI shows it with its
+/// size, or the reason it can't be: those of [`read_text`], then the binary
+/// notice for bytes that are no image. SVG is taken as it is, by its name
+/// alone; a format GPUI takes is kept; BMP, TIFF and ICO become PNG, as an
+/// attachment's BMP and TIFF do.
+fn read_image(path: &Path, kind: ImageKind, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
     let bytes = read_bytes(path, asked)?;
     let size = bytes.len() as u64;
-    let bytes = match sniff(&bytes) {
-        Some(_) => bytes,
-        None => to_png(&bytes).unwrap_or(bytes),
+    let (format, bytes) = match kind {
+        ImageKind::Svg => (ImageFormat::Svg, bytes),
+        ImageKind::Raster | ImageKind::Ico => {
+            let bytes = match sniff(&bytes) {
+                Some(_) => bytes,
+                None => to_png(&bytes).unwrap_or(bytes),
+            };
+            let format = sniff(&bytes).ok_or_else(|| binary_notice(size))?;
+            (format, bytes)
+        }
     };
-    let format = sniff(&bytes).ok_or_else(|| binary_notice(size))?;
     Ok((Arc::new(Image::from_bytes(format, bytes)), size))
 }
 
@@ -3176,6 +3184,20 @@ Binary files a/logo.png and b/logo.png differ
                 cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
             assert_eq!(image(&view, cx), Some(format), "{name}");
         }
+        // Chosen by extension: SVG has no magic number, and ICO isn't one
+        // GPUI takes, so it shows as the PNG it becomes.
+        let svg = dir.join("logo.svg");
+        fs::write(
+            &svg,
+            b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'/>",
+        )
+        .unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(svg, window, cx));
+        assert_eq!(image(&view, cx), Some(ImageFormat::Svg));
+        let icon = dir.join("favicon.ico");
+        fs::write(&icon, picture(image::ImageFormat::Ico)).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(icon, window, cx));
+        assert_eq!(image(&view, cx), Some(ImageFormat::Png));
         let broken = dir.join("broken.png");
         fs::write(&broken, b"not a picture at all").unwrap();
         let (view, cx) =
