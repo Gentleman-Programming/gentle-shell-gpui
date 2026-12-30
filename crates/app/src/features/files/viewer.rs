@@ -705,6 +705,17 @@ impl FileView {
         cx.notify();
     }
 
+    /// What the header names the content as; a picture isn't plain text.
+    fn kind(&self) -> Kind {
+        match &self.body {
+            Body::Image(_) => Kind::Image,
+            _ => match self.meta.language.filter(|_| !self.meta.plain) {
+                Some(name) => Kind::Language(name),
+                None => Kind::Plain,
+            },
+        }
+    }
+
     /// The tab title: the file name, marked for diffs and unsaved edits.
     pub fn title(&self) -> SharedString {
         let name = self
@@ -1321,14 +1332,15 @@ impl FileView {
             .sum::<f32>()
             + 14.;
         let full_mode = has_mode && !stacked && budget.take((full_mode_width - 28.).max(0.));
-        // The chip: the language's own name, else the app's text for plain
-        // text (no language claims the file, or it is over the color limit).
+        // The chip: an image, else the language's own name, else the app's
+        // text for plain text (no language claims the file, or it is over
+        // the color limit).
         let plain_text = language::text(cx, "files.viewer.plain_text");
-        let language_chip = self
-            .meta
-            .language
-            .filter(|_| !self.meta.plain)
-            .map(str::to_string);
+        let language_chip = match self.kind() {
+            Kind::Image => Some(language::text(cx, "files.viewer.image")),
+            Kind::Language(name) => Some(name.to_string()),
+            Kind::Plain => None,
+        };
         let plain_chip = language_chip.is_none();
         let chip_label = language_chip.unwrap_or_else(|| plain_text.clone());
         let colors_off = format!(
@@ -1879,6 +1891,15 @@ impl Render for FileView {
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
+}
+
+/// What the header's chip names a file's content as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Image,
+    Language(&'static str),
+    /// No language claims the file, or it is over the color limit.
+    Plain,
 }
 
 /// Another machine's file once read there: its text, or its picture.
@@ -3228,6 +3249,10 @@ Binary files a/logo.png and b/logo.png differ
             let (view, cx) =
                 cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
             assert_eq!(image(&view, cx), Some(format), "{name}");
+            assert_eq!(
+                view.read_with(cx, |view, _| view.kind()),
+                super::Kind::Image
+            );
         }
         // Chosen by extension: SVG has no magic number, and ICO isn't one
         // GPUI takes, so it shows as the PNG it becomes.
@@ -3259,6 +3284,17 @@ Binary files a/logo.png and b/logo.png differ
         fs::write(&text, "# image.png\n").unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(text, window, cx));
         assert_eq!(image(&view, cx), None);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.kind()),
+            super::Kind::Language("Markdown")
+        );
+        let plain = dir.join("LICENSE");
+        fs::write(&plain, "Do as you like.\n").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(plain, window, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.kind()),
+            super::Kind::Plain
+        );
         let _ = fs::remove_dir_all(&dir);
     }
     /// Another machine's image file (a remote tab's Files) shows its picture

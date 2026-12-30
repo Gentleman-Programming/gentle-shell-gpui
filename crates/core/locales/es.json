@@ -1926,6 +1926,7 @@
   "files.tree.could_not_rename": "No se pudo renombrar",
   "files.tree.could_not_create": "No se pudo crear",
   "files.viewer.plain_text": "Texto sin formato",
+  "files.viewer.image": "Imagen",
   "files.viewer.line_one": "línea",
   "files.viewer.line_other": "líneas",
   "files.viewer.colors_off": "Los colores de sintaxis se desactivan en contenido de más de",

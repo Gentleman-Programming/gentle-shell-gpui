@@ -1926,6 +1926,7 @@
   "files.tree.could_not_rename": "Couldn't rename",
   "files.tree.could_not_create": "Couldn't create",
   "files.viewer.plain_text": "Plain text",
+  "files.viewer.image": "Image",
   "files.viewer.line_one": "line",
   "files.viewer.line_other": "lines",
   "files.viewer.colors_off": "Syntax colors are off for content over",
