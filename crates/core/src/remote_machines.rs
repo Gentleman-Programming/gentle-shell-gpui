@@ -640,25 +640,25 @@ fn identity_of(fingerprint: &str) -> Option<Identity> {
     if fingerprint.is_empty() {
         return None;
     }
-    if fingerprint.starts_with(SSH_SCHEME) {
-        if let Ok(ssh) = SshAddress::parse(fingerprint) {
-            let host = ssh.host();
-            let user = &ssh.destination[..ssh.destination.len() - host.len()];
-            let host = if host.contains(':') {
-                format!("[{host}]")
-            } else {
-                host.to_string()
-            };
-            let port = ssh
-                .port
-                .map_or_else(|| "-".to_string(), |port| port.to_string());
-            return Some(Identity::Ssh(format!("{SSH_SCHEME}{user}{host}:{port}")));
-        }
+    if fingerprint.starts_with(SSH_SCHEME)
+        && let Ok(ssh) = SshAddress::parse(fingerprint)
+    {
+        let host = ssh.host();
+        let user = &ssh.destination[..ssh.destination.len() - host.len()];
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let port = ssh
+            .port
+            .map_or_else(|| "-".to_string(), |port| port.to_string());
+        return Some(Identity::Ssh(format!("{SSH_SCHEME}{user}{host}:{port}")));
     }
-    if fingerprint.starts_with(TAILNET_SCHEME) {
-        if let Ok(tailnet) = TailnetAddress::parse(fingerprint) {
-            return Some(Identity::Tailnet(tailnet.to_url()));
-        }
+    if fingerprint.starts_with(TAILNET_SCHEME)
+        && let Ok(tailnet) = TailnetAddress::parse(fingerprint)
+    {
+        return Some(Identity::Tailnet(tailnet.to_url()));
     }
     Some(Identity::Opaque(fingerprint.to_string()))
 }
@@ -1277,7 +1277,12 @@ mod tests {
         let local = machine("devbox", "devbox", "tailscale://devbox");
         let host = machine("devbox", "devbox", "tailscale://devbox:47471");
         assert_eq!(
-            merge_shared(&[], &[local.clone()], &[host.clone()]).len(),
+            merge_shared(
+                &[],
+                std::slice::from_ref(&local),
+                std::slice::from_ref(&host)
+            )
+            .len(),
             1
         );
         assert!(same_machine(&local, &host));
@@ -1297,14 +1302,21 @@ mod tests {
         let local = machine("devbox", "devbox", "tailscale://devbox");
         let host = machine("renamed", "devbox", "tailscale://devbox:47471");
         assert_eq!(
-            merge_shared(&[base.clone()], &[local.clone()], &[host.clone()]),
+            merge_shared(
+                std::slice::from_ref(&base),
+                std::slice::from_ref(&local),
+                std::slice::from_ref(&host)
+            ),
             [host]
         );
         // A genuine local rename still wins over the host's, respelling
         // or not.
         let mine = machine("mine", "devbox", "tailscale://devbox");
         let theirs = machine("theirs", "devbox", "tailscale://devbox:47471");
-        assert_eq!(merge_shared(&[base], &[mine.clone()], &[theirs]), [mine]);
+        assert_eq!(
+            merge_shared(&[base], std::slice::from_ref(&mine), &[theirs]),
+            [mine]
+        );
     }
 
     #[test]
@@ -1349,7 +1361,7 @@ mod tests {
         // The host lists it twice, and so does this computer: one entry.
         assert_eq!(
             merge_shared(&[], &[], &[host_side.clone(), host_dup]),
-            [host_side.clone()]
+            std::slice::from_ref(&host_side)
         );
         let local_dup = host_side.clone();
         assert_eq!(
