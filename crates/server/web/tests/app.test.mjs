@@ -5429,6 +5429,26 @@ test('a call older than the snapshot is found by its id', async (t) => {
   assert.deepEqual(asked, ['e40', 'e20']);
 });
 
+test('an extension’s message is found though it was stamped again when it was saved', async (t) => {
+  const note = (time) => ({ role: 'custom', customType: 'note', content: 'noted '.padEnd(400, 'x'), timestamp: time });
+  const saved = [...talk(40, 50), note(1050.5), ...talk(51, 80)];
+  // Another that says the same, later, isn't the one they were on.
+  for (const [name, latest] of [['alone', talk(80, 100)], ['with one like it', [...talk(80, 90), note(1090), ...talk(91, 100)]]]) {
+    await t.test(name, async (t) => {
+      const { asked, snapshot, scrollTo, tx, at, rest } = await readingPhone(t, { messages: [...talk(0, 50), note(1050), ...talk(51, 80), ...latest], pages: [pageOf(saved, 'e40'), pageOf(talk(0, 40), null)] });
+      await scrollTo(16 + 50 * ROW + 30 - 700);
+      const was = at();
+      assert.doesNotMatch(was, /^m\d/);
+      await snapshot(latest, 'e80');
+      await rest(8);
+      assert.equal(at(), was);
+      assert.deepEqual(asked, ['e80']);
+      tx.scrollTop += 44 + 12; // its row and the gap
+      assert.equal(at(), 'm51+30', 'the one before m51');
+    });
+  }
+});
+
 test('a message ten pages back isn’t looked for further: the reader is left at the oldest one read', async (t) => {
   let from = 480;
   const next = () => {

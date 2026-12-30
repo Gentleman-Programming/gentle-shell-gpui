@@ -4423,6 +4423,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
 // others when they were said, which several may share. Nothing names what only
 // this page shows (a notice, how long a turn took).
 const nameOf = (item) => (item.kind === 'tool' || item.time == null ? item.id : `${item.kind}-${item.time}`);
+// What an extension's message says, null for the others.
+const noteOf = (item) => (item.kind === 'custom' ? JSON.stringify([item.customType, item.text]) : null);
 
 // The messages waiting behind a turn, as Pi's `queue_update` and `clear_queue`
 // list them, in delivery order; `type` is the command that queues each again.
@@ -4716,7 +4718,7 @@ export function conversation(machineId, sessionId) {
       }
       const into = Math.min(edge, r.bottom) - r.top;
       reading = {
-        name, after: c.items.slice(at + 1).filter((item) => nameOf(item) === name).length,
+        name, note: noteOf(c.items[at]), after: c.items.slice(at + 1).filter((item) => nameOf(item) === name).length,
         time: c.items.slice(0, at + 1).findLast((item) => item.time != null)?.time, // a call's, its message's
         into, size: r.bottom - r.top, below: Math.max(0, edge - r.bottom), width: tx.clientWidth, pages: 0, over: false,
         open: [...expanded].filter((key) => `${key}-`.startsWith(`${c.items[at].id}-`)).map((key) => key.slice(c.items[at].id.length)),
@@ -4724,10 +4726,18 @@ export function conversation(machineId, sessionId) {
       return;
     }
   };
-  // Where their message is among the items, or -1.
+  // When the oldest message read was said. Of the agent's messages if there
+  // are: one of the person's that waited in the queue says when it was written,
+  // not when it was delivered.
+  const oldestTime = () => (c.items.find((item) => item.kind === 'assistant' && item.time != null) ?? c.items.find((item) => item.time != null))?.time;
+  // Where their message is among the items, or -1. An extension's is stamped
+  // again when it is saved: it is then the first one from its time on that says
+  // the same, once what was read goes back that far.
   const readingAt = () => {
     let { after } = reading;
-    return c.items.findLastIndex((item) => nameOf(item) === reading.name && after-- === 0);
+    const at = c.items.findLastIndex((item) => nameOf(item) === reading.name && after-- === 0);
+    if (at >= 0 || reading.note == null || (c.before && !(oldestTime() < reading.time))) return at;
+    return c.items.findIndex((item) => item.time >= reading.time && noteOf(item) === reading.note);
   };
   // The reader moved, or did something else: they stay where they are. With a
   // new snapshot not drawn yet, that is their line, if it has it.
@@ -4878,10 +4888,7 @@ export function conversation(machineId, sessionId) {
   function resumeReading() {
     let at = readingAt();
     let cut = reading;
-    // Of the agent's messages if there are: one of the person's that waited in
-    // the queue says when it was written, not when it was delivered.
-    const oldest = c.items.find((item) => item.kind === 'assistant' && item.time != null) ?? c.items.find((item) => item.time != null);
-    const passed = oldest?.time < reading.time;
+    const passed = oldestTime() < reading.time;
     const end = { into: Infinity, below: 0 };
     if (at < 0 && passed && !reading.pages) {
       // The snapshot goes further back without it (an answer that failed and
