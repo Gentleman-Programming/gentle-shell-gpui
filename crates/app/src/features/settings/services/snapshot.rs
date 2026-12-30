@@ -27,15 +27,17 @@ pub(in crate::features::settings) fn probe_launcher(
     cwd: &Path,
 ) -> (gentle_core::backend::Backend, Probed) {
     let mut probed = Probed::default();
-    let spec = crate::features::backend::shell_spec(cwd)
-        .or_else(|_| crate::features::backend::home_shell_spec())
-        .ok();
+    let choice = crate::features::backend::for_tab(cwd);
+    let spec = or_home(
+        crate::features::backend::shell_spec(cwd).ok(),
+        choice == crate::features::backend::saved(),
+        || crate::features::backend::home_shell_spec().ok(),
+    );
     if let Some(spec) = &spec {
         probe(spec, &mut probed);
     }
     // In a backend the launcher is its own `gentle-shell`, named with where;
     // a Windows one WSL sees through interop isn't (as Setup says).
-    let choice = crate::features::backend::for_tab(cwd);
     if choice != gentle_core::backend::Backend::Local {
         let label = choice.label();
         probed.launcher = crate::features::backend::own_shell(&choice).map(|path| {
@@ -52,6 +54,16 @@ pub(in crate::features::settings) fn probe_launcher(
         .as_ref()
         .is_some_and(pi_rpc::LaunchSpec::managed_by_gentle_ai);
     (choice, probed)
+}
+
+/// The folder's `gentle-shell`, else the one new tabs use (`home`), only when
+/// both are the same environment's: another's version isn't this one's.
+fn or_home<T>(
+    folder: Option<T>,
+    same_environment: bool,
+    home: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    folder.or_else(|| same_environment.then(home).flatten())
 }
 
 /// Claude Code's sign-in, only for an installed Claude bridge.
@@ -80,4 +92,17 @@ pub(in crate::features::settings) fn check_updates(
     let engram = crate::features::setup::engram_version()
         .and_then(|v| crate::features::updates::engram::check(&v));
     (update, engram)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::or_home;
+
+    #[test]
+    fn another_environments_launcher_is_not_shown_as_the_folders() {
+        assert_eq!(or_home(None, false, || Some("home")), None);
+        assert_eq!(or_home(None, true, || Some("home")), Some("home"));
+        let folder = or_home(Some("folder"), true, || panic!("the folder's is enough"));
+        assert_eq!(folder, Some("folder"));
+    }
 }
