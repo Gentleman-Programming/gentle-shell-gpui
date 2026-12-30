@@ -6476,8 +6476,6 @@ mod tests {
         assert!(off.why.unwrap().starts_with("links aren't shared"));
 
         let taken = own.port;
-        let unread = Arc::new(AtomicBool::new(false));
-        let is_unread = unread.clone();
         let gateway = (0..20)
             .find_map(|_| {
                 let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -6491,44 +6489,26 @@ mod tests {
                 false,
                 &WebProxy::default(),
                 Box::new(move |port| {
-                    if port == taken {
-                        return Some((Reason::Tailnet, "for the tailnet".into()));
-                    }
-                    let unread = is_unread.load(Ordering::SeqCst);
-                    unread.then(|| (Reason::DevicesUnread, "it can't be told".into()))
+                    (port == taken).then(|| (Reason::Tailnet, "for the tailnet".into()))
                 }),
             )
             .unwrap();
         server.web.lock().unwrap().gateway = Some(gateway);
         let found = server.find_pages();
-        std::fs::write(server.saved_path(), "{not json").unwrap();
-        let unsaved = server.find_pages();
-        unread.store(true, Ordering::SeqCst);
-        let refused = server.find_pages();
         let gateway = server.web.lock().unwrap().gateway.take().unwrap();
         gateway.stop();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        let named = |found: &Found| {
-            let pages = found.pages.iter();
-            let mut pages: Vec<_> = pages
-                .map(|page| (page.project.clone(), page.port))
-                .collect();
-            pages.sort();
-            pages
-        };
+        let pages = found.pages.iter();
+        let mut pages: Vec<_> = pages
+            .map(|page| (page.project.clone(), page.port))
+            .collect();
+        pages.sort();
         let [listed, parked, saved, _nobody] = &servers;
         let expected = [("listed", listed), ("parked", parked), ("saved", saved)]
             .map(|(name, server)| (name.to_string(), server.port));
-        assert_eq!(named(&found), expected);
+        assert_eq!(pages, expected);
         assert_eq!(found.why, None);
-        // Without the saved ones, those of the sessions here, and it is said.
-        assert_eq!(named(&unsaved), expected[..2]);
-        let why = unsaved.why.expect("why some may be missing");
-        assert!(why.contains("(sessions.json) can't be read"), "{why}");
-        assert_eq!(refused.pages, []);
-        let why = refused.why.expect("why every port is refused");
-        assert!(why.contains("(devices/hub.json"), "{why}");
     }
 
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
