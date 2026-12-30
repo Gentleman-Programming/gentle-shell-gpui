@@ -77,7 +77,10 @@ pub(in crate::features::settings) fn check_updates(
     } else {
         None
     };
+    // Gentle Shell's own Engram is updated by its installer: updating it here
+    // would install a second copy that wins on the PATH.
     let engram = crate::features::setup::engram_version()
+        .filter(|_| !crate::features::setup::engram_from_gentle_shell())
         .and_then(|v| crate::features::updates::engram::check(&v));
     (update, engram)
 }
