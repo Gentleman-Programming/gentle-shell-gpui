@@ -5351,6 +5351,55 @@ fn escape_closes_first_then_stops_the_turn(cx: &mut TestAppContext) {
     assert_eq!(stopping(cx), turn, "and a second stops the turn");
 }
 
+/// An Esc that closes a menu, a picker or a card counts as held until it
+/// comes up, whoever took the key; closing one with the pointer holds nothing.
+#[gpui::test]
+fn an_esc_that_closes_a_picker_is_held_until_released(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let held = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.escape_marks().0);
+    let mut seen = Vec::new();
+    let pickers = ["slash", "model", "history", "context"];
+    for picker in pickers {
+        match picker {
+            "slash" => {
+                view.update(cx, |view, _| {
+                    view.commands = vec![("compact".into(), "what it does".into())]
+                });
+                type_in_composer(&view, cx, "/");
+                assert!(view.read_with(cx, |view, cx| view.slash_menu_open(cx)));
+            }
+            "model" => view.update_in(cx, |view, window, cx| {
+                view.set_model_picker(true, window, cx)
+            }),
+            "history" => view.update_in(cx, |view, window, cx| {
+                view.prompt_history.record("Fix the tests");
+                view.open_history_picker(window, cx);
+                view.history_search
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }),
+            _ => click(cx, "context-ring"),
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        let open = view.read_with(cx, |view, cx| {
+            view.slash_menu_open(cx)
+                || view.live.model_picker
+                || view.live.history_picker
+                || view.usage.context_details_open
+        });
+        let down = held(cx);
+        release_escape(cx);
+        seen.push((picker, open, down, held(cx)));
+    }
+    assert_eq!(seen, pickers.map(|picker| (picker, false, true, false)));
+
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| view.usage.context_details_open));
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| !view.usage.context_details_open));
+    assert!(!held(cx), "a click is no key");
+}
+
 /// With a turn running and nothing to close, the first Esc only arms the
 /// stop and shows "Press Esc again to stop"; a second within the window
 /// stops. Another key, a held key or the window passing disarm it, and ⌘.
@@ -8958,6 +9007,69 @@ fn a_link_in_an_answer_copies_its_address(cx: &mut TestAppContext) {
         1,
         "no card for a page that goes outside"
     );
+}
+
+/// With "Open pages" on the browser outside the app, a link to another
+/// machine itself doesn't open this computer's port: the window is asked, and
+/// refuses it. Any other page still opens outside, and so does this
+/// computer's own.
+#[gpui::test]
+fn a_link_to_another_machine_itself_stays_out_of_this_browser(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    const LOCAL: &str = "http://localhost:5173/docs";
+    const WEB: &str = "https://example.com/guide";
+    for (remote, url, outside) in [
+        (true, LOCAL, false),
+        (true, WEB, true),
+        (false, LOCAL, true),
+    ] {
+        let (view, cx) = rooted_tab(cx);
+        cx.update(|_, cx| {
+            crate::features::browser::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+        });
+        view.update_in(cx, |view, _, cx| {
+            view.remote = remote.then(|| crate::features::remote::SessionRef {
+                machine: "SHA256:studio".into(),
+                machine_name: "studio".into(),
+                session: "7".into(),
+                title: "agent".into(),
+            });
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(format!("[Read the guide]({url}) first"))],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let _subscription = cx.cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+                if let super::SessionEvent::OpenWeb(url) = event {
+                    seen.borrow_mut().push(url.clone());
+                }
+            })
+        });
+        let before = cx.opened_url();
+        let answer = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+        let link = point(answer.left() + px(12.), answer.top() + px(8.));
+        cx.simulate_click(link, Modifiers::none());
+        if outside {
+            assert_eq!(cx.opened_url().as_deref(), Some(url), "remote: {remote}");
+            assert!(asked.borrow().is_empty(), "remote: {remote}, {url}");
+        } else {
+            assert_eq!(cx.opened_url(), before, "nothing opens outside");
+            assert_eq!(*asked.borrow(), [url]);
+        }
+    }
 }
 
 /// A link that isn't a web page (an address to write to) opens as the

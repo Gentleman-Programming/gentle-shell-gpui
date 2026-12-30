@@ -1243,7 +1243,7 @@ impl Hub {
     fn spawn(self: &Arc<Self>, id: String, name: String, target: Target) {
         let (wake, woken) = mpsc::channel();
         let link = Arc::new(Link {
-            pools: Arc::new(streams::Pools::of(&id)),
+            pools: Arc::new(streams::Pools::new()),
             id,
             name: Mutex::new(name),
             target,

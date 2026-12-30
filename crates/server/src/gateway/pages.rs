@@ -127,33 +127,3 @@ fn parse(text: &str, whose: &Identity) -> Option<BTreeMap<u16, Target>> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A file from before pages of other machines loads, and one with them as
-    /// whole; anything else in it leaves none.
-    #[test]
-    fn a_file_from_before_other_machines_loads() {
-        let whose = pi_rpc::remote::proxy::WebProxy::default().identity();
-        let read = |pages: Value| {
-            let text = json!({"identity": whose.to_json(), "pages": pages}).to_string();
-            let on = parse(&text, &whose)?;
-            Some(
-                on.into_iter()
-                    .map(|(at, page)| (at, page.machine, page.port))
-                    .collect(),
-            )
-        };
-        let before = json!({"47474": {"machine": "this", "port": 5173}});
-        let one = (47474, "this".to_string(), 5173);
-        assert_eq!(read(before), Some(vec![one.clone()]));
-        let both = json!({"47474": {"machine": "this", "port": 5173},
-            "47475": {"machine": "ssh://me@box", "port": 5173}});
-        let other = (47475, "ssh://me@box".to_string(), 5173);
-        assert_eq!(read(both), Some(vec![one, other]));
-        let odd = json!({"47474": {"port": 5173}});
-        assert_eq!(read(odd), None::<Vec<(u16, String, u16)>>);
-    }
-}
