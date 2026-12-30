@@ -6,13 +6,15 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::{AgentNumbers, Letter, ToDo, ssh_destinations, writes};
+use gentle_core::command_center::{
+    AgentNumbers, Letter, ToDo, rpc_sessions, ssh_destinations, writes,
+};
 use gentle_core::notices::{self, Mark, Notice};
 use gentle_core::questionnaire;
 use gentle_core::resources::{self, Kind, Resource};
 use gentle_core::text::first_line;
 use gentle_core::tools;
-use gentle_core::transcript::{Block, Dirty, Item, ToolStatus};
+use gentle_core::transcript::{Block, Dirty, Item, ToolStatus, is_agent_wake};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
@@ -464,7 +466,8 @@ impl SessionView {
     }
 
     /// Tell who wrote to whom with this `event` of the agent, if somebody did,
-    /// and where the `ssh` it runs goes: nothing else of its command.
+    /// what the user wrote to it, and where the `ssh` it runs goes and the ids of
+    /// the sessions it names: nothing else of its command.
     pub(super) fn tell_letters(&mut self, event: &Value, cx: &mut Context<Self>) {
         let part = |key: &str| event[key].as_str().unwrap_or_default();
         let (call, tool) = (part("toolCallId"), part("toolName"));
@@ -476,9 +479,10 @@ impl SessionView {
                 Vec::new()
             }
             "tool_execution_start" if matches!(tool, "bash" | "bash_background") => {
-                let command = event["args"]["command"].as_str();
-                for to in ssh_destinations(command.unwrap_or_default()) {
-                    cx.emit(SessionEvent::RanSsh(to));
+                let command = event["args"]["command"].as_str().unwrap_or_default();
+                for to in ssh_destinations(command) {
+                    let sessions = rpc_sessions(command);
+                    cx.emit(SessionEvent::RanSsh { to, sessions });
                 }
                 return;
             }
@@ -495,6 +499,13 @@ impl SessionView {
                 let text = content_text(&message["content"]);
                 let letter = Letter::received(kind, &message["details"], &text);
                 letter.into_iter().collect()
+            }
+            "message_end" if event["message"]["role"] == "user" => {
+                let text = content_text(&event["message"]["content"]);
+                if !is_agent_wake(text.trim()) {
+                    cx.emit(SessionEvent::UserWrote);
+                }
+                return;
             }
             _ => return,
         };

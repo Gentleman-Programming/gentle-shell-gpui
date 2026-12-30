@@ -458,8 +458,8 @@ impl PaletteView {
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use gpui_kit::{
-        Entity, InputEvent, KeyBinding, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
-        TouchPhase, VisualTestContext, point, px, size,
+        Entity, InputEvent, KeyBinding, ScrollDelta, ScrollEvent, ScrollSource, Task,
+        TestAppContext, TouchPhase, VisualTestContext, point, px, size,
     };
 
     use std::path::PathBuf;
@@ -488,7 +488,7 @@ mod tests {
             tabs: Vec::new(),
             commands: Vec::new(),
             workspaces,
-            recent,
+            recent: Task::ready(recent),
             root: std::env::temp_dir(),
             create_root: std::env::temp_dir(),
             category,
