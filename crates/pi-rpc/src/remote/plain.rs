@@ -7,6 +7,8 @@
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
+//! `"tcp": true` (it opens byte streams to its loopback ports for them,
+//! said to no one else, [`runs_tcp`]),
 //! `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
 //! [`supports_terminal_sessions`]), the system it runs on
@@ -95,6 +97,13 @@ pub fn runs_files(hello: &Value) -> bool {
 /// `login_open` "unknown message type".
 pub fn runs_login(hello: &Value) -> bool {
     hello["login"] == true
+}
+
+/// Whether the server whose `hello` this is opens byte streams to its
+/// machine's loopback ports for this client (`tcp_open`, `"tcp": true`): one
+/// that doesn't say so refuses it.
+pub fn runs_tcp(hello: &Value) -> bool {
+    hello["tcp"] == true
 }
 
 /// Whether the server whose `hello` this is opens terminals for the
@@ -228,6 +237,16 @@ mod tests {
         assert!(!runs_login(&hello));
         hello["login"] = json!(true);
         assert!(runs_login(&hello));
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_opens_its_ports() {
+        let mut hello = hello();
+        assert!(!runs_tcp(&hello), "a server from before tcp");
+        hello["tcp"] = json!("yes");
+        assert!(!runs_tcp(&hello));
+        hello["tcp"] = json!(true);
+        assert!(runs_tcp(&hello));
     }
 
     #[test]

@@ -29,7 +29,8 @@
 //! machine's Engram the way the app's Memory does ([`crate::engram`]), and
 //! list and read its files, read-only, the way the app's Files does
 //! ([`crate::files`]), and sign in to model providers here, on this
-//! machine's `auth.json`, the way the app's Sign in does ([`crate::login`]);
+//! machine's `auth.json`, the way the app's Sign in does ([`crate::login`]),
+//! and open byte streams to this machine's loopback ports ([`crate::tcp`]);
 //! anyone else is refused all of them
 //! ([`Via::runs_programs`]). Made host
 //! (`make_host`), it keeps the owner's machine list ([`crate::role`]),
@@ -263,6 +264,7 @@ const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_INTERCOM: &str = "only this machine's owner may let its agents write to others";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
+const NOT_OWNER_TCP: &str = "only this machine's owner may open its ports";
 
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
@@ -551,7 +553,10 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         }),
         assignment_writes: Mutex::default(),
         counter: AtomicU64::new(0),
-        pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
+        pairing: Mutex::new(Pairing::load(
+            &paths.dir,
+            hello_to(Via::Paired, has_terminals),
+        )),
         tailnet: Mutex::new(Tailnet {
             switch,
             allow_identified: options.allow_identified,
@@ -564,6 +569,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         #[cfg(unix)]
         terminals,
         logins: Arc::default(),
+        tcp: Default::default(),
         intercom: crate::intercom::Intercom::load(&paths.dir),
         pages: Default::default(),
         web: Mutex::new(Web {
@@ -679,9 +685,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
 
 /// The `hello` the server answers every client with: its version, what it
 /// does (`terminals`: whether it has terminals) and the system it runs on.
-/// Its pairing host answers paired devices with it as it is (`pairing.rs`);
-/// the other clients' adds the machine list's role and this run's id, which
-/// a paired device may not read.
+/// Its pairing host answers paired devices with it ([`hello_to`]) as it is
+/// (`pairing.rs`); the other clients' adds the machine list's role and this
+/// run's id, which a paired device may not read.
 pub fn hello(terminals: bool) -> Value {
     let mut hello = plain::hello();
     hello["server"] = json!(crate::VERSION);
@@ -714,6 +720,17 @@ pub fn hello(terminals: bool) -> Value {
     // (plain::redirection_guarded): the app starts one without it.
     if pi_rpc::redirection_guard() {
         hello["redirectionGuard"] = json!(true);
+    }
+    hello
+}
+
+/// [`hello`] to a client that came in as `via`, with what only who may run
+/// programs here is told: that it opens this machine's ports to them
+/// (plain::runs_tcp).
+fn hello_to(via: Via, terminals: bool) -> Value {
+    let mut hello = hello(terminals);
+    if via.runs_programs() {
+        hello["tcp"] = json!(true);
     }
     hello
 }
@@ -772,6 +789,9 @@ pub(crate) struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    /// Streams to this machine's ports ([`crate::tcp`]), for the same
+    /// clients.
+    tcp: crate::tcp::Streams,
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
     /// The search for its projects' pages, while one is under way.
@@ -869,8 +889,8 @@ impl Via {
     }
 
     /// Whether it may run a program here (`exec`), open a terminal, read
-    /// this machine's Engram or files, or sign in to providers here: this
-    /// machine's own programs
+    /// this machine's Engram or files, sign in to providers or open a stream
+    /// to a port here: this machine's own programs
     /// (SSH comes in as one), a device the owner paired and confirmed, and
     /// the owner over the tailnet; not someone let in only by
     /// `--tailnet-allow-identified`.
@@ -2219,9 +2239,9 @@ impl Server {
             return;
         }
         #[cfg(unix)]
-        let mut hello = self::hello(self.terminals.is_some());
+        let mut hello = hello_to(via, self.terminals.is_some());
         #[cfg(not(unix))]
-        let mut hello = self::hello(false);
+        let mut hello = hello_to(via, false);
         let role = wire::machine_list(self.role.lock().unwrap().list());
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
@@ -2283,8 +2303,9 @@ impl Server {
         if let Some(terminals) = &self.terminals {
             terminals.detach(number);
         }
-        // Its sign-in helpers stop with it.
+        // Its sign-in helpers stop with it, and its streams close.
         self.logins.detach(number);
+        self.tcp.detach(number);
         self.state
             .lock()
             .unwrap()
@@ -2759,6 +2780,19 @@ impl Server {
         })
     }
 
+    /// Why a stream never opens `port` ([`crate::tcp`]): it is one of this
+    /// machine's own by the gateway's rule ([`gateway::own_port`]), phone
+    /// access's and the gateway's four as they are set, served now or not.
+    /// Nothing is locked while another lock is taken.
+    fn never_streamed(self: &Arc<Self>, port: u16) -> Option<(Reason, String)> {
+        let (phone, links) = {
+            let web = self.web.lock().unwrap();
+            (web.switch.port, web.links.port)
+        };
+        let links: Vec<u16> = gateway_ports(links).collect();
+        gateway::own_port(port, phone, &links, &self.own_ports())
+    }
+
     /// Try phone access again every [`WEB_RETRY`] until the sender returned
     /// is dropped (it serves, is switched off, or this machine steps down)
     /// or the server stops.
@@ -2857,6 +2891,7 @@ impl Server {
         if let Some(terminals) = &self.terminals {
             terminals.stop();
         }
+        self.tcp.stop();
         // Before the local endpoint closes and `stop` (the command) returns,
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
@@ -3957,6 +3992,32 @@ impl Server {
                 self.logins
                     .close(number, &id)
                     .map(|()| None)
+                    .map_err(Refusal::from)
+            }
+            // A stream to a port here reaches what runs here: the owner's,
+            // as running a program here is.
+            DeviceMessage::TcpOpen { .. }
+            | DeviceMessage::TcpData { .. }
+            | DeviceMessage::TcpAck { .. }
+            | DeviceMessage::TcpClose { .. } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_TCP.into());
+                }
+                let connection = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .client(number)
+                    .map(|client| client.connection.clone())
+                    .ok_or("the client's connection is closed")?;
+                let server = self.clone();
+                self.tcp
+                    .act(
+                        number,
+                        &connection,
+                        move |port| server.never_streamed(port),
+                        message,
+                    )
                     .map_err(Refusal::from)
             }
             // Sent on a thread of its own: a slow service holds up nothing
@@ -6423,7 +6484,10 @@ mod tests {
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
+            pairing: Mutex::new(Pairing::load(
+                &paths.dir,
+                hello_to(Via::Paired, has_terminals),
+            )),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
@@ -6436,6 +6500,7 @@ mod tests {
             #[cfg(unix)]
             terminals,
             logins: Arc::default(),
+            tcp: Default::default(),
             intercom: crate::intercom::Intercom::load(&paths.dir),
             pages: Default::default(),
             web: Mutex::new(Web {

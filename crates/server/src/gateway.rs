@@ -186,6 +186,19 @@ pub const DEFAULT_PORT: u16 = 47474;
 /// it. None for any other.
 pub type OwnPort = Box<dyn Fn(u16) -> Option<(Reason, String)> + Send + Sync>;
 
+/// Why `port` is one of this machine's own: phone access's `phone`, one of
+/// `links`, which links open through, or as `own` says.
+pub fn own_port(port: u16, phone: u16, links: &[u16], own: &OwnPort) -> Option<(Reason, String)> {
+    if port == phone {
+        return Some((Reason::PhoneAccess, "it is phone access's".into()));
+    }
+    if links.contains(&port) {
+        let why = "it is one of those links open through";
+        return Some((Reason::Links, why.into()));
+    }
+    own(port)
+}
+
 /// Why a link isn't opened, as the page that says so knows it: only its
 /// [`Self::code`] is in that page's address, so a link can't have it show
 /// words of its own.
@@ -339,7 +352,7 @@ impl Reason {
         }
     }
 
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         self.said().0
     }
 
@@ -984,14 +997,7 @@ impl Gate {
     fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {
             0 => Some((Reason::NoPort, "no page is on it".to_string())),
-            port if port == self.phone => {
-                Some((Reason::PhoneAccess, "it is phone access's".into()))
-            }
-            port if self.ports.contains(&port) => Some((
-                Reason::Links,
-                "it is one of those links open through".into(),
-            )),
-            port => (self.own)(port),
+            port => own_port(port, self.phone, &self.ports, &self.own),
         };
         if let Some((reason, why)) = own {
             let port = target.port;
@@ -2661,7 +2667,7 @@ impl<R: Read> Incoming<R> {
 }
 
 /// This machine's `port`, on `127.0.0.1` or else `::1`.
-fn connect(port: u16) -> Option<TcpStream> {
+pub fn connect(port: u16) -> Option<TcpStream> {
     [
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
@@ -2671,7 +2677,7 @@ fn connect(port: u16) -> Option<TcpStream> {
 }
 
 /// That nothing answers on this machine's `port`.
-fn no_answer(port: u16) -> String {
+pub fn no_answer(port: u16) -> String {
     format!("nothing answers on port {port} of this machine")
 }
 
