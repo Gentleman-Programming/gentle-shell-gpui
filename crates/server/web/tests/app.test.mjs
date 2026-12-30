@@ -3204,6 +3204,8 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   saved[1].name = '<em>Sample</em>';
   const requests = [];
   const { root, sources, go } = await phoneViews(t, 'en-AU', async (path, request) => {
+    // The boot check of this phone's enrollment is no catalog read: answered, out of the log.
+    if (path.startsWith('api/enroll')) return answer({ enrolled: true, codeRequired: false });
     requests.push([path, request?.method ?? 'GET']);
     return answer({ workspaces: saved });
   });
@@ -3367,7 +3369,11 @@ test('Spaces keeps sessions while the saved catalog is pending or incomplete and
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
   const responses = [pending, answer({ error: 'private detail' }, 503), answer({ workspaces: 'private detail' })];
-  const { root, sources, go } = await phoneViews(t, 'es-ES', () => responses.shift());
+  const { root, sources, go } = await phoneViews(t, 'es-ES', (path) => {
+    // The boot check of this phone's enrollment takes no part in the catalog's story.
+    if (path.startsWith('api/enroll')) return answer({ enrolled: true, codeRequired: false });
+    return responses.shift();
+  });
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
   assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'Cargando los espacios guardados…'));
@@ -4029,6 +4035,8 @@ test('an open row menu keeps its opener and focus through another agent’s upda
 test('each workspace row has actions; renaming an agent is local to its machine and session', async (t) => {
   const writes = [];
   const { root, appEl, sources, go, follow } = await phoneViews(t, 'en-NZ-x-tab-label', (path, options) => {
+    // The boot check of this phone's enrollment is not one of this test's writes.
+    if (path.startsWith('api/enroll')) return answer({ enrolled: true, codeRequired: false });
     if (path === 'api/workspaces' && !options.method) return answer({ workspaces: [] });
     writes.push([path, options.method]);
     return answer({ ok: true });
@@ -10063,4 +10071,155 @@ test('Command center: what was written for a new session waits, unsent, in the o
   assert.deepEqual(posts, ['api/open'], 'nothing was sent');
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
+});
+
+// ---------------------------------------------------------------------------
+// Enrolling this phone with the owner's one-time code (#1946, S2).
+
+test('the device id is kept on the phone, and remade when it is not a valid id', () => {
+  const store = new Map();
+  const storage = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, String(value)),
+  };
+  const first = app.loadDeviceId(storage);
+  assert.ok(app.deviceIdValid(first), 'a new id is one the host accepts');
+  assert.equal(store.get('gentle-shell-device-id'), first, 'the new id is kept');
+  assert.equal(app.loadDeviceId(storage), first, 'the kept id is this phone’s one');
+
+  // An id the host would refuse is not kept: it is remade and kept again.
+  for (const bad of ['', 'a'.repeat(129), 'has\ncontrol', 'tab\tchar', null, 42]) {
+    store.set('gentle-shell-device-id', bad);
+    const remade = app.loadDeviceId(storage);
+    assert.ok(app.deviceIdValid(remade), `${JSON.stringify(bad)} is remade into a valid id`);
+    assert.equal(store.get('gentle-shell-device-id'), remade, 'and the new one is kept');
+  }
+
+  // The host's own limits: 1 to 128 bytes without control characters.
+  assert.ok(app.deviceIdValid('a'.repeat(128)));
+  assert.ok(!app.deviceIdValid('a'.repeat(129)));
+  assert.ok(!app.deviceIdValid(''));
+  assert.ok(!app.deviceIdValid('\u007f'));
+  assert.ok(!app.deviceIdValid('\u009f'));
+  assert.ok(!app.deviceIdValid(undefined));
+
+  // Storage refused (private mode): an id for this page, made anew each time.
+  const refused = {
+    getItem() { throw new Error('private mode'); },
+    setItem() { throw new Error('private mode'); },
+  };
+  assert.ok(app.deviceIdValid(app.loadDeviceId(refused)));
+  assert.notEqual(app.loadDeviceId(refused), app.loadDeviceId(refused), 'nothing is kept, so each page has its own');
+});
+
+test('a new device id is random and valid', () => {
+  assert.ok(app.deviceIdValid(app.newDeviceId()));
+  assert.notEqual(app.newDeviceId(), app.newDeviceId(), 'ids are random, not sequential');
+});
+
+test('the code the host takes is exactly 6 digits', () => {
+  assert.ok(app.codeIsComplete('123456'));
+  for (const bad of ['', '12345', '1234567', '12345a', '12 456', '123456 ', null, 123456]) {
+    assert.ok(!app.codeIsComplete(bad), `${JSON.stringify(bad)} is not a code`);
+  }
+});
+
+test('a refused enrollment keeps its code only when the code was not consumed', () => {
+  // The host's three refusals that point at a new code: wrong, used, expired.
+  for (const message of [
+    'no code is pending; make a new one on your computer',
+    'that code expired; make a new one on your computer',
+    "that code isn't right; make a new one on your computer",
+  ]) {
+    assert.deepEqual(app.enrollmentRefusal(403, message), { keep: false }, message);
+  }
+  // A save that could not land gives the code back: the retry still has it.
+  assert.deepEqual(app.enrollmentRefusal(403, 'could not save the enrollment: disk full'), { keep: true });
+  // A refusal for the shape and a lost answer left the pending code alone.
+  assert.deepEqual(app.enrollmentRefusal(400, 'code must be 6 digits'), { keep: true });
+  assert.deepEqual(app.enrollmentRefusal(undefined, 'Couldn’t reach the host.'), { keep: true });
+});
+
+test('the push subscription carries the device id it was made for', () => {
+  const subscription = { endpoint: 'https://push.invalid/1', toJSON: () => ({ endpoint: 'https://push.invalid/1', keys: { p256dh: 'p', auth: 'a' } }) };
+  assert.deepEqual(app.pushSubscriptionBody(subscription, 'device-1'), {
+    subscribe: { endpoint: 'https://push.invalid/1', keys: { p256dh: 'p', auth: 'a' } },
+    deviceId: 'device-1',
+  });
+});
+
+// The ask-for-code flow, as the page lives it: the host says a code is
+// required, the phone is asked for it, and enrolls with the right one.
+test('the phone that isn’t enrolled is asked for the one-time code, and enrolls with it', async (t) => {
+  const writes = [];
+  let checked = null;
+  let post = { answer: { ok: true }, status: 200 };
+  const { appEl } = await phoneViews(t, 'en-x-enroll', (path, options) => {
+    if (path.startsWith('api/enroll')) {
+      if (options?.method === 'POST') {
+        writes.push(JSON.parse(options.body));
+        return answer(post.answer, post.status);
+      }
+      checked = new URL(path, 'https://phone.invalid/').searchParams.get('deviceId');
+      return answer({ enrolled: false, codeRequired: true });
+    }
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    return assert.fail(`unexpected request: ${path}`);
+  });
+  await settled();
+  const back = appEl.children.find((el) => hasClass(el, 'sheet-back'));
+  assert.ok(back, 'the phone without a code is asked for one');
+  const heading = () => textOf(byTag(back, 'H2')[0]);
+  assert.equal(heading(), 'Enter the one-time code');
+  const [input] = byTag(back, 'INPUT');
+  assert.equal(input.getAttribute('inputmode'), 'numeric');
+  assert.equal(input.getAttribute('autocomplete'), 'one-time-code');
+  assert.equal(input.getAttribute('maxlength'), '6');
+  assert.ok(checked, 'the check names this phone’s device id');
+
+  // A code that isn’t 6 digits never reaches the host.
+  const [form] = byTag(back, 'FORM');
+  input.value = '12';
+  await form.fire('submit');
+  await settled();
+  assert.deepEqual(writes, []);
+  assert.equal(textOf(byTag(back, 'P').find((p) => hasClass(p, 'err'))), 'The code is 6 digits.');
+
+  // A wrong code: the host’s message shows and points at a new code, and the
+  // entered one is cleared, for the code it took is gone.
+  post = { answer: { error: "that code isn't right; make a new one on your computer" }, status: 403 };
+  input.value = '000000';
+  await form.fire('submit');
+  await settled();
+  assert.match(textOf(byTag(back, 'P').find((p) => hasClass(p, 'err'))), /isn’t right|isn't right/);
+  assert.equal(input.value, '', 'a wrong code is cleared: a new one is needed');
+  assert.deepEqual(writes.at(-1), { deviceId: checked, code: '000000' });
+
+  // A save that could not land: the host gave the code back, so it stays.
+  post = { answer: { error: 'could not save the enrollment: disk full' }, status: 403 };
+  input.value = '123456';
+  await form.fire('submit');
+  await settled();
+  assert.match(textOf(byTag(back, 'P').find((p) => hasClass(p, 'err'))), /could not save/);
+  assert.equal(input.value, '123456', 'the code is kept for the retry');
+
+  // The right code enrolls: the sheet says so, with this phone’s own id.
+  post = { answer: { ok: true }, status: 200 };
+  input.value = '654321';
+  await form.fire('submit');
+  await settled();
+  assert.equal(heading(), 'This phone is enrolled.');
+  assert.match(textOf(back), /This phone is enrolled\./);
+  assert.deepEqual(writes.at(-1), { deviceId: checked, code: '654321' });
+  assert.equal(writes.length, 3, 'three submissions reached the host: the wrong, the failed save and the right; the short one never left');
+});
+
+test('the enrolled phone is not asked for a code', async (t) => {
+  const { appEl } = await phoneViews(t, 'en-x-enrolled', (path) => {
+    if (path.startsWith('api/enroll')) return answer({ enrolled: true, codeRequired: false });
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    return assert.fail(`unexpected request: ${path}`);
+  });
+  await settled();
+  assert.equal(appEl.children.find((el) => hasClass(el, 'sheet-back')), undefined, 'an enrolled phone is left alone');
 });

@@ -7516,8 +7516,14 @@ async function pushOn() {
     subscription = null;
   }
   subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wanted });
-  await request('api/push', { subscribe: subscription.toJSON() });
+  await request('api/push', pushSubscriptionBody(subscription, phoneDeviceId()));
   return 'This phone will be notified.';
+}
+
+// The subscription the host keeps, tied to the device it was made for: a
+// revocation takes the device's subscriptions with its record.
+export function pushSubscriptionBody(subscription, deviceId) {
+  return { subscribe: subscription.toJSON(), deviceId };
 }
 
 async function pushOff() {
@@ -7536,6 +7542,126 @@ async function pushTest() {
   if (!subscription) throw new Error('This phone isn’t subscribed.');
   await request('api/push', { test: subscription.endpoint });
   return 'The push service took it: it should arrive in a few seconds.';
+}
+
+// ---------------------------------------------------------------------------
+// Enrolling this phone: its own device id, kept on it, and the one-time code
+// the owner's computer makes (Configuration → Remote access → Phone access).
+
+const DEVICE_ID_KEY = 'gentle-shell-device-id';
+
+// A device id as the host takes one: text of 1 to 128 bytes without control
+// characters, as its own check (web.rs, `device_id`).
+export function deviceIdValid(id) {
+  if (typeof id !== 'string' || id.length === 0) return false;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(id)) return false;
+  return new TextEncoder().encode(id).length <= 128;
+}
+
+// A new random id for a phone: a UUID where the page has one, 32 random hex
+// characters where it doesn't.
+export function newDeviceId() {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof crypto?.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// The id a phone enrolls with: the kept one while it is still a valid id, a
+// new one kept in its place otherwise. Storage refused (private mode): the id
+// lasts until the page closes, and the host asks for a code again next time.
+export function loadDeviceId(storage) {
+  let kept = null;
+  try { kept = storage?.getItem(DEVICE_ID_KEY) ?? null; } catch { /* storage refused */ }
+  if (deviceIdValid(kept)) return kept;
+  const id = newDeviceId();
+  try { storage?.setItem(DEVICE_ID_KEY, id); } catch { /* it lasts for this page */ }
+  return id;
+}
+
+let keptDeviceId = null;
+// This phone's device id, made and kept once per page.
+export function phoneDeviceId() {
+  if (!keptDeviceId) keptDeviceId = loadDeviceId(globalThis.localStorage);
+  return keptDeviceId;
+}
+
+// Whether the code entered can still be tried after the host refused the
+// enrollment: only a save that couldn't land gives the code back, as the host
+// restores it for the retry; a wrong, used or expired code points at a new
+// one the owner makes, and a refusal for the shape or a lost answer left the
+// pending code alone.
+export function enrollmentRefusal(status, message = '') {
+  if (status === 403 && !message.startsWith('could not save the enrollment')) return { keep: false };
+  return { keep: true };
+}
+
+// The code the host takes: exactly 6 digits, as its check says.
+export function codeIsComplete(code) {
+  return typeof code === 'string' && /^\d{6}$/.test(code);
+}
+
+// The ask-for-code sheet: a phone that isn't enrolled is told so and asked
+// for the one-time code. Enrolling is additive, so the sheet can be closed
+// and the app stays usable; the next check asks again while a code is
+// required, as a revocation on the computer does too.
+let enrollSheet = null;
+
+async function checkEnrollment() {
+  let answer;
+  try {
+    answer = await request(`api/enroll?deviceId=${encodeURIComponent(phoneDeviceId())}`);
+  } catch {
+    // The host can't be reached or doesn't serve enrollment: nothing to ask yet.
+    return null;
+  }
+  if (answer?.codeRequired && !enrollSheet) openEnrollSheet();
+  return answer;
+}
+
+function openEnrollSheet() {
+  const input = h('input', {
+    type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '6',
+    'aria-label': ui('enroll_code'), 'data-key': 'enroll-code',
+  });
+  const failure = h('p', { class: 'err', role: 'alert' });
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, ui('enroll_submit'));
+  let busy = false;
+  const sheet = openSheet(ui('enroll_title'), h('form', { class: 'gform', onsubmit: ask },
+    h('p', { class: 'hint' }, ui('enroll_hint')),
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('enroll_code')), input),
+    failure, submit),
+    { closeLabel: ui('workspace_dismiss'), onClose: () => { enrollSheet = null; } });
+  enrollSheet = sheet;
+  input.focus();
+
+  async function ask(event) {
+    event?.preventDefault();
+    if (busy) return;
+    const code = input.value.trim();
+    if (!codeIsComplete(code)) {
+      failure.textContent = ui('enroll_digits');
+      return;
+    }
+    busy = true;
+    failure.textContent = '';
+    submit.disabled = true;
+    try {
+      await request('api/enroll', { deviceId: phoneDeviceId(), code });
+      if (!sheet.body.isConnected) return;
+      sheet.turn(ui('enroll_done'), h('div', { class: 'enrolled' }, icon('check'), h('p', {}, ui('enroll_done'))));
+    } catch (error) {
+      const { keep } = enrollmentRefusal(error.status, error.message);
+      if (!keep) input.value = '';
+      failure.textContent = error.message;
+      input.focus();
+    } finally {
+      busy = false;
+      submit.disabled = false;
+    }
+  }
 }
 
 // iOS ignores interactive-widget=resizes-content. Fit the page, including its
@@ -7879,9 +8005,11 @@ function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     // Its connection may have died meanwhile and still look open: ask again
-    // for who needs the user.
+    // for who needs the user. And its enrollment: the computer may have
+    // revoked it, and then it is asked for a new code.
     events?.reopen();
     view?.revive?.();
+    checkEnrollment();
   });
   window.addEventListener('hashchange', () => route());
   // Between entries of one screen only that screen moves.
@@ -7894,6 +8022,7 @@ function boot() {
     if ([...state.profileEdits.values()].some(isEdited)) event.preventDefault();
   });
   route();
+  checkEnrollment();
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
     // A notification tapped while the app is open opens its session here.

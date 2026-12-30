@@ -71,6 +71,12 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `GET /api/enroll?deviceId=<id>`: whether that device is enrolled,
+//!   `{"enrolled":…,"codeRequired":…}`; one that isn't is told a code is
+//!   required.
+//! - `POST /api/enroll` `{deviceId,code,name?}`: enroll that device with a
+//!   one-time code the owner made on this machine ([`Enroll`]); a wrong,
+//!   used or expired code enrolls nothing and says so.
 //!
 //! Who gets in ([`admit`]): only connections from this machine or, behind
 //! the owner's own proxy, from its trusted proxies (`--web-trusted-proxy`),
@@ -100,10 +106,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use pi_rpc::remote::proxy::{Identity, WebProxy};
@@ -432,6 +438,9 @@ impl Bound {
             prefix: self.prefix.clone(),
             machine: Mutex::default(),
             push,
+            // The one-time codes and the enrolled devices, the Desktop's
+            // `enroll` messages reaching the same one as these routes.
+            enroll: enroll(&self.state),
         });
         let open = Arc::new(AtomicUsize::new(0));
         let mut running = Running {
@@ -525,6 +534,8 @@ struct Auth {
     machine: Mutex<Option<(Instant, Machine)>>,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
+    /// The one-time codes and the enrolled devices ([`Enroll`]).
+    enroll: Arc<Enroll>,
 }
 
 /// This machine as Tailscale says it.
@@ -1036,6 +1047,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/theme") => theme(hub, &request),
         ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
         ("GET", "/api/themes") => Ok(crate::theme::presets()),
+        ("GET", "/api/enroll") => enrollment(&auth.enroll, &request),
+        ("POST", "/api/enroll") => enroll_device(&auth.enroll, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -1060,7 +1073,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/session-details")
-        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
+        | (_, "/api/approve" | "/api/enroll" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
@@ -1319,6 +1332,213 @@ pub fn hand_over_subscriptions(identity: Identity) {
     }
 }
 
+/// How long a one-time code is valid ([`Enroll::make`]).
+const CODE_VALID: Duration = Duration::from_secs(10 * 60);
+/// The digits a one-time code has ([`Enroll::make`]).
+const CODE_DIGITS: usize = 6;
+/// The file keeping the enrolled devices, owner only in the state folder.
+const ENROLLED_FILE: &str = "web-enrolled.json";
+
+/// Why a code the phone entered enrolled nothing, each pointing at a new
+/// code the owner makes ([`Enroll`]).
+const NO_CODE_PENDING: &str = "no code is pending; make a new one on your computer";
+const CODE_EXPIRED: &str = "that code expired; make a new one on your computer";
+const CODE_WRONG: &str = "that code isn't right; make a new one on your computer";
+
+/// The [`Enroll`] of the state folder it was made with, however often
+/// serving starts again: the Desktop's `enroll` messages ([`crate::host`])
+/// and the phone's `/api/enroll` reach the same one, as [`STARTED`] keeps
+/// one notification sender per hub.
+static ENROLL: Mutex<Option<(std::path::PathBuf, Arc<Enroll>)>> = Mutex::new(None);
+
+/// The [`Enroll`] of the state folder `state`, made the first time.
+pub fn enroll(state: &Path) -> Arc<Enroll> {
+    let mut held = ENROLL.lock().unwrap();
+    if let Some((dir, enroll)) = held.as_ref()
+        && dir == state
+    {
+        return enroll.clone();
+    }
+    let enroll = Arc::new(Enroll::new(state));
+    *held = Some((state.to_path_buf(), enroll.clone()));
+    enroll
+}
+
+/// The one-time phones enroll with, and the devices they enrolled:
+/// [`Enroll::make`] and [`Enroll::redeem`]. The pending code is kept here,
+/// alone for as long as the server runs, as the pairing host's codes are;
+/// the enrolled devices are kept owner only in `<state>/web-enrolled.json`,
+/// written atomically like the other state files.
+pub struct Enroll {
+    file: PathBuf,
+    /// The pending one-time code; `None`: none pending. Making another
+    /// replaces it; one used or expired is gone.
+    pending: Mutex<Option<PendingCode>>,
+}
+
+/// A one-time code, pending until it expires or is used.
+#[derive(Clone)]
+struct PendingCode {
+    code: String,
+    expires: SystemTime,
+}
+
+impl Enroll {
+    fn new(state: &Path) -> Self {
+        Self {
+            file: state.join(ENROLLED_FILE),
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// Make a new one-time code: [`CODE_DIGITS`] random digits, valid
+    /// [`CODE_VALID`]. Any code pending before is replaced.
+    pub fn make(&self) -> Result<wire::EnrollCode, String> {
+        use ring::rand::SecureRandom as _;
+        let mut bytes = [0u8; CODE_DIGITS];
+        ring::rand::SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "the system gave no random bytes".to_string())?;
+        let code: String = bytes
+            .iter()
+            .map(|byte| char::from(b'0' + byte % 10))
+            .collect();
+        let pending = PendingCode {
+            code: code.clone(),
+            expires: SystemTime::now() + CODE_VALID,
+        };
+        let made = wire::EnrollCode {
+            code,
+            expires_at: millis(pending.expires),
+        };
+        *self.pending.lock().unwrap() = Some(pending);
+        Ok(made)
+    }
+
+    /// The pending code now, if one is and hasn't expired ([`Self::make`]);
+    /// an expired one is dropped.
+    pub fn pending(&self) -> Option<wire::EnrollCode> {
+        let mut pending = self.pending.lock().unwrap();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.expires <= SystemTime::now())
+        {
+            *pending = None;
+        }
+        pending.as_ref().map(|pending| wire::EnrollCode {
+            code: pending.code.clone(),
+            expires_at: millis(pending.expires),
+        })
+    }
+
+    /// Enroll `device` with the pending code `code`: a wrong, used or
+    /// expired code enrolls nothing and says so, pointing at a new code.
+    /// The code is used once; a record whose save cannot land is no
+    /// enrollment, and the code comes back for it to be tried again, as a
+    /// push clearing that cannot be persisted is no clearing
+    /// ([`crate::push::Store::clear`]).
+    pub fn redeem(&self, code: &str, device: wire::EnrolledDevice) -> Result<(), String> {
+        let mut pending = self.pending.lock().unwrap();
+        let current = pending.as_ref().ok_or(NO_CODE_PENDING)?.clone();
+        if current.expires <= SystemTime::now() {
+            *pending = None;
+            return Err(CODE_EXPIRED.to_string());
+        }
+        use subtle::ConstantTimeEq as _;
+        if !bool::from(current.code.as_bytes().ct_eq(code.as_bytes())) {
+            return Err(CODE_WRONG.to_string());
+        }
+        *pending = None;
+        let mut devices = read_devices(&self.file)?;
+        devices.retain(|enrolled| enrolled.device_id != device.device_id);
+        devices.push(device);
+        if let Err(error) = write_devices(&self.file, &devices) {
+            *pending = Some(current);
+            return Err(format!("could not save the enrollment: {error:#}"));
+        }
+        Ok(())
+    }
+
+    /// The enrolled devices, oldest first.
+    pub fn devices(&self) -> Result<Vec<wire::EnrolledDevice>, String> {
+        read_devices(&self.file)
+    }
+
+    /// Forget the device with `device_id`: an id nothing is enrolled with
+    /// says so.
+    pub fn revoke(&self, device_id: &str) -> Result<(), String> {
+        let devices = read_devices(&self.file)?;
+        let kept: Vec<_> = devices
+            .iter()
+            .filter(|enrolled| enrolled.device_id != device_id)
+            .cloned()
+            .collect();
+        if kept.len() == devices.len() {
+            return Err("no device is enrolled with that id".to_string());
+        }
+        write_devices(&self.file, &kept)
+    }
+}
+
+/// `when` in ms since the Unix epoch, 0 before it.
+fn millis(when: SystemTime) -> u64 {
+    when.duration_since(UNIX_EPOCH)
+        .map(|age| age.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The enrolled devices in [`ENROLLED_FILE`]: none when it is missing;
+/// entries that can't be read are skipped, and a file that isn't a list says
+/// why.
+fn read_devices(file: &Path) -> Result<Vec<wire::EnrolledDevice>, String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!("could not read {}: {error}", file.display()));
+        }
+    };
+    let list: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{} is not valid JSON: {error}", file.display()))?;
+    let entries = list
+        .as_array()
+        .ok_or_else(|| format!("{} is not a list of devices", file.display()))?;
+    Ok(entries
+        .iter()
+        .filter_map(wire::EnrolledDevice::from_json)
+        .collect())
+}
+
+/// Replace [`ENROLLED_FILE`] with `devices`: written beside it and renamed
+/// over it, so a crash leaves the old list or the new one, owner only.
+fn write_devices(file: &Path, devices: &[wire::EnrolledDevice]) -> Result<(), String> {
+    let value = Value::Array(devices.iter().map(wire::EnrolledDevice::to_json).collect());
+    crate::saved::write_private(file, &value.to_string()).map_err(|error| format!("{error:#}"))
+}
+
+/// Drop every push subscription of the enrolled device `device_id`, the one
+/// serving with and the file keeping them: a revocation takes them with the
+/// device's record, as an owner change takes them all
+/// ([`clear_subscriptions`]). A clearing that cannot be persisted is no
+/// revocation.
+pub fn drop_device_subscriptions(state: &Path, device_id: &str) -> Result<(), String> {
+    let sender = {
+        let started = STARTED.lock().unwrap();
+        started.as_ref().map(|(_, sender)| sender.clone())
+    };
+    match sender {
+        Some(sender) => sender
+            .store
+            .remove_device(device_id)
+            .map_err(|error| format!("{error:#}")),
+        // No sender runs: the file alone is dropped, so the first sender to
+        // load loads none of them.
+        None => crate::push::Store::load(state)
+            .remove_device(device_id)
+            .map_err(|error| format!("{error:#}")),
+    }
+}
+
 /// `GET /api/session-details?machine=<id>&session=<id>[&subagent=<id>]`.
 fn session_details(hub: &Hub, request: &Request) -> Answer {
     let asked = |name: &str| {
@@ -1375,6 +1595,87 @@ fn approve(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// `GET /api/enroll?deviceId=<id>`: whether that device is enrolled; one
+/// that isn't is told a code is required ([`Enroll`]).
+fn enrollment(enroll: &Enroll, request: &Request) -> Answer {
+    let device = device_id(
+        request
+            .query("deviceId")
+            .ok_or((400, "deviceId is required".to_string()))?,
+    )?;
+    let enrolled = match enroll.devices() {
+        Ok(devices) => devices.iter().any(|enrolled| enrolled.device_id == device),
+        Err(why) => return Err((500, why)),
+    };
+    Ok(json!({"enrolled": enrolled, "codeRequired": !enrolled}))
+}
+
+/// `POST /api/enroll` `{deviceId,code,name?}`: enroll that device with the
+/// one-time code `code` the owner made on this machine ([`Enroll::redeem`]).
+/// A wrong, used or expired code enrolls nothing and says so.
+fn enroll_device(enroll: &Enroll, request: &Request) -> Answer {
+    let body = body(request)?;
+    let fields = body.as_object().expect("the body is an object");
+    if fields.len() > 3
+        || fields
+            .keys()
+            .any(|key| !["deviceId", "code", "name"].contains(&key.as_str()))
+        || !fields.contains_key("deviceId")
+        || !fields.contains_key("code")
+    {
+        return Err((400, "expected deviceId, code and, at most, name".into()));
+    }
+    let device = device_id(text(&body, "deviceId")?)?;
+    let code = text(&body, "code")?;
+    if code.len() != CODE_DIGITS || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err((400, format!("code must be {CODE_DIGITS} digits")));
+    }
+    let name = match body.get("name").filter(|name| !name.is_null()) {
+        None => None,
+        Some(name) => {
+            let name = name
+                .as_str()
+                .ok_or((400, "name must be text".to_string()))?;
+            let name = name.trim();
+            if name.len() > wire::DEVICE_NAME_LIMIT || name.chars().any(char::is_control) {
+                return Err((
+                    400,
+                    format!(
+                        "name must be text of up to {} bytes without control characters",
+                        wire::DEVICE_NAME_LIMIT
+                    ),
+                ));
+            }
+            (!name.is_empty()).then(|| name.to_string())
+        }
+    };
+    let device = wire::EnrolledDevice {
+        device_id: device,
+        name,
+        enrolled_at: millis(SystemTime::now()),
+    };
+    enroll.redeem(code, device).map_err(|why| (403, why))?;
+    Ok(json!({"ok": true}))
+}
+
+/// A device id as a request names one: text of 1 to [`wire::DEVICE_ID_LIMIT`]
+/// bytes without control characters.
+fn device_id(device: &str) -> Result<String, (u16, String)> {
+    if device.is_empty()
+        || device.len() > wire::DEVICE_ID_LIMIT
+        || device.chars().any(char::is_control)
+    {
+        return Err((
+            400,
+            format!(
+                "deviceId must be text of 1 to {} bytes without control characters",
+                wire::DEVICE_ID_LIMIT
+            ),
+        ));
+    }
+    Ok(device.to_string())
+}
+
 /// `GET /api/push?endpoint=…`: the key to subscribe with, and whether that
 /// subscription is kept.
 fn push_state(auth: &Auth, request: &Request) -> Answer {
@@ -1386,8 +1687,10 @@ fn push_state(auth: &Auth, request: &Request) -> Answer {
     Ok(json!({"key": push.vapid.public(), "subscribed": subscribed}))
 }
 
-/// `POST /api/push` `{subscribe: <PushSubscription>}`, `{unsubscribe:
-/// <endpoint>}` or `{test: <endpoint>}`.
+/// `POST /api/push` `{subscribe: <PushSubscription>, deviceId?}`,
+/// `{unsubscribe: <endpoint>}` or `{test: <endpoint>}`. A subscription that
+/// names its enrolled device dies with it when that device is revoked
+/// ([`drop_device_subscriptions`]).
 fn push_change(auth: &Auth, request: &Request) -> Answer {
     let push = auth
         .push
@@ -1395,8 +1698,17 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
         .ok_or((503, "notifications are not available".to_string()))?;
     let body = body(request)?;
     if body["subscribe"].is_object() {
-        let subscription = crate::push::Subscription::parse(&body["subscribe"])
+        let mut subscription = crate::push::Subscription::parse(&body["subscribe"])
             .map_err(|error| (400, format!("{error:#}")))?;
+        // The enrolled device it belongs to, when the phone names one.
+        subscription.device_id = match body.get("deviceId").filter(|device| !device.is_null()) {
+            None => None,
+            Some(device) => Some(device_id(
+                device
+                    .as_str()
+                    .ok_or((400, "deviceId must be text".to_string()))?,
+            )?),
+        };
         // The owner may have changed since this request was let in.
         let kept = push
             .store
@@ -2258,6 +2570,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn enrolled(device: &str, name: Option<&str>) -> wire::EnrolledDevice {
+        wire::EnrolledDevice {
+            device_id: device.into(),
+            name: name.map(str::to_string),
+            enrolled_at: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_one_time_code_is_six_digits_valid_ten_minutes_and_used_once() {
+        let dir = scratch("onetime");
+        let enroll = Enroll::new(&dir);
+        let pending = enroll.make().unwrap();
+        assert_eq!(pending.code.len(), CODE_DIGITS);
+        assert!(pending.code.bytes().all(|byte| byte.is_ascii_digit()));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            pending.expires_at >= now + 9 * 60 * 1000 && pending.expires_at <= now + 11 * 60 * 1000,
+            "{}",
+            pending.expires_at
+        );
+        assert_eq!(enroll.pending().unwrap(), pending);
+
+        // The right code enrolls its device, once.
+        enroll
+            .redeem(&pending.code, enrolled("d1", Some("Pixel")))
+            .unwrap();
+        assert_eq!(enroll.devices().unwrap(), [enrolled("d1", Some("Pixel"))]);
+        assert_eq!(enroll.pending(), None);
+        assert_eq!(
+            enroll.redeem(&pending.code, enrolled("d2", None)),
+            Err(NO_CODE_PENDING.to_string())
+        );
+        assert_eq!(enroll.devices().unwrap(), [enrolled("d1", Some("Pixel"))]);
+
+        // Making another replaces the pending one: the one before is no
+        // longer it, and a code that isn't enrolls nothing and leaves it.
+        let second = enroll.make().unwrap();
+        assert_eq!(enroll.pending().unwrap(), second);
+        let wrong = if second.code == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        assert_eq!(
+            enroll.redeem(wrong, enrolled("d2", None)),
+            Err(CODE_WRONG.to_string())
+        );
+        assert_eq!(enroll.pending().unwrap(), second);
+
+        // Enrolling a device already enrolled replaces its record, not adds
+        // a second one.
+        enroll.redeem(&second.code, enrolled("d1", None)).unwrap();
+        assert_eq!(enroll.devices().unwrap(), [enrolled("d1", None)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_code_enrolls_nothing_and_is_dropped() {
+        let dir = scratch("expired");
+        let enroll = Enroll::new(&dir);
+        let pending = enroll.make().unwrap();
+        // Past its time, as if the phone arrived ten minutes later.
+        *enroll.pending.lock().unwrap() = Some(PendingCode {
+            code: pending.code.clone(),
+            expires: SystemTime::now() - Duration::from_secs(1),
+        });
+        assert_eq!(
+            enroll.redeem(&pending.code, enrolled("d1", None)),
+            Err(CODE_EXPIRED.to_string())
+        );
+        assert_eq!(enroll.devices().unwrap(), []);
+        assert_eq!(enroll.pending(), None, "an expired code is not pending");
+        // And one that expires between being made and being read is dropped
+        // there, not offered.
+        let pending = enroll.make().unwrap();
+        *enroll.pending.lock().unwrap() = Some(PendingCode {
+            code: pending.code,
+            expires: SystemTime::now() - Duration::from_secs(1),
+        });
+        assert_eq!(enroll.pending(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_enrolled_devices_are_kept_owner_only_and_a_revocation_says_what_is_gone() {
+        let dir = scratch("enrolledstore");
+        let enroll = Enroll::new(&dir);
+        assert_eq!(enroll.devices().unwrap(), []);
+        assert_eq!(
+            enroll.revoke("d1"),
+            Err("no device is enrolled with that id".to_string())
+        );
+
+        let first = enroll.make().unwrap();
+        enroll
+            .redeem(&first.code, enrolled("d1", Some("Pixel")))
+            .unwrap();
+        let second = enroll.make().unwrap();
+        enroll.redeem(&second.code, enrolled("d2", None)).unwrap();
+        assert_eq!(
+            enroll.devices().unwrap(),
+            [enrolled("d1", Some("Pixel")), enrolled("d2", None)]
+        );
+        // The file keeps them, owner only, and an Enroll made from it reads
+        // them.
+        let file = dir.join(ENROLLED_FILE);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved[0]["deviceId"], "d1");
+        assert_eq!(saved[0]["name"], "Pixel");
+        assert_eq!(saved[1]["deviceId"], "d2");
+        assert_eq!(saved[1]["name"], Value::Null);
+        assert_eq!(
+            Enroll::new(&dir).devices().unwrap(),
+            enroll.devices().unwrap()
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Revoking drops the record, for this and the next Enroll.
+        enroll.revoke("d1").unwrap();
+        assert_eq!(enroll.devices().unwrap(), [enrolled("d2", None)]);
+        assert_eq!(Enroll::new(&dir).devices().unwrap(), [enrolled("d2", None)]);
+        assert_eq!(
+            enroll.revoke("d1"),
+            Err("no device is enrolled with that id".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_device_file_says_why() {
+        let dir = scratch("damagedstore");
+        let file = dir.join(ENROLLED_FILE);
+        std::fs::write(&file, "not json").unwrap();
+        assert!(Enroll::new(&dir).devices().is_err());
+        std::fs::write(&file, r#"{"deviceId": "d1"}"#).unwrap();
+        assert!(Enroll::new(&dir).devices().is_err());
+        // Entries that can't be read are skipped, as the other state files
+        // skip them.
+        std::fs::write(
+            &file,
+            r#"[{"deviceId":"d1","enrolledAt":1},{"deviceId":"","enrolledAt":2},{"name":"no id"}]"#,
+        )
+        .unwrap();
+        let devices = Enroll::new(&dir).devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "d1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_enroll_of_a_state_folder_is_one_for_every_caller() {
+        let dir = scratch("enrollshared");
+        let first = enroll(&dir);
+        assert!(Arc::ptr_eq(&first, &enroll(&dir)));
+        let elsewhere = scratch("enrollshared2");
+        assert!(!Arc::ptr_eq(&first, &enroll(&elsewhere)));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(elsewhere);
+    }
+
     #[test]
     fn it_listens_on_the_one_address_the_proxy_names_or_on_loopback() {
         let dir = scratch("bind");
@@ -2368,6 +2847,7 @@ mod tests {
             prefix: "secret".into(),
             machine: Mutex::default(),
             push: None,
+            enroll: Arc::new(Enroll::new(&dir)),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let open = Arc::new(AtomicUsize::new(0));
@@ -2404,6 +2884,7 @@ mod tests {
             prefix: String::new(),
             machine: Mutex::default(),
             push: None,
+            enroll: Arc::new(Enroll::new(Path::new("."))),
         };
         let start = Instant::now();
         let reads = std::cell::Cell::new(0);

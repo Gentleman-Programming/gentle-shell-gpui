@@ -14,6 +14,9 @@
 //! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
 //! running here. The title bar shows a Listening chip while it listens.
+//! Phone enrollment, while this machine is the host: a one-time code a
+//! phone enters to enroll ([`enroll_make`]), the phones it enrolled and
+//! the one that is revoked with its push subscriptions ([`enroll_revoke`]).
 //!
 //! The other way round, this computer reaches machines it paired with
 //! (`machines.rs`): each is added from its pairing link, saved next to this
@@ -263,6 +266,17 @@ pub struct Remote {
     tailnet: Option<Tailnet>,
     /// How phone access stands, as `hosting` said.
     web: Option<wire::WebStatus>,
+    /// How phone enrollment stands (the `enroll` answer): the pending
+    /// one-time code and the enrolled phones; `None` until the server
+    /// answers.
+    enroll: Option<wire::EnrollStatus>,
+    /// Why the last phone enrollment operation (make a code, revoke a
+    /// phone) was refused.
+    enroll_error: Option<String>,
+    /// Whether an `enroll` operation is waiting for its answer, so the
+    /// bare error that follows is its refusal, not a paired device's — the
+    /// wire carries no id to tell them apart.
+    enroll_inflight: bool,
     /// How the server's notification channels stand (`notify`); `None`
     /// until it answers.
     notify: Option<wire::NotifyStatus>,
@@ -356,6 +370,9 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         hosting: None,
         tailnet: None,
         web: None,
+        enroll: None,
+        enroll_error: None,
+        enroll_inflight: false,
         notify: None,
         notify_test: None,
         pairing: None,
@@ -466,6 +483,18 @@ impl Remote {
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {
         self.web.as_ref()
+    }
+
+    /// How phone enrollment stands — the pending one-time code and the
+    /// enrolled phones; `None` until the server answers.
+    pub fn enroll(&self) -> Option<&wire::EnrollStatus> {
+        self.enroll.as_ref()
+    }
+
+    /// Why the last phone enrollment operation (make a code, revoke a
+    /// phone) was refused.
+    pub fn enroll_error(&self) -> Option<&str> {
+        self.enroll_error.as_deref()
     }
 
     /// How this machine's server's notification channels stand; `None`
@@ -612,6 +641,45 @@ pub fn set_web_proxy(proxy: WebProxy, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web_proxy(&proxy), cx);
 }
 
+/// Ask this machine's server how phone enrollment stands: the pending
+/// one-time code and the enrolled phones. Not connected, nothing.
+pub fn ask_enroll(cx: &App) {
+    let _ = machines::tell_this_machine(&wire::enroll(), cx);
+}
+
+/// Make a one-time code a phone enrolls with, replacing any pending one;
+/// the server answers how enrollment stands. Not connected, nothing
+/// changes.
+pub fn enroll_make(cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let sent = machines::tell_this_machine(&wire::enroll_make(), cx);
+    let remote = cx.global_mut::<Remote>();
+    remote.enroll_inflight = sent.is_ok();
+    if let Err(error) = sent {
+        remote.enroll_error = Some(error);
+    }
+    cx.refresh_windows();
+}
+
+/// Revoke the enrolled phone with `device_id`: its record and its push
+/// subscriptions go with it, and its id is refused until it enrolls again
+/// with a new code. The server answers how enrollment stands. Not
+/// connected, nothing changes.
+pub fn enroll_revoke(device_id: &str, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let sent = machines::tell_this_machine(&wire::enroll_revoke(device_id), cx);
+    let remote = cx.global_mut::<Remote>();
+    remote.enroll_inflight = sent.is_ok();
+    if let Err(error) = sent {
+        remote.enroll_error = Some(error);
+    }
+    cx.refresh_windows();
+}
+
 /// Phone access's proxy settings from the text of their fields: an empty
 /// field is no value, the proxies are split by commas, and the result is
 /// checked like the server will ([`WebProxy::validate`]). The error is the
@@ -694,8 +762,8 @@ pub fn test_notify(channel: wire::NotifyChannel, cx: &mut App) {
 }
 
 /// This machine's server connected: it gets the setting, which it saves
-/// and listens by, and is asked for its devices and its notification
-/// channels.
+/// and listens by, and is asked for its devices, its notification
+/// channels and its phone enrollment.
 pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx: &App) {
     let Some(remote) = get(cx) else {
         return;
@@ -703,6 +771,7 @@ pub(crate) fn this_machine_connected(connection: &pi_rpc::remote::Connection, cx
     let _ = connection.send(&wire::host(Some(&remote.host_setting())));
     let _ = connection.send(&serde_json::json!({"type": "devices"}));
     let _ = connection.send(&wire::notify());
+    let _ = connection.send(&wire::enroll());
 }
 
 /// This machine's server went: nothing listens that the app can tell.
@@ -714,6 +783,9 @@ pub(crate) fn this_machine_lost(cx: &mut App) {
     remote.hosting = None;
     remote.tailnet = None;
     remote.web = None;
+    remote.enroll = None;
+    remote.enroll_error = None;
+    remote.enroll_inflight = false;
     remote.notify = None;
     remote.notify_test = None;
     if remote.pairing_id.take().is_some() {
@@ -748,6 +820,11 @@ pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
             }
         }
         Some("notify") => remote.notify = wire::parse_notify_status(message),
+        Some("enroll") => {
+            remote.enroll = wire::parse_enroll_status(message);
+            remote.enroll_error = None;
+            remote.enroll_inflight = false;
+        }
         Some("notify_tested") => {
             let tested = wire::parse_notify_tested(message);
             remote.notify_test = tested.map(|(channel, outcome)| (channel, Some(outcome)));
@@ -774,14 +851,28 @@ pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
                 .unwrap_or("this machine's server could not make a code")
                 .to_string()));
         }
-        // What it refused of its host has neither a session nor an id.
+        // What it refused of its host has neither a session nor an id: the
+        // refusal of an `enroll` operation waiting for its answer, or one
+        // of its paired devices.
         Some("error") if message.get("session").is_none() && id.is_none() => {
-            remote.devices_error = message["message"].as_str().map(str::to_string);
+            bare_host_error(remote, message["message"].as_str().map(str::to_string));
         }
         _ => return false,
     }
     cx.refresh_windows();
     true
+}
+
+/// A bare error of this machine's host (neither a session's nor an id's):
+/// the refusal of an `enroll` operation waiting for its answer, or, with
+/// none waiting, one of its paired devices.
+fn bare_host_error(remote: &mut Remote, refusal: Option<String>) {
+    if remote.enroll_inflight {
+        remote.enroll_inflight = false;
+        remote.enroll_error = refusal;
+    } else {
+        remote.devices_error = refusal;
+    }
 }
 
 /// Ask this machine's server for a pairing code for the address others

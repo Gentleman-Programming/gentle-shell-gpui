@@ -352,6 +352,13 @@ pub use question::Question;
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
 
+/// The longest id an enrolled phone names for itself (`enroll`'s devices,
+/// the phone's `deviceId`).
+pub const DEVICE_ID_LIMIT: usize = 128;
+
+/// The longest name an enrolled phone gives when it enrolls.
+pub const DEVICE_NAME_LIMIT: usize = 128;
+
 /// The longest folder a device may ask a session to start in.
 const PATH_LIMIT: usize = 4096;
 
@@ -713,6 +720,13 @@ pub enum DeviceMessage {
         enabled: Option<bool>,
         port: Option<u16>,
         proxy: Option<super::proxy::WebProxy>,
+    },
+    /// Phone enrollment: both absent asks how it stands; `make` makes a
+    /// one-time code, replacing the pending one; `revoke` drops the record
+    /// and the push subscriptions of the device with that id.
+    Enroll {
+        make: bool,
+        revoke: Option<String>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -2326,6 +2340,41 @@ impl DeviceMessage {
                     Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
                 },
             },
+            "enroll" => {
+                let fields = message.as_object().expect("message has a type");
+                if fields.len() > 3
+                    || fields
+                        .keys()
+                        .any(|key| !["type", "make", "revoke"].contains(&key.as_str()))
+                {
+                    return Err("enroll accepts only type, make and revoke".into());
+                }
+                let make = match message.get("make") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(make)) => *make,
+                    Some(_) => return Err("make must be true or false".into()),
+                };
+                let revoke = match message.get("revoke") {
+                    None | Some(Value::Null) => None,
+                    Some(revoke) => {
+                        let revoke = revoke
+                            .as_str()
+                            .filter(|revoke| {
+                                !revoke.is_empty()
+                                    && revoke.len() <= DEVICE_ID_LIMIT
+                                    && !revoke.chars().any(char::is_control)
+                            })
+                            .ok_or(format!(
+                                "revoke must be a device id of 1 to {DEVICE_ID_LIMIT} bytes without control characters"
+                            ))?;
+                        Some(revoke.to_string())
+                    }
+                };
+                if make && revoke.is_some() {
+                    return Err("make and revoke go apart".into());
+                }
+                Self::Enroll { make, revoke }
+            }
             "make_host" => Self::MakeHost {
                 machines: machine_entries(message)?,
             },
@@ -3060,6 +3109,108 @@ pub fn web(enabled: Option<bool>) -> Value {
 /// `proxy` says (the default: back on `tailscale serve`).
 pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
     json!({"type": "web", "proxy": proxy.to_json()})
+}
+
+/// A one-time enrollment code: the six digits `code` the phone enters,
+/// pending until `expires_at` (ms since the Unix epoch), when it is used,
+/// when it expires, or when the owner makes another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollCode {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+/// A phone enrolled with a one-time code: the id it names for itself, the
+/// name it gave when it enrolled (none: it gave none), and when it enrolled
+/// (ms since the Unix epoch). The server keeps them in its state folder,
+/// and an `enroll` message answers with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledDevice {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub enrolled_at: u64,
+}
+
+impl EnrolledDevice {
+    /// `{"deviceId":…,"name":…,"enrolledAt":…}`, as an `enroll` message and
+    /// the server's state file carry it.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "deviceId": self.device_id,
+            "name": self.name,
+            "enrolledAt": self.enrolled_at,
+        })
+    }
+
+    /// The entry `value` keeps ([`Self::to_json`]); none when it isn't one.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let device_id = value["deviceId"].as_str().filter(|id| !id.is_empty())?;
+        let name = match value.get("name").filter(|name| !name.is_null()) {
+            None => None,
+            Some(name) => Some(name.as_str()?.to_string()),
+        };
+        Some(Self {
+            device_id: device_id.to_string(),
+            name,
+            enrolled_at: value["enrolledAt"].as_u64()?,
+        })
+    }
+}
+
+/// What an `enroll` message answers: the pending one-time code (none:
+/// `None`) and the enrolled devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollStatus {
+    pub pending: Option<EnrollCode>,
+    pub devices: Vec<EnrolledDevice>,
+}
+
+/// `enroll`, to a server: how phone enrollment stands.
+pub fn enroll() -> Value {
+    json!({"type": "enroll"})
+}
+
+/// `enroll`, to a server: make a one-time code, replacing the pending one.
+pub fn enroll_make() -> Value {
+    json!({"type": "enroll", "make": true})
+}
+
+/// `enroll`, to a server: revoke the device with `device_id`, dropping its
+/// record and its push subscriptions.
+pub fn enroll_revoke(device_id: &str) -> Value {
+    json!({"type": "enroll", "revoke": device_id})
+}
+
+/// `enroll`, from a server: how phone enrollment stands.
+pub fn enroll_status(status: &EnrollStatus) -> Value {
+    json!({
+        "type": "enroll",
+        "pending": status.pending.as_ref().map(|pending| json!({
+            "code": pending.code,
+            "expiresAt": pending.expires_at,
+        })),
+        "devices": status.devices.iter().map(EnrolledDevice::to_json).collect::<Vec<_>>(),
+    })
+}
+
+/// An `enroll` message read back; `None` from a server without it.
+pub fn parse_enroll_status(message: &Value) -> Option<EnrollStatus> {
+    let pending = if message["pending"].is_null() {
+        None
+    } else {
+        Some(EnrollCode {
+            code: message["pending"]["code"].as_str()?.to_string(),
+            expires_at: message["pending"]["expiresAt"].as_u64()?,
+        })
+    };
+    Some(EnrollStatus {
+        pending,
+        devices: message["devices"]
+            .as_array()?
+            .iter()
+            .filter_map(EnrolledDevice::from_json)
+            .collect(),
+    })
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3870,6 +4021,83 @@ mod tests {
             Some(Default::default())
         );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn phone_enrollment_is_asked_made_and_revoked_and_the_status_goes_both_ways() {
+        assert!(matches!(
+            DeviceMessage::parse(&enroll()),
+            Ok(DeviceMessage::Enroll {
+                make: false,
+                revoke: None
+            })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&enroll_make()),
+            Ok(DeviceMessage::Enroll {
+                make: true,
+                revoke: None
+            })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&enroll_revoke("d1")),
+            Ok(DeviceMessage::Enroll {
+                make: false,
+                revoke: Some(id)
+            }) if id == "d1"
+        ));
+        for bad in [
+            json!({"type": "enroll", "make": "yes"}),
+            json!({"type": "enroll", "revoke": ""}),
+            json!({"type": "enroll", "revoke": 5}),
+            json!({"type": "enroll", "revoke": "d\u{7}1"}),
+            json!({"type": "enroll", "make": true, "revoke": "d1"}),
+            json!({"type": "enroll", "other": 1}),
+        ] {
+            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+        }
+
+        let status = EnrollStatus {
+            pending: Some(EnrollCode {
+                code: "483920".into(),
+                expires_at: 1_770_000_000_000,
+            }),
+            devices: vec![EnrolledDevice {
+                device_id: "d1".into(),
+                name: Some("Pixel".into()),
+                enrolled_at: 1_769_000_000_000,
+            }],
+        };
+        let sent = enroll_status(&status);
+        assert_eq!(
+            sent,
+            json!({"type": "enroll",
+                "pending": {"code": "483920", "expiresAt": 1_770_000_000_000i64},
+                "devices": [{"deviceId": "d1", "name": "Pixel", "enrolledAt": 1_769_000_000_000i64}]})
+        );
+        assert_eq!(parse_enroll_status(&sent), Some(status));
+        // Nothing pending, nothing enrolled, and a device without a name.
+        let quiet = EnrollStatus {
+            pending: None,
+            devices: vec![EnrolledDevice {
+                device_id: "d2".into(),
+                name: None,
+                enrolled_at: 1,
+            }],
+        };
+        assert_eq!(
+            parse_enroll_status(&enroll_status(&quiet)),
+            Some(EnrollStatus {
+                pending: None,
+                devices: vec![EnrolledDevice {
+                    device_id: "d2".into(),
+                    name: None,
+                    enrolled_at: 1,
+                }]
+            })
+        );
+        // A server from before enrollment says nothing about it.
+        assert_eq!(parse_enroll_status(&json!({"type": "hosting"})), None);
     }
 
     #[test]
