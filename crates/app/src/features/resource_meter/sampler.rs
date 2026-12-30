@@ -268,7 +268,8 @@ impl Local {
 /// Whether `its` environment says that this app's agents or terminals
 /// started it, `mark` being what they give; `None` when it can't tell.
 fn started(its: Launch<4>, mark: &Mark) -> Option<bool> {
-    if !its.this_users {
+    // One whose user can't be read isn't this one's.
+    if its.this_users != Some(true) {
         return Some(false);
     }
     let given = |value: Option<OsString>| value.filter(|value| !value.is_empty());
@@ -318,7 +319,13 @@ fn is_ours(pid: u32) -> Option<bool> {
         state(STATE.map(std::env::var_os), os)
     };
     let its = processes::launch(pid, STATE)?;
-    Some(its.this_users && serves(&its.arguments, state(its.values, os), ours))
+    serves_us(its, ours, os)
+}
+
+/// [`is_ours`], from what was read of it: one whose user can't be read may be
+/// told later.
+fn serves_us(its: Launch<4>, ours: Option<PathBuf>, os: &str) -> Option<bool> {
+    Some(its.this_users? && serves(&its.arguments, state(its.values, os), ours))
 }
 
 fn serves(arguments: &[OsString], its: Option<PathBuf>, ours: Option<PathBuf>) -> bool {
@@ -388,6 +395,22 @@ mod tests {
     }
 
     #[test]
+    fn a_server_whose_user_cannot_be_read_is_not_told_yet() {
+        let its = |this_users| Launch {
+            this_users,
+            arguments: ["/bin/gentle-shell-server", "run"]
+                .map(OsString::from)
+                .into(),
+            values: ["/state", "", "", ""].map(|value| Some(value.into())),
+        };
+        let ours = Some(PathBuf::from("/state"));
+        let told = |this_users| serves_us(its(this_users), ours.clone(), "linux");
+        assert_eq!(told(None), None);
+        assert_eq!(told(Some(true)), Some(true));
+        assert_eq!(told(Some(false)), Some(false));
+    }
+
+    #[test]
     fn a_server_that_could_not_be_read_is_asked_again() {
         let asked = std::cell::Cell::new(0);
         let mut known = HashMap::new();
@@ -417,7 +440,7 @@ mod tests {
         let (ours, theirs) = ("/data/instance.json", "/copy/instance.json");
         let says = |values: [&str; 4], mark: &Mark| {
             let its = Launch {
-                this_users: true,
+                this_users: Some(true),
                 arguments: Vec::new(),
                 values: values.map(|value| (!value.is_empty()).then(|| value.into())),
             };
@@ -442,7 +465,7 @@ mod tests {
         assert_eq!(says([theirs, ours, "/copy", "/me"], &copys), Some(true));
         assert_eq!(says([ours, ours, "", "/me"], &copy), Some(false));
         let others = Launch {
-            this_users: false,
+            this_users: Some(false),
             arguments: Vec::new(),
             values: [const { None }; 4],
         };
@@ -584,14 +607,14 @@ mod tests {
 
         // Windows doesn't write that name the same everywhere.
         let launch = processes::launch(own, ["PATH"]).unwrap();
-        assert!(launch.this_users && !launch.arguments.is_empty());
+        assert!(launch.this_users == Some(true) && !launch.arguments.is_empty());
         assert!(launch.values[0].is_some() || cfg!(windows));
         // Process 1 is the system's: another user's.
         #[cfg(unix)]
         // SAFETY: it only says who runs this.
         if unsafe { libc::geteuid() } != 0 {
             let first = processes::launch(1, ["PATH"]);
-            assert!(first.is_none_or(|first| !first.this_users));
+            assert!(first.is_none_or(|first| first.this_users != Some(true)));
         }
     }
 }

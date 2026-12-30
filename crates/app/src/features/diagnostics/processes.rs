@@ -73,8 +73,9 @@ pub fn total_memory() -> u64 {
 
 /// How a process was started.
 pub struct Launch<const N: usize> {
-    /// Another user's has nothing else to read.
-    pub this_users: bool,
+    /// Another user's has nothing else to read; `None` when its user can't
+    /// be read.
+    pub this_users: Option<bool>,
     pub arguments: Vec<OsString>,
     /// Of the environment's variables asked for.
     pub values: [Option<OsString>; N],
@@ -106,9 +107,8 @@ pub fn launches<const N: usize>(pids: &[u32], variables: [&str; N]) -> HashMap<u
     };
     let launch = |pid: u32| {
         let process = system.process(Pid::from_u32(pid))?;
-        // One whose user can't be read isn't this one's.
-        let this_users = process.user_id() == Some(this_user);
-        if this_users && (process.cmd().is_empty() || process.environ().is_empty()) {
+        let this_users = process.user_id().map(|user| user == this_user);
+        if this_users == Some(true) && (process.cmd().is_empty() || process.environ().is_empty()) {
             return None;
         }
         let values = variables.map(|variable| {
