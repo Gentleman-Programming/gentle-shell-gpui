@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
 use gentle_core::tasks_db_path;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 /// The status written with every project and node: nothing is left unset,
 /// and a row from an older database without one reads the same.
@@ -178,12 +178,19 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// `None` when `path` isn't there, so a look doesn't create a file.
+    /// The store at `path`, for reading what is there: `None` when the file
+    /// isn't there or isn't this app's database (a file of another program,
+    /// or one no pane wrote to yet). A look writes nothing: it neither
+    /// creates the file nor migrates it ([`Self::open`] does both).
     pub fn open_existing(path: &Path) -> Result<Option<Self>, Error> {
         if !path.exists() {
             return Ok(None);
         }
-        Self::open(path.to_path_buf()).map(Some)
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !carries_schema(&conn) {
+            return Ok(None);
+        }
+        Ok(Some(Self { conn }))
     }
 
     pub fn tree(&self) -> Result<Vec<Project>, Error> {
@@ -718,6 +725,23 @@ fn renumber(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether the database already has this app's tables: a schema version
+/// was set and the latest migration's table is there. Reading only; a file
+/// that can't be read as SQLite doesn't.
+fn carries_schema(conn: &Connection) -> bool {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+    version >= 1
+        && conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'examples'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), Error> {
     let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     for (target, sql) in MIGRATIONS {
@@ -791,8 +815,18 @@ pub fn resolve(root: &Path) -> Resolution {
 }
 
 /// Remember `db` as the database the workspace `root` last opened, in its
-/// `tasks-db-path.json` (written atomically; a failure says why).
+/// `tasks-db-path.json` (written atomically; a failure says why). A path
+/// the file can't hold, so it wouldn't read back as `db`, is refused before
+/// anything is written.
 pub fn record(root: &Path, db: &Path) -> Result<(), String> {
+    let text = tasks_db_path::to_text(db);
+    if tasks_db_path::parse(&text) != Ok(Some(db.to_path_buf())) {
+        return Err(format!(
+            "{} can't be recorded in {}",
+            db.display(),
+            tasks_db_path::FILE
+        ));
+    }
     let folder = root.join(tasks_db_path::FOLDER);
     let file = recorded_file(root);
     let temp = folder.join(format!(
@@ -801,7 +835,7 @@ pub fn record(root: &Path, db: &Path) -> Result<(), String> {
         std::process::id()
     ));
     let written = std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(&temp, tasks_db_path::to_text(db)))
+        .and_then(|()| std::fs::write(&temp, text))
         .and_then(|()| std::fs::rename(&temp, &file));
     written.map_err(|error| {
         let _ = std::fs::remove_file(&temp);
@@ -937,6 +971,95 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, [std::ffi::OsString::from(tasks_db_path::FILE)]);
+    }
+
+    /// A recorded file of another program (a SQLite file without this app's
+    /// tables) doesn't count as the recorded database: the pane starts
+    /// blank, and looking at the file wrote nothing into it.
+    #[test]
+    fn a_recorded_file_that_does_not_open_counts_as_none_and_stays_as_it_was() {
+        let scratch = Scratch::new("foreign");
+        let root = &scratch.0;
+        let foreign = scratch.0.join("elsewhere").join("theirs.db");
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        let theirs = rusqlite::Connection::open(&foreign).unwrap();
+        theirs
+            .execute_batch("CREATE TABLE theirs (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        drop(theirs);
+        let before = std::fs::read(&foreign).unwrap();
+        record(root, &foreign).unwrap();
+        assert_eq!(Store::open_existing(&foreign).unwrap().map(|_| ()), None);
+        assert_eq!(resolve(root).source, Source::Blank);
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            before,
+            "looking at it wrote nothing"
+        );
+    }
+
+    /// A local file that is there but doesn't carry the app's schema (here
+    /// empty) doesn't count as the local database: the recorded one opens,
+    /// and the empty file stays as it was for the first change to create.
+    #[test]
+    fn a_local_file_that_does_not_open_falls_to_the_recorded_one() {
+        let scratch = Scratch::new("local-foreign");
+        let root = &scratch.0;
+        let local = local_db(root);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"").unwrap();
+        let other = scratch.0.join("other").join("project-tasks.db");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        Store::open(other.clone())
+            .unwrap()
+            .add_project("Other", None)
+            .unwrap();
+        record(root, &other).unwrap();
+        assert_eq!(
+            resolve(root),
+            Resolution {
+                path: other,
+                source: Source::Recorded
+            }
+        );
+        assert_eq!(std::fs::read(&local).unwrap(), b"", "still empty");
+    }
+
+    /// A bare SQLite file (version 0, none of our tables) recorded as the
+    /// database: looking at it never writes into it. It counts as none, so
+    /// the pane starts blank and the file stays without this app's tables.
+    #[test]
+    fn looking_at_a_recorded_file_never_writes_into_it() {
+        let scratch = Scratch::new("bare");
+        let root = &scratch.0;
+        let bare = scratch.0.join("elsewhere").join("bare.db");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        drop(rusqlite::Connection::open(&bare).unwrap());
+        let before = std::fs::read(&bare).unwrap();
+        record(root, &bare).unwrap();
+        assert_eq!(resolve(root).source, Source::Blank);
+        assert_eq!(std::fs::read(&bare).unwrap(), before, "nothing was written");
+        let version: i64 = rusqlite::Connection::open(&bare)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "not migrated by a look");
+    }
+
+    /// A path the record can't hold (not UTF-8) is refused before anything
+    /// is written: no record and no folder claim a database to open.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_recorded_writes_no_record() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = Scratch::new("not-utf8");
+        let root = &scratch.0;
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/work/\xff/project-tasks.db"));
+        assert!(record(root, odd).is_err());
+        assert!(
+            !root.join(tasks_db_path::FOLDER).exists(),
+            "no record and no folder were written"
+        );
     }
 
     struct Scratch(PathBuf);

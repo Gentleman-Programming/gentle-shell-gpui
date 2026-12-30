@@ -697,7 +697,9 @@ pub struct Workspace {
     /// sidebar re-mounts (workspace switches).
     history_choices: crate::features::history::Choices,
     /// The Projects pane, shown while the saved dock is `LayoutTool::Projects`.
-    sidebar_projects: Option<(Entity<ProjectsView>, Subscription)>,
+    /// The pane, its events subscription and the root subscription
+    /// ([`Self::reroot_projects`] keeps it on the shown workspace's root).
+    sidebar_projects: Option<(Entity<ProjectsView>, Subscription, Subscription)>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,

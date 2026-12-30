@@ -291,20 +291,46 @@ impl ProjectsView {
     /// memory until the first change writes the workspace's own file. `None`
     /// without a workspace of this computer: the unavailable pane.
     pub fn new(root: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let Some(root) = root else {
-            return Self::with_store(None, cx);
-        };
-        let found = store::resolve(&root);
-        let blank = found.source == Source::Blank;
-        let opened = if blank {
-            Store::in_memory()
-        } else {
-            Store::open(found.path)
-        };
-        let mut this = Self::with_store(opened.ok(), cx);
-        this.root = Some(root);
-        this.blank = blank && this.store.is_some();
+        let mut this = Self::with_store(None, cx);
+        this.reroot(root, cx);
         this
+    }
+
+    /// Keep the files of another workspace: the pane opens the database
+    /// [`store::resolve`] picks for `root` (or starts blank), as [`Self::new`]
+    /// does, dropping the list, expansion and selection of the last one.
+    pub fn reroot(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        let found = root.as_deref().map(store::resolve);
+        let blank = found
+            .as_ref()
+            .is_some_and(|found| found.source == Source::Blank);
+        self.store = match found {
+            Some(_) if blank => Store::in_memory().ok(),
+            Some(found) => Store::open(found.path).ok(),
+            None => None,
+        };
+        self.root = root;
+        self.blank = blank && self.store.is_some();
+        self.expanded.clear();
+        self.selected = None;
+        self.editing = None;
+        self.drag_over = None;
+        self.reload(cx);
+    }
+
+    /// The workspace whose files the pane keeps (`None`: the unavailable
+    /// pane, over no workspace of this computer).
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    /// The names of the main tasks listed (for tests of the workspace dock).
+    #[cfg(test)]
+    pub fn listed_projects(&self) -> Vec<String> {
+        self.tree
+            .iter()
+            .map(|project| project.name.clone())
+            .collect()
     }
 
     /// The pane over a store already open (`None`: the unavailable pane).
@@ -2777,6 +2803,52 @@ mod tests {
             cx.update(|window, cx| window.notifications(cx).len()),
             toasts + 1,
             "the failure is said once"
+        );
+        clean();
+    }
+
+    /// A pick that fails to open changes no file: the previous record, the
+    /// local database, the picked file and the folder's listing all stay,
+    /// and the list stays (S4).
+    #[gpui::test]
+    fn a_pick_that_fails_to_open_changes_no_file(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("pick-fails");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let record = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::FILE);
+        std::fs::write(&record, gentle_core::tasks_db_path::to_text(&local)).unwrap();
+        let listing = |dir: &std::path::Path| -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    (entry.file_name(), bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let garbage = root.join("not-a-db.db");
+        std::fs::write(&garbage, b"not a database at all").unwrap();
+        let (view, cx) = workspace_pane(&root, cx);
+        let before = listing(&root.join(gentle_core::tasks_db_path::FOLDER));
+        pick(&view, garbage.clone(), cx);
+        assert_eq!(rows(&view, cx), ["Local"]);
+        assert_eq!(recorded(&root), Some(local));
+        assert_eq!(
+            listing(&root.join(gentle_core::tasks_db_path::FOLDER)),
+            before,
+            "the folder's files are as they were"
+        );
+        assert_eq!(
+            std::fs::read(&garbage).unwrap(),
+            b"not a database at all",
+            "the picked file is as it was"
         );
         clean();
     }

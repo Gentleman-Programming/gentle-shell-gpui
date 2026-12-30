@@ -49,23 +49,23 @@ impl Workspace {
         } else if self.sidebar_memory_active {
             self.sidebar_memory
                 .as_ref()
-                .map(|(view, _)| view.clone().into())
+                .map(|(view, ..)| view.clone().into())
         } else if self.sidebar_agents_active {
             self.sidebar_agents
                 .as_ref()
-                .map(|(view, _)| view.clone().into())
+                .map(|(view, ..)| view.clone().into())
         } else if self.projects_docked() {
             self.sidebar_projects
                 .as_ref()
-                .map(|(view, _)| view.clone().into())
+                .map(|(view, ..)| view.clone().into())
         } else {
             self.sidebar.clone().map(Into::into)
         }
     }
 
-    /// Build the Projects pane for the shown workspace's root, once, and
-    /// dock it ([`Self::mount_projects`]). Its list lives in that folder
-    /// (`.gentle-shell/project-tasks.db`); a workspace whose tab works on
+    /// Build the Projects pane for the shown workspace's root and dock it
+    /// ([`Self::mount_projects`]). Its list lives in that folder
+    /// (`.project-tasks/project-tasks.db`); a workspace whose tab works on
     /// another machine gets the unavailable pane, since its files are there.
     pub(super) fn ensure_sidebar_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_projects.is_some() {
@@ -79,8 +79,10 @@ impl Workspace {
     /// Dock the Projects pane `view`, wired to the workspace as
     /// [`Self::ensure_sidebar_projects`] mounts it: "Open folder" shows the
     /// workspace of that folder ([`Self::show_folder`]), an image asked from
-    /// a file a note asks for opens in a file pane ([`Self::notes_file_path`]) and a note's
+    /// file a note asks for opens in a file pane ([`Self::notes_file_path`]) and a note's
     /// dialog becomes the workspace's modal ([`Self::show_project_notes`]).
+    /// The pane keeps the files of the workspace on screen: it is re-rooted
+    /// on every root change (`WorkspaceEvent::RootChanged`).
     pub(super) fn mount_projects(
         &mut self,
         view: Entity<ProjectsView>,
@@ -116,7 +118,32 @@ impl Workspace {
                 }
             },
         );
-        self.sidebar_projects = Some((view, subscription));
+        // Replaced (and so dropped) with the pane, so re-rooting doesn't
+        // pile up subscriptions.
+        let rooted = cx.subscribe_self(|this, event: &WorkspaceEvent, cx| {
+            if let WorkspaceEvent::RootChanged(root) = event {
+                this.reroot_projects(root, cx);
+            }
+        });
+        self.sidebar_projects = Some((view, subscription, rooted));
+    }
+
+    /// Point the docked Projects pane at the files of the workspace now
+    /// shown, rooted at `root`: nothing while its root is already that one,
+    /// and no workspace (`None`) for one whose tab works on another machine:
+    /// the unavailable pane, since its files are there.
+    fn reroot_projects(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let Some((pane, _, _)) = &self.sidebar_projects else {
+            return;
+        };
+        let root = self
+            .focused_machine(cx)
+            .is_none()
+            .then(|| root.to_path_buf());
+        if pane.read(cx).root() == root.as_deref() {
+            return;
+        }
+        pane.update(cx, |pane, cx| pane.reroot(root, cx));
     }
 
     /// The Notes dialog `view` of the node `id` of the Projects pane `pane`,
@@ -1877,7 +1904,7 @@ mod projects_dock_tests {
                 let view = ws
                     .sidebar_projects
                     .as_ref()
-                    .map(|(view, _)| view.clone())
+                    .map(|(view, ..)| view.clone())
                     .unwrap();
                 view.update(cx, |_, cx| {
                     cx.emit(ProjectsEvent::OpenFolder(folder.clone()))
@@ -1899,6 +1926,80 @@ mod projects_dock_tests {
             LayoutTool::Projects
         );
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// A workspace root under the OS temp directory whose own database
+    /// holds one main task, `name`.
+    fn rooted(name: &str) -> PathBuf {
+        let root = scratch(&format!("docked-{name}"));
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        Store::open(local).unwrap().add_project(name, None).unwrap();
+        root
+    }
+
+    /// The docked pane's main tasks.
+    fn list_at(pane: &Entity<ProjectsView>, cx: &mut VisualTestContext) -> Vec<String> {
+        pane.read_with(cx, |pane, _| pane.listed_projects())
+    }
+
+    /// The docked pane, once docked.
+    fn docked_pane(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<ProjectsView> {
+        workspace
+            .read_with(cx, |ws, _| {
+                ws.sidebar_projects.as_ref().map(|(view, ..)| view.clone())
+            })
+            .unwrap_or_else(|| panic!("the Projects pane is docked"))
+    }
+
+    /// The pane follows the shown workspace: after a switch, a re-root and
+    /// "Open folder", the dock shows the list of the root on screen (S1).
+    #[gpui_kit::test]
+    fn the_docked_pane_follows_the_shown_workspace(cx: &mut TestAppContext) {
+        let alpha = rooted("Alpha");
+        let beta = rooted("Beta");
+        let spaces = vec![
+            super::super::Space::new("a".into(), alpha.clone()),
+            super::super::Space::new("b".into(), beta.clone()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let pane = docked_pane(&workspace, &mut cx);
+        assert_eq!(list_at(&pane, &mut cx), ["Alpha"]);
+
+        // A switch to the other workspace.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(list_at(&pane, &mut cx), ["Beta"], "after a switch");
+
+        // The shown workspace points at another folder.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_root(alpha.clone(), cx)));
+        cx.run_until_parked();
+        assert_eq!(list_at(&pane, &mut cx), ["Alpha"], "after set_root");
+
+        // "Open folder" on a folder without a workspace shows it as a new one.
+        cx.update(|_, cx| {
+            pane.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenFolder(beta.clone())))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.root()),
+            crate::features::workspaces::root_key(beta.clone())
+        );
+        assert_eq!(list_at(&pane, &mut cx), ["Beta"], "after Open folder");
+        for dir in [alpha, beta] {
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// An image a note asks for opens as a file in the image pane: its bytes
@@ -1925,7 +2026,7 @@ mod projects_dock_tests {
                 let view = ws
                     .sidebar_projects
                     .as_ref()
-                    .map(|(view, _)| view.clone())
+                    .map(|(view, ..)| view.clone())
                     .unwrap();
                 view.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenImage(PNG.to_vec())));
             })
@@ -1970,7 +2071,7 @@ mod projects_dock_tests {
                 let view = ws
                     .sidebar_projects
                     .as_ref()
-                    .map(|(view, _)| view.clone())
+                    .map(|(view, ..)| view.clone())
                     .unwrap();
                 view.update(cx, |_, cx| {
                     cx.emit(ProjectsEvent::OpenFile {
@@ -2150,7 +2251,7 @@ mod projects_dock_tests {
                 Some((Overlay::ProjectNotes(view), _)) => view.clone(),
                 _ => panic!("the Notes dialog is the overlay"),
             };
-            let pane = ws.sidebar_projects.as_ref().map(|(view, _)| view.clone());
+            let pane = ws.sidebar_projects.as_ref().map(|(view, ..)| view.clone());
             (dialog, pane)
         });
         (dialog, pane.expect("the Projects pane is docked"))

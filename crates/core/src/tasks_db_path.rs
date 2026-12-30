@@ -20,15 +20,21 @@ struct Recorded {
 }
 
 /// The path `text` records. An empty body (a missing file) is `Ok(None)`;
-/// anything else is a JSON object with a `path`, or an error saying what is
-/// wrong with it.
+/// anything else is a JSON object with an absolute `path`, or an error
+/// saying what is wrong with it.
 pub fn parse(text: &str) -> Result<Option<PathBuf>, String> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str::<Recorded>(text)
-        .map(|recorded| Some(recorded.path))
-        .map_err(|error| format!("{FILE} isn't a path record: {error}"))
+    let recorded = serde_json::from_str::<Recorded>(text)
+        .map_err(|error| format!("{FILE} isn't a path record: {error}"))?;
+    if !recorded.path.is_absolute() {
+        return Err(format!(
+            "{FILE} records a relative path: {}",
+            recorded.path.display()
+        ));
+    }
+    Ok(Some(recorded.path))
 }
 
 /// The file's text for `path`, as [`parse`] reads it back.
@@ -47,6 +53,14 @@ mod tests {
     fn an_empty_body_records_no_path() {
         assert_eq!(parse(""), Ok(None));
         assert_eq!(parse("  \n"), Ok(None));
+    }
+
+    #[test]
+    fn a_relative_path_is_refused() {
+        let Err(error) = parse(r#"{"path": "elsewhere/project-tasks.db"}"#) else {
+            panic!("a relative path reads as a record");
+        };
+        assert!(error.contains(FILE), "{error}");
     }
 
     #[test]
