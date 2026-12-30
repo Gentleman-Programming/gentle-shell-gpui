@@ -8375,9 +8375,10 @@ fn asked(client: &Connection) -> pi_rpc::remote::PairingRequest {
 }
 
 /// Revoking a paired device stops the program it runs here, with what that
-/// started: its connection closes, as when it leaves.
+/// started, and closes its streams to this machine's ports: its connection
+/// closes, as when it leaves.
 #[test]
-fn a_revoked_devices_exec_is_stopped_with_what_it_started() {
+fn a_revoked_devices_exec_is_stopped_with_what_it_started_and_its_streams_close() {
     use pi_rpc::remote::{Identity, PairingLink};
 
     let scratch = Scratch::new("execrevoke");
@@ -8414,9 +8415,19 @@ fn a_revoked_devices_exec_is_stopped_with_what_it_started() {
         .unwrap();
     appears(&project.join("child.pid"));
     appears(&project.join("sh.pid"));
+    let page = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = page.local_addr().unwrap().port();
+    phone.send(&relay::tcp_open("s1", port)).unwrap();
+    next(&phone, "tcp_opened");
+    let (mut stream, _) = page.accept().unwrap();
     client.send(&relay::revoke(&identity.public_key())).unwrap();
     stopped_soon(&project.join("sh.pid"));
     stopped_soon(&project.join("child.pid"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let read = std::io::Read::read(&mut stream, &mut [0; 1]);
+    assert_eq!(read.unwrap(), 0, "the stream closed");
     drop(phone);
 }
 
@@ -8466,7 +8477,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "answerListed": true, "engram": true, "files": true, "login": true, "theme": true,
+        "answerListed": true, "engram": true, "files": true, "login": true, "tcp": true, "theme": true,
         "holdsAsleep": true,
         "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);

@@ -368,7 +368,8 @@ fn received(client: &Connection, stream: &str, len: usize) -> Vec<u8> {
 #[test]
 fn the_owner_streams_bytes_both_ways_exactly() {
     let scratch = Scratch::new("echo");
-    let (client, _) = scratch.client();
+    let (client, hello) = scratch.client();
+    assert!(plain::runs_tcp(&hello), "{hello}");
     let echoing = stub(echo);
     let stream = open(&client, "o1", echoing.port);
 
@@ -952,9 +953,10 @@ fn dial_tailnet(port: u16) -> (Connection, Value) {
 
 /// Someone let in over the tailnet only by `--tailnet-allow-identified` is
 /// refused streams, naming what each refusal is about, nothing it asked for
-/// connects; the owner over the tailnet may.
+/// connects, and its `hello` says nothing of them; the owner over the tailnet
+/// may, and its `hello` says so.
 #[test]
-fn only_the_owner_opens_ports() {
+fn only_the_owner_opens_ports_and_is_told_so() {
     let scratch = Scratch::new("owner");
     let tailscale = stand_in_tailscale(&scratch);
     let tailnet = free_port();
@@ -968,7 +970,8 @@ fn only_the_owner_opens_ports() {
     let echoing = stub(echo);
 
     tailnet_caller(&scratch, 8);
-    let (stranger, _) = dial_tailnet(tailnet);
+    let (stranger, hello) = dial_tailnet(tailnet);
+    assert_eq!(hello.get("tcp"), None, "{hello}");
     let ports = "only this machine's owner may open its ports";
     for (message, about) in [
         (
@@ -1000,7 +1003,8 @@ fn only_the_owner_opens_ports() {
 
     // The owner over the tailnet may.
     tailnet_caller(&scratch, 7);
-    let (owner, _) = dial_tailnet(tailnet);
+    let (owner, hello) = dial_tailnet(tailnet);
+    assert!(plain::runs_tcp(&hello), "{hello}");
     let stream = open(&owner, "o1", echoing.port);
     send(&owner, &stream, b"mine");
     assert_eq!(received(&owner, &stream, 4), b"mine");

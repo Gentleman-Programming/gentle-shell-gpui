@@ -540,7 +540,10 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         }),
         assignment_writes: Mutex::default(),
         counter: AtomicU64::new(0),
-        pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
+        pairing: Mutex::new(Pairing::load(
+            &paths.dir,
+            hello_to(Via::Paired, has_terminals),
+        )),
         tailnet: Mutex::new(Tailnet {
             switch,
             allow_identified: options.allow_identified,
@@ -669,9 +672,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
 
 /// The `hello` the server answers every client with: its version, what it
 /// does (`terminals`: whether it has terminals) and the system it runs on.
-/// Its pairing host answers paired devices with it as it is (`pairing.rs`);
-/// the other clients' adds the machine list's role and this run's id, which
-/// a paired device may not read.
+/// Its pairing host answers paired devices with it ([`hello_to`]) as it is
+/// (`pairing.rs`); the other clients' adds the machine list's role and this
+/// run's id, which a paired device may not read.
 pub fn hello(terminals: bool) -> Value {
     let mut hello = plain::hello();
     hello["server"] = json!(crate::VERSION);
@@ -704,6 +707,17 @@ pub fn hello(terminals: bool) -> Value {
     // (plain::redirection_guarded): the app starts one without it.
     if pi_rpc::redirection_guard() {
         hello["redirectionGuard"] = json!(true);
+    }
+    hello
+}
+
+/// [`hello`] to a client that came in as `via`, with what only who may run
+/// programs here is told: that it opens this machine's ports to them
+/// (plain::runs_tcp).
+fn hello_to(via: Via, terminals: bool) -> Value {
+    let mut hello = hello(terminals);
+    if via.runs_programs() {
+        hello["tcp"] = json!(true);
     }
     hello
 }
@@ -2212,9 +2226,9 @@ impl Server {
             return;
         }
         #[cfg(unix)]
-        let mut hello = self::hello(self.terminals.is_some());
+        let mut hello = hello_to(via, self.terminals.is_some());
         #[cfg(not(unix))]
-        let mut hello = self::hello(false);
+        let mut hello = hello_to(via, false);
         let role = wire::machine_list(self.role.lock().unwrap().list());
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
@@ -6445,7 +6459,10 @@ mod tests {
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
+            pairing: Mutex::new(Pairing::load(
+                &paths.dir,
+                hello_to(Via::Paired, has_terminals),
+            )),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
