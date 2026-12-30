@@ -125,6 +125,10 @@ test('Approve and Deny say what happened in the same language', async () => {
   const late = worker({ remembered: 'es', answer: { ok: false, status: 409, body: { error: 'that question was answered or replaced; open the session' } } });
   await late.click('approve', waiting);
   assert.equal(late.shown[0].body, 'Sin responder: esa pregunta ya se respondió o se reemplazó. Ábrela para responder.');
+  // And of a machine out of reach (`hub.rs`), whatever its name.
+  const away = worker({ remembered: 'es', answer: { ok: false, status: 502, body: { error: 'mac $& is not reachable' } } });
+  await away.click('approve', waiting);
+  assert.equal(away.shown[0].body, 'Sin responder: mac $& no está disponible. Ábrela para responder.');
   const english = worker({ answer: new Error('offline') });
   await english.click('deny', waiting);
   assert.equal(english.shown[0].body, 'Not answered: the host could not be reached. Open it to answer.');

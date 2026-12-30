@@ -2791,6 +2791,12 @@ test('changing the language keeps no Command center action in the previous one',
   await settle();
   go('#/');
   assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
+  // Choosing what it already reads in changes no words, so the action stays.
+  go('#/settings');
+  await languageButton(root, 'system').click();
+  await languageButton(root, 'en').click();
+  go('#/');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
   go('#/settings');
   await languageButton(root, 'es').click();
   go('#/');

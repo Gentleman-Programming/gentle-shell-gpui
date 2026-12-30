@@ -154,6 +154,8 @@ const SERVER_ERRORS = [
   [/^the agent exited with code (-?\d+)$/, (m) => ui('server_agent_exited', { code: m[1] })],
   [/^the agent was stopped by a signal$/, () => ui('server_agent_signal')],
   [/^the agent's output ended$/, () => ui('server_agent_output')],
+  [/^the server stopped$/, () => ui('server_stopped')],
+  [/^Changes are unavailable for this session$/, () => ui('server_no_changes')],
   [/^(.+) is not reachable$/, (m) => ui('server_unreachable', { name: m[1] })],
   [/^(.+) did not send the session$/, (m) => ui('server_no_session', { name: m[1] })],
   [/^(.+) is not offered to the phone$/, (m) => ui('server_not_offered', { method: m[1] })],
@@ -7641,8 +7643,9 @@ function languageSection() {
       class: 'srow', type: 'button', role: 'radio', 'aria-checked': String(code === chosen), 'data-key': `lang-${code}`,
       onclick: () => {
         languageKept = saveLanguage(code);
+        const before = botLang;
         useLanguage(code);
-        state.latest.clear(); // the Inbox's summaries are in the language before
+        if (botLang !== before) state.latest.clear(); // the Inbox's summaries are in the language before
         route();
       },
     }, h('b', {}, code === SYSTEM_LANGUAGE ? ui('language_system') : languageName(code)), code === chosen ? icon('check', 'go') : null))),

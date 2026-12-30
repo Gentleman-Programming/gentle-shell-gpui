@@ -473,3 +473,19 @@ test('the review’s own words come from the catalog in the page', (t) => {
   const english = surface(reviewSnap(), { ui: words('en'), send: async () => {} });
   assert.equal(reviewSend(english).textContent, 'Send decisions');
 });
+
+test('a review says what happened to each file, and what was decided, in the language in use', (t) => {
+  withDom(t);
+  const files = [
+    { path: 'plain.rs', hunks: [{ lines: ['+a'], decision: 'accepted' }, { lines: ['+b'], decision: 'rejected' }, { lines: ['+c'], decision: 'later' }] },
+    ...['added', 'modified', 'deleted', 'renamed', 'copied'].map((status) => ({ path: `${status}.rs`, status, before: 'x', after: 'y' })),
+  ];
+  const drawn = (code) => surface({ id: 'r3', version: 1, kind: 'review', title: 'Review', closed: false, spec: { files } }, { ui: words(code) });
+  const said = (card, name) => ofClass(card, name).map((n) => n.textContent);
+  const spanish = drawn('es');
+  assert.deepEqual(said(spanish, 'rv-status'), ['modificado', 'agregado', 'modificado', 'eliminado', 'renombrado', 'copied']);
+  assert.deepEqual(said(spanish, 'decision'), ['aceptado', 'rechazado', 'later']);
+  const english = drawn('en');
+  assert.deepEqual(said(english, 'rv-status'), ['modified', 'added', 'modified', 'deleted', 'renamed', 'copied']);
+  assert.deepEqual(said(english, 'decision'), ['accepted', 'rejected', 'later']);
+});

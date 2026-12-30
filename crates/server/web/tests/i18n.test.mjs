@@ -96,6 +96,8 @@ test('known server-made messages read in the phone\'s language; any other is sho
   assert.equal(serverError("the server's folder has no UTF-8 path to give the agent"), 'la carpeta del servidor no tiene una ruta UTF-8 que se le pueda dar al agente');
   assert.equal(serverError("the default profile's routing is refreshed on the computer only"), 'El enrutamiento del perfil predeterminado solo se actualiza en la computadora.');
   assert.equal(serverError('The provider returned an error'), 'El proveedor devolvió un error');
+  assert.equal(serverError('the server stopped'), 'el servidor se detuvo');
+  assert.equal(serverError('Changes are unavailable for this session'), 'Los cambios no están disponibles en esta sesión');
   assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
   assert.equal(serverError(undefined), '');
   useTexts(english);

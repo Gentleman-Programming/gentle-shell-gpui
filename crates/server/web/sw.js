@@ -85,6 +85,7 @@ const TEXTS = {
     push_unreachable: 'the host could not be reached',
     push_not_answered: 'Not answered: {error}. Open it to answer.',
     push_question_gone: 'that question was already answered or replaced',
+    push_machine_unreachable: '{name} is not reachable',
   },
   es: {
     push_waiting: 'Te necesita',
@@ -98,6 +99,7 @@ const TEXTS = {
     push_unreachable: 'no se pudo conectar con el anfitrión',
     push_not_answered: 'Sin responder: {error}. Ábrela para responder.',
     push_question_gone: 'esa pregunta ya se respondió o se reemplazó',
+    push_machine_unreachable: '{name} no está disponible',
   },
 };
 
@@ -131,6 +133,8 @@ function localBody(data, words) {
 
 // The host's words for an answer that came too late (`hub.rs` `approve`).
 const QUESTION_GONE = 'that question was answered or replaced; open the session';
+// And for a machine it can't reach.
+const MACHINE_UNREACHABLE = /^(.+) is not reachable$/;
 
 const sessionUrl = (data) => new URL(`./#/s/${encodeURIComponent(data.machine)}/${encodeURIComponent(data.session)}`, scope).href;
 
@@ -187,6 +191,7 @@ self.addEventListener('notificationclick', (event) => {
       const words = await texts();
       if (unreachable) failed = words.push_unreachable;
       else if (failed === QUESTION_GONE) failed = words.push_question_gone;
+      else failed = String(failed).replace(MACHINE_UNREACHABLE, (_, name) => words.push_machine_unreachable.replace('{name}', () => name));
       await self.registration.showNotification(data.title || 'Gentle Shell', {
         body: failed ? words.push_not_answered.replace('{error}', () => failed) : event.action === 'approve' ? words.approved : words.denied,
         tag: `${data.machine}\n${data.session}`,

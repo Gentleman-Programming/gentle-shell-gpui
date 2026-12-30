@@ -25,6 +25,18 @@ const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` 
 // `ctx.ui`, and a text it has none for reads as its name, as in the app.
 const word = (ctx, name, vars) => (typeof ctx.ui === 'function' ? ctx.ui(name, vars) : name);
 
+// What a review says of a file or a hunk (`genui/review.rs`); any other word is
+// shown as received.
+const REVIEW_WORDS = {
+  added: (ctx) => word(ctx, 'review_added'),
+  modified: (ctx) => word(ctx, 'review_modified'),
+  deleted: (ctx) => word(ctx, 'review_deleted'),
+  renamed: (ctx) => word(ctx, 'review_renamed'),
+  accepted: (ctx) => word(ctx, 'review_was_accepted'),
+  rejected: (ctx) => word(ctx, 'review_was_rejected'),
+};
+const reviewWord = (ctx, said) => (Object.hasOwn(REVIEW_WORDS, said) ? REVIEW_WORDS[said](ctx) : str(said));
+
 // A `gentle_ui` result's surface: its id, version, kind, title and spec.
 export function snapshotOf(details) {
   const id = typeof details?.id === 'string' ? details.id : '';
@@ -915,13 +927,13 @@ function reviewView(snap, ctx) {
       const hunks = arr(f.hunks);
       const body = hunks.length
         ? hunks.map((hk, at) => [hk.header ? h('p', { class: 'hunk-head' }, str(hk.header)) : null,
-          hk.decision ? h('p', { class: `decision ${hk.decision}` }, str(hk.decision)) : null,
+          hk.decision ? h('p', { class: `decision ${hk.decision}` }, reviewWord(ctx, hk.decision)) : null,
           diffBlock(arr(hk.lines).map(hunkLine)),
           hk.note ? h('p', { class: 'note' }, str(hk.note)) : null,
           live && identified(hk) && !hk.applied ? toggle(f, at, hk) : null])
         : diffBlock(lineDiff(f.before, f.after).filter((l, i, all) => l.kind !== 'ctx' || all.slice(Math.max(0, i - 2), i + 3).some((x) => x.kind !== 'ctx')));
       return h('details', { class: 'rv-file', open: true },
-        h('summary', {}, h('span', { class: `rv-status ${f.status || 'modified'}` }, str(f.status || 'modified')), h('span', { class: 'rv-path' }, str(f.path))),
+        h('summary', {}, h('span', { class: `rv-status ${f.status || 'modified'}` }, reviewWord(ctx, f.status || 'modified')), h('span', { class: 'rv-path' }, str(f.path))),
         body);
     }),
     live ? [error, send] : null);
