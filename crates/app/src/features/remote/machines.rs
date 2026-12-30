@@ -3445,7 +3445,7 @@ pub fn this_machine(cx: &App) -> Option<State> {
 
 /// Put this machine first in the list as `state`, never reached: what local
 /// tabs do with its server in that state, without starting one.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn set_this_machine(state: State, cx: &mut App) {
     let list = &mut cx.global_mut::<Remote>().machines.list;
     list.retain(|machine| !machine.saved.is_this_machine());
@@ -3691,7 +3691,7 @@ pub fn serves(served: Option<&str>, cx: &App) -> bool {
 /// Put this machine first in the list, connected over `connection` to the
 /// server the app ships and having listed `sessions`: what a local tab asks
 /// its server goes there.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionInfo>, cx: &mut App) {
     set_this_machine(State::Connected, cx);
     let machine = &mut cx.global_mut::<Remote>().machines.list[0];

@@ -1747,6 +1747,78 @@ pub(super) mod tests {
         });
     }
 
+    /// A tab not built yet knows a failure only from what its server lists.
+    #[gpui::test]
+    fn compact_unbuilt_split_failure_takes_priority_over_a_reminder(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::compact_unbuilt_split_failure_takes_priority_over_a_reminder",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, _, _) = covered_agent(cx);
+        let dir =
+            std::env::temp_dir().join(format!("gentle-unbuilt-unread-{}", std::process::id()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                ws.activate(1, window, cx);
+                let mut saved = ws.snapshot(cx).workspaces[0].tabs.remove(0);
+                let PaneTree::Split { first, second, .. } = &mut saved.layout else {
+                    panic!("the tab is split");
+                };
+                for (leaf, served) in [(first, "broken"), (second, "fine")] {
+                    let PaneTree::Leaf(pane) = leaf.as_mut() else {
+                        panic!("each side is one pane");
+                    };
+                    pane.served = Some(served.into());
+                }
+                saved.focused = 0;
+                ws.spaces[0].tabs[0].state = TabState::Unbuilt(saved);
+            });
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Tcp(stream),
+            "this-machine".into(),
+        )
+        .unwrap();
+        let broken = pi_rpc::remote::relay::SessionInfo {
+            activity: Some(pi_rpc::remote::relay::Activity::Error),
+            error: Some("boom".into()),
+            ..pi_rpc::remote::relay::SessionInfo::named("broken", "broken")
+        };
+        let fine = pi_rpc::remote::relay::SessionInfo::named("fine", "fine");
+        cx.update(|window, cx| {
+            let store = dir.join("settings.json");
+            crate::features::remote::load(Some(store), Some(dir.join("remote")), false, cx);
+            crate::features::remote::serve_this_machine(connection, vec![broken, fine], cx);
+            workspace.update(cx, |ws, cx| {
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_none());
+
+        // The healthy pane still shows the reminder once it holds the focus.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let TabState::Unbuilt(saved) = &mut ws.spaces[0].tabs[0].state else {
+                    panic!("the tab stays unbuilt");
+                };
+                saved.focused = 1;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Issue #586 (review): only a run that finished is finished. A backend
     /// that dies mid-run and a run the person stopped leave no mark, whether
     /// or not the window saw them running; a run that settles does.

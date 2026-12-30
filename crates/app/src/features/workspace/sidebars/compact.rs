@@ -219,6 +219,7 @@ impl Workspace {
                                     pane.running,
                                     pane.needs_you,
                                     pane.done_unseen || (marked && tab.pane == Some(id)),
+                                    self.pane_failed(id, cx),
                                 ))
                             })
                             .collect(),
@@ -231,19 +232,19 @@ impl Workspace {
                                 let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
                                 let unread = marked && leaf == saved.focused.min(tab.panes - 1);
-                                (None, title, pane.kind, false, needs_you, unread)
+                                let failed = saved_failed(pane, cx);
+                                (None, title, pane.kind, false, needs_you, unread, failed)
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
+                    for (leaf, (pane, title, kind, running, needs_you, done_unseen, failed)) in
                         entries.into_iter().enumerate()
                     {
                         use gentle_core::tab_attention::{TabStatus, tab_status};
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
-                        let failed = pane.is_some_and(|id| self.pane_failed(id, cx));
                         // Keep the reminder, but never paint a failed tile or its outline green.
                         let done_unseen = done_unseen && !failed;
                         let color = match tab_status(needs_you, running, done_unseen) {

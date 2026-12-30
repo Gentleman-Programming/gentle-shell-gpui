@@ -2,7 +2,7 @@
 //! in place with its tabs (`accordion`), built from the shared pieces in
 //! `parts`. It acts through the same operations as the horizontal strip.
 
-use super::all_sessions::saved_needs_you;
+use super::all_sessions::{saved_failed, saved_needs_you};
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
