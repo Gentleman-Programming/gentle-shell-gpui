@@ -237,6 +237,24 @@ impl LaunchOptions {
     /// Prefer the user's Engram on the base PATH, falling back to the app's
     /// extra directories only when no independent copy is found.
     pub fn user_engram(&self) -> Option<PathBuf> {
+        self.engram_candidates().map(|(preferred, _)| preferred)
+    }
+
+    /// Only agents compare versions. Setup must still update the user's copy.
+    fn agent_engram(&self) -> Option<PathBuf> {
+        let (preferred, managed) = self.engram_candidates()?;
+        if let Some(managed) = managed
+            && which::which(&managed).is_ok()
+            && let Some(user_version) = engram_version(&preferred)
+            && engram_version(&managed).is_some_and(|version| version > user_version)
+        {
+            return Some(managed);
+        }
+        Some(preferred)
+    }
+
+    /// The normal choice and, only for an independent PATH copy, its alternative.
+    fn engram_candidates(&self) -> Option<(PathBuf, Option<PathBuf>)> {
         let exe = if cfg!(windows) {
             "engram.exe"
         } else {
@@ -246,8 +264,11 @@ impl LaunchOptions {
             .extra_path
             .iter()
             .filter(|dir| dir.is_absolute() && dir.ends_with("toolchain/bin"))
-            .find_map(|dir| dunce::canonicalize(dir.join(exe)).ok());
-        find_on_path_in(base_path, |path| {
+            .find_map(|dir| {
+                let bin = dir.join(exe);
+                dunce::canonicalize(&bin).ok().map(|real| (bin, real))
+            });
+        let user = find_on_path_in(base_path, |path| {
             // An empty or relative entry would let the working directory pick Engram.
             let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
             let path = std::env::join_paths(dirs).ok()?;
@@ -259,17 +280,20 @@ impl LaunchOptions {
             which::which_in_all("engram", Some(path), std::env::temp_dir())
                 .ok()?
                 .find(|candidate| {
-                    dunce::canonicalize(candidate).is_ok_and(|real| Some(&real) != managed.as_ref())
+                    dunce::canonicalize(candidate)
+                        .is_ok_and(|real| managed.as_ref().is_none_or(|(_, bin)| *bin != real))
                 })
-        })
-        .or_else(|| {
-            let dirs = self.extra_path.iter().filter(|dir| dir.is_absolute());
-            let path = std::env::join_paths(dirs).ok()?;
-            if path.is_empty() {
-                return None;
-            }
-            which::which_in("engram", Some(path), std::env::temp_dir()).ok()
-        })
+        });
+        if let Some(user) = user {
+            return Some((user, managed.map(|(bin, _)| bin)));
+        }
+        let dirs = self.extra_path.iter().filter(|dir| dir.is_absolute());
+        let path = std::env::join_paths(dirs).ok()?;
+        if path.is_empty() {
+            return None;
+        }
+        let fallback = which::which_in("engram", Some(path), std::env::temp_dir()).ok()?;
+        Some((fallback, None))
     }
 
     /// The ones set in this process.
@@ -283,6 +307,33 @@ impl LaunchOptions {
             extensions: EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
+}
+
+/// A failed, slow or non-release `engram version` cannot justify switching copies.
+fn engram_version(bin: &Path) -> Option<[u64; 3]> {
+    let mut probe = command(bin);
+    probe
+        .arg("version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    probe.current_dir("/");
+    #[cfg(windows)]
+    probe.current_dir(neutral_dir()?);
+    let (true, output) = output_within(&mut probe, Duration::from_secs(1))? else {
+        return None;
+    };
+    let word = output.lines().next()?.split_whitespace().last()?;
+    let mut parts = word.strip_prefix('v').unwrap_or(word).split('.');
+    let mut version = [0; 3];
+    for number in &mut version {
+        let part = parts.next()?;
+        if part.starts_with('+') || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
 }
 
 /// [`resolve_backend`] with `options` instead of this process's.
@@ -310,7 +361,7 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
     // select Engram without changing the priority of any other tool.
     if spec.bundled.is_none()
         && std::env::var_os("ENGRAM_BIN").is_none_or(|value| value.is_empty())
-        && let Some(bin) = options.user_engram()
+        && let Some(bin) = options.agent_engram()
     {
         spec.env.push(("ENGRAM_BIN".into(), bin.into_os_string()));
     }
@@ -3264,6 +3315,109 @@ mod managed_tests {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, value)| value.as_os_str())
+    }
+
+    #[test]
+    fn only_a_newer_managed_engram_wins_for_agents_not_setup() {
+        const CHILD: &str = "PI_RPC_ENGRAM_SELECTION_TEST";
+        let name = format!("engram{}", std::env::consts::EXE_SUFFIX);
+        if let Some(expected) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let user = root.join("user").join(&name);
+            let options = LaunchOptions {
+                extra_path: vec![root.join("toolchain/bin")],
+                ..Default::default()
+            };
+            assert_eq!(options.user_engram().as_ref(), Some(&user));
+            assert!(!user.with_extension("probed").exists());
+            let spec = resolve_backend_with(&root, &options).unwrap();
+            if expected.is_empty() {
+                assert_eq!(env_of(&spec, "ENGRAM_BIN"), None);
+            } else {
+                assert_eq!(env_of(&spec, "ENGRAM_BIN"), Some(expected.as_os_str()));
+            }
+            return;
+        }
+
+        // A real executable on Windows too: a .cmd would test a wrapper, not engram.exe.
+        let layout = layout("engram-selection");
+        let root = &layout.dir;
+        let user = root.join("user").join(&name);
+        let managed = root.join("toolchain/bin").join(&name);
+        let source = root.join("engram.rs");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(
+            &source,
+            r#"fn main() {
+                let exe = std::env::current_exe().unwrap();
+                std::fs::write(exe.with_extension("probed"), "").unwrap();
+                assert_eq!(std::env::args().nth(1).as_deref(), Some("version"));
+                let version = std::fs::read_to_string(exe.with_extension("version")).unwrap();
+                println!("engram {version}");
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("rustc")
+                .current_dir(root)
+                .arg(source)
+                .arg("-o")
+                .arg(&user)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let launcher = root.join("gentle-shell.cmd");
+        let check = |shell: &Path, explicit: &str, expected: &Path| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launch::managed_tests::only_a_newer_managed_engram_wins_for_agents_not_setup",
+                    "--nocapture",
+                ])
+                .current_dir(root)
+                .env_clear()
+                .env(CHILD, expected)
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env("SHELL", root.join("no-shell"))
+                .env("SystemRoot", root)
+                .env("GENTLE_SHELL_BIN", shell)
+                .env("ENGRAM_BIN", explicit)
+                .env("PATHEXT", ".EXE")
+                .env("PATH", user.parent().unwrap())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        check(&launcher, "", &user);
+        assert!(!user.with_extension("probed").exists());
+        std::fs::copy(&user, &managed).unwrap();
+        check(&launcher, "explicit-engram", Path::new(""));
+        check(&layout.shim, "", Path::new(""));
+        assert!(!user.with_extension("probed").exists());
+        assert!(!managed.with_extension("probed").exists());
+
+        for (outside, installed, expected) in [
+            ("3.9.0", "v3.10.0", &managed),
+            ("3.10.0", "3.9.0", &user),
+            ("3.10.0", "v3.10.0", &user),
+            ("dev", "3.10.0", &user),
+            ("3.9.0", "dev", &user),
+        ] {
+            std::fs::write(user.with_extension("version"), outside).unwrap();
+            std::fs::write(managed.with_extension("version"), installed).unwrap();
+            check(&launcher, "", expected);
+            for exe in [&user, &managed] {
+                let _ = std::fs::remove_file(exe.with_extension("probed"));
+            }
+        }
     }
 
     #[test]
