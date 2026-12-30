@@ -97,7 +97,7 @@ impl SessionView {
         if !self.backend.started || self.asleep {
             return;
         }
-        if self.transcript.items.is_empty() {
+        if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -320,7 +320,7 @@ impl SessionView {
     /// `/reload`: a fresh backend on the same conversation (picks up new
     /// extensions and settings); mid-turn it waits for the turn to end.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
             self.note(note, cx);
@@ -376,7 +376,7 @@ impl SessionView {
         }
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
-        } else if self.transcript.items.is_empty() {
+        } else if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = mode_switch(cx, mode);
@@ -419,13 +419,27 @@ impl SessionView {
     /// Restart the backend on the same conversation now, or, mid-turn or with
     /// a dialog open, once that settles (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
         } else {
             self.restart_backend(window, cx);
         }
+    }
+
+    /// Restart the backend if it waits for a turn or a dialog that is over;
+    /// whether it did.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let due = self.restart_due();
+        if due {
+            self.restart_backend(window, cx);
+        }
+        due
+    }
+
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1278,9 +1292,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1301,6 +1316,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {
