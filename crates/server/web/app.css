@@ -1053,7 +1053,10 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .pages-again { margin-top: var(--gap) }
 .pages-port { grid-template-columns: minmax(0, 7rem) minmax(0, 1fr) }
 .pages-port > .pages-machine, .pages-port > .err, .pages-port > .btn { grid-column: 1 / -1 }
-.pages-machine select { text-overflow: ellipsis }
+/* Safari keeps its own select under 44px, so its arrow is drawn here. */
+.pick { position: relative; display: block }
+.pick select { appearance: none; -webkit-appearance: none; padding-right: 44px; text-overflow: ellipsis }
+.pick svg { position: absolute; right: var(--inset); top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--muted) }
 .pages-foot { max-height: 50%; overflow-y: auto }
 .pages-foot > * { margin: 0; white-space: pre-line; overflow-wrap: anywhere }
 .pages-foot > p { padding-block: 0 }

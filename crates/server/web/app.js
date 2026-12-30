@@ -7269,7 +7269,7 @@ function pagesScreen() {
   const port = h('input', { ...text, inputmode: 'numeric', 'aria-describedby': 'pages-port-wrong' });
   const path = h('input', { ...text, placeholder: '/' });
   const where = h('select', {});
-  const machine = h('label', { class: 'field pages-machine', hidden: true }, h('span', { class: 'flabel' }, ui('details_machine')), where);
+  const machine = h('label', { class: 'field pages-machine', hidden: true }, h('span', { class: 'flabel' }, ui('details_machine')), h('span', { class: 'pick' }, where, icon('down', 'm')));
   const byHand = h('form', { class: 'gform pages-port', novalidate: true, 'aria-labelledby': 'pages-by-hand', onsubmit: (event) => {
     event.preventDefault();
     const typed = port.value.trim();
