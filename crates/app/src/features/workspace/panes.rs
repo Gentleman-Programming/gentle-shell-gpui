@@ -285,15 +285,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // Another machine's agent: its files, local servers and devices are
-        // there. A web page is the same from here.
+        // there. A page it serves opens through the owner's host, only when
+        // the person asks; a web page is the same from here.
         if session.read(cx).is_remote() {
             match event {
                 SessionEvent::OpenFile { .. } => {
                     self.refuse_for_remote(Some(session), window, cx);
                     return;
                 }
-                SessionEvent::OpenWeb(url) if gentle_core::web::loopback_url(url).is_some() => {
-                    self.refuse_for_remote(Some(session), window, cx);
+                SessionEvent::OpenWeb(url) if session.read(cx).is_its_machines(url) => {
+                    self.open_machine_page(id, session, url, window, cx);
                     return;
                 }
                 SessionEvent::AgentWeb(_)
@@ -318,6 +319,7 @@ impl Workspace {
                 // the last one.
                 let waited = pane.asked;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
+                let left = pane.conversation != conversation;
                 pane.conversation = conversation;
                 // Answered (here or from a paired device, also while it was out
                 // of reach): its notices are moot.
@@ -325,6 +327,9 @@ impl Workspace {
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
+                }
+                if left {
+                    self.stop_opening(|opening| opening.from.pane == id, cx);
                 }
                 if answered && self.read_notices_of(id, cx) {
                     cx.notify();

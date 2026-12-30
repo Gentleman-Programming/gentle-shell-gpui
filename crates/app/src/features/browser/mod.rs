@@ -31,6 +31,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::remote::MachinePage;
 use crate::shared::floating::{self, CardState, DragKind, Mode};
 use crate::shared::language;
 use crate::shared::pane::{PaneId, PaneItem, PaneKind};
@@ -123,10 +124,37 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
+/// The address of one use a page is being opened by, until it leaves it, and
+/// who is told then.
+#[derive(Clone, Default)]
+struct Opening {
+    once: Rc<std::cell::RefCell<Option<String>>>,
+    opened: Option<async_channel::Sender<()>>,
+}
+
+impl Opening {
+    fn forget(&self) {
+        self.once.take();
+    }
+
+    /// The page is at `url`. Where it went isn't told: a sign-in on the way
+    /// may carry the address in its own.
+    fn went_to(&self, url: &str) {
+        let left = |once: &String| once != url && gentle_core::web_browsers::is_web_url(url);
+        if self.once.borrow().as_ref().is_some_and(left) {
+            self.forget();
+            if let Some(opened) = &self.opened {
+                let _ = opened.try_send(());
+            }
+        }
+    }
+}
+
 /// What a page tells its browser card, when the card listens.
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    opening: Opening,
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -215,6 +243,11 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
             }
             wry::NewWindowResponse::Deny
         }),
+        None => builder,
+    };
+    let opening = relays.opening;
+    let builder = match opening.opened {
+        Some(_) => builder.with_on_page_load_handler(move |_, url| opening.went_to(&url)),
         None => builder,
     };
     match relays.escapes {
@@ -590,6 +623,9 @@ pub struct BrowserPanel {
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
+    /// The page of another machine it shows, opened from a link of one of its
+    /// sessions.
+    machine_page: Option<MachinePage>,
     /// The name an agent opened it with (`gentle-browser open --name`).
     name: Option<String>,
     /// An agent drives it: the header says so, and the page keeps running
@@ -624,6 +660,8 @@ pub struct BrowserPanel {
     _escapes: Task<()>,
     /// Pages the page opens in a new window: they load here.
     _popups: Task<()>,
+    /// Its page got to its own address ([`Self::open_machine_page`]).
+    _opened: Task<()>,
 }
 
 #[derive(Default)]
@@ -685,9 +723,11 @@ impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
         let (popups, popped) = async_channel::bounded::<String>(8);
+        let (opening, opened) = async_channel::bounded(1);
         let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(popups);
+            surface.follow_opening(opening);
             surface.relay_escape(escapes);
             surface
         });
@@ -708,9 +748,17 @@ impl BrowserPanel {
                 }
             }
         });
+        let opened = cx.spawn(async move |this, cx| {
+            while opened.recv().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             url,
             label,
+            machine_page: None,
             name: None,
             driven: false,
             repository: None,
@@ -735,6 +783,7 @@ impl BrowserPanel {
             focus: cx.focus_handle(),
             _escapes: escaped,
             _popups: popped,
+            _opened: opened,
         }
     }
 
@@ -1021,8 +1070,66 @@ impl BrowserPanel {
             self.surface
                 .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
+            self.machine_page = None;
             cx.notify();
         }
+    }
+
+    /// Show `page`, at `address`, opening it by `once`, which opens it one
+    /// time: that one is never shown, copied nor listed. Until the page is at
+    /// its address the card says only which it is.
+    pub(crate) fn open_machine_page(
+        &mut self,
+        page: MachinePage,
+        address: String,
+        once: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.surface.update(cx, |surface, cx| {
+            surface.open_once(once, address.clone(), cx)
+        });
+        self.url = address;
+        self.label = None;
+        self.editing = None;
+        self.address_field = None;
+        self.machine_page = Some(page);
+        cx.notify();
+    }
+
+    pub(crate) fn machine_page(&self) -> Option<&MachinePage> {
+        self.machine_page.as_ref()
+    }
+
+    /// `page` has `address` now: what this card had there is another's, so it
+    /// isn't called by its own any more.
+    pub(crate) fn address_taken(
+        &mut self,
+        page: &MachinePage,
+        address: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let server = |url| gentle_core::web::page_key(url).0;
+        if self
+            .machine_page
+            .as_ref()
+            .is_some_and(|own| !own.beside(page))
+            && server(&self.url) == server(address)
+        {
+            self.machine_page = None;
+            cx.notify();
+        }
+    }
+
+    /// Its address without its scheme, as the header and the list of pages
+    /// show it; empty until a page being opened is there.
+    pub(crate) fn address(&self, cx: &App) -> String {
+        if self.surface.read(cx).is_opening() {
+            return String::new();
+        }
+        self.url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_string()
     }
 
     /// Load what the page opened in a new window in its place; the header
@@ -1057,6 +1164,7 @@ impl BrowserPanel {
         self.surface
             .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
         self.url = url;
+        self.machine_page = None;
         self.label = label;
         self.address_field = None;
         cx.notify();
@@ -1150,6 +1258,9 @@ impl BrowserPanel {
     pub fn title(&self, cx: &App) -> String {
         if self.address_field.is_some() {
             return language::text(cx, "browser.new_page");
+        }
+        if let Some(page) = &self.machine_page {
+            return page.called();
         }
         match (&self.label, design_slug(&self.url)) {
             (Some(_), Some(slug)) => format!("Design · {slug}"),
@@ -1274,11 +1385,7 @@ impl BrowserPanel {
         } else {
             IconName::Globe
         };
-        let address = self
-            .url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .to_string();
+        let address = self.address(cx);
         let url = self.url.clone();
         let copied_url = self.url.clone();
         let editable = !self.driven && self.address_field.is_none();
@@ -2057,6 +2164,61 @@ mod tests {
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.url(), "https://example.com/next")
         });
+    }
+
+    /// The address of one use that opens another machine's page is forgotten
+    /// once the page left it, or the card did: hidden, in another profile or
+    /// on another page, it isn't opened by it again.
+    #[gpui::test]
+    fn an_address_of_one_use_is_forgotten_with_what_it_opened(cx: &mut TestAppContext) {
+        use gentle_core::browser::Profile;
+
+        const ONCE: &str = "https://h:8444/__gentle/open?code=secret";
+        const PAGE: &str = "https://h:8444/docs";
+        type Leave = fn(&mut BrowserPanel, &mut gpui_kit::Context<BrowserPanel>);
+        let left: [(Leave, &str); 5] = [
+            (
+                |panel, cx| {
+                    panel
+                        .surface
+                        .read(cx)
+                        .went_to("https://sign-in.dev/?to=secret")
+                },
+                PAGE,
+            ),
+            (|panel, cx| panel.hide(cx), PAGE),
+            (|panel, cx| panel.set_profile(Profile::Agent, cx), PAGE),
+            (
+                |panel, cx| panel.navigate("http://localhost/".into(), None, cx),
+                "http://localhost/",
+            ),
+            (
+                |panel, cx| panel.follow_popup("http://localhost/".into(), cx),
+                "http://localhost/",
+            ),
+        ];
+        cx.update(gpui_kit::init);
+        for (leave, url) in left {
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: "box".into(),
+                    port: 5173,
+                    path: "/docs".into(),
+                };
+                panel.open_machine_page(page, PAGE.into(), ONCE, cx);
+                assert_eq!((panel.url(), &*panel.address(cx)), (PAGE, ""));
+                assert_eq!(panel.title(cx), ":5173 · box");
+                panel.surface.read(cx).went_to(ONCE);
+                assert!(panel.surface.read(cx).is_opening(), "still on its way");
+                leave(panel, cx);
+                assert!(!panel.surface.read(cx).is_opening());
+                assert_eq!(panel.url(), url);
+                assert_eq!(panel.address(cx), url.split_once("://").unwrap().1);
+            });
+        }
     }
 
     /// An address the web view can't load (a dev command's

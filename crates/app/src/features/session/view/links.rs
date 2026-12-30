@@ -40,9 +40,11 @@ pub(super) fn on_link_click(
                 this.open_link_menu(url, position, window, cx)
             });
         } else if event.standard_click() || event.is_middle_click() {
+            // The window opens the pages of another machine.
+            let of_another = view.read_with(cx, |view, _| view.is_its_machines(url));
             if !gentle_core::web_browsers::is_web_url(url) {
                 cx.open_url(url);
-            } else if external::agent_pages(cx).outside() && !of_another_machine(&view, url, cx) {
+            } else if external::agent_pages(cx).outside() && !of_another.unwrap_or_default() {
                 external::open(url, cx);
             } else {
                 let url = url.to_string();
@@ -50,15 +52,6 @@ pub(super) fn on_link_click(
             }
         }
     }
-}
-
-/// `url` is a local address of the machine a remote tab runs on: outside the
-/// app it would open this computer's port. The window is asked, and refuses.
-fn of_another_machine(view: &WeakEntity<SessionView>, url: &str, cx: &App) -> bool {
-    gentle_core::web::loopback_url(url).is_some()
-        && view
-            .read_with(cx, |view, _| view.is_remote())
-            .unwrap_or_default()
 }
 
 impl SessionView {

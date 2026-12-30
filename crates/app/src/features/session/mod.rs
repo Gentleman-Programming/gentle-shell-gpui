@@ -905,6 +905,12 @@ impl SessionView {
         self.remote.is_some()
     }
 
+    /// `url` is a local address of the machine a remote tab runs on: here it
+    /// would open this computer's port.
+    pub(crate) fn is_its_machines(&self, url: &str) -> bool {
+        self.is_remote() && gentle_core::web::local_address(url).is_some()
+    }
+
     /// The machine a remote tab's session runs on.
     pub fn remote_machine(&self) -> Option<&str> {
         self.remote.as_ref().map(|at| at.machine_name.as_str())

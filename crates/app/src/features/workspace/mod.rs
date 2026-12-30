@@ -62,6 +62,7 @@ mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
+mod machine_pages;
 mod menu;
 mod overlays;
 mod panes;
@@ -716,6 +717,8 @@ pub struct Workspace {
     /// the rest wait in the title bar's instance tray.
     stages: Vec<Stage>,
     next_stage: u64,
+    /// The pages of other machines being opened, each until its link comes.
+    opening_pages: Vec<machine_pages::Opening>,
     /// Pages agents opened in the browser outside the app, so one a tool
     /// keeps printing opens there once.
     opened_outside: std::collections::HashSet<String>,
@@ -998,6 +1001,7 @@ impl Workspace {
             surge_runs: 0,
             stages: Vec::new(),
             next_stage: 1,
+            opening_pages: Vec::new(),
             opened_outside: Default::default(),
             canvas_outside: Default::default(),
             browser_dock_drag: None,

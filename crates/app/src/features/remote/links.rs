@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::Remote;
 use super::machines::{Machine, Machines, machine};
+use crate::shared::language;
 
 /// How long the host has to answer: it asks another machine for its page for
 /// up to 30 s, and Tailscale for its addresses.
@@ -20,12 +21,78 @@ const LINK_WAIT: Duration = Duration::from_secs(60);
 /// The host itself, as `replace` names it.
 const HOST: &str = "this";
 
+/// How the server's own text begins when the host shares no links, and what the
+/// one says that found nothing to replace: neither has a name of its own. The
+/// phone tells them so too (`crates/server/web/app.js`).
+const LINKS_OFF: &str = "links aren't shared from this machine";
+const REPLACE_GONE: &str = "leave --replace out";
+
+/// A page of another machine, as a local link of one of its sessions says it.
+#[derive(Clone, Debug)]
+pub(crate) struct MachinePage {
+    /// Its machine's key, and what the person calls it.
+    pub machine: String,
+    pub name: String,
+    pub port: u16,
+    /// Its query and fragment too.
+    pub path: String,
+}
+
+impl MachinePage {
+    /// Whether what `other` is on serves it too.
+    pub(crate) fn beside(&self, other: &Self) -> bool {
+        self.machine == other.machine && self.port == other.port
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.beside(other) && self.path == other.path
+    }
+
+    /// What it is called everywhere, as on the phone.
+    pub(crate) fn called(&self) -> String {
+        called(self.port, &self.name)
+    }
+}
+
+fn called(port: u16, machine: &str) -> String {
+    format!(":{port} · {machine}")
+}
+
+/// What `page`, one of [`NoLink::Full`]'s, is called.
+pub(crate) fn open_page_called(page: &PageAt, cx: &App) -> String {
+    let name = match &page.machine {
+        Some(machine) => name_of(machine, cx),
+        None => host_name(cx),
+    };
+    called(page.port, &name)
+}
+
+/// What the person calls the machine whose key is `key`: that, when it isn't
+/// in this app's list.
+fn name_of(key: &str, cx: &App) -> String {
+    let mut machines = super::get(cx)
+        .into_iter()
+        .flat_map(|remote| remote.machines());
+    let machine = machines.find(|machine| machine.saved.fingerprint == key);
+    match machine {
+        Some(machine) if machine.saved.is_this_machine() => {
+            language::text(cx, "settings.remote.this_machine")
+        }
+        Some(machine) => machine.saved.name.clone(),
+        None => key.to_string(),
+    }
+}
+
+fn host_name(cx: &App) -> String {
+    let host = super::get(cx).and_then(|remote| remote.host());
+    host.map_or_else(String::new, |host| name_of(host, cx))
+}
+
 /// The address that opens a page, once: whoever has it opens it, so it is
 /// never printed nor kept, only handed to what opens it.
 pub(crate) struct PageUrl(String);
 
 impl PageUrl {
-    #[cfg_attr(not(test), expect(dead_code, reason = "no screen opens one yet"))]
     pub(crate) fn into_string(self) -> String {
         self.0
     }
@@ -71,6 +138,36 @@ pub(crate) enum NoLink {
     Refused(String),
 }
 
+impl NoLink {
+    /// It in plain words, with what to do when there is something.
+    pub(crate) fn text(&self, cx: &App) -> String {
+        let key = match self {
+            Self::NoHost => "remote.page_link.no_host",
+            Self::HostAway => "remote.page_link.host_away",
+            Self::NotOffered => "remote.page_link.not_offered",
+            Self::Machine => "phone.ui.pages_reason_machine",
+            Self::Paired => "phone.ui.pages_reason_paired",
+            Self::OutOfReach => "phone.ui.pages_reason_out_of_reach",
+            Self::TooOld => "phone.ui.pages_reason_too_old",
+            Self::OwnPort => "phone.ui.pages_reason_own_port",
+            Self::NoAnswer => "phone.ui.pages_reason_no_answer",
+            Self::Busy => "phone.ui.pages_reason_busy",
+            Self::Late => "remote.page_link.late",
+            Self::Full(_) => "phone.ui.pages_full_title",
+            Self::Refused(why) if why.starts_with(LINKS_OFF) => "phone.ui.pages_off_body",
+            Self::Refused(why) if why.is_empty() => "remote.page_link.no_reason",
+            Self::Refused(why) => return why.clone(),
+        };
+        language::text(cx, key).replace("{host}", &host_name(cx))
+    }
+
+    /// The page that was to give its address up has none any more, or the
+    /// one asked for has its own.
+    pub(crate) fn nothing_replaced(&self) -> bool {
+        matches!(self, Self::Refused(why) if why.contains(REPLACE_GONE))
+    }
+}
+
 /// What the host's answer to a `page_link` says.
 pub(super) fn read(message: &Value) -> Made {
     if message["type"] == "page_link"
@@ -98,7 +195,6 @@ pub(super) fn read(message: &Value) -> Made {
 /// Ask the owner's host for a link to `path` on what the machine whose key is
 /// `machine` serves on `port`, in the place of the page at `replace` when
 /// given, one of [`NoLink::Full`]'s.
-#[cfg_attr(not(test), expect(dead_code, reason = "no screen asks for one yet"))]
 pub(crate) fn page_link(
     machine: &str,
     port: u16,
