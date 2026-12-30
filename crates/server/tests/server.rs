@@ -60,9 +60,17 @@ fi
 if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
+if [ -f trace-term ]; then
+  trap 'printf "term\n" >> "$GENTLE_SHELL_SERVER_DIR/agents.term"; exit 0' TERM
+fi
 if [ -f startup ]; then . ./startup; fi
 while IFS= read -r line; do
   case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
+  case "$line" in *'"type":"preserve_session"'*)
+    [ -f answers-preserve ] || continue
+    [ -d "$GENTLE_SHELL_SERVER_DIR" ] && printf 'preserved\n' >> "$GENTLE_SHELL_SERVER_DIR/agents.preserved"
+    exit 0 ;;
+  esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
@@ -14283,6 +14291,100 @@ fn an_attach_whose_state_fails_keeps_its_conversation() {
     let snapshot = attach_for_sweep(&client, &session);
     let messages = snapshot["messages"].as_array();
     assert!(messages.is_some_and(|m| !m.is_empty()), "{snapshot}");
+}
+
+/// What the stand-in said when it was told its session goes to sleep. An
+/// agent that answers the command has `answers-preserve` in its folder: it
+/// writes `preserved` and leaves on its own; any other ignores the command.
+fn preserved(scratch: &Scratch) -> String {
+    std::fs::read_to_string(state_dir(scratch).join("agents.preserved")).unwrap_or_default()
+}
+
+/// What the stand-in wrote when a signal stopped it, if `trace-term` was in
+/// its folder.
+fn signalled(scratch: &Scratch) -> String {
+    std::fs::read_to_string(state_dir(scratch).join("agents.term")).unwrap_or_default()
+}
+
+/// Open a session in `scratch`'s project, prompt it, and return its id and its
+/// agent's pid once the agent answered and its conversation file is saved.
+fn session_with_agent(scratch: &Scratch) -> (Connection, String, String) {
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(scratch);
+    let pid = agent_pids(scratch).first().cloned().unwrap();
+    assert!(running(&pid), "{pid} does not run");
+    (client, session, pid)
+}
+
+#[test]
+fn hibernating_tells_its_agent_to_preserve_the_session_before_it_stops_it() {
+    let scratch = Scratch::new("hib-preserve");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("answers-preserve"), "").unwrap();
+    std::fs::write(project.join("trace-term"), "").unwrap();
+    let (client, session, pid) = session_with_agent(&scratch);
+
+    // Told while it still listens, and gone by leaving on its own: no signal
+    // stops it, so the session it keeps for the conversation is not a quit's
+    // to end.
+    quiet();
+    let entry = hibernated(&client, &session);
+    assert_eq!(entry["hibernated"], true, "{entry}");
+    // Its marker comes before it leaves, so once it is gone it is settled.
+    assert!(gone(&pid), "the agent still runs");
+    assert!(
+        preserved(&scratch).contains("preserved"),
+        "its agent was not asked to preserve its session"
+    );
+    assert_eq!(signalled(&scratch), "", "its agent was stopped by a signal");
+}
+
+#[test]
+fn hibernating_stops_an_agent_that_does_not_know_preserve_the_session() {
+    let scratch = Scratch::new("hib-unknown");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("trace-term"), "").unwrap();
+    let (client, session, pid) = session_with_agent(&scratch);
+
+    // An agent that ignores the command is stopped as before, by a signal,
+    // and the session stays asleep: an older agent changes nothing for those
+    // that wake.
+    quiet();
+    let entry = hibernated(&client, &session);
+    assert_eq!(entry["hibernated"], true, "{entry}");
+    assert!(gone(&pid), "the agent still runs");
+    assert!(
+        signalled(&scratch).contains("term"),
+        "its agent was not stopped with SIGTERM"
+    );
+    assert_eq!(preserved(&scratch), "", "it answered a command it knows");
+    client
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "again"}),
+        ))
+        .unwrap();
+    assert_eq!(next(&client, "response")["id"], "p2");
+    assert_eq!(agents_started(&scratch).len(), 2);
 }
 
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
