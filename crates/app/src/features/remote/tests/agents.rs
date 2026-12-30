@@ -326,6 +326,18 @@ fn machines_on_two_tailnets_are_not_linked(cx: &mut TestAppContext) {
     assert!(!two.there.borrow().asked.contains(&"invite".to_string()));
 }
 
+/// A WSL distro's server is this computer's own: it has no switch, and no
+/// link is made nor undone with it.
+#[gpui::test]
+fn a_wsl_distro_s_server_has_no_switch(cx: &mut TestAppContext) {
+    let two = Two::with("wsl", Saved::in_wsl("Ubuntu"), cx);
+    two.until("both said how they are", cx, |_| {
+        !two.here.borrow().asked.is_empty() && !two.there.borrow().asked.is_empty()
+    });
+    cx.run_until_parked();
+    assert!(two.row(cx).is_none());
+}
+
 #[gpui::test]
 fn windows_is_linked_to_write_and_not_to_be_written_to(cx: &mut TestAppContext) {
     let two = Two::new("windows", cx);

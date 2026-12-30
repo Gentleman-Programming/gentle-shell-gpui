@@ -135,6 +135,9 @@ pub(super) struct Backend {
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// What a start that failed would have resumed: the next start (its Try
+    /// again) resumes it, though the failed tab doesn't hold it open.
+    pub(super) retry_session: Option<PathBuf>,
     /// This computer's server was asked to run its agent, and hasn't said in
     /// which session yet ([`super::SessionView::opening_here`]).
     pub(super) opening: bool,
@@ -189,6 +192,7 @@ impl Backend {
             prompt_for: 0,
             pending_session: None,
             launching_session: None,
+            retry_session: None,
             opening: false,
             restart_pending: false,
             startup: Default::default(),

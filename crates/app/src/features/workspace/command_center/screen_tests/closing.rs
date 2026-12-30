@@ -8,7 +8,7 @@ use gpui_kit::component::WindowExt as _;
 use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 use pi_rpc::remote::{Connection, plain};
 
-use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::super::super::all_sessions::tests::{Served, listed, serve, serve_wsl};
 use super::super::super::last_tab::Choice;
 use super::super::super::{SplitAxis, TabState, remote_close};
 use super::super::tests::change_saved;
@@ -206,6 +206,7 @@ fn one_of_an_unbuilt_split_waits_until_it_is_loaded(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: None,
+                machine: None,
             }))
         };
         let layout = PaneTree::Split {
@@ -255,6 +256,39 @@ fn one_not_loaded_closes_with_its_tab(cx: &mut TestAppContext) {
     home.says("This session closed");
     home.undoes();
     assert_eq!(home.tabs(), 5);
+}
+
+/// The same for a WSL distro's: its own server is told, and the notice brings
+/// it back there.
+#[gpui::test]
+fn one_of_a_wsl_distro_not_loaded_closes_there(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 2);
+    let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let there = [listed("q", Activity::Idle, None)];
+    let (wsl, _) = serve_wsl(there.to_vec(), &mut home.cx);
+    let mut hello = plain::hello();
+    hello["closeUndo"] = json!(true);
+    let end = home.answers_as(&wsl, hello, &there);
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        change_saved(ws, 100, |pane| {
+            pane.served = Some("q".into());
+            pane.machine = Some(wsl.clone());
+        });
+        cx.notify();
+    });
+    home.chooses("Quiet 0");
+    home.closes();
+    assert!(!home.asking());
+    assert_eq!((home.tabs(), home.started.get()), (4, 0));
+    let closed = home.asked_all(&end, "close", 1);
+    let close = json!({"type": "close", "session": "q", "undo": 300});
+    assert_eq!(closed, [close]);
+    home.undoes();
+    assert_eq!(home.tabs(), 5);
+    home.workspace.read_with(&home.cx, |ws, cx| {
+        let back = ws.saved_pane(ws.focused_pane().unwrap(), cx).unwrap();
+        assert_eq!((back.served, back.machine), (Some("q".into()), Some(wsl)));
+    });
 }
 
 /// S1b, S1e: the last tab of a workspace that isn't shown, whatever the user
@@ -392,6 +426,37 @@ fn a_session_only_listed_closes_with_undo(cx: &mut TestAppContext) {
     home.undoes();
     assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "far");
     assert_eq!(home.tabs(), 4);
+}
+
+/// One of a WSL distro closes on the distro's server, and the notice brings it
+/// back in a tab whose agent that server runs, as one of this computer's,
+/// though its folder is a Windows one.
+#[gpui::test]
+fn a_wsl_session_only_listed_comes_back_served(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let far = [listed("far", Activity::Idle, Some("/mnt/c/Work"))];
+    let (wsl, _) = serve_wsl(far.to_vec(), &mut home.cx);
+    let mut hello = plain::hello();
+    hello["closeUndo"] = json!(true);
+    let end = home.answers_as(&wsl, hello, &far);
+    home.chooses("far");
+    home.closes();
+    assert!(!home.asking());
+    let closed = home.asked_all(&end, "close", 1);
+    let close = json!({"type": "close", "session": "far", "undo": 300});
+    assert_eq!(closed, [close]);
+    assert_eq!((home.tabs(), home.toasts()), (3, 1));
+    home.undoes();
+    assert_eq!(home.tabs(), 4);
+    home.workspace.read_with(&home.cx, |ws, cx| {
+        let pane = ws.remote_session_pane(&wsl, "far", cx).unwrap();
+        let agent = ws.pane_agent(pane, cx).unwrap();
+        assert!(agent.read(cx).remote_session().is_none(), "only follows it");
+        let back = ws.saved_pane(pane, cx).unwrap();
+        assert_eq!((back.served, back.machine), (Some("far".into()), Some(wsl)));
+        assert_eq!(back.cwd, PathBuf::from(r"C:\Work"));
+    });
 }
 
 /// S1c, S1d: where its server can't undo, one no tab has asks first and says
@@ -702,7 +767,7 @@ fn one_its_server_is_opening_waits(cx: &mut TestAppContext) {
     let launch = relay::Launch::default();
     let _answer = home.cx.update(|_, cx| {
         agent.update(cx, |agent, cx| {
-            agent.open_here(None, false, "/srv/app", &launch, None, cx)
+            agent.open_here(THIS_MACHINE, None, false, "/srv/app", &launch, None, cx)
         })
     });
     assert_eq!(home.asked_all(&end, "open", 1).len(), 1);

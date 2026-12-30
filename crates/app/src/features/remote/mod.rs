@@ -69,16 +69,19 @@ pub(crate) use machines::{
 };
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
-    close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
-    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
-    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
+    close as close_session, close_once_connected, engram_folder, engram_machines, ensure_wsl,
+    files_folder, follow, is_server, keep_served, make_host, offers_close_undo, offers_engram,
+    offers_exec, offers_files, open_session, opening as opening_session, out_of_reach,
+    remove as remove_machine, rename as rename_machine, server_state, serves, session_cwd,
+    session_folder, start_here, start_there, terminal_folder,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
+pub(crate) use machines::{
+    run_over, serve_this_machine, set_machine_state, set_server, set_this_machine,
+};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;

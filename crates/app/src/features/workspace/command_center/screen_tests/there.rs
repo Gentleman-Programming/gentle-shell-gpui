@@ -5,7 +5,7 @@ use gentle_core::remote_machines::THIS_MACHINE;
 use pi_rpc::remote::Connection;
 use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 
-use super::super::super::all_sessions::tests::{Served, listed, serve};
+use super::super::super::all_sessions::tests::{Served, listed, serve, serve_wsl};
 use super::refused::{NO_KEY, TOLD};
 use super::*;
 use crate::features::explorer::ExplorerEvent;
@@ -69,6 +69,21 @@ impl Home {
             self.redraw();
         }
     }
+}
+
+/// A WSL distro isn't another machine: a new session goes to the box or to a
+/// workspace, and the map has no box for the distro.
+#[gpui::test]
+fn a_wsl_distro_is_not_another_machine(cx: &mut TestAppContext) {
+    let (mut home, _served, _end) = Home::with_box(cx);
+    let loose = listed("loose", Activity::Idle, Some("/srv/app"));
+    let (_, _wsl) = serve_wsl(vec![loose], &mut home.cx);
+    home.redraw();
+    home.says("5 sessions · 2 machines");
+    home.click("command-center-target");
+    home.redraw();
+    assert!(home.shows(ON_BOX));
+    assert!(!home.shows("command-center-target-new-on-1"));
 }
 
 /// Choosing it starts nothing. Sent, the message waits in the field for the

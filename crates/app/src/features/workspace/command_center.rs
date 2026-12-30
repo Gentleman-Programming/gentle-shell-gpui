@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 use gentle_core::command_center::tell_sites_apart;
-use gentle_core::remote_machines::THIS_MACHINE;
 
 use super::view::TITLE_ITEM;
 use super::*;
@@ -789,7 +788,8 @@ impl Workspace {
         let served = unbuilt.flat_map(|(tab, panes)| {
             let panes = panes.into_iter().enumerate();
             panes.filter_map(move |(leaf, pane)| {
-                Some((SessionKey::Saved { tab, leaf }, pane.served?))
+                let at = (panes::saved_owner(&pane), pane.served?);
+                Some((SessionKey::Saved { tab, leaf }, at))
             })
         });
         let served = served.collect();
@@ -822,7 +822,7 @@ impl Workspace {
                     let agent = agent.read(cx);
                     let served = agent
                         .served()
-                        .map(|id| (THIS_MACHINE.to_owned(), id.to_owned()));
+                        .map(|id| (agent.served_machine(), id.to_owned()));
                     let at = agent.remote_session();
                     served.or(at.map(|at| (at.machine.clone(), at.session.clone())))
                 }),
@@ -830,7 +830,7 @@ impl Workspace {
             };
             now.extend(at.filter(|(machine, _)| names.contains(machine)));
         }
-        let others = machines.iter().filter(|m| !m.is_this_computer());
+        let others = machines.iter().filter(|m| !all_sessions::lists_here(m));
         let mut others: Vec<_> = others.map(all_sessions::machine_site).collect();
         tell_sites_apart(others.iter_mut().collect());
         view.update(cx, |view, cx| {
@@ -1044,6 +1044,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,

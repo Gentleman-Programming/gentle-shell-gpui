@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// The machine whose key is `machine`, when it is this one or a WSL
+/// distro's server.
+pub(super) fn implicit_machine<'a>(
+    machine: &str,
+    cx: &'a App,
+) -> Option<&'a crate::features::remote::Machine> {
+    let mut machines = crate::features::remote::get(cx)?.machines().iter();
+    machines.find(|m| m.saved.fingerprint == machine && m.saved.is_implicit())
+}
+
 impl Workspace {
     /// `handler` for a shortcut that acts on what a screen covers: it does
     /// nothing while one is open, so nothing behind the screen reacts
@@ -80,9 +90,10 @@ impl Workspace {
 
     /// Remote access opened one of another machine's sessions: a tab of the
     /// shown workspace follows it, until it is closed. It is never saved.
-    /// One of this machine's opens as a local tab on its agent, in the
-    /// workspace whose folder holds the session's (where the sidebar lists
-    /// it), else in a new workspace on its folder.
+    /// One of this machine's or a WSL distro's server opens as a local tab
+    /// on its agent, in the workspace whose folder (as this computer reads
+    /// it) holds the session's (where the sidebar lists it), else in a new
+    /// workspace on its folder.
     pub(super) fn on_open_remote_session(
         &mut self,
         action: &crate::features::remote::OpenSession,
@@ -106,7 +117,7 @@ impl Workspace {
             self.reveal_pane(pane, window, cx);
             return;
         }
-        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        let here = implicit_machine(&at.machine, cx).is_some();
         let (listed_cwd, listed_file) = self.listed_place(&at, cx);
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
@@ -127,24 +138,27 @@ impl Workspace {
     }
 
     /// The folder and the conversation file of session `at`, as this
-    /// computer's server lists it; none for another machine's.
+    /// computer reads what its server, or a WSL distro's, lists; none for
+    /// another machine's.
     pub(super) fn listed_place(
         &self,
         at: &crate::features::remote::SessionRef,
         cx: &App,
     ) -> (Option<String>, Option<String>) {
-        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
-        let listed = here.then(|| {
-            let mut machines = crate::features::remote::get(cx)?.machines().iter();
-            let machine = machines.find(|m| m.saved.is_this_machine())?;
+        let listed = implicit_machine(&at.machine, cx).and_then(|machine| {
             let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-            Some((listed.cwd.clone(), listed.session_file.clone()))
+            let here =
+                |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
+            Some((
+                listed.cwd.as_ref().map(here),
+                listed.session_file.as_ref().map(here),
+            ))
         });
-        listed.flatten().unwrap_or_default()
+        listed.unwrap_or_default()
     }
 
     /// A pane that follows session `at`, or, `served` by this computer's
-    /// server, is on its agent.
+    /// server or a WSL distro's, is on its agent.
     fn relay_pane(
         &mut self,
         at: crate::features::remote::SessionRef,
@@ -157,7 +171,26 @@ impl Workspace {
         let cwd = cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if served {
             let file = file.map(PathBuf::from);
-            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, file, window, cx))
+            // Its agent stays its server's whatever backend new tabs there use:
+            // a distro's (a session in `/mnt/c/…`), or this computer's.
+            let distro = implicit_machine(&at.machine, cx).and_then(|m| m.saved.wsl());
+            let runs_on = match (distro, crate::features::backend::for_tab(&cwd)) {
+                (Some(distro), _) => Some(gentle_core::backend::Backend::Wsl {
+                    distro: distro.to_string(),
+                }),
+                (None, gentle_core::backend::Backend::Wsl { .. }) => {
+                    Some(gentle_core::backend::Backend::Local)
+                }
+                (None, _) => None,
+            };
+            cx.new(|cx| {
+                let mut session =
+                    SessionView::new_served(cwd.clone(), at.session, file, window, cx);
+                if let Some(backend) = runs_on {
+                    session.set_fork_backend(backend);
+                }
+                session
+            })
         } else {
             // An assignment is already bound to this exact server session.
             // Use the ordinary attach path even on this machine: a local
@@ -181,7 +214,7 @@ impl Workspace {
         }
         let (cwd, file) = self.listed_place(&at, cx);
         let space = self.workspace_holding(cwd.as_deref());
-        let served = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        let served = implicit_machine(&at.machine, cx).is_some();
         let pane = self.relay_pane(at, cwd, file, served, window, cx);
         let shown = self.current;
         self.current = space.unwrap_or(shown);
@@ -1284,6 +1317,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            machine: None,
         };
         let space = Space::new("A".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);

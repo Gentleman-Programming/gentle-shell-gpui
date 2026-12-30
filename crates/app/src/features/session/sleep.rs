@@ -14,21 +14,19 @@ use serde_json::json;
 use super::SessionView;
 use super::state::BackendStatus;
 use crate::shared::language;
-use gentle_core::backend::Backend;
 use gentle_core::hibernation::Sleep;
 use gentle_core::remote_machines::Tone;
 
 impl SessionView {
     /// The server session this tab follows, when it follows one: the machine
     /// whose connection carries it, and its id there. A tab with an agent
-    /// process of its own (this computer's, a WSL distro's, a container's)
+    /// process of its own (a container's, a custom command's)
     /// follows none, and nothing sleeps it.
-    fn served_session(&self) -> Option<(&str, &str)> {
+    fn served_session(&self) -> Option<(String, String)> {
         match (&self.remote, &self.served) {
-            (Some(at), _) => Some((at.machine.as_str(), at.session.as_str())),
-            (None, Some(served)) => {
-                Some((gentle_core::remote_machines::THIS_MACHINE, served.as_str()))
-            }
+            (Some(at), _) => Some((at.machine.clone(), at.session.clone())),
+            // This machine's server, or a WSL distro's.
+            (None, Some(served)) => Some((self.served_machine(), served.clone())),
             (None, None) => None,
         }
     }
@@ -42,8 +40,9 @@ impl SessionView {
     /// Whether the session is asleep, as its server last listed it: no agent
     /// of its own runs, and a message of this tab would start one.
     pub(crate) fn listed_asleep(&self, cx: &App) -> bool {
-        self.served_session()
-            .is_some_and(|(machine, session)| crate::features::remote::asleep(machine, session, cx))
+        self.served_session().is_some_and(|(machine, session)| {
+            crate::features::remote::asleep(&machine, &session, cx)
+        })
     }
 
     /// Whether the session can't be told anything now: its machine is out of
@@ -60,11 +59,11 @@ impl SessionView {
         self.out_of_reach(cx)
             && self
                 .served_session()
-                .is_none_or(|(machine, _)| crate::features::remote::out_of_reach(machine, cx))
+                .is_none_or(|(machine, _)| crate::features::remote::out_of_reach(&machine, cx))
     }
 
-    /// Whether the tab's agent is a process of its own (a WSL distro's, a
-    /// custom command's), by the backend it runs on: a restored tab still
+    /// Whether the tab's agent is a process of its own (a custom command's),
+    /// by the backend it runs on, which no server runs: a restored tab still
     /// keeps the id of the server session it had before. Unknown until a
     /// first start comes up, when no run of it can have finished either.
     fn runs_its_own(&self) -> bool {
@@ -72,7 +71,7 @@ impl SessionView {
             && self
                 .runs_on
                 .as_ref()
-                .is_some_and(|backend| *backend != Backend::Local)
+                .is_some_and(|backend| super::server_for(backend).is_none())
     }
 
     /// Whether its server last listed the session as stopped, failing. Never
@@ -80,7 +79,7 @@ impl SessionView {
     fn listed_failed(&self, cx: &App) -> bool {
         !self.runs_its_own()
             && self.served_session().is_some_and(|(machine, session)| {
-                crate::features::remote::failed(machine, session, cx)
+                crate::features::remote::failed(&machine, &session, cx)
             })
     }
 
@@ -193,7 +192,7 @@ impl SessionView {
     /// that nothing answered.
     pub(super) fn attach_deferred(&mut self, again: bool, cx: &mut Context<Self>) -> bool {
         let attached = self.served_session().is_some_and(|(machine, session)| {
-            crate::features::remote::attach_deferred(machine, session, again, cx)
+            crate::features::remote::attach_deferred(&machine, &session, again, cx)
         });
         if attached && self.asleep {
             self.start_waking(cx);
@@ -204,7 +203,7 @@ impl SessionView {
     /// Whether [`Self::load`] attaches it again.
     pub(super) fn attaches_when_asked(&self, cx: &App) -> bool {
         self.served_session().is_some_and(|(machine, session)| {
-            crate::features::remote::attaches_when_asked(machine, session, cx)
+            crate::features::remote::attaches_when_asked(&machine, &session, cx)
         })
     }
 

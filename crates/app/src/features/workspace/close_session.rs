@@ -9,8 +9,10 @@ use gentle_core::remote_machines::THIS_MACHINE;
 use gentle_core::remote_tab_close::RemoteTabClose;
 use pi_rpc::remote::relay::UNDO_CLOSE_SECS;
 
+use super::actions::implicit_machine;
 use super::all_sessions::{lists, machine_key, session_ref};
 use super::closed::{Closed, Slot};
+use super::panes::saved_owner;
 use super::*;
 use crate::features::remote::{self, CloseOutcome};
 use crate::features::session::command_center::Loaded;
@@ -131,8 +133,7 @@ impl Workspace {
 
     /// The machine whose server runs the session `key`, and its id there;
     /// none for an agent of the app's own.
-    fn session_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
-        let here = |id: &str| (THIS_MACHINE.to_owned(), id.to_owned());
+    pub(super) fn session_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
         match key {
             SessionKey::Pane(pane) => {
                 let agent = self.pane_agent(*pane, cx)?;
@@ -140,13 +141,14 @@ impl Workspace {
                 let far = agent.remote_session();
                 let far = far.map(|at| (at.machine.clone(), at.session.clone()));
                 let served = agent.served().filter(|_| agent.follows_a_server());
-                far.or_else(|| served.map(here))
+                far.or_else(|| Some((agent.served_machine(), served?.to_owned())))
             }
             SessionKey::Saved { tab, leaf } => {
                 let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
                 let tab = tabs.find(|found| found.id == *tab)?;
                 let panes = tab.state.unbuilt()?.layout.leaves();
-                panes.get(*leaf)?.served.as_deref().map(here)
+                let pane = panes.get(*leaf)?;
+                Some((saved_owner(pane), pane.served.clone()?))
             }
             SessionKey::Detached { machine, session } => Some((machine.clone(), session.clone())),
         }
@@ -197,7 +199,7 @@ impl Workspace {
         let back = listed.clone().filter(|_| undo).map(|at| {
             let (cwd, file) = self.listed_place(&at, cx);
             let space = self.workspace_holding(cwd.as_deref());
-            let slot = match at.machine == THIS_MACHINE {
+            let slot = match implicit_machine(&at.machine, cx).is_some() {
                 true => Slot::Closed(SavedPane {
                     kind: PaneKind::Agent,
                     cwd: cwd.map_or_else(|| self.root(), PathBuf::from),
@@ -205,6 +207,7 @@ impl Workspace {
                     session: file.map(PathBuf::from),
                     title: Some(at.title.clone()),
                     served: Some(at.session),
+                    machine: Some(at.machine),
                 }),
                 false => Slot::Remote(at),
             };

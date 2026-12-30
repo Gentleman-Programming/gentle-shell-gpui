@@ -25,7 +25,6 @@ use gentle_core::command_center::{
     ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line, own_words,
 };
 use gentle_core::notices::Seen;
-use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
@@ -109,9 +108,9 @@ pub struct CommandCenter {
     /// The agents of those whose tab is built. Weak: a closed tab's agent
     /// must stop.
     agents: HashMap<SessionKey, WeakEntity<SessionView>>,
-    /// What this computer's server calls the sessions of the tabs not built
-    /// yet.
-    served: HashMap<SessionKey, String>,
+    /// The machine whose server has the sessions of the tabs not built yet,
+    /// and what it calls them.
+    served: HashMap<SessionKey, (String, String)>,
     /// The listed questions answered here, by machine and session: their
     /// server hasn't taken them out of its list yet.
     given: HashMap<(String, String), String>,
@@ -571,14 +570,14 @@ impl CommandCenter {
         }
     }
 
-    /// Take the open `sessions`, the `agents` of those with a built tab, what
-    /// the server calls those `served` for the others, the `workspaces` with
-    /// the shown one, and the other `machines`. The choice and the text stay.
+    /// Take the open `sessions`, the `agents` of those with a built tab, the
+    /// machine and the id by which the others are `served`, the `workspaces`
+    /// with the shown one, and the other `machines`. The choice and the text stay.
     pub fn sync(
         &mut self,
         sessions: Vec<SessionEntry<SessionKey>>,
         agents: HashMap<SessionKey, WeakEntity<SessionView>>,
-        served: HashMap<SessionKey, String>,
+        served: HashMap<SessionKey, (String, String)>,
         (workspaces, shown): (Vec<Site>, usize),
         machines: Vec<Site>,
         cx: &mut Context<Self>,
@@ -963,7 +962,8 @@ impl CommandCenter {
             return self.listed_at(key);
         };
         let agent = agent.read(cx);
-        let served = agent.served().map(|id| (THIS_MACHINE, id));
+        let on = agent.served_machine();
+        let served = agent.served().map(|id| (on.as_str(), id));
         let at = agent.remote_session();
         let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
         let (machine, session) = served.or(at)?;
@@ -1162,7 +1162,7 @@ impl CommandCenter {
     fn listed_at(&self, key: &SessionKey) -> Option<(String, String)> {
         match key {
             SessionKey::Pane(_) => None,
-            SessionKey::Saved { .. } => Some((THIS_MACHINE.into(), self.served.get(key)?.clone())),
+            SessionKey::Saved { .. } => self.served.get(key).cloned(),
             SessionKey::Detached { machine, session } => Some((machine.clone(), session.clone())),
         }
     }

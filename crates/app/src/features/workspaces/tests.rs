@@ -16,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        machine: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -24,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        machine: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -32,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        machine: None,
     };
     SavedState {
         version: VERSION,
