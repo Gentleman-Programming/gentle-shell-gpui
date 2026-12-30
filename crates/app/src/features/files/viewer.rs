@@ -103,6 +103,10 @@ pub struct FileView {
     focus: FocusHandle,
     /// The header's width in the last frame, for fitting its facts.
     header_width: Rc<Cell<f32>>,
+    /// Following writes to the picture shown; `None` without one.
+    picture_poll: Option<Task<()>>,
+    /// The stamp of the picture shown when it was read.
+    picture_stamp: Option<Stamp>,
     /// How a diff shows its two sides (Unified until the header's toggle or
     /// [`Self::set_diff_mode`] picks another).
     diff_mode: DiffMode,
@@ -252,6 +256,8 @@ impl FileView {
             markdown: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
@@ -297,6 +303,8 @@ impl FileView {
             markdown: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: Some(Remote {
@@ -395,16 +403,20 @@ impl FileView {
         cx: &mut Context<Self>,
     ) {
         self.release_picture(cx);
+        self.picture_poll = None;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let read = cx
+            let (stamp, read) = cx
                 .background_executor()
-                .spawn(async move { read_image(&path, kind, asked) })
+                .spawn(async move { (stamp_of(&path), read_image(&path, kind, asked)) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let focused = this.focus.contains_focused(window, cx);
                 match read {
-                    Ok((image, size)) => this.show_image(image, size),
+                    Ok((image, size)) => {
+                        this.show_image(image, size);
+                        this.follow_picture(stamp, kind, asked, window, cx);
+                    }
                     Err(notice) => this.show_notice(notice, cx),
                 }
                 this.refocus(focused, window, cx);
@@ -418,6 +430,68 @@ impl FileView {
     fn show_image(&mut self, image: Arc<Image>, size: u64) {
         self.meta.size = Some(size);
         self.body = Body::Image(image);
+    }
+
+    /// Follow writes to the picture's file while the pane shows it: as a
+    /// pane's text does ([`Self::watch`]), a cheap stat off the UI thread
+    /// every so often while the window is in front, and a read only when the
+    /// file's `stamp` changed. A file that is gone or no longer a picture
+    /// shows its notice in its place.
+    fn follow_picture(
+        &mut self,
+        stamp: Option<Stamp>,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picture_stamp = stamp;
+        let path = self.path.clone();
+        self.picture_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let Ok(shown) = this.update_in(cx, |this, window, _| {
+                    matches!(this.body, Body::Image(_))
+                        .then(|| window.is_window_active())
+                        .and_then(|in_front| in_front.then_some(this.picture_stamp))
+                }) else {
+                    break;
+                };
+                let Some(shown) = shown else {
+                    continue;
+                };
+                let job_path = path.clone();
+                let (stamp, read) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let stamp = stamp_of(&job_path);
+                        let read = (stamp != shown).then(|| read_image(&job_path, kind, asked));
+                        (stamp, read)
+                    })
+                    .await;
+                let Some(read) = read else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| this.picture_changed(stamp, read, cx));
+            }
+        }));
+    }
+
+    /// Show what a reread of the picture's file, stamped `stamp` now, found:
+    /// the new picture in the old one's place, or the reason there is none.
+    fn picture_changed(
+        &mut self,
+        stamp: Option<Stamp>,
+        read: Result<(Arc<Image>, u64), Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        self.picture_stamp = stamp;
+        self.release_picture(cx);
+        match read {
+            Ok((image, size)) => self.show_image(image, size),
+            Err(notice) => self.show_notice(notice, cx),
+        }
+        cx.notify();
     }
 
     /// Forget the picture shown, and have GPUI drop its decoded bitmap: it
@@ -667,6 +741,8 @@ impl FileView {
             markdown: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
@@ -3412,6 +3488,39 @@ Binary files a/logo.png and b/logo.png differ
         assert!(
             !cx.update(|cx| source.is_asset_cached(cx)),
             "dropped with the pane"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A local picture follows writes to its file, as a pane's text does: the
+    /// pane shows the picture the file holds now.
+    #[gpui::test]
+    fn a_local_picture_follows_writes_to_its_file(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-follow");
+        let path = dir.join("a.png");
+        fs::write(&path, picture(image::ImageFormat::Png)).unwrap();
+        let (view, window) =
+            cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+        let first = shown_picture(&view, window).expect("a picture");
+        fs::write(&path, picture(image::ImageFormat::Gif)).unwrap();
+        // What the poll finds once the file changed, given to the pane as the
+        // poll gives it.
+        let stamp = super::stamp_of(&path);
+        let read = super::read_image(&path, super::ImageKind::Raster, false);
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(stamp != view.picture_stamp, "written since shown");
+                view.picture_changed(stamp, read, cx);
+                assert!(stamp == view.picture_stamp, "shown as it is now");
+            })
+        });
+        let second = shown_picture(&view, window).expect("a picture still");
+        assert_eq!(second.format, gpui_kit::ImageFormat::Gif);
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &second),
+            "the pane shows the new picture"
         );
         let _ = fs::remove_dir_all(&dir);
     }
