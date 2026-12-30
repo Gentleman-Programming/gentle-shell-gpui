@@ -446,7 +446,13 @@ impl Workspace {
             .when(space.current, |d| d.bg(ui::raised()))
             .hover(|d| d.bg(ui::surface_hover()))
             .when(
-                self.is_nav_highlighted(&NavRow::Workspace(index).key()),
+                self.is_nav_highlighted(
+                    &NavRow::Workspace {
+                        index,
+                        id: space.id,
+                    }
+                    .key(),
+                ),
                 |d| {
                     d.bg(ui::petal().opacity(0.18))
                         .child(self.reveal_highlight(None))

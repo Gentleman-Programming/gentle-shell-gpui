@@ -17,7 +17,13 @@ use gentle_core::remote_machines::{Placement, THIS_MACHINE};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) enum NavRow {
     CommandCenter,
-    Workspace(usize),
+    ProjectGroup {
+        name: String,
+    },
+    Workspace {
+        index: usize,
+        id: u64,
+    },
     Tab {
         id: usize,
     },
@@ -70,9 +76,17 @@ impl NavRow {
     pub(in super::super) fn key(&self) -> String {
         match self {
             NavRow::CommandCenter => "command-center".into(),
-            NavRow::Workspace(index) => format!("workspace:{index}"),
+            NavRow::ProjectGroup { name } => format!("group:{name}"),
+            // The workspace's own id, not its place: a drag that reorders
+            // workspaces keeps the highlight on the workspace it was on.
+            NavRow::Workspace { id, .. } => format!("workspace:{id}"),
             NavRow::Tab { id } => format!("tab:{id}"),
-            NavRow::Split { tab, index, .. } => format!("split:{tab}:{index}"),
+            // A built split is its pane, which keeps its identity when an
+            // earlier pane closes; an unbuilt one has only its place.
+            NavRow::Split { tab, pane, index } => match pane {
+                Some(pane) => format!("split:{tab}:pane:{pane}"),
+                None => format!("split:{tab}:at:{index}"),
+            },
             NavRow::Session { at } => format!("session:{}\u{1}{}", at.machine, at.session),
             NavRow::RemoteFolder { key } => format!("folder:{key}"),
             NavRow::Machine { fingerprint } => format!("machine:{fingerprint}"),
@@ -133,6 +147,9 @@ pub(in super::super) struct TabList {
     browsing: Option<(Option<String>, Option<FocusHandle>)>,
     /// Where the highlighted row last sat, for when it disappears.
     highlight_ix: Option<usize>,
+    /// The row keys as they were last settled, so a row that disappears can
+    /// hand the highlight to the nearest one that is still there.
+    last_rows: RefCell<Vec<String>>,
     /// The highlight moved: scroll it into view when it is next laid out.
     reveal: Rc<Cell<bool>>,
     /// Each workspace's own tab list, which scrolls inside the Accordion
@@ -188,6 +205,7 @@ impl TabList {
             scroll: ScrollHandle::new(),
             browsing: None,
             highlight_ix: None,
+            last_rows: Default::default(),
             reveal: Default::default(),
             groups: Default::default(),
             strip: ScrollHandle::new(),
@@ -215,6 +233,31 @@ impl TabList {
     fn highlighted(&self) -> Option<String> {
         self.highlighted_key().map(str::to_owned)
     }
+}
+
+/// The nearest row still on screen to where the highlight last sat: the
+/// rows are read outwards from that place in the order they had before, so
+/// a search that hides the rows above the highlight lands beside it instead
+/// of keeping the old index into a shorter list.
+fn nearest_survivor(previous: &[String], at: usize, now: &[String]) -> Option<usize> {
+    if previous.is_empty() || now.is_empty() {
+        return None;
+    }
+    let at = at.min(previous.len() - 1);
+    for step in 0..previous.len() {
+        for candidate in [at.checked_sub(step), at.checked_add(step)]
+            .into_iter()
+            .flatten()
+        {
+            let Some(key) = previous.get(candidate) else {
+                continue;
+            };
+            if let Some(ix) = now.iter().position(|row| row == key) {
+                return Some(ix);
+            }
+        }
+    }
+    None
 }
 
 impl Workspace {
@@ -256,7 +299,7 @@ impl Workspace {
             .position(|row| matches!(row, NavRow::Tab { id } if Some(*id) == shown_tab))
             .or_else(|| {
                 rows.iter().position(
-                    |row| matches!(row, NavRow::Workspace(index) if *index == self.current),
+                    |row| matches!(row, NavRow::Workspace { index, .. } if *index == self.current),
                 )
             })
             .or_else(|| (!rows.is_empty()).then_some(0));
@@ -295,8 +338,20 @@ impl Workspace {
                         .then_some((space, tabs, sessions))
                 })
                 .collect::<Vec<_>>();
+            // A project group's header is drawn (and folds on click) before
+            // its workspaces, so it is a row the keyboard reaches too.
+            if let ProjectSection::Group { name, .. } = section
+                && (!searching || !listed.is_empty())
+            {
+                rows.push(NavRow::ProjectGroup {
+                    name: name.to_string(),
+                });
+            }
             for (space, tabs, sessions) in listed {
-                rows.push(NavRow::Workspace(space.index));
+                rows.push(NavRow::Workspace {
+                    index: space.index,
+                    id: space.id,
+                });
                 let open = searching || self.sidebar_space_listed(space.index);
                 if !open {
                     continue;
@@ -412,31 +467,34 @@ impl Workspace {
             return;
         };
         let rows = self.navigable_rows(cx);
-        if let Some(ix) = rows.iter().position(|row| row.key() == current) {
+        let keys: Vec<String> = rows.iter().map(NavRow::key).collect();
+        if let Some(ix) = keys.iter().position(|key| *key == current) {
             self.tab_list.highlight_ix = Some(ix);
+            *self.tab_list.last_rows.borrow_mut() = keys;
             return;
         }
         let next_ix = self
             .tab_list
             .highlight_ix
-            .map(|ix| ix.min(rows.len().saturating_sub(1)))
+            .and_then(|at| nearest_survivor(&self.tab_list.last_rows.borrow(), at, &keys))
             .or_else(|| {
                 let shown = self.tab().map(|tab| tab.id);
                 rows.iter()
                     .position(|row| matches!(row, NavRow::Tab { id } if Some(*id) == shown))
                     .or_else(|| {
-                        rows.iter().position(
-                            |row| matches!(row, NavRow::Workspace(index) if *index == self.current),
-                        )
+                        rows.iter().position(|row| {
+                            matches!(row, NavRow::Workspace { index, .. } if *index == self.current)
+                        })
                     })
                     .or_else(|| (!rows.is_empty()).then_some(0))
             });
-        let next = next_ix.and_then(|ix| rows.get(ix)).map(NavRow::key);
+        let next = next_ix.and_then(|ix| keys.get(ix).cloned());
         if let Some((row, _)) = &mut self.tab_list.browsing {
             *row = next;
             self.tab_list.highlight_ix = next_ix;
             self.tab_list.reveal.set(true);
         }
+        *self.tab_list.last_rows.borrow_mut() = keys;
     }
 
     fn open_highlighted(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,8 +510,20 @@ impl Workspace {
             return;
         };
         match row {
-            NavRow::CommandCenter => self.show_command_center(window, cx),
-            NavRow::Workspace(index) => self.select_workspace(index, window, cx),
+            NavRow::CommandCenter => {
+                // Browsing ends first: show_command_center remembers where
+                // focus came from, and it should be the pane, not this list.
+                self.cancel_browsing(&Cancel, window, cx);
+                self.show_command_center(window, cx);
+            }
+            NavRow::ProjectGroup { name } => {
+                // Enter folds and unfolds the group, as a click on its header
+                // does; a search keeps every group open whatever its fold.
+                if !self.searching(cx) {
+                    self.toggle_sidebar_project(&name, cx);
+                }
+            }
+            NavRow::Workspace { index, .. } => self.select_workspace(index, window, cx),
             NavRow::Tab { id } => {
                 self.tab_list.browsing = None;
                 self.tab_list.highlight_ix = None;
@@ -849,8 +919,8 @@ mod tests {
     use core::prelude::v1::test;
     use gentle_core::remote_machines::SshAddress;
     use gpui_kit::{TestAppContext, VisualTestContext};
+    use pi_rpc::remote::Connection;
     use pi_rpc::remote::relay::{self as wire, BotDefinition, BotSpec, SessionInfo};
-    use pi_rpc::remote::{Connection, Stream};
     use serde_json::{Value, json};
 
     /// A pane that holds the keyboard, as the real ones do.
@@ -1322,11 +1392,9 @@ mod tests {
     const BOT: &str = "0000000000000001";
 
     fn ipc() -> (Connection, Connection) {
-        let (desktop, relay) = std::os::unix::net::UnixStream::pair().unwrap();
-        (
-            Connection::plain(Stream::Unix(desktop), "relay".into()).unwrap(),
-            Connection::plain(Stream::Unix(relay), "desktop".into()).unwrap(),
-        )
+        // TCP, not a Unix socket: the tests in this module compile and run
+        // on Windows too, where only `Stream::Tcp` exists.
+        super::machines::launcher_tests::relay_pair()
     }
 
     /// `saved` connected with `hello`, over a fresh relay connection.
@@ -1379,8 +1447,13 @@ mod tests {
         Some(NavRow::Tab { id }.key())
     }
 
-    fn workspace_row(index: usize) -> Option<String> {
-        Some(NavRow::Workspace(index).key())
+    fn workspace_row(
+        ws: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        index: usize,
+    ) -> Option<String> {
+        let id = ws.read_with(cx, |ws, _| ws.spaces[index].id);
+        Some(NavRow::Workspace { index, id }.key())
     }
 
     fn command_center_row() -> Option<String> {
@@ -1397,7 +1470,7 @@ mod tests {
         press(cx, "ctrl-alt-w");
         assert_eq!(highlighted(&ws, cx), tab_row(11));
         press(cx, "up");
-        assert_eq!(highlighted(&ws, cx), workspace_row(0));
+        assert_eq!(highlighted(&ws, cx), workspace_row(&ws, cx, 0));
         press(cx, "up");
         assert_eq!(highlighted(&ws, cx), command_center_row());
         press(cx, "down down down down down");
@@ -1491,12 +1564,21 @@ mod tests {
             title: "Inside".into(),
         };
         let session_key = Some(NavRow::Session { at }.key());
+        let ids: Vec<u64> = ws.read_with(cx, |ws, _| ws.spaces.iter().map(|s| s.id).collect());
         let expected = vec![
             NavRow::CommandCenter.key(),
-            NavRow::Workspace(0).key(),
+            NavRow::Workspace {
+                index: 0,
+                id: ids[0],
+            }
+            .key(),
             NavRow::Tab { id: 11 }.key(),
             NavRow::Tab { id: 12 }.key(),
-            NavRow::Workspace(1).key(),
+            NavRow::Workspace {
+                index: 1,
+                id: ids[1],
+            }
+            .key(),
             NavRow::Tab { id: 21 }.key(),
             NavRow::Tab { id: 22 }.key(),
             NavRow::Bot {
@@ -1518,9 +1600,9 @@ mod tests {
 
         // Workspace row: Enter selects that workspace.
         press(cx, "ctrl-alt-w up");
-        assert_eq!(highlighted(&ws, cx), workspace_row(0));
+        assert_eq!(highlighted(&ws, cx), workspace_row(&ws, cx, 0));
         press(cx, "down down down");
-        assert_eq!(highlighted(&ws, cx), workspace_row(1));
+        assert_eq!(highlighted(&ws, cx), workspace_row(&ws, cx, 1));
         press(cx, "enter");
         ws.read_with(cx, |ws, _| {
             assert_eq!(ws.current, 1);
@@ -1885,5 +1967,140 @@ mod tests {
         // Closed while it is open: nothing moves.
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.go_to_tab(999, window, cx)));
         assert_eq!(shown(&ws, cx), 11);
+    }
+
+    /// Rows are named by identity, not by place: a workspace drag keeps the
+    /// highlight on the same workspace, and a pane that closes in the
+    /// background does not move it to the split that takes its index.
+    #[::gpui::test]
+    fn rows_keep_their_highlight_when_their_place_changes(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        press(cx, "ctrl-alt-w up");
+        let (a, b) = ws.read_with(cx, |ws, _| (ws.spaces[0].id, ws.spaces[1].id));
+        assert_eq!(
+            highlighted(&ws, cx),
+            Some(NavRow::Workspace { index: 0, id: a }.key())
+        );
+        // A and B swap places while browsing: the highlight goes with A.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.apply_workspace_order(&[1, 0], window, cx))
+        });
+        draw(cx);
+        assert_eq!(
+            highlighted(&ws, cx),
+            Some(NavRow::Workspace { index: 1, id: a }.key())
+        );
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.current, 1);
+            assert_eq!(ws.spaces[ws.current].id, a);
+            assert_ne!(ws.spaces[ws.current].id, b);
+        });
+    }
+
+    /// A project group's header is a row like any other: the arrows reach it
+    /// and Enter folds and unfolds it, as a click on the header does.
+    #[::gpui::test]
+    fn the_group_header_is_reached_and_folds_with_enter(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| ws.spaces[0].project_group = Some("G".into()));
+        let header = Some(NavRow::ProjectGroup { name: "G".into() }.key());
+        press(cx, "ctrl-alt-w");
+        assert_eq!(
+            ws.read_with(cx, |ws, cx| {
+                ws.navigable_rows(cx)
+                    .iter()
+                    .map(NavRow::key)
+                    .collect::<Vec<_>>()
+            })
+            .iter()
+            .position(|key| *key == header.clone().unwrap()),
+            Some(1),
+            "the header is drawn before its workspaces"
+        );
+        press(cx, "up up");
+        assert_eq!(highlighted(&ws, cx), header);
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.collapsed_project_groups, vec!["G".to_string()])
+        });
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| assert!(ws.collapsed_project_groups.is_empty()));
+        assert_eq!(highlighted(&ws, cx), header, "the header stays under it");
+    }
+
+    /// Enter on Command center ends browsing first, so Command center
+    /// remembers the pane it came from and going back gives focus to it.
+    #[::gpui::test]
+    fn command_center_from_the_list_gives_focus_back_to_the_pane(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        draw(cx);
+        let before = cx.update(|window, cx| window.focused(cx));
+        press(cx, "ctrl-alt-w up up");
+        assert_eq!(highlighted(&ws, cx), command_center_row());
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.home.is_some(), "Command center is shown");
+            assert!(!ws.tab_list.browsing());
+        });
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.toggle_command_center(window, cx)));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
+    }
+
+    #[test]
+    fn a_built_split_is_named_by_its_pane() {
+        let pane = 4;
+        // The same pane after an earlier one closes sits at another index.
+        assert_eq!(
+            NavRow::Split {
+                tab: 7,
+                pane: Some(pane),
+                index: 1
+            }
+            .key(),
+            NavRow::Split {
+                tab: 7,
+                pane: Some(pane),
+                index: 0
+            }
+            .key()
+        );
+        // An unbuilt tab has only its place to go by.
+        assert_ne!(
+            NavRow::Split {
+                tab: 7,
+                pane: None,
+                index: 0
+            }
+            .key(),
+            NavRow::Split {
+                tab: 7,
+                pane: None,
+                index: 1
+            }
+            .key()
+        );
+    }
+
+    #[test]
+    fn a_row_that_disappears_hands_the_highlight_to_the_nearest_survivor() {
+        let previous: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"]
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+        let keys = |list: &[&str]| list.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        // D was highlighted and a search hid A, B and D: C is right next to
+        // it, while the old index (3) would have jumped to G.
+        assert_eq!(
+            nearest_survivor(&previous, 3, &keys(&["C", "E", "F", "G"])),
+            Some(0)
+        );
+        // G was highlighted and disappeared: F, its neighbour, keeps it.
+        assert_eq!(nearest_survivor(&previous, 6, &keys(&["C", "E"])), Some(1));
+        assert_eq!(nearest_survivor(&[], 0, &keys(&["C"])), None);
+        assert_eq!(nearest_survivor(&previous, 0, &[]), None);
     }
 }

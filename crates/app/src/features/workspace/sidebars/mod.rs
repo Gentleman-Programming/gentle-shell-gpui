@@ -222,6 +222,8 @@ fn folder_description(
 /// One workspace as the sidebar draws it.
 pub(super) struct SpaceEntry {
     pub index: usize,
+    /// Stable while the app runs, across reorder and rename.
+    pub id: u64,
     pub name: SharedString,
     pub mark: Mark,
     pub current: bool,
@@ -332,6 +334,7 @@ impl Workspace {
             .enumerate()
             .map(|(index, space)| SpaceEntry {
                 index,
+                id: space.id,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
                 current: self.workspace_selected(index),
@@ -389,6 +392,10 @@ impl Workspace {
         let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
         let mark = Mark::group(name, self.project_group_style(name));
         let renaming = self.renaming_group(name);
+        let nav_key = NavRow::ProjectGroup {
+            name: name.to_string(),
+        }
+        .key();
         let add_tooltip: SharedString = language::text(cx, "workspace.group.new_workspace").into();
         let menu_tooltip: SharedString = language::text(cx, "workspace.group.menu").into();
         let action = |id: &'static str, icon: IconName, tooltip: SharedString| {
@@ -425,6 +432,10 @@ impl Workspace {
             .cursor_pointer()
             .when(holds_current, |d| d.bg(ui::raised()))
             .hover(|d| d.bg(ui::surface_hover()))
+            .when(self.is_nav_highlighted(&nav_key), |d| {
+                d.bg(ui::petal().opacity(0.18))
+                    .child(self.reveal_highlight(None))
+            })
             .when(!self.popups_open(), |d| {
                 let title = title.clone();
                 d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
