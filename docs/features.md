@@ -77,7 +77,11 @@ The question shows what the agent said about it: what is happening, what was don
 
 Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
 
+The last button over the map, **Minimal view**, leaves each card with only its name, project and state, without subagents, tasks or notices, so more sessions fit. Press it again to go back, with what you had folded as it was. The app remembers it.
+
 Choosing a session in the Command center starts nothing. When it isn't open yet, or sleeps, its context offers **Load session**: it opens that session's tab in the background, and you stay in the Command center with what you were writing. Its agent starts, or wakes, as when you open the tab; one that its server already runs is only followed. If it can't load, the context says why and lets you try again; for a session that slept when its machine came back, it offers **Load session** again after 30 seconds with no answer. A session on a machine out of reach doesn't offer it.
+
+**Load all**, over the map, does the same at once for every session that isn't loaded, on every machine: the folded and the sleeping ones too, whatever the search finds, but not the ones out of reach. It says how many they are, and goes when none is left. Each one that can't load says why in its own context, and the others go on. All their agents start or wake at the same time, which takes memory and processor when they are many. The history isn't touched.
 
 Next to **Open session**, a button says the [profile](#profiles--model-and-effort-per-agent) the chosen session uses. It opens the same list as the button of the session's composer, with the profiles of the machine where it runs, and uses the one you choose in that session only. You stay in the Command center with what you were writing, unless you open the library of profiles. It shows once the session is loaded, when its composer has that button too.
 
@@ -353,6 +357,12 @@ Click the context percentage to compact now or turn auto-compaction on or off. F
 Under the slider, **Thinking in the chat** shows or hides the model's thinking in every tab, live and finished (what it thought between steps is inside their line, a click away); it only changes what you see, never the effort the model gets. Saved in the app's `settings.json` (`hideThinking`).
 
 </details>
+
+---
+
+### Dictation — Talk instead of typing
+
+The composer's microphone button, or Ctrl+Shift+Space, writes what you say in your draft; nothing is sent on its own, and the speech is recognized on your computer. **Configuration → Devices → Dictation** chooses the microphone (the system's default otherwise), tests it with a live level that saves nothing, and keeps up to 100 names and terms to write exactly as you list them. If the microphone you chose is not connected, dictation says so instead of recording from another one. The page needs a Gentle Shell that offers these settings.
 
 ---
 
@@ -788,7 +798,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 ### Music (♪) — Endless music, composed live
 
-Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app drives it through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB).
+Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB). When the app brings a newer gentle-stream than the one it installed, Update there replaces it and stops the music.
 
 <details>
 <summary><kbd>More</kbd> <strong>The player and its install</strong></summary>
@@ -796,6 +806,14 @@ Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless 
 <br>
 
 The ♪ button opens a small player: the piece and its key and tempo, a live rose spectrum, play/pause, next piece, volume, and a mood field ("rainy night in a small café", any language) that recomposes the music at the next bar. A mood is one call to Gentle Shell's default model (its tokens and cost show after). The music keeps playing with the player closed; quitting the app stops music the app started. macOS and Linux.
+
+With a gentle-stream that keeps pieces, the player also has:
+
+- **Save** (beside the controls) keeps the piece you hear; a check shows once it is kept. **Export…** asks where and writes it as a WAV file.
+- **Groove** changes the rhythm and keeps the rest, for the genres that have some. The one you chose reads "next bar" until the player gets to it.
+- **Library** lists your playlists and saved pieces. Play one from its row (this starts the player when none runs); its ⋯ menu renames it, adds it to a playlist or a new one, exports it or deletes it. Unfold a playlist to take pieces out of it. Deleting asks first.
+
+An older gentle-stream shows none of this. When agents run in a backend such as WSL, the app can't tell which piece plays, so there you export from the library and Save doesn't show whether the piece is already kept.
 
 </details>
 
