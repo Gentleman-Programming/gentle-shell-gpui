@@ -50,7 +50,8 @@ fn compact_agent_status(
                 .inset_0()
                 .rounded(rems(6. / 16.))
                 .border_1()
-                .border_color(ui::success().opacity(0.65)),
+                .border_color(ui::success().opacity(0.65))
+                .debug_selector(|| "compact-agent-done".into()),
         ),
     }
 }
@@ -202,6 +203,9 @@ impl Workspace {
             for tab in tabs {
                 if tab.panes > 1 {
                     let model = &self.spaces[index].tabs[tab.index];
+                    // A manual tab reminder belongs on the focused tile, not
+                    // every sibling of a pane that finished out of view.
+                    let marked = self.tab_list.unread.contains(&tab.id);
                     let entries: Vec<_> = match &model.state {
                         TabState::Built { tree, .. } => tree
                             .leaves()
@@ -214,7 +218,8 @@ impl Workspace {
                                     pane.item.kind,
                                     pane.running,
                                     pane.needs_you,
-                                    pane.done_unseen,
+                                    pane.done_unseen || (marked && tab.pane == Some(id)),
+                                    self.pane_failed(id, cx),
                                 ))
                             })
                             .collect(),
@@ -222,26 +227,31 @@ impl Workspace {
                             .layout
                             .leaves()
                             .iter()
-                            .map(|pane| {
+                            .enumerate()
+                            .map(|(leaf, pane)| {
                                 let needs_you = saved_needs_you(pane, cx);
                                 let title = saved_title(pane, cx);
-                                (None, title, pane.kind, false, needs_you, false)
+                                let unread = marked && leaf == saved.focused.min(tab.panes - 1);
+                                let failed = saved_failed(pane, cx);
+                                (None, title, pane.kind, false, needs_you, unread, failed)
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, running, needs_you, done_unseen)) in
+                    for (leaf, (pane, title, kind, running, needs_you, done_unseen, failed)) in
                         entries.into_iter().enumerate()
                     {
                         use gentle_core::tab_attention::{TabStatus, tab_status};
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
                         let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
+                        // Keep the reminder, but never paint a failed tile or its outline green.
+                        let done_unseen = done_unseen && !failed;
                         let color = match tab_status(needs_you, running, done_unseen) {
                             Some(TabStatus::NeedsYou) => ui::warning(),
                             Some(TabStatus::Running) => ui::accent(),
                             Some(TabStatus::DoneUnseen) => ui::success(),
-                            None if pane.is_some_and(|id| self.pane_failed(id, cx)) => ui::danger(),
+                            None if failed => ui::danger(),
                             None if asleep => ui::faint(),
                             None if selected => ui::fg(),
                             None => ui::muted(),

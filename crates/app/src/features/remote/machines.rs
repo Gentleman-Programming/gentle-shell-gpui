@@ -3699,7 +3699,7 @@ pub fn serves(served: Option<&str>, cx: &App) -> bool {
 /// Put this machine first in the list, connected over `connection` to the
 /// server the app ships and having listed `sessions`: what a local tab asks
 /// its server goes there.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionInfo>, cx: &mut App) {
     set_this_machine(State::Connected, cx);
     let machine = &mut cx.global_mut::<Remote>().machines.list[0];

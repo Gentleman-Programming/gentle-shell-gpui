@@ -78,9 +78,9 @@ pub use machines::{
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
+pub(crate) use machines::{fail_terminal_list, run_over, set_machine_state};
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{reconnect, serve_machine, serve_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;

@@ -47,6 +47,10 @@ pub(in super::super) struct TabList {
     /// Each workspace's own tab list, which scrolls inside the Accordion
     /// once it is taller than its share.
     groups: RefCell<HashMap<usize, ScrollHandle>>,
+    /// Manual reminders belong to tabs, including restored tabs not built yet.
+    pub(in super::super) unread: std::collections::HashSet<usize>,
+    /// A reminder set on the shown tab waits until we leave it.
+    pub(in super::super) marked_here: Option<usize>,
     /// The horizontal tab strip's scroll.
     pub(in super::super) strip: ScrollHandle,
     /// The compact rail's scroll.
@@ -98,6 +102,8 @@ impl TabList {
             browsing: None,
             reveal: Default::default(),
             groups: Default::default(),
+            unread: Default::default(),
+            marked_here: None,
             strip: ScrollHandle::new(),
             rail: ScrollHandle::new(),
             rail_shown: Cell::new(false),

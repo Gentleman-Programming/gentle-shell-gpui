@@ -112,7 +112,7 @@ impl Workspace {
         tab_status(
             any(TabStatus::NeedsYou),
             any(TabStatus::Running),
-            any(TabStatus::DoneUnseen),
+            any(TabStatus::DoneUnseen) || self.tab_list.unread.contains(&tab.id),
         )
     }
 
@@ -346,6 +346,7 @@ impl Workspace {
                         let tab_menu = TabMenu {
                             space: self.current,
                             id: tab.id,
+                            agent: kind == PaneKind::Agent,
                             can_rename: kind == PaneKind::Agent && tab.is_built(),
                             pinned: tab.pinned,
                             can_up: false,
@@ -1601,6 +1602,225 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         (workspace, cx, agent, session)
+    }
+
+    fn assert_unread(ws: &Workspace, agent: PaneId, expected: bool, cx: &gpui_kit::App) {
+        let entries = ws.sidebar_tabs(0, cx);
+        let entry = entries.iter().find(|tab| tab.pane == Some(agent)).unwrap();
+        assert_eq!(entry.done_unseen, expected);
+        assert_eq!(
+            ws.strip_status(&ws.spaces[0].tabs[entry.index], cx),
+            expected.then_some(gentle_core::tab_attention::TabStatus::DoneUnseen)
+        );
+    }
+
+    #[gpui::test]
+    fn mark_unread_waits_for_a_return_to_the_current_tab(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::mark_unread_waits_for_a_return_to_the_current_tab",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+        });
+        for (index, marked) in [(0, true), (1, true), (0, false)] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.activate(index, window, cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            workspace.read_with(&cx, |ws, cx| {
+                assert_unread(ws, agent, marked, cx);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn mark_unread_on_an_idle_background_tab_does_not_open_it(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::mark_unread_on_an_idle_background_tab_does_not_open_it",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx));
+            let _ = window.draw(cx);
+            workspace.update(cx, |ws, cx| {
+                assert_eq!(ws.spaces[0].active, 1);
+                assert_unread(ws, agent, true, cx);
+                assert!(!ws.panes[&agent].done_unseen);
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_unread(ws, agent, false, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn compact_split_tabs_show_manual_reminders(cx: &mut TestAppContext) {
+        if isolated("features::workspace::view::tests::compact_split_tabs_show_manual_reminders") {
+            return;
+        }
+        let (workspace, mut cx, _, _) = covered_agent(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                assert_eq!(ws.spaces[0].tabs[0].leaves().len(), 2);
+                ws.activate(1, window, cx);
+            });
+        });
+        for restored in [false, true] {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if restored {
+                        let saved = ws.snapshot(cx).workspaces[0].tabs.remove(0);
+                        ws.spaces[0].tabs[0].state = TabState::Unbuilt(saved);
+                    }
+                    ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+                });
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.debug_bounds("compact-agent-done").is_some(),
+                "restored: {restored}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn compact_split_failure_takes_priority_over_a_manual_reminder(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::compact_split_failure_takes_priority_over_a_manual_reminder",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, session) = covered_agent(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                ws.focus_pane(agent, window, cx);
+                ws.activate(1, window, cx);
+            });
+        });
+        let reply = pi_rpc::Incoming::Event(serde_json::json!({
+            "type": "message_start", "message": {"role": "assistant", "content": []}
+        }));
+        let failed = pi_rpc::Incoming::Event(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant", "content": [],
+                "stopReason": "error", "errorMessage": "Overloaded"
+            }
+        }));
+        feed(
+            &session,
+            [started(), reply, failed, settled(false)],
+            &mut cx,
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.pane_failed(agent, cx));
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_none());
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.tab_list.unread.contains(&ws.spaces[0].tabs[0].id));
+        });
+    }
+
+    /// A tab not built yet knows a failure only from what its server lists.
+    #[gpui::test]
+    fn compact_unbuilt_split_failure_takes_priority_over_a_reminder(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::compact_unbuilt_split_failure_takes_priority_over_a_reminder",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, _, _) = covered_agent(cx);
+        let dir =
+            std::env::temp_dir().join(format!("gentle-unbuilt-unread-{}", std::process::id()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+                ws.split(super::super::SplitAxis::Horizontal, None, false, window, cx);
+                ws.activate(1, window, cx);
+                let mut saved = ws.snapshot(cx).workspaces[0].tabs.remove(0);
+                let PaneTree::Split { first, second, .. } = &mut saved.layout else {
+                    panic!("the tab is split");
+                };
+                for (leaf, served) in [(first, "broken"), (second, "fine")] {
+                    let PaneTree::Leaf(pane) = leaf.as_mut() else {
+                        panic!("each side is one pane");
+                    };
+                    pane.served = Some(served.into());
+                }
+                saved.focused = 0;
+                ws.spaces[0].tabs[0].state = TabState::Unbuilt(saved);
+            });
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Tcp(stream),
+            "this-machine".into(),
+        )
+        .unwrap();
+        let broken = pi_rpc::remote::relay::SessionInfo {
+            activity: Some(pi_rpc::remote::relay::Activity::Error),
+            error: Some("boom".into()),
+            ..pi_rpc::remote::relay::SessionInfo::named("broken", "broken")
+        };
+        let fine = pi_rpc::remote::relay::SessionInfo::named("fine", "fine");
+        cx.update(|window, cx| {
+            let store = dir.join("settings.json");
+            crate::features::remote::load(Some(store), Some(dir.join("remote")), false, cx);
+            crate::features::remote::serve_this_machine(connection, vec![broken, fine], cx);
+            workspace.update(cx, |ws, cx| {
+                ws.mark_tab_unread(ws.spaces[0].tabs[0].id, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_none());
+
+        // The healthy pane still shows the reminder once it holds the focus.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let TabState::Unbuilt(saved) = &mut ws.spaces[0].tabs[0].state else {
+                    panic!("the tab stays unbuilt");
+                };
+                saved.focused = 1;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("compact-agent-done").is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Issue #586 (review): only a run that finished is finished. A backend
