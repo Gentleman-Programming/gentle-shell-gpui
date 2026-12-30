@@ -166,19 +166,32 @@ impl Desk {
         }
     }
 
-    fn answer(&mut self, message: Value) {
-        self.host.as_ref().unwrap().send(&message).unwrap();
-        for _ in 0..10 {
+    /// Wait for what comes by the socket to show.
+    #[track_caller]
+    fn until(&mut self, shows: impl Fn(&Workspace) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.workspace.read_with(&self.cx, |ws, _| shows(ws)) {
+            assert!(Instant::now() < deadline, "it never came");
             self.tick();
         }
+        self.tick();
+    }
+
+    /// The host says `message`, which ends what was being opened.
+    #[track_caller]
+    fn answer(&mut self, message: Value) {
+        self.host.as_ref().unwrap().send(&message).unwrap();
+        self.until(|ws| ws.opening_pages.is_empty());
     }
 
     /// The host gives the link `asked` for, at its address on `port`.
+    #[track_caller]
     fn gives(&mut self, asked: &Value, port: u16) {
         let url = format!("https://h:{port}/__gentle/open?code=secret");
         self.answer(wire::page_link_made(asked["id"].as_str().unwrap(), &url));
     }
 
+    #[track_caller]
     fn refuses(&mut self, asked: &Value, why: &str, reason: Option<&str>, pages: &[OpenPage]) {
         let id = asked["id"].as_str().unwrap();
         self.answer(wire::page_link_refused(id, why, reason, pages));
@@ -405,9 +418,7 @@ fn a_page_with_no_host_to_ask_says_what_to_do(cx: &mut TestAppContext) {
     desk.click(LINK);
     desk.one();
     desk.host = None;
-    for _ in 0..10 {
-        desk.tick();
-    }
+    desk.until(|ws| ws.opening_pages.is_empty());
     desk.told("isn’t connected");
 }
 
