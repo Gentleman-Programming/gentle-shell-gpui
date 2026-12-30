@@ -159,7 +159,7 @@ pub struct Machine {
     os: Option<String>,
     /// The run of its server, as its last `hello` said; none from one that
     /// doesn't say.
-    instance: Option<String>,
+    pub(super) instance: Option<String>,
     /// It is this computer under another address: the run its server and
     /// this computer's were both last seen to be.
     same_run: Option<String>,
@@ -178,6 +178,9 @@ pub struct Machine {
     /// for the machine's owner, with its own helper and `auth.json`: its
     /// tabs' Sign in acts there ([`login_target`]).
     login: bool,
+    /// Its server said in its `hello` that it makes links to its pages and
+    /// those of the machines of its list for this app ([`super::links`]).
+    pub(super) links_machines: bool,
     /// Runs programs there through its connection, off the UI thread.
     runner: Runner,
     /// When its connection was lost (Unix ms), while it is; `None` while
@@ -190,6 +193,8 @@ pub struct Machine {
     opening: Option<String>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
+    /// The `page_link` requests sent and not answered yet, by id.
+    pub(super) linking: HashMap<String, async_channel::Sender<super::links::Made>>,
     /// What waits for a session's answer without a tab that follows it, by
     /// the session and the message's id ([`ask_session`]).
     asked: HashMap<(String, String), async_channel::Sender<Value>>,
@@ -231,7 +236,7 @@ pub(super) struct Machines {
     making: Option<Making>,
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
-    opens: u64,
+    pub(super) opens: u64,
     /// The machines removed here and not added again since, in this run or
     /// an earlier one ([`REMOVED_FILE`]): what the app kept for them goes
     /// too. One gone from the host's list isn't: it may come back, and what
@@ -480,7 +485,7 @@ impl Machines {
     }
 
     /// The connection to the host, while it is up.
-    fn host_connection(&self) -> Option<Arc<Connection>> {
+    pub(super) fn host_connection(&self) -> Option<Arc<Connection>> {
         let host = self.host.as_deref()?;
         self.list
             .iter()
@@ -919,11 +924,13 @@ impl Machine {
             engram: false,
             files: false,
             login: false,
+            links_machines: false,
             runner,
             last_seen: None,
             listed: false,
             opening: None,
             browsing: HashMap::new(),
+            linking: HashMap::new(),
             asked: HashMap::new(),
             starting: HashMap::new(),
             open_error: None,
@@ -2289,6 +2296,7 @@ fn attached(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
+    machine.links_machines = plain::links_machines(hello);
     machine
         .runner
         .connect(Some((connection.clone(), execs.clone())));
@@ -2451,6 +2459,14 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             },
         };
         let _ = answer.try_send(browsed);
+        return;
+    }
+    // The link to a page, or why there is none.
+    if matches!(message["type"].as_str(), Some("page_link" | "error"))
+        && let Some(id) = message["id"].as_str()
+        && let Some(answer) = machine.linking.remove(id)
+    {
+        let _ = answer.try_send(super::links::read(message));
         return;
     }
     // A question answered is news for the tabs that follow it too.
@@ -3411,6 +3427,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     }
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
+    machine.linking.clear();
     machine.asked.clear();
     machine.starting.clear();
     for follower in machine.followers() {
@@ -3497,11 +3514,13 @@ fn unreached(saved: Saved, state: State) -> Machine {
         engram: false,
         files: false,
         login: false,
+        links_machines: false,
         runner,
         last_seen: None,
         listed: false,
         opening: None,
         browsing: HashMap::new(),
+        linking: HashMap::new(),
         asked: HashMap::new(),
         starting: HashMap::new(),
         open_error: None,
@@ -3730,6 +3749,7 @@ pub(crate) fn serve_machine(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
+    machine.links_machines = plain::links_machines(hello);
     machine.list(sessions);
     cx.global_mut::<Remote>().machines.list.push(machine);
 }

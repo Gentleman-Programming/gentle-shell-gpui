@@ -2,6 +2,8 @@
 //! follows loopback servers printed by a dev command; the explicit
 //! `gentle-open` tool and `/web` accept any http(s) URL.
 
+use std::net::Ipv4Addr;
+
 /// The first `http(s)` URL in `text`, trimmed of the punctuation logs add.
 pub fn http_url(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
@@ -75,6 +77,77 @@ pub fn loopback_url(text: &str) -> Option<String> {
     .flatten()
 }
 
+/// A URL that reaches the very device it is opened on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAddress {
+    /// A page of the machine it was written on: its port there (80 when it
+    /// names none) and its path, query and fragment.
+    Page { port: u16, path: String },
+    /// One that has no page to open from another device: why, and which it
+    /// is (`scheme://host[:port]`, never its user or password).
+    Closed { why: Closed, address: String },
+}
+
+/// Why a [`LocalAddress`] has no page to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// It carries a user or a password.
+    User,
+    Https,
+    /// Its host isn't `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0`.
+    Host,
+}
+
+/// The local address `url` is, as a browser reads it (`127.1` is
+/// `127.0.0.1`); `None` for any other, or none. The rules of the phone's
+/// `localAddress` (`crates/server/web/links.js`): the same links open on both.
+pub fn local_address(url: &str) -> Option<LocalAddress> {
+    let url = url::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    // Whether it reaches the device itself, and whether as a page does.
+    let (local, page) = match url.host()? {
+        url::Host::Domain(name) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            let under = name.strip_suffix(".localhost");
+            let page = name == "localhost";
+            (page || under.is_some_and(|name| !name.is_empty()), page)
+        }
+        url::Host::Ipv4(ip) => {
+            let page = ip == Ipv4Addr::LOCALHOST || ip.is_unspecified();
+            (page || ip.is_loopback(), page)
+        }
+        url::Host::Ipv6(ip) => {
+            let mapped = ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback());
+            let local = ip.is_loopback() || ip.is_unspecified() || mapped;
+            (local, ip.is_loopback())
+        }
+    };
+    if !local {
+        return None;
+    }
+    let user = !url.username().is_empty() || url.password().is_some_and(|it| !it.is_empty());
+    let why = match (user, url.scheme()) {
+        (true, _) => Closed::User,
+        (_, "https") => Closed::Https,
+        _ if !page => Closed::Host,
+        _ => {
+            let port = url.port_or_known_default()?;
+            let mut path = url.path().to_string();
+            for (mark, part) in [('?', url.query()), ('#', url.fragment())] {
+                if let Some(part) = part.filter(|part| !part.is_empty()) {
+                    path.push(mark);
+                    path.push_str(part);
+                }
+            }
+            return Some(LocalAddress::Page { port, path });
+        }
+    };
+    let address = url.origin().ascii_serialization();
+    Some(LocalAddress::Closed { why, address })
+}
+
 /// Whether two URLs show the same page, so one browser card serves both: the
 /// same scheme, host and port (any letter case) and the same path, query and
 /// fragment, a trailing `/` aside.
@@ -109,7 +182,108 @@ pub fn loadable_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{http_url, loadable_url, loopback_url, same_page};
+    use super::{
+        Closed, LocalAddress, http_url, loadable_url, local_address, loopback_url, same_page,
+    };
+
+    // The cases of `crates/server/web/tests/links.test.mjs`.
+    #[test]
+    fn a_page_of_a_local_address_is_its_port_and_its_path_query_and_fragment() {
+        for (url, port, path) in [
+            ("http://localhost:5173", 5173, "/"),
+            ("http://localhost", 80, "/"),
+            (
+                "http://127.0.0.1:8000/docs?a=1&b=%20#top",
+                8000,
+                "/docs?a=1&b=%20#top",
+            ),
+            ("http://[::1]:3000/x", 3000, "/x"),
+            ("http://0.0.0.0:4000/", 4000, "/"),
+            // As a browser reads them, not as they are written.
+            ("HTTP://LocalHost:80/A b", 80, "/A%20b"),
+            ("http://localhost.:5173/", 5173, "/"),
+            ("http://127.1:5173/", 5173, "/"),
+            ("http://2130706433:5173/", 5173, "/"),
+            ("http:///localhost:5173/ñ", 5173, "/%C3%B1"),
+            ("http://local\thost:5173/a/../b", 5173, "/b"),
+            ("http://localhost:5173/a?#", 5173, "/a"),
+        ] {
+            let page = LocalAddress::Page {
+                port,
+                path: path.into(),
+            };
+            assert_eq!(local_address(url), Some(page), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_other_addresses_of_the_device_itself_say_why_they_dont_open() {
+        for (url, why, address) in [
+            (
+                "https://localhost:5173/a",
+                Closed::Https,
+                "https://localhost:5173",
+            ),
+            ("https://127.0.0.1", Closed::Https, "https://127.0.0.1"),
+            (
+                "http://app.localhost:3000/a",
+                Closed::Host,
+                "http://app.localhost:3000",
+            ),
+            (
+                "http://127.0.0.2:3000",
+                Closed::Host,
+                "http://127.0.0.2:3000",
+            ),
+            ("http://[::]:8000/", Closed::Host, "http://[::]:8000"),
+            (
+                "http://[::ffff:127.0.0.1]:8000/",
+                Closed::Host,
+                "http://[::ffff:7f00:1]:8000",
+            ),
+            (
+                "http://me:secret@localhost:3000/",
+                Closed::User,
+                "http://localhost:3000",
+            ),
+            (
+                "http://example.com@127.0.0.1:3000/",
+                Closed::User,
+                "http://127.0.0.1:3000",
+            ),
+        ] {
+            let closed = LocalAddress::Closed {
+                why,
+                address: address.into(),
+            };
+            assert_eq!(local_address(url), Some(closed), "{url}");
+        }
+    }
+
+    #[test]
+    fn any_other_address_isnt_local() {
+        for url in [
+            "https://example.com",
+            "http://localhost.example.com:5173",
+            "http://localhost@example.com/",
+            "http://example.com/?u=http://localhost:5173",
+            "http://192.168.1.4:5173",
+            "http://studio:5173",
+            "https://studio.tail.ts.net",
+            "http://128.0.0.1",
+            "http://notlocalhost",
+            "mailto:me@localhost",
+            "ftp://localhost",
+            "localhost:5173",
+            "http://localhost:${PORT}",
+            "http://localhost:PORT",
+            "http://localhost:70000",
+            "http://",
+            "",
+        ] {
+            assert_eq!(local_address(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn a_web_view_only_gets_urls_it_can_parse() {

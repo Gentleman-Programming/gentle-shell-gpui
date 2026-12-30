@@ -1481,7 +1481,7 @@ fn the_server_opens_the_files_its_connections_need() {
             socket
         })
         .collect();
-    let page = free_port();
+    let (_page, page) = bind_free();
     assert_eq!(goes_to(&get_at(gateway, &link_to(&client, page), "")), "/");
 
     client
@@ -4412,7 +4412,9 @@ fn the_gateway_never_opens_the_ports_of_this_machines_own_services() {
         status(&page(up)) == 403
     });
     refused(up, to_pair);
+    let served = TcpListener::bind(("127.0.0.1", pairing)).unwrap();
     open_page(&client, gateway, pairing);
+    drop(served);
     assert_eq!(status(&page(pairing)), 502);
     client
         .send(&json!({"type": "host", "enabled": false, "address": "127.0.0.1", "port": pairing}))
@@ -4462,8 +4464,10 @@ fn no_answer_to_open_leaves_a_page_at_the_address_with_the_code() {
     let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
-    let nothing_there = free_port();
+    // Its server stops once its link is made.
+    let (stops, nothing_there) = bind_free();
     let good = link_to(&client, nothing_there);
+    drop(stops);
     let secret = good.split_once('=').unwrap().1;
     let get = |target: &str, headers: &str| {
         format!("GET {target} HTTP/1.1\r\n{headers}\r\n").into_bytes()
@@ -4643,7 +4647,7 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
     let scratch = Scratch::new("gwonce");
     let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
-    let (up, other) = (free_port(), free_port());
+    let ((_page, up), other) = (bind_free(), free_port());
     let host = format!("Host: 127.0.0.1:{gateway}\r\n");
     let get = |target: &str, more: &str| {
         closed(
@@ -4721,7 +4725,7 @@ fn a_link_opens_once_and_only_what_it_was_made_for() {
 fn a_link_of_a_gateway_stopped_meanwhile_is_not_given() {
     let scratch = Scratch::new("gwgone");
     let (client, _) = serve_local(&scratch);
-    let up = free_port();
+    let (_page, up) = bind_free();
     link_to(&client, up);
     let (asked, answer) = (scratch.0.join("asked"), scratch.0.join("answer"));
     let dir = scratch.0.display();
@@ -4805,7 +4809,8 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
 
     let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
-    let up = free_port().to_string();
+    let (_page, up) = bind_free();
+    let up = up.to_string();
     let printed = link(&[&up, "/docs?a=1"]);
     assert!(printed.status.success(), "{printed:?}");
     let url = text(&printed.stdout);
@@ -4826,6 +4831,11 @@ fn the_link_command_prints_a_link_or_says_why_there_is_none() {
     refused(
         &[&up, "docs"],
         "a link's path must be one on the page's server",
+    );
+    let nobody = free_port().to_string();
+    refused(
+        &[&nobody],
+        &format!("nothing answers on port {nobody} of this machine"),
     );
     // A foreground `tailscale serve` is in the way only on the gateway's port.
     let serve_json = scratch.0.join("serve.json");
@@ -5162,11 +5172,12 @@ fn four_listeners_serve_and_one_taken_is_left_out_and_said() {
         )
     );
     assert!(printed.ends_with(&format!("{both}{not_used}")), "{printed}");
-    let (one, two, three) = (free_port(), free_port(), free_port());
+    let [(_one, one), (_two, two), (_three, three)] = [(); 3].map(|()| bind_free());
     assert_eq!(open_link(&client, gateway, one, "").0, gateway + 1);
     let replace = json!({"replace": gateway + 2});
     assert!(asked(&client, two, replace)["url"].is_string());
-    assert!(ask_link(&client, three, "/").is_err());
+    let full = asked(&client, three, json!({}));
+    assert_eq!(full["pages"].as_array().map(Vec::len), Some(2), "{full}");
     drop(taken);
 }
 
@@ -5358,7 +5369,8 @@ fn a_page_takes_anothers_address_only_when_told_which() {
 fn a_page_named_to_give_its_address_up_is_never_passed_over() {
     let scratch = Scratch::new("gwnamed");
     let (client, gateway) = serve_local(&scratch);
-    let (one, two, three, nobody) = (free_port(), free_port(), free_port(), free_port());
+    let [(_one, one), (_two, two), (_three, three)] = [(); 3].map(|()| bind_free());
+    let nobody = free_port();
     let replacing = |port: u16, replace: u16| {
         let mut said = asked(&client, port, json!({"replace": replace}));
         said["url"].take().as_str().map_or_else(
@@ -5603,7 +5615,7 @@ fn what_the_last_page_stored_is_cleared_when_another_takes_its_address() {
     let scratch = Scratch::new("gwclear");
     let (client, gateway) = serve_local(&scratch);
     let key = key_of(&scratch);
-    let (one, two) = (free_port(), free_port());
+    let ((_one, one), (_two, two)) = (bind_free(), bind_free());
     let clears = |port: u16, had: Option<u16>| {
         let had = had.map_or(String::new(), |had| {
             format!("Cookie: {}\r\n", cookies_of(&key, gateway, had))
@@ -5654,8 +5666,9 @@ fn a_host_name_keeps_its_listener_with_a_middle_one_left_out() {
         ],
         &[],
     );
-    for (at, name) in [(0, "a"), (2, "c")] {
-        let url = ask_link(&client, free_port(), "/").expect("a link");
+    let pages = [(); 3].map(|()| bind_free());
+    for (at, name, page) in [(0, "a", &pages[0]), (2, "c", &pages[1])] {
+        let url = ask_link(&client, page.1, "/").expect("a link");
         let target = url
             .strip_prefix(&format!("https://{name}.example.com"))
             .expect(&url);
@@ -5665,7 +5678,7 @@ fn a_host_name_keeps_its_listener_with_a_middle_one_left_out() {
         );
         assert_eq!(goes_to(&closed(gateway + at, request.as_bytes())), "/");
     }
-    let refused = asked(&client, free_port(), json!({}));
+    let refused = asked(&client, pages[2].1, json!({}));
     let urls: Vec<_> = refused["pages"].as_array().unwrap().iter().collect();
     assert_eq!(urls.len(), 2, "{refused}");
     let url = scratch.command("phone-url").output().unwrap();
@@ -5698,7 +5711,7 @@ fn each_address_has_a_host_name_of_its_own_behind_the_owners_proxy() {
         ],
         &[],
     );
-    let (one, two) = (free_port(), free_port());
+    let [(_one, one), (_two, two), (_three, three)] = [(); 3].map(|()| bind_free());
     for (at, name, port) in [(0, "a", one), (1, "b", two)] {
         let host = format!("https://{name}.example.com");
         let url = ask_link(&client, port, "/").expect("a link");
@@ -5719,7 +5732,8 @@ fn each_address_has_a_host_name_of_its_own_behind_the_owners_proxy() {
         assert_eq!(goes_to(&opened), "/");
         assert!(text(&opened).contains("; Secure\r\n"), "{}", text(&opened));
     }
-    assert!(ask_link(&client, free_port(), "/").is_err());
+    let full = asked(&client, three, json!({}));
+    assert_eq!(full["pages"].as_array().map(Vec::len), Some(2), "{full}");
     let url = scratch.command("phone-url").output().unwrap();
     let printed = text(&url.stdout);
     assert!(
@@ -6045,7 +6059,10 @@ fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
     // link below still gets the first.
     let nobody = free_port();
     let why = format!("nothing answers on port {nobody} of this machine");
-    assert_eq!(ask(json!({"port": nobody})), json!({"error": why}));
+    let unanswered = json!({"error": why, "reason": "no-answer"});
+    assert_eq!(ask(json!({"port": nobody})), unanswered);
+    let here = json!({"type": "error", "id": "whole", "message": why, "reason": "no-answer"});
+    assert_eq!(asked(&client, nobody, json!({})), here);
     let mut codes = Vec::new();
     // The link in `made`, at the address `at` this place: what follows it.
     let mut target = |made: &Value, at: u16| {
@@ -6078,10 +6095,10 @@ fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
     assert_eq!(goes_to(&get_at(gateway + 1, &link, "")), "/");
     // Every address taken: which are open, and nothing changes.
     let full = ask(json!({"port": three.port, "path": "/"}));
-    let here = asked(&client, three.port, json!({}));
+    let said = asked(&client, three.port, json!({}));
     assert_eq!(
         full,
-        json!({"error": here["message"], "pages": here["pages"]})
+        json!({"error": said["message"], "pages": said["pages"]})
     );
     let open = json!([
         {"port": one.port, "url": address(0)},
@@ -6090,9 +6107,10 @@ fn the_phone_gets_links_as_this_machine_does_and_names_the_page_that_goes() {
     assert_eq!(full["pages"], open);
     assert!(shows(gateway, &one) && shows(gateway + 1, &two));
     // Nor for a port nothing answers on, with one named to go.
+    let replace = json!({"replace": two.port});
+    assert_eq!(asked(&client, nobody, replace), here);
     let named = json!({"port": nobody, "replace": two.port});
-    let why = format!("nothing answers on port {nobody} of this machine");
-    assert_eq!(ask(named), json!({"error": why}));
+    assert_eq!(ask(named), unanswered);
     assert_eq!(ask(json!({"port": three.port}))["pages"], open);
     // The one named goes, once the new one is opened, and no other.
     let named = json!({"port": three.port, "path": "/", "replace": two.port});

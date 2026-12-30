@@ -237,7 +237,8 @@
 //!   `hello` says `"linkMachines": true`
 //!   ([`super::plain::links_machines`]): one from before would open its own
 //!   port. A refusal about that page or its machine then carries `reason`
-//!   too, a name for why. An open page
+//!   too, a name for why; one about the host's own only `no-answer`, when
+//!   nothing answers on its port, which takes no address. An open page
 //!   of another machine has its `machine`, and `"replace"` is
 //!   `{"machine":"…","port":3000}` ([`PageAt`]) when its port alone names
 //!   more than one.
@@ -3804,6 +3805,18 @@ pub fn page_link_refused(id: &str, why: &str, reason: Option<&str>, pages: &[Ope
     refused
 }
 
+/// The pages of a `page_link` refusal that have every address, each as
+/// `replace` names it but for the host's own, with no machine; none when that
+/// isn't why. One that can't be read is left out.
+pub fn parse_open_pages(message: &Value) -> Vec<PageAt> {
+    let pages = message["pages"].as_array().into_iter().flatten();
+    let read = |page: &Value| match page.get("machine") {
+        Some(_) => PageAt::parse(page),
+        None => PageAt::parse(&page["port"]),
+    };
+    pages.filter_map(|page| read(page).ok()).collect()
+}
+
 /// `devices`, from a server: its paired devices, oldest first.
 pub fn devices(list: &[super::Device]) -> Value {
     json!({"type": "devices", "devices": list})
@@ -4447,6 +4460,23 @@ mod tests {
             json!({"type": "error", "id": "l1", "message": "all taken",
                 "pages": [{"port": 3000, "url": "https://box:8444"},
                     {"port": 3000, "url": "https://box:8444", "machine": "ssh://me@box"}]})
+        );
+        // Read back, one that can't be left out alone.
+        let mut full = page_link_refused("l1", "all taken", None, &open);
+        let pages = full["pages"].as_array_mut().unwrap();
+        pages.extend([
+            json!({"port": 70000}),
+            json!({"port": 1, "machine": 2}),
+            json!(3),
+        ]);
+        let read = parse_open_pages(&full);
+        assert_eq!(
+            read,
+            open.map(|OpenPage { machine, port, .. }| PageAt { machine, port })
+        );
+        assert_eq!(
+            parse_open_pages(&page_link_refused("l1", "no", None, &[])),
+            []
         );
         assert_eq!(
             page_link_refused("l1", "no", None, &[]),
