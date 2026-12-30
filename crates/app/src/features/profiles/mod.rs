@@ -275,6 +275,9 @@ pub struct ProfilesView {
     /// Position in the session's config change stream, so multiple observers
     /// never steal each other's store change notifications.
     config_changes_cursor: u64,
+    /// Generation counter for `reload_files` jobs so a late file read cannot
+    /// overwrite an RPC load or a newer file load.
+    file_load_gen: u64,
     /// A seed for a missing `profiles` store is being written.
     seeding: bool,
     /// The `profiles` store was read while other reads were in flight; the
@@ -526,6 +529,7 @@ impl ProfilesView {
             definitions: None,
             clearing: None,
             config_changes_cursor,
+            file_load_gen: 0,
             seeding: false,
             profiles_moved: false,
             io_jobs: 0,
@@ -1212,6 +1216,8 @@ impl ProfilesView {
     /// Re-read the store, agents and pins from the files.
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         let env = self.env.clone();
+        self.file_load_gen = self.file_load_gen.wrapping_add(1);
+        let generation = self.file_load_gen;
         let cwd = self.cwd.clone();
         self.run_io(
             cx,
@@ -1220,7 +1226,12 @@ impl ProfilesView {
                 let loaded = load_screen(&env);
                 (env, loaded)
             },
-            |this, (env, loaded), cx| {
+            move |this, (env, loaded), cx| {
+                if !matches!(this.backend, Backend::Legacy { .. })
+                    || this.file_load_gen != generation
+                {
+                    return;
+                }
                 this.env = Some(env);
                 match loaded {
                     Err(error) => {
