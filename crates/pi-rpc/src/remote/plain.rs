@@ -8,8 +8,9 @@
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
 //! `"tcp": true` (it opens byte streams to its loopback ports for them,
-//! said to no one else, [`runs_tcp`]),
-//! `"terminalSessions": true`
+//! said to no one else, [`runs_tcp`]), `"linkMachines": true` (it makes
+//! links to pages of the machines of its list, said to them too,
+//! [`links_machines`]), `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
 //! [`supports_terminal_sessions`]), the system it runs on
 //! (`"os"`, [`server_os`]) and whether it keeps the machine list (`"host"`,
@@ -104,6 +105,14 @@ pub fn runs_login(hello: &Value) -> bool {
 /// that doesn't say so refuses it.
 pub fn runs_tcp(hello: &Value) -> bool {
     hello["tcp"] == true
+}
+
+/// Whether the server whose `hello` this is makes links to pages of the
+/// machines of its list for this client (`page_link`'s `machine`,
+/// `"linkMachines": true`): one that doesn't say so may open its own port
+/// instead.
+pub fn links_machines(hello: &Value) -> bool {
+    hello["linkMachines"] == true
 }
 
 /// Whether the server whose `hello` this is opens terminals for the
@@ -237,6 +246,14 @@ mod tests {
         assert!(!runs_login(&hello));
         hello["login"] = json!(true);
         assert!(runs_login(&hello));
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_links_other_machines_pages() {
+        let mut hello = hello();
+        assert!(!links_machines(&hello), "a server from before them");
+        hello["linkMachines"] = json!(true);
+        assert!(links_machines(&hello));
     }
 
     #[test]

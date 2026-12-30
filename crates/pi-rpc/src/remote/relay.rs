@@ -219,6 +219,7 @@
 //!   gateway beside it stands (`gateway`: `{"enabled","port","on","error"}`
 //!   and, when it has any, `ports` and `leftOut`, [`GatewayStatus`]; left out by servers
 //!   from before it).
+//! - To the host, from the clients `exec` is for: a link to a page.
 //!   `{"type":"page_link","id":"…","port":5173,"path":"/docs"}` (`path`
 //!   optional, `/` without it) makes a link that opens that page once,
 //!   within a minute, answered `page_link` with its `url`, or `error` with
@@ -226,7 +227,15 @@
 //!   with those too, `"pages":[{"port":3000,"url":"https://…"}]`
 //!   ([`OpenPage`]), one of whose ports, as `"replace"` when asked again,
 //!   gives its address up (`error` when none of them is on it, or the page
-//!   asked for has an address already).
+//!   asked for has an address already). With
+//!   `"machine":"<its fingerprint in the list>"` the page is another
+//!   machine's (`this`, or none, the host's own), only to a server whose
+//!   `hello` says `"linkMachines": true`
+//!   ([`super::plain::links_machines`]): one from before would open its own
+//!   port. A refusal then carries `reason` too, a name for why. An open page
+//!   of another machine has its `machine`, and `"replace"` is
+//!   `{"machine":"…","port":3000}` ([`PageAt`]) when its port alone names
+//!   more than one.
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
 //!   Push: `{"type":"notify"}` asks how they stand and
@@ -787,13 +796,14 @@ pub enum DeviceMessage {
         reach: String,
     },
     Devices,
-    /// Make a link to `path` on what this machine serves on `port`, in the
-    /// place of the page on `replace` when given.
+    /// Make a link to `path` on what `machine` of the list, or this one,
+    /// serves on `port`, in the place of the page at `replace` when given.
     PageLink {
         id: String,
+        machine: Option<String>,
         port: u16,
         path: String,
-        replace: Option<u16>,
+        replace: Option<PageAt>,
     },
     Revoke {
         key: String,
@@ -2613,6 +2623,10 @@ impl DeviceMessage {
             },
             "page_link" => Self::PageLink {
                 id: id(message, "id")?,
+                machine: match &message["machine"] {
+                    Value::Null => None,
+                    _ => Some(id(message, "machine")?),
+                },
                 port: message["port"]
                     .as_u64()
                     .and_then(|port| u16::try_from(port).ok())
@@ -2623,11 +2637,7 @@ impl DeviceMessage {
                 },
                 replace: match &message["replace"] {
                     Value::Null => None,
-                    port => Some(
-                        port.as_u64()
-                            .and_then(|port| u16::try_from(port).ok())
-                            .ok_or("replace must be a port number")?,
-                    ),
+                    page => Some(PageAt::parse(page)?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -3442,14 +3452,52 @@ pub fn share_links(on: bool) -> Value {
     json!({"type": "web", "shareLinks": on})
 }
 
-/// `page_link`, to a server: make a link to `path` on what its machine
-/// serves on `port`, in the place of the page on `replace` when given.
-pub fn page_link(id: &str, port: u16, path: &str, replace: Option<u16>) -> Value {
+/// `page_link`, to a server: make a link to `path` on what `machine` of its
+/// list, or its own without one, serves on `port`, in the place of the page
+/// at `replace` when given.
+pub fn page_link(
+    id: &str,
+    machine: Option<&str>,
+    port: u16,
+    path: &str,
+    replace: Option<&PageAt>,
+) -> Value {
     let mut link = json!({"type": "page_link", "id": id, "port": port, "path": path});
+    if let Some(machine) = machine {
+        link["machine"] = json!(machine);
+    }
     if let Some(replace) = replace {
-        link["replace"] = json!(replace);
+        link["replace"] = replace.to_json();
     }
     link
+}
+
+/// A page open, as one that names it to give its address up says it: its
+/// port, and its machine when that alone may not tell it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageAt {
+    pub machine: Option<String>,
+    pub port: u16,
+}
+
+impl PageAt {
+    fn parse(page: &Value) -> Result<Self, String> {
+        let (machine, port) = if page.is_object() {
+            (Some(id(page, "machine")?), &page["port"])
+        } else {
+            (None, page)
+        };
+        let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
+        let port = port.ok_or("replace must be a port number")?;
+        Ok(Self { machine, port })
+    }
+
+    fn to_json(&self) -> Value {
+        match &self.machine {
+            Some(machine) => json!({"machine": machine, "port": self.port}),
+            None => json!(self.port),
+        }
+    }
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3637,23 +3685,36 @@ pub fn page_link_made(id: &str, url: &str) -> Value {
     json!({"type": "page_link", "id": id, "url": url})
 }
 
-/// A page that has one of the addresses links open at: its port, and that
-/// address, `https://<host>[:<port>]`.
+/// A page that has one of the addresses links open at: its port, its machine
+/// when it is another than the host, and that address,
+/// `https://<host>[:<port>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPage {
+    pub machine: Option<String>,
     pub port: u16,
     pub url: String,
 }
 
-/// `error`, from a server: why there is no link for `page_link` `id`, and
-/// the `pages` that have every address, when that is why.
-pub fn page_link_refused(id: &str, why: &str, pages: &[OpenPage]) -> Value {
+impl OpenPage {
+    pub fn to_json(&self) -> Value {
+        let mut page = json!({"port": self.port, "url": self.url});
+        if let Some(machine) = &self.machine {
+            page["machine"] = json!(machine);
+        }
+        page
+    }
+}
+
+/// `error`, from a server: why there is no link for `page_link` `id`, by its
+/// name too when it has one (`reason`), and the `pages` that have every
+/// address, when that is why.
+pub fn page_link_refused(id: &str, why: &str, reason: Option<&str>, pages: &[OpenPage]) -> Value {
     let mut refused = error(&json!({"id": id}), why);
+    if let Some(reason) = reason {
+        refused["reason"] = json!(reason);
+    }
     if !pages.is_empty() {
-        let pages = pages.iter();
-        refused["pages"] = pages
-            .map(|page| json!({"port": page.port, "url": page.url}))
-            .collect();
+        refused["pages"] = pages.iter().map(OpenPage::to_json).collect();
     }
     refused
 }
@@ -4265,35 +4326,58 @@ mod tests {
         }
         // A link to a page, at its root unless told.
         for (asked, at) in [
-            (page_link("l1", 5173, "/docs", None), "/docs"),
+            (page_link("l1", None, 5173, "/docs", None), "/docs"),
             (json!({"type": "page_link", "id": "l1", "port": 5173}), "/"),
         ] {
             assert!(matches!(
                 DeviceMessage::parse(&asked),
-                Ok(DeviceMessage::PageLink { id, port: 5173, path, replace: None })
+                Ok(DeviceMessage::PageLink { id, machine: None, port: 5173, path, replace: None })
                     if id == "l1" && path == at
             ));
         }
-        assert!(matches!(
-            DeviceMessage::parse(&page_link("l1", 5173, "/", Some(3000))),
-            Ok(DeviceMessage::PageLink {
-                replace: Some(3000),
-                ..
-            })
-        ));
+        // Another machine's, and which page goes: by its port alone, or its
+        // machine too.
+        for (machine, sent) in [
+            (None, json!(3000)),
+            (
+                Some("ssh://me@box"),
+                json!({"machine": "ssh://me@box", "port": 3000}),
+            ),
+        ] {
+            let page = PageAt {
+                machine: machine.map(str::to_string),
+                port: 3000,
+            };
+            let asked = page_link("l1", machine, 5173, "/", Some(&page));
+            assert_eq!(asked["replace"], sent);
+            match DeviceMessage::parse(&asked) {
+                Ok(DeviceMessage::PageLink {
+                    machine: read,
+                    replace,
+                    ..
+                }) => assert_eq!((read.as_deref(), replace), (machine, Some(page))),
+                other => panic!("{other:?}"),
+            }
+        }
         // No link: why, and the open pages when that is why.
-        let open = [OpenPage {
+        let open = [None, Some("ssh://me@box")].map(|machine| OpenPage {
+            machine: machine.map(str::to_string),
             port: 3000,
             url: "https://box:8444".into(),
-        }];
+        });
         assert_eq!(
-            page_link_refused("l1", "all taken", &open),
+            page_link_refused("l1", "all taken", None, &open),
             json!({"type": "error", "id": "l1", "message": "all taken",
-                "pages": [{"port": 3000, "url": "https://box:8444"}]})
+                "pages": [{"port": 3000, "url": "https://box:8444"},
+                    {"port": 3000, "url": "https://box:8444", "machine": "ssh://me@box"}]})
         );
         assert_eq!(
-            page_link_refused("l1", "no", &[]),
+            page_link_refused("l1", "no", None, &[]),
             json!({"type": "error", "id": "l1", "message": "no"})
+        );
+        assert_eq!(
+            page_link_refused("l1", "no", Some("too-old"), &[]),
+            json!({"type": "error", "id": "l1", "message": "no", "reason": "too-old"})
         );
         // Behind the owner's own proxy, checked as it is read.
         let proxy = super::super::proxy::WebProxy {
@@ -4326,6 +4410,11 @@ mod tests {
             json!({"type": "page_link", "id": "l1", "port": 70000}),
             json!({"type": "page_link", "id": "l1", "port": 5173, "path": 1}),
             json!({"type": "page_link", "id": "l1", "port": 5173, "replace": 70000}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "replace": {"port": 1}}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "replace": {"machine": "a"}}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "machine": 1}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "machine": ""}),
+            json!({"type": "page_link", "id": "l1", "port": 5173, "machine": "x".repeat(257)}),
         ] {
             assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
         }

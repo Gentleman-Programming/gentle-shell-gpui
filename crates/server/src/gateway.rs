@@ -1,5 +1,6 @@
-//! Previews: what a project serves on this machine (a dev server, its HMR
-//! WebSocket) for the phone, over plain HTTP/1.1 on loopback (`127.0.0.1`,
+//! Previews: what a project serves on this machine, or on another of the
+//! host's list ([`Machines`]), a dev server and its HMR WebSocket, for the
+//! phone, over plain HTTP/1.1 on loopback (`127.0.0.1`,
 //! and `::1` when the machine has it; its port taken by another program on
 //! either, it doesn't serve), for `tailscale serve --bg
 //! --https=<port> http://127.0.0.1:<gateway port>` to put HTTPS in front of
@@ -20,7 +21,8 @@
 //!   else in the address counts). It gives the listener to that preview, and
 //!   chooses it, its whole port and for as long as the browser
 //!   keeps its cookies, not only that path nor that minute, kept in the
-//!   listener's cookie [`COOKIE`] (`<machine>:<port>:<signature>`, signed with
+//!   listener's cookie [`COOKIE`] (`<machine>:<port>:<signature>`, the machine
+//!   [`escaped`], signed with
 //!   the gateway's key: [`Target::cookie`]), keeps the key in the cookie
 //!   [`KEY_COOKIE`] (`Secure` too when `X-Forwarded-Proto` says `https`),
 //!   and 303 to the path; or, when another preview had the listener, or this
@@ -56,7 +58,11 @@
 //!   a worker registered at the gateway's root would see and answer every
 //!   request to the previews opened later, and the code in the phone's next
 //!   `/__gentle/open`, so a project's service worker never
-//!   runs in a preview. Its port is reached on this machine's loopback.
+//!   runs in a preview. Its port is reached on its machine's loopback: this
+//!   one's or, through the hub there is then, a stream of that machine's
+//!   server ([`Upstream`]). All that follows is the same for both, but that a
+//!   page of another machine isn't told that a spliced client sends no more:
+//!   it is cut once [`SPLICE_LEFT`] passed.
 //!   The request head is rewritten as if made on this machine
 //!   ([`forward_head`]): `Host: localhost:<port>`, an `Origin`
 //!   `http://localhost:<port>`, no header that says otherwise
@@ -110,8 +116,11 @@
 //! the same site and gets its cookies sent, but for a whole page opened from
 //! there, not loaded ahead ([`from_elsewhere`]). Never previewed (403): port 0, phone
 //! access's port and those the gateway serves on, so it never forwards to itself or
-//! around phone access's prefix. A machine other than this one
-//! ([`crate::hub::THIS`]) gets 404, before anything is forwarded. A proxy's
+//! around phone access's prefix. Another machine refuses its own ports itself,
+//! as each stream opens (403). One out of the list gets 404, before anything is
+//! forwarded, and its pages lose their addresses ([`Gate::drop_unlisted`]); one
+//! only paired, 403. What another machine says is shown escaped and cut
+//! ([`no_stream`]). A proxy's
 //! request (another host's URL, `CONNECT`, `*`) and a header value that
 //! isn't UTF-8 get 400.
 //!
@@ -127,7 +136,9 @@
 //! but one of the gateway's own must decode as UTF-8 (400 otherwise); a body whose length can't be
 //! told (both framings, another coding, differing lengths) gets 400, and an
 //! upgrade carries none; the dev server reached within [`CONNECT_DEADLINE`]
-//! on `127.0.0.1` or `::1`, answering HTTP/1.x with a head of at most
+//! on `127.0.0.1` or `::1`, or on another machine as [`Hub::open_stream`]
+//! says (it waits its turn there, while the client does), answering HTTP/1.x
+//! with a head of at most
 //! [`ANSWER_HEAD_LIMIT`] bytes and [`ANSWER_HEADERS`] headers (502
 //! otherwise). Each write to the dev server ends within phone
 //! access's write deadline. A request's body may take as long as it needs
@@ -169,13 +180,14 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context as _, Result};
 use pi_rpc::remote::phone_serve::gateway_ports;
 use pi_rpc::remote::proxy::WebProxy;
-use pi_rpc::remote::relay::OpenPage;
+use pi_rpc::remote::relay::{OpenPage, PageAt};
 use ring::hmac;
 use serde_json::json;
 
 use self::pages::Pages;
 
-use crate::hub::THIS;
+use crate::hub::streams::{NoStream, RemoteStream};
+use crate::hub::{Hub, THIS};
 use crate::web::{self, Door, Listener, Request, Slot};
 
 /// The port the gateway listens on unless told another; the next three too
@@ -185,6 +197,13 @@ pub const DEFAULT_PORT: u16 = 47474;
 /// Why this machine's port isn't opened as a page: a service of its own has
 /// it. None for any other.
 pub type OwnPort = Box<dyn Fn(u16) -> Option<(Reason, String)> + Send + Sync>;
+
+/// The hub that reaches the other machines now; none while nothing does.
+pub type Machines = Box<dyn Fn() -> Option<Arc<Hub>> + Send + Sync>;
+
+/// How long another machine has to say whether a page answers there, before a
+/// link to it is made.
+pub const CHECK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Why `port` is one of this machine's own: phone access's `phone`, one of
 /// `links`, which links open through, or as `own` says.
@@ -212,6 +231,11 @@ pub enum Reason {
     TooLong,
     Busy,
     Machine,
+    Paired,
+    OutOfReach,
+    TooOld,
+    OwnPort,
+    NoAnswer,
     NoPort,
     PhoneAccess,
     Links,
@@ -225,7 +249,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 23] = [
         Self::NotLetIn,
         Self::Code,
         Self::Request,
@@ -234,6 +258,11 @@ impl Reason {
         Self::TooLong,
         Self::Busy,
         Self::Machine,
+        Self::Paired,
+        Self::OutOfReach,
+        Self::TooOld,
+        Self::OwnPort,
+        Self::NoAnswer,
         Self::NoPort,
         Self::PhoneAccess,
         Self::Links,
@@ -292,8 +321,37 @@ impl Reason {
             Self::Machine => (
                 "machine",
                 404,
-                "This link wasn't opened: it is for another machine, and only this one's pages \
-                 can be opened here.",
+                "This link wasn't opened: its machine isn't in this one's list. Add it in Gentle \
+                 Shell Desktop under Configuration > Remote access, and make another.",
+            ),
+            Self::Paired => (
+                "paired",
+                403,
+                "This link wasn't opened: its machine was only added with a pairing link, which \
+                 this one can't reach it by. Add it by SSH or Tailscale, and make another.",
+            ),
+            Self::OutOfReach => (
+                "out-of-reach",
+                502,
+                "This link wasn't opened: its machine can't be reached now. Check that it is on \
+                 and connected.",
+            ),
+            Self::TooOld => (
+                "too-old",
+                501,
+                "This link wasn't opened: its machine's gentle-shell-server is too old to open \
+                 its pages. Update it there.",
+            ),
+            Self::OwnPort => (
+                "own-port",
+                403,
+                "This link wasn't opened: its port is one of its machine's own services', never \
+                 a page's.",
+            ),
+            Self::NoAnswer => (
+                "no-answer",
+                502,
+                "This link wasn't opened: nothing answers on its port. Start its page again.",
             ),
             Self::NoPort => (
                 "no-port",
@@ -368,6 +426,53 @@ impl Reason {
 
 /// Why a request isn't served: which [`Reason`], and in detail.
 type Refused = (Reason, String);
+
+/// Why the page at `target`, another machine's, isn't reached: what that
+/// machine says of it cut, and escaped, as anything else that isn't ours.
+fn no_stream(target: &Target, why: NoStream) -> Refused {
+    let machine = web::for_log(&target.machine);
+    let said = |why: &str| web::for_log(why);
+    match why {
+        NoStream::Unknown => (
+            Reason::Machine,
+            format!("there is no machine {machine} in this one's list"),
+        ),
+        NoStream::Paired => (
+            Reason::Paired,
+            format!(
+                "{machine} was only added with a pairing link, which this machine can't reach it \
+                 by: add it by SSH or Tailscale"
+            ),
+        ),
+        NoStream::OutOfReach(why) => (
+            Reason::OutOfReach,
+            format!("{machine} can't be reached: {}", said(&why)),
+        ),
+        NoStream::TooOld => (
+            Reason::TooOld,
+            format!(
+                "the gentle-shell-server of {machine} is too old to open its pages: update it there"
+            ),
+        ),
+        NoStream::OwnPort { why, .. } => (
+            Reason::OwnPort,
+            format!("{machine} refused it: {}", said(&why)),
+        ),
+        NoStream::NoAnswer => (Reason::NoAnswer, format!("nothing answers on {target}")),
+        NoStream::Refused(why) => (
+            Reason::OutOfReach,
+            format!("{machine} refused it: {}", said(&why)),
+        ),
+        NoStream::Busy(why) => (
+            Reason::Busy,
+            format!("too many connections to {machine} are open: {}", said(&why)),
+        ),
+        NoStream::Gone => (
+            Reason::OutOfReach,
+            format!("{machine} can't be reached: it did not answer in time"),
+        ),
+    }
+}
 
 /// How the cookies that name a listener's preview begin; `_<listener>`
 /// follows ([`cookie_name`]), since the browser sends each listener those of
@@ -659,8 +764,16 @@ impl Bound {
     /// whom it does with `proxy` and `local` (`--web-local`), and never on a
     /// port `own` says is this machine's own, nor on one of those itself but
     /// its first. Failing, nothing it started is left listening.
-    pub fn serve(self, phone: u16, local: bool, proxy: &WebProxy, own: OwnPort) -> Result<Running> {
-        let own = Arc::new(own);
+    /// Other machines' pages go through the hub `machines` gives.
+    pub fn serve(
+        self,
+        phone: u16,
+        local: bool,
+        proxy: &WebProxy,
+        own: OwnPort,
+        machines: Machines,
+    ) -> Result<Running> {
+        let (own, machines) = (Arc::new(own), Arc::new(machines));
         let book = Arc::new(Mutex::new(Book {
             pages: self.pages,
             links: Links::default(),
@@ -696,6 +809,7 @@ impl Bound {
                 ports: ports.clone(),
                 phone,
                 own: own.clone(),
+                machines: machines.clone(),
                 door: Door::new(local, door),
                 key: self.key.clone(),
                 book: book.clone(),
@@ -850,7 +964,7 @@ impl Book {
         &mut self,
         target: &Target,
         published: &[(u16, String)],
-        replace: Option<u16>,
+        replace: Option<&PageAt>,
         now: Moment,
     ) -> Result<usize, NoLink> {
         let has: Vec<Option<Target>> = published
@@ -864,19 +978,50 @@ impl Book {
         let its_own = find(Some(target));
         if let Some(replace) = replace {
             if let Some(at) = its_own {
-                let (port, address) = (target.port, &published[at].1);
+                let (page, address) = (target.named(), &published[at].1);
                 let why = format!(
-                    "the page on port {port} has an address already, {address}: leave --replace out"
+                    "the page on {page} has an address already, {address}: leave --replace out"
                 );
                 return Err(why.into());
             }
-            let on = |page: &Option<Target>| page.as_ref().is_some_and(|page| page.port == replace);
-            let at = has.iter().position(on).ok_or_else(|| {
-                format!(
-                    "no address links open at has a page on port {replace} to replace: leave \
-                     --replace out"
-                )
-            })?;
+            let on = |page: &Target| {
+                let machine = replace.machine.as_ref();
+                page.port == replace.port && machine.is_none_or(|machine| *machine == page.machine)
+            };
+            let named: Vec<(usize, &Target)> = has
+                .iter()
+                .enumerate()
+                .filter_map(|(at, page)| Some((at, page.as_ref().filter(|page| on(page))?)))
+                .collect();
+            let at = match named[..] {
+                [(at, _)] => at,
+                [] => {
+                    let machine = replace.machine.clone().unwrap_or(THIS.into());
+                    let gone = Target {
+                        machine,
+                        port: replace.port,
+                    };
+                    let why = format!(
+                        "no address links open at has a page on {} to replace: leave --replace out",
+                        gone.named()
+                    );
+                    return Err(why.into());
+                }
+                // Never guessed.
+                _ => {
+                    let each: Vec<String> = named
+                        .iter()
+                        .map(|(_, page)| format!("--replace={}", page.whole()))
+                        .collect();
+                    let why = format!(
+                        "port {} is open of more than one machine: say which gives its address \
+                         up, {}",
+                        replace.port,
+                        each.join(" or ")
+                    );
+                    return Err(why.into());
+                }
+            };
             let listener = published[at].0;
             let links = &mut self.links.0;
             links.retain(|link| link.listener != listener || link.spent);
@@ -888,43 +1033,66 @@ impl Book {
         if published.len() == 1 {
             return Ok(0);
         }
-        let pages = has.iter().flatten().zip(published);
-        Err(NoLink::full(
-            pages
-                .map(|(page, (_, url))| OpenPage {
-                    port: page.port,
-                    url: url.clone(),
-                })
-                .collect(),
-        ))
+        let pages: Vec<(&Target, &str)> = has
+            .iter()
+            .flatten()
+            .zip(published)
+            .map(|(page, (_, url))| (page, url.as_str()))
+            .collect();
+        Err(NoLink::full(&pages))
+    }
+
+    /// Forget the pages, and the links to them, that `kept` doesn't take.
+    fn retain(&mut self, kept: impl Fn(&Target) -> bool) {
+        self.links.0.retain(|link| kept(&link.target));
+        self.pages.retain(kept);
     }
 }
 
-/// Why there is no link, and the pages that have every address, when that is
-/// why.
+/// Why there is no link, by its name too for another machine's page, and the
+/// pages that have every address, when that is why.
 pub struct NoLink {
     pub why: String,
+    pub reason: Option<&'static str>,
     pub pages: Vec<OpenPage>,
 }
 
 impl From<String> for NoLink {
     fn from(why: String) -> Self {
-        let pages = Vec::new();
-        Self { why, pages }
+        Self {
+            why,
+            reason: None,
+            pages: Vec::new(),
+        }
     }
 }
 
 impl NoLink {
-    fn full(pages: Vec<OpenPage>) -> Self {
+    fn full(pages: &[(&Target, &str)]) -> Self {
         let mut why = "every address links open at has a page:\n".to_string();
-        for page in &pages {
-            why.push_str(&format!("  port {} at {}\n", page.port, page.url));
+        for (page, url) in pages {
+            why.push_str(&format!("  {} at {url}\n", page.named()));
         }
-        let one = pages.first().map_or(0, |page| page.port);
+        let one = pages.first().map_or_else(String::new, |(one, _)| {
+            let same = pages.iter().filter(|(page, _)| page.port == one.port);
+            if same.count() > 1 {
+                one.whole()
+            } else {
+                one.port.to_string()
+            }
+        });
         why.push_str(&format!(
             "Say which one gives its address up: --replace={one}, for one"
         ));
-        Self { why, pages }
+        let pages = pages.iter().map(|(page, url)| OpenPage {
+            machine: (!page.is_here()).then(|| page.machine.clone()),
+            port: page.port,
+            url: url.to_string(),
+        });
+        Self {
+            pages: pages.collect(),
+            ..why.into()
+        }
     }
 }
 
@@ -937,6 +1105,7 @@ pub struct Gate {
     ports: Vec<u16>,
     phone: u16,
     own: Arc<OwnPort>,
+    machines: Arc<Machines>,
     door: Door,
     /// The secret it lets in with: 64 hex digits, owner-only in
     /// `<state>/gateway-key`.
@@ -950,15 +1119,18 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// The address that opens `path` on this machine's `port` once
-    /// ([`Links`]), at one of the public addresses `published` says the
-    /// listeners have (`https://<host>[:<port>]`), asked only when it can be
-    /// opened, `replace` as [`Book::place`] says; why there is none.
+    /// The address that opens `path` on `port` of `machine`, this one or
+    /// another of the list, once ([`Links`]), at one of the public addresses
+    /// `published` says the listeners have (`https://<host>[:<port>]`), asked
+    /// only when it can be opened, `replace` as [`Book::place`] says; why there
+    /// is none. Another machine's must answer there: only it knows which of its
+    /// ports are its own.
     pub fn link(
         &self,
+        machine: &str,
         port: u16,
         path: &str,
-        replace: Option<u16>,
+        replace: Option<&PageAt>,
         published: impl FnOnce() -> Result<Vec<(u16, String)>, String>,
     ) -> Result<String, NoLink> {
         if !on_the_preview(path) {
@@ -966,10 +1138,21 @@ impl Gate {
             return Err(why.to_string().into());
         }
         let target = Target {
-            machine: THIS.into(),
+            machine: machine.into(),
             port,
         };
-        self.previewable(&target).map_err(|(_, why)| why)?;
+        let refused = |(reason, why): Refused| NoLink {
+            reason: (!target.is_here()).then(|| reason.code()),
+            ..why.into()
+        };
+        self.previewable(&target).map_err(refused)?;
+        if !target.is_here() {
+            let until = Instant::now() + CHECK_DEADLINE;
+            let reached = self.reach(&target, &|| Instant::now() >= until);
+            reached
+                .map_err(|why| refused(no_stream(&target, why)))?
+                .end();
+        }
         let published = published()?;
         let mut book = self.book.lock().unwrap();
         let (listener, address) = &published[book.place(&target, &published, replace, now())?];
@@ -993,11 +1176,7 @@ impl Gate {
     /// Whether what this machine serves on `port` may be opened, by the rule
     /// links are made and opened by.
     pub fn opens(&self, port: u16) -> bool {
-        let target = Target {
-            machine: THIS.into(),
-            port,
-        };
-        self.previewable(&target).is_ok()
+        self.previewable(&here(port)).is_ok()
     }
 
     /// Whether every port is refused now, as which one the desktop app's
@@ -1012,6 +1191,8 @@ impl Gate {
     fn previewable(&self, target: &Target) -> Result<(), Refused> {
         let own = match target.port {
             0 => Some((Reason::NoPort, "no page is on it".to_string())),
+            // Another machine says which are its own as each stream opens.
+            _ if !target.is_here() => None,
             port => own_port(port, self.phone, &self.ports, &self.own),
         };
         if let Some((reason, why)) = own {
@@ -1021,14 +1202,28 @@ impl Gate {
                 format!("port {port} can't be opened as a page: {why}"),
             ));
         }
-        if target.machine != THIS {
-            let why = format!(
-                "pages of {:?} can't be opened here, only this machine's",
-                target.machine
-            );
-            return Err((Reason::Machine, why));
+        if target.is_here() {
+            return Ok(());
         }
-        Ok(())
+        let hub = self.hub();
+        hub.and_then(|hub| hub.follows(&target.machine))
+            .map_err(|why| no_stream(target, why))
+    }
+
+    /// The hub now, which may be another than the one before.
+    fn hub(&self) -> Result<Arc<Hub>, NoStream> {
+        let why = "this machine doesn't follow the others now";
+        (self.machines)().ok_or_else(|| NoStream::OutOfReach(why.into()))
+    }
+
+    /// Forget the pages of the machines no longer in the list, as it stands,
+    /// and the links to them: their addresses are free, and they don't come
+    /// back with their machine.
+    pub fn drop_unlisted(&self) {
+        if let Some(hub) = (self.machines)() {
+            let mut book = self.book.lock().unwrap();
+            book.retain(|page| page.is_here() || hub.follows(&page.machine).is_ok());
+        }
     }
 
     /// The scheme the browser reached the gateway by: HTTPS through the
@@ -1048,23 +1243,72 @@ impl Gate {
             )
     }
 
-    /// A connection to `target`'s port on this machine's loopback.
-    fn reach(&self, target: &Target) -> Result<Preview, (u16, String)> {
-        let socket = connect(target.port).ok_or_else(|| (502, no_answer(target.port)))?;
-        let _ = socket.set_write_timeout(Some(web::WRITE_DEADLINE));
-        let cloned = || {
-            socket
-                .try_clone()
-                .map_err(|error| (502, format!("could not use the connection: {error}")))
-        };
-        let (reader, cutter) = (cloned()?, cloned()?);
-        Ok(Preview {
-            reader,
-            writer: socket,
-            cut: Arc::new(move || {
-                let _ = cutter.shutdown(Shutdown::Both);
-            }),
+    /// A connection to `target`'s port on its machine's loopback, waited for
+    /// while `gone` says nobody left.
+    fn reach(&self, target: &Target, gone: &dyn Fn() -> bool) -> Result<Upstream, NoStream> {
+        if target.is_here() {
+            let socket = connect(target.port).ok_or(NoStream::NoAnswer)?;
+            let _ = socket.set_write_timeout(Some(web::WRITE_DEADLINE));
+            return Ok(Upstream::Here(socket));
+        }
+        let hub = self.hub()?;
+        let stream = hub.open_stream(&target.machine, target.port, self.port, gone)?;
+        stream.set_write_timeout(Some(web::WRITE_DEADLINE));
+        Ok(Upstream::There(stream))
+    }
+}
+
+/// A connection to a page's server, on this machine or through another's.
+enum Upstream {
+    Here(TcpStream),
+    There(RemoteStream),
+}
+
+impl Upstream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Here(socket) => Self::Here(socket.try_clone()?),
+            Self::There(stream) => Self::There(stream.clone()),
         })
+    }
+
+    /// Another machine's page isn't told that only the writes ended.
+    fn shutdown(&self, how: Shutdown) {
+        match self {
+            Self::Here(socket) => {
+                let _ = socket.shutdown(how);
+            }
+            Self::There(stream) => stream.shutdown(how),
+        }
+    }
+
+    fn end(&self) {
+        self.shutdown(Shutdown::Both);
+    }
+}
+
+impl Read for Upstream {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Here(socket) => socket.read(to),
+            Self::There(stream) => stream.read(to),
+        }
+    }
+}
+
+impl Write for Upstream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Here(socket) => socket.write(bytes),
+            Self::There(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Here(socket) => socket.flush(),
+            Self::There(stream) => stream.flush(),
+        }
     }
 }
 
@@ -1077,14 +1321,6 @@ impl Drop for Cutting {
     }
 }
 
-/// The preview's end of a proxied connection.
-struct Preview {
-    reader: TcpStream,
-    writer: TcpStream,
-    /// Close it both ways.
-    cut: Cut,
-}
-
 /// A preview: a port on a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -1092,12 +1328,43 @@ struct Target {
     port: u16,
 }
 
+/// Its port and its machine, as what goes wrong with it says it.
+impl std::fmt::Display for Target {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_here() {
+            write!(to, "port {} of this machine", self.port)
+        } else {
+            write!(to, "port {} of {}", self.port, web::for_log(&self.machine))
+        }
+    }
+}
+
 impl Target {
-    /// Its [`COOKIE`] value at `listener`: `<machine>:<port>`, then `:` and
+    /// Whether it is on this machine.
+    fn is_here(&self) -> bool {
+        self.machine == THIS
+    }
+
+    /// It among the pages open: this machine's by its port only.
+    fn named(&self) -> String {
+        if self.is_here() {
+            format!("port {}", self.port)
+        } else {
+            self.to_string()
+        }
+    }
+
+    /// It as `--replace` names it when its port alone doesn't.
+    fn whole(&self) -> String {
+        format!("{}:{}", web::for_log(&self.machine), self.port)
+    }
+
+    /// Its [`COOKIE`] value at `listener`: `<machine>:<port>`, the machine
+    /// escaped ([`escaped`]), then `:` and
     /// the signature of that there ([`signed_at`]) with the gateway's `key`
     /// ([`signer`]), in lowercase hex.
     fn cookie(&self, listener: u16, key: &str) -> String {
-        let named = format!("{}:{}", self.machine, self.port);
+        let named = format!("{}:{}", escaped(&self.machine), self.port);
         let signature = hmac::sign(&signer(key), signed_at(listener, &named).as_bytes());
         let hex: String = signature
             .as_ref()
@@ -1126,10 +1393,23 @@ impl Target {
         // In constant time.
         hmac::verify(signer, signed_at(listener, named).as_bytes(), &signature).ok()?;
         Some(Self {
-            machine: machine.to_string(),
+            machine: web::decode(machine)?,
             port: port.parse().ok()?,
         })
     }
+}
+
+/// `machine`, whatever text it is, as a cookie's value may hold it: `%XX` for
+/// each byte but letters, digits and `-._~`.
+fn escaped(machine: &str) -> String {
+    let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"-._~".contains(byte);
+    machine
+        .bytes()
+        .map(|byte| match byte {
+            byte if plain(&byte) => char::from(byte).to_string(),
+            byte => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// The name of `listener`'s [`COOKIE`].
@@ -2083,20 +2363,27 @@ fn proxy(
     if gone(client) {
         return Next::Close(None);
     }
-    let preview = match gate.reach(&target) {
-        Ok(preview) => preview,
-        Err(error) => {
-            failed(client, error);
+    let mut writer = match gate.reach(&target, &|| gone(client)) {
+        Ok(writer) => writer,
+        // Nobody to tell.
+        Err(NoStream::Gone) => return Next::Close(None),
+        Err(why) => {
+            let (reason, why) = no_stream(&target, why);
+            failed(client, (reason.status(), why));
             return Next::Close(None);
         }
     };
+    let (reader, cutter) = match (writer.try_clone(), writer.try_clone()) {
+        (Ok(reader), Ok(cutter)) => (reader, cutter),
+        (Err(error), _) | (_, Err(error)) => {
+            let why = format!("could not use the connection: {error}");
+            failed(client, (502, why));
+            return Next::Close(None);
+        }
+    };
+    let cut: Cut = Arc::new(move || cutter.end());
     // Cut however this ends, a body still being sent too.
-    let _cutting = Cutting(preview.cut.clone());
-    let Preview {
-        reader,
-        mut writer,
-        cut,
-    } = preview;
+    let _cutting = Cutting(cut.clone());
     // Kept, so a stop cuts it; and once stopping, nothing is forwarded.
     let Some(_kept) = spliced.add(stop, client, cut.clone()) else {
         return Next::Close(None);
@@ -2118,7 +2405,7 @@ fn proxy(
     let _over = Over(watched.clone());
     let head = forward_head(request, target.port, gate.door.identity_header());
     if writer.write_all(head.as_bytes()).is_err() {
-        let why = format!("port {} of this machine closed the connection", target.port);
+        let why = format!("{target} closed the connection");
         failed(client, (502, why));
         return Next::Close(None);
     }
@@ -2226,8 +2513,7 @@ fn proxy(
                 Some(Cutoff::Left) => {}
                 Some(Cutoff::Late) => {
                     let why = format!(
-                        "port {} of this machine did not begin its answer within {}",
-                        target.port,
+                        "{target} did not begin its answer within {}",
                         said_span(gate.answer_deadline)
                     );
                     failed(client, (504, why));
@@ -2718,7 +3004,15 @@ pub fn connect(port: u16) -> Option<TcpStream> {
 
 /// That nothing answers on this machine's `port`.
 pub fn no_answer(port: u16) -> String {
-    format!("nothing answers on port {port} of this machine")
+    format!("nothing answers on {}", here(port))
+}
+
+/// This machine's `port`.
+fn here(port: u16) -> Target {
+    Target {
+        machine: THIS.into(),
+        port,
+    }
 }
 
 /// Whether something answers on this machine's `port`; why not.
@@ -2844,7 +3138,7 @@ fn forward_head(request: &Request, port: u16, identity: Option<&str>) -> String 
 /// `to_upstream`) as they come, until the preview closes, [`SPLICE_LEFT`]
 /// passed since the client did (or said it sends no more), or the gateway
 /// stops; then `cut` the preview.
-fn splice(client: &TcpStream, mut from_upstream: TcpStream, mut to_upstream: TcpStream, cut: &Cut) {
+fn splice(client: &TcpStream, mut from_upstream: Upstream, mut to_upstream: Upstream, cut: &Cut) {
     let Ok(mut from_client) = client.try_clone() else {
         return;
     };
@@ -2864,7 +3158,7 @@ fn splice(client: &TcpStream, mut from_upstream: TcpStream, mut to_upstream: Tcp
                 }
             }
             // The client said all it will: the dev server may answer still.
-            let _ = to_upstream.shutdown(Shutdown::Write);
+            to_upstream.shutdown(Shutdown::Write);
             if finished.recv_timeout(SPLICE_LEFT) == Err(mpsc::RecvTimeoutError::Timeout) {
                 late();
             }
@@ -3089,12 +3383,149 @@ mod tests {
         }
     }
 
+    /// A machine's id is any text: whatever it holds, it is one cookie's
+    /// value, which names that machine and no other.
+    #[test]
+    fn a_machines_id_is_whole_in_its_cookie_whatever_it_holds() {
+        for (machine, named) in [
+            ("ssh://me@box:22", "ssh%3A%2F%2Fme%40box%3A22"),
+            ("a;b=c, d", "a%3Bb%3Dc%2C%20d"),
+            ("SHA256:a+b/c%41", "SHA256%3Aa%2Bb%2Fc%2541"),
+            ("caf\u{e9}\r\n\"\\", "caf%C3%A9%0D%0A%22%5C"),
+        ] {
+            let target = Target {
+                machine: machine.into(),
+                port: 5173,
+            };
+            let cookie = target.cookie(47474, KEY);
+            assert_eq!(cookie, signed(&format!("{named}:5173")));
+            let sent = format!("GET / HTTP/1.1\r\nCookie: __gentle_target_47474={cookie}\r\n\r\n");
+            assert_eq!(Target::of(&request(&sent), 47474, KEY), Some(target));
+        }
+    }
+
+    /// Other machines are those of the hub there is when asked, another one
+    /// or none; this one's pages are there all the same, and with no hub no
+    /// page loses its address.
+    #[test]
+    fn other_machines_are_those_of_the_hub_now() {
+        let of = |machine: &str| Target {
+            machine: machine.into(),
+            port: 47472,
+        };
+        // Not a tailnet address: never dialed.
+        let hub = |id: &str| {
+            let entry = json!({"name": "box", "host": "127.0.0.1", "port": 1, "fingerprint": id});
+            let dir = std::env::temp_dir().join(format!("gsh-now-{}", std::process::id()));
+            Hub::start(crate::paths::Paths::in_dir(&dir), "test".into(), &[entry])
+        };
+        let (one, two) = (hub("tailscale://one"), hub("tailscale://two"));
+        let now = Arc::new(Mutex::new(None));
+        let asked = now.clone();
+        let gate = Gate {
+            machines: Arc::new(Box::new(move || asked.lock().unwrap().clone())),
+            ..gate()
+        };
+        let why = |machine: &str| {
+            gate.previewable(&of(machine))
+                .err()
+                .map(|(reason, _)| reason)
+        };
+        let mut kept = Vec::new();
+        for (hub, at_one, at_two) in [
+            (Some(&one), None, Some(Reason::Machine)),
+            (None, Some(Reason::OutOfReach), Some(Reason::OutOfReach)),
+            (Some(&two), Some(Reason::Machine), None),
+        ] {
+            *now.lock().unwrap() = hub.cloned();
+            if hub.is_some_and(|hub| Arc::ptr_eq(hub, &one)) {
+                let mut book = gate.book.lock().unwrap();
+                book.pages.put(47474, &here(5173));
+                book.pages.put(47475, &of("tailscale://one"));
+            }
+            assert_eq!(
+                (why("tailscale://one"), why("tailscale://two")),
+                (at_one, at_two)
+            );
+            assert!(gate.opens(5173));
+            // A port of this machine's own says nothing of another's.
+            assert_eq!(why(THIS), Some(Reason::PhoneAccess));
+            gate.drop_unlisted();
+            let book = gate.book.lock().unwrap();
+            kept.push([47474, 47475].map(|listener| book.pages.get(listener).is_some()));
+        }
+        assert_eq!(kept, [[true, true], [true, true], [true, false]]);
+        one.stop();
+        two.stop();
+    }
+
+    /// Each way another machine's page isn't reached has the reason, and the
+    /// words, of what to do about it, whatever that machine said escaped.
+    #[test]
+    fn each_way_a_machine_is_not_reached_is_told_apart() {
+        let target = Target {
+            machine: "ssh://me@box\n".into(),
+            port: 5173,
+        };
+        let odd = || "a\u{1b}[2J".to_string();
+        let box_ = "ssh://me@box\\n";
+        for (why, reason, said) in [
+            (
+                NoStream::Unknown,
+                Reason::Machine,
+                "there is no machine BOX",
+            ),
+            (
+                NoStream::Paired,
+                Reason::Paired,
+                "add it by SSH or Tailscale",
+            ),
+            (
+                NoStream::OutOfReach(odd()),
+                Reason::OutOfReach,
+                "BOX can't be reached: a\\u{1b}[2J",
+            ),
+            (NoStream::TooOld, Reason::TooOld, "of BOX is too old"),
+            (
+                NoStream::OwnPort {
+                    code: odd(),
+                    why: odd(),
+                },
+                Reason::OwnPort,
+                "BOX refused it: a\\u{1b}[2J",
+            ),
+            (
+                NoStream::NoAnswer,
+                Reason::NoAnswer,
+                "nothing answers on port 5173 of BOX",
+            ),
+            (
+                NoStream::Refused(odd()),
+                Reason::OutOfReach,
+                "BOX refused it: a\\u{1b}[2J",
+            ),
+            (
+                NoStream::Busy("128 wait".into()),
+                Reason::Busy,
+                "too many connections to BOX are open: 128 wait",
+            ),
+            (NoStream::Gone, Reason::OutOfReach, "did not answer in time"),
+        ] {
+            let (told, words) = no_stream(&target, why);
+            assert_eq!(told, reason, "{words}");
+            let said = said.replace("BOX", box_);
+            assert!(words.contains(&said), "{words} for {said}");
+            assert!(!words.contains(char::is_control), "{words:?}");
+        }
+    }
+
     fn gate() -> Gate {
         Gate {
             port: 47474,
             ports: vec![47474, 47475, 47476, 47477],
             phone: 47472,
             own: Arc::new(Box::new(|_| None)),
+            machines: Arc::new(Box::new(|| None)),
             door: Door::new(true, WebProxy::default()),
             key: KEY.into(),
             book: Arc::new(Mutex::new(Book {
@@ -3205,7 +3636,11 @@ mod tests {
                 open(&request(&asked), &gate).is_ok()
             });
             looking.recv().unwrap();
-            let making = scope.spawn(|| gate.link(3000, "/", None, || Ok(published)).ok().unwrap());
+            let making = scope.spawn(|| {
+                gate.link(THIS, 3000, "/", None, || Ok(published))
+                    .ok()
+                    .unwrap()
+            });
             // Time to take the address, if it could.
             std::thread::sleep(Duration::from_millis(300));
             go.send(()).unwrap();
@@ -3730,7 +4165,7 @@ mod tests {
         let mut running = Some(
             bind(port, &dir, &proxy)
                 .unwrap()
-                .serve(1, true, &proxy, Box::new(|_| None))
+                .serve(1, true, &proxy, Box::new(|_| None), Box::new(|| None))
                 .unwrap(),
         );
         assert_eq!(again(&mut || running.take().unwrap().stop()), Ok(2));

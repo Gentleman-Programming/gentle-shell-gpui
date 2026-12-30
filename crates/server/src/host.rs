@@ -58,10 +58,10 @@ use serde_json::{Map, Value, json};
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::gateway::{self, Reason};
-use crate::hub::Hub;
 use crate::hub::details::{Told, dialog};
 use crate::hub::letters;
 use crate::hub::recent;
+use crate::hub::{Hub, THIS};
 use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pages_found::{self, Found};
@@ -260,6 +260,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
+const NOT_OWNER_LINKS: &str = "only this machine's owner may get a link to its pages";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_INTERCOM: &str = "only this machine's owner may let its agents write to others";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
@@ -713,11 +714,13 @@ pub fn hello(terminals: bool) -> Value {
 
 /// [`hello`] to a client that came in as `via`, with what only who may run
 /// programs here is told: that it opens this machine's ports to them
-/// (plain::runs_tcp).
+/// (plain::runs_tcp), and that it makes links to the pages of the machines of
+/// its list (plain::links_machines).
 fn hello_to(via: Via, terminals: bool) -> Value {
     let mut hello = hello(terminals);
     if via.runs_programs() {
         hello["tcp"] = json!(true);
+        hello["linkMachines"] = json!(true);
     }
     hello
 }
@@ -2620,11 +2623,11 @@ impl Server {
             web.retry = None;
             return web.gateway.take();
         }
-        if web
-            .gateway
-            .as_ref()
-            .is_some_and(|on| (on.port, on.phone, &on.proxy) == (port, phone, &proxy))
+        if let Some(on) = &web.gateway
+            && (on.port, on.phone, &on.proxy) == (port, phone, &proxy)
         {
+            // The list may be another.
+            on.gate.drop_unlisted();
             // Both serve: nothing to try again.
             web.retry = None;
             return None;
@@ -2633,10 +2636,14 @@ impl Server {
         if let Some(stale) = web.gateway.take() {
             stale.stop();
         }
-        let started = gateway::bind(port, &self.paths.dir, &proxy)
-            .and_then(|bound| bound.serve(phone, web.local, &proxy, self.own_ports()));
+        let started = gateway::bind(port, &self.paths.dir, &proxy).and_then(|bound| {
+            let (own, machines) = (self.own_ports(), self.hub_now());
+            bound.serve(phone, web.local, &proxy, own, machines)
+        });
         match started {
             Ok(running) => {
+                // Those kept may be of machines let go of since.
+                running.gate.drop_unlisted();
                 web.gateway = Some(running);
                 web.gateway_error = None;
                 web.retry = None;
@@ -2652,16 +2659,17 @@ impl Server {
         None
     }
 
-    /// The public address that opens `path` on what this machine serves on
-    /// `port`, once and within a minute, in the place of the page on
-    /// `replace` when given ([`gateway::Gate::link`]); why there is none.
-    /// `ready` may still refuse a port that may be opened, before the page
-    /// takes an address.
+    /// The public address that opens `path` on what `machine` of the list, or
+    /// this one, serves on `port`, once and within a minute, in the place of
+    /// the page at `replace` when given ([`gateway::Gate::link`]); why there is
+    /// none. `ready` may still refuse a port of this one that may be opened,
+    /// before the page takes an address.
     pub(crate) fn page_link(
         &self,
+        machine: Option<&str>,
         port: u16,
         path: &str,
-        replace: Option<u16>,
+        replace: Option<&wire::PageAt>,
         ready: impl FnOnce(u16) -> Result<(), String>,
     ) -> Result<String, gateway::NoLink> {
         let (gate, listeners, proxy) = {
@@ -2671,9 +2679,12 @@ impl Server {
             };
             (on.gate.clone(), on.listeners.clone(), on.proxy.clone())
         };
-        // Out of the lock: Tailscale may take its time.
-        let link = gate.link(port, path, replace, || {
-            ready(port)?;
+        let machine = machine.unwrap_or(THIS);
+        // Out of the lock: Tailscale, or that machine, may take its time.
+        let link = gate.link(machine, port, path, replace, || {
+            if machine == THIS {
+                ready(port)?;
+            }
             crate::service::links_addresses(&proxy, &listeners)
         });
         // Its links died with it if it was stopped meanwhile.
@@ -2765,6 +2776,13 @@ impl Server {
                 crate::theme::app_data_dir().as_deref(),
             )
         })
+    }
+
+    /// The hub this server has when asked, for the gateway to reach the other
+    /// machines through.
+    fn hub_now(self: &Arc<Self>) -> gateway::Machines {
+        let server = Arc::downgrade(self);
+        Box::new(move || server.upgrade()?.hub.lock().unwrap().clone())
     }
 
     /// Why a stream never opens `port` ([`crate::tcp`]): it is one of this
@@ -3764,19 +3782,24 @@ impl Server {
                 self.change_web(enabled, port, proxy, links);
                 Ok(None)
             }
-            // On a thread of its own: Tailscale is asked where it opens.
+            // On a thread of its own: Tailscale is asked where it opens, and
+            // another machine whether its page answers.
             DeviceMessage::PageLink {
                 id,
+                machine,
                 port,
                 path,
                 replace,
             } => {
-                only_here("get a link to this machine's pages")?;
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_LINKS.into());
+                }
                 let server = self.clone();
                 self.answer_apart(number, "page-link", move |_| {
-                    match server.page_link(port, &path, replace, |_| Ok(())) {
+                    let (machine, replace) = (machine.as_deref(), replace.as_ref());
+                    match server.page_link(machine, port, &path, replace, |_| Ok(())) {
                         Ok(url) => wire::page_link_made(&id, &url),
-                        Err(no) => wire::page_link_refused(&id, &no.why, &no.pages),
+                        Err(no) => wire::page_link_refused(&id, &no.why, no.reason, &no.pages),
                     }
                 })
                 .map(|()| None)
@@ -6562,6 +6585,7 @@ mod tests {
                     let unread = is_unread.load(Ordering::SeqCst);
                     unread.then(|| (Reason::DevicesUnread, "it can't be told".into()))
                 }),
+                Box::new(|| None),
             )
             .unwrap();
         server.web.lock().unwrap().gateway = Some(gateway);
@@ -7423,7 +7447,37 @@ mod tests {
         }
     }
 
-    /// Phone access's proxy settings, and links to this machine's pages, are
+    /// A link is asked for by whom may run the command that prints one here
+    /// (this machine's programs, a paired device, the owner over the tailnet),
+    /// who are told a machine may be named, and by nobody else.
+    #[cfg(unix)]
+    #[test]
+    fn only_who_may_run_programs_gets_a_link() {
+        let server = test_server("link-via", None);
+        for (via, gets) in [
+            (Via::Local, true),
+            (Via::Paired, true),
+            (Via::Tailnet { owner: true }, true),
+            (Via::Tailnet { owner: false }, false),
+        ] {
+            let told = plain::links_machines(&hello_to(via, false));
+            assert_eq!(told, gets, "{via:?}");
+            let (client, _, task) = join(&server, via);
+            client
+                .send(&wire::page_link("l1", None, 5173, "/", None))
+                .unwrap();
+            let said = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            let why = said["message"].as_str().unwrap();
+            // Asked for all the same: this server shares none.
+            let asked = why.starts_with("links aren't shared from this machine");
+            assert_eq!(asked, gets, "{via:?}: {said}");
+            assert_eq!(why == NOT_OWNER_LINKS, !gets, "{via:?}: {said}");
+            drop(client);
+            task.join().unwrap();
+        }
+    }
+
+    /// Phone access's proxy settings are
     /// this machine's programs' alone: a
     /// paired device or anyone over the tailnet, the owner included, is
     /// refused and nothing changes or is saved.
@@ -7447,15 +7501,6 @@ mod tests {
                 plain::first_message(&client, HELLO_DEADLINE).unwrap(),
                 json!({"type":"error", "id":"w1",
                     "message":"only a client on this machine may switch phone access"}),
-                "{via:?}"
-            );
-            client
-                .send(&wire::page_link("l1", 5173, "/", None))
-                .unwrap();
-            assert_eq!(
-                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
-                json!({"type":"error", "id":"l1", "message":
-                    "only a client on this machine may get a link to this machine's pages"}),
                 "{via:?}"
             );
             drop(client);

@@ -45,7 +45,7 @@ pub mod center;
 pub mod details;
 pub mod letters;
 pub mod recent;
-mod streams;
+pub mod streams;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";

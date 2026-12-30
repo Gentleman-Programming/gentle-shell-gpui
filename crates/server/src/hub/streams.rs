@@ -45,7 +45,7 @@ use pi_rpc::remote::relay as wire;
 use pi_rpc::remote::{Connection, plain};
 use serde_json::Value;
 
-use super::{ANSWER_DEADLINE, Hub, THIS};
+use super::{ANSWER_DEADLINE, Hub, Link, THIS};
 use crate::web::for_log;
 
 /// The most connections of their own for streams the hub keeps to one
@@ -151,8 +151,6 @@ impl Hub {
     /// streams with the others. It waits for a place, for the connection and
     /// for that machine's answer while `gone` says nobody left; asked often,
     /// that never waits.
-    // T5c of odd/tasks/link-bridge.md, the gateway opening these, removes it.
-    #[allow(dead_code)]
     pub fn open_stream(
         self: &Arc<Self>,
         machine: &str,
@@ -160,17 +158,7 @@ impl Hub {
         address: u16,
         gone: &dyn Fn() -> bool,
     ) -> Result<RemoteStream, NoStream> {
-        if machine == THIS {
-            return Err(NoStream::Unknown);
-        }
-        let Ok(link) = self.link(machine) else {
-            let paired = self.paired.lock().unwrap().contains(machine);
-            return Err(if paired {
-                NoStream::Paired
-            } else {
-                NoStream::Unknown
-            });
-        };
+        let link = self.other(machine)?;
         // As last connected: one too old is not reached again for nothing.
         let old = |peer: &super::Peer| !peer.tcp;
         if link.connection.lock().unwrap().as_ref().is_some_and(old) {
@@ -188,6 +176,25 @@ impl Hub {
             Ok((connection, hello))
         };
         link.pools.open(port, address, gone, reach)
+    }
+
+    /// Whether streams may go to `machine`, another one of the list the hub
+    /// reaches, answering now or not; why not.
+    pub fn follows(&self, machine: &str) -> Result<(), NoStream> {
+        self.other(machine).map(drop)
+    }
+
+    fn other(&self, machine: &str) -> Result<Arc<Link>, NoStream> {
+        if machine == THIS {
+            return Err(NoStream::Unknown);
+        }
+        self.link(machine).map_err(|_| {
+            if self.paired.lock().unwrap().contains(machine) {
+                NoStream::Paired
+            } else {
+                NoStream::Unknown
+            }
+        })
     }
 }
 
@@ -851,7 +858,6 @@ struct InboxState {
     end: Option<End>,
     /// Nothing more is written to it.
     unwritable: bool,
-    read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
 }
 
@@ -929,28 +935,18 @@ impl Inbox {
         self.state.lock().unwrap().end.is_some()
     }
 
-    /// Read what came into `into`, waiting for it for its read timeout at
-    /// most: how much, 0 at its end, and how many bytes taken to acknowledge
-    /// now (0 until [`wire::TCP_ACK_STEP`]).
+    /// Read what came into `into`, waiting for it: how much, 0 at its end, and
+    /// how many bytes taken to acknowledge now (0 until
+    /// [`wire::TCP_ACK_STEP`]).
     fn read(&self, into: &mut [u8]) -> std::io::Result<(usize, usize)> {
         let mut state = self.state.lock().unwrap();
-        let until = deadline(state.read_timeout);
         while state.data.is_empty() {
             match &state.end {
                 Some(End::Closed | End::Cut) => return Ok((0, 0)),
                 Some(End::Failed(why)) => return Err(std::io::Error::other(why.clone())),
                 None => {}
             }
-            state = match until {
-                None => self.ready.wait(state).unwrap(),
-                Some(until) => {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(ErrorKind::TimedOut.into());
-                    }
-                    self.ready.wait_timeout(state, left).unwrap().0
-                }
-            };
+            state = self.ready.wait(state).unwrap();
         }
         let size = state.data.read(into)?;
         state.taken += size;
@@ -995,19 +991,12 @@ impl Drop for Remote {
 /// A byte stream to a port of another machine ([`Hub::open_stream`]), used
 /// as a `TcpStream` is: its clones are the same stream, closed once the last
 /// is dropped. A read gives what the port sent, 0 once it closed, or an error
-/// once the stream failed; a write past either fails. One that takes longer
-/// than its timeout fails with `TimedOut`, on every system.
+/// once the stream failed; a write past either fails, and one that takes longer
+/// than its timeout with `TimedOut`, on every system.
 #[derive(Clone)]
 pub struct RemoteStream(Arc<Remote>);
 
-// T5c calls them: it removes this too.
-#[allow(dead_code)]
 impl RemoteStream {
-    /// How long a read waits for data, forever by default.
-    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
-        self.0.inbox.state.lock().unwrap().read_timeout = timeout;
-    }
-
     /// How long a write waits for the port to take some of what it was sent,
     /// forever by default.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) {
@@ -1520,10 +1509,10 @@ mod tests {
         });
     }
 
-    /// Reads and writes end at their deadlines with nothing lost, and with
+    /// Writes end at their deadline with nothing lost, and with
     /// its writes shut down a stream still reads.
     #[test]
-    fn a_stream_keeps_its_deadlines_and_reads_on_with_its_writes_shut_down() {
+    fn a_stream_keeps_its_deadline_and_reads_on_with_its_writes_shut_down() {
         let short = Some(Duration::from_millis(50));
         let played = Played::new();
         let mut stream = played.stream("s1");
@@ -1531,18 +1520,14 @@ mod tests {
         let late = std::thread::spawn({
             let mut stream = stream.clone();
             move || {
-                stream.set_read_timeout(short);
-                let _ = sent.send(stream.read(&mut [0; 8]).map_err(|error| error.kind()));
                 // Its server acknowledges nothing: a window goes, and no more.
                 stream.write_all(&vec![1; wire::TCP_WINDOW]).unwrap();
                 stream.set_write_timeout(short);
                 let _ = sent.send(stream.write(b"x").map_err(|error| error.kind()));
             }
         });
-        for what in ["read", "write"] {
-            let did = did.recv_timeout(Duration::from_secs(10));
-            assert_eq!(did, Ok(Err(ErrorKind::TimedOut)), "{what}");
-        }
+        let did = did.recv_timeout(Duration::from_secs(10));
+        assert_eq!(did, Ok(Err(ErrorKind::TimedOut)));
         late.join().unwrap();
         stream.set_write_timeout(None);
         played.say(&wire::tcp_ack("s1", 1));
@@ -1552,7 +1537,6 @@ mod tests {
         assert!(write_fails(&mut stream));
         played.say(&wire::tcp_data("s1", b"still"));
         played.say(&wire::tcp_closed("s1", wire::TCP_PORT_CLOSED));
-        stream.set_read_timeout(None);
         assert_eq!(rest(&mut stream), (b"still".to_vec(), Ok(())));
     }
 
