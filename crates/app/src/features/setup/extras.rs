@@ -538,9 +538,12 @@ fn upgrade_target(
     words: &Words,
 ) -> Result<(PathBuf, fetch::UpgradeTarget), String> {
     let path = path.ok_or_else(|| words.engram_not_installed.clone())?;
-    let invalid = || format!("{} Engram: {}", words.install_cant_replace, path.display());
-    let resolved = pi_rpc::find_program(&path.to_string_lossy()).ok_or_else(invalid)?;
-    let real = dunce::canonicalize(&resolved).map_err(|_| invalid())?;
+    let error = format!("{} Engram: {}", words.install_cant_replace, path.display());
+    let broken = || format!("{error}. {}", words.engram_broken);
+    let failure = |e| fetch::engram_io_error(&error, e, words);
+    let wrapper = || format!("{error}. {}", words.engram_wrapper);
+    let resolved = pi_rpc::find_program(&path.to_string_lossy()).ok_or_else(broken)?;
+    let real = dunce::canonicalize(&resolved).map_err(failure)?;
     if gentle_core::engram::bundled_runtime_engram(&real) {
         return Err(words.engram_managed_by_shell.clone());
     }
@@ -549,19 +552,21 @@ fn upgrade_target(
         .and_then(|stem| stem.to_str())
         .is_none_or(|stem| !stem.eq_ignore_ascii_case("engram"))
     {
-        return Err(invalid());
+        return Err(wrapper());
     }
-    let target = fetch::UpgradeTarget::capture(real).map_err(|_| invalid())?;
-    (gentle_core::engram::is_engram_binary(&target.bytes) && version_at(&target.path).is_some())
-        .then_some((resolved, target))
-        .ok_or_else(invalid)
+    let target = fetch::UpgradeTarget::capture(real).map_err(failure)?;
+    if !gentle_core::engram::is_engram_binary(&target.bytes) {
+        return Err(wrapper());
+    }
+    version_at(&target.path).ok_or_else(broken)?;
+    Ok((resolved, target))
 }
 
 // Only the external calls are substituted in the isolated update tests.
 #[cfg(not(test))]
-use super::{fetch::download_engram, probe::output_of as engram_output};
+use super::{fetch::download_engram_for, probe::output_of as engram_output};
 #[cfg(test)]
-use tests::{download_engram, engram_output};
+use tests::{download_engram_for, engram_output};
 
 fn version_at(path: &Path) -> Option<String> {
     engram_version_of(&engram_output(path, &["version"])?)
@@ -601,8 +606,13 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<EngramUpgrade, String>
         run_logged(command, "brew upgrade", log, words)?;
         version_at(&active).ok_or_else(|| words.engram_updated_but_no_run.clone())?
     } else {
-        let (_staging, found, version) =
-            download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
+        let (_staging, found, version) = download_engram_for(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            fetch::EngramDownload::InPlace,
+            log,
+            words,
+        )?;
         fetch::upgrade_binary(&found, &approved, words, |path| {
             version_at(path).as_ref() == Some(&version)
         })?;
@@ -881,18 +891,27 @@ mod tests {
         }
     }
 
-    pub(super) fn download_engram(
+    pub(super) fn download_engram_for(
         _os: &str,
         _arch: &str,
+        purpose: fetch::EngramDownload,
         _log: &Log,
         words: &Words,
     ) -> Result<(fetch::Staging, PathBuf, String), String> {
         assert!(isolated_update());
+        let mut release = fetch::Release {
+            version: "3.7.2".into(),
+            assets: vec![("checksums.txt".into(), "fixture".into())],
+        };
+        if engram_bin().is_some_and(|path| path.with_extension("no-sums").exists()) {
+            release.assets.clear();
+        }
+        release.engram_checksums(purpose, words)?;
         let dir = super::super::toolchain_dir().unwrap();
         let staging = fetch::engram_download_staging(&dir, words)?;
         let found = staging.0.join("engram.exe");
         fs::write(&found, NEW).unwrap();
-        Ok((staging, found, "3.7.2".into()))
+        Ok((staging, found, release.version))
     }
 
     // PATH, ENGRAM_BIN, the app data directory and pi-rpc's caches are process-wide.
@@ -1120,7 +1139,7 @@ mod tests {
         assert_eq!(
             result,
             Err(format!(
-                "{} Engram: {}",
+                "{} Engram: {}. This may be a wrapper. Set ENGRAM_BIN to the Engram executable or update it with its installer.",
                 words.install_cant_replace,
                 active.display()
             ))
@@ -1270,6 +1289,55 @@ mod tests {
         assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
         let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
         assert_eq!(lines.into_inner().unwrap(), [installed]);
+    }
+
+    #[test]
+    fn local_upgrade_rejects_a_release_without_checksums() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::local_upgrade_rejects_a_release_without_checksums",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        fixture(&active, OLD);
+        fs::write(active.with_extension("no-sums"), "").unwrap();
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        let error = super::super::upgrade_engram(&log, &Words::english()).unwrap_err();
+        assert_eq!(
+            error,
+            "Engram 3.7.2 publishes no checksums; refusing to install an unverified download."
+        );
+        assert_eq!(fs::read_to_string(&active).unwrap(), OLD);
+        assert_eq!(PROBES.lock().unwrap().len(), 1);
+        assert!(lines.into_inner().unwrap().is_empty());
+    }
+
+    #[test]
+    fn broken_engram_reports_how_to_repair_the_active_copy() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::broken_engram_reports_how_to_repair_the_active_copy",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        let broken = OLD.replace("3.6.2", "unknown");
+        fixture(&active, &broken);
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let words = Words::of(|key| catalog.text("es", key).to_string());
+        let error = super::super::upgrade_engram(&|line| panic!("{line}"), &words).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{} Engram: {}. No se pudo comprobar la versión. Reinstala Engram y vuelve a intentarlo.",
+                words.install_cant_replace,
+                active.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&active).unwrap(), broken);
+        assert!(!super::super::toolchain_dir().unwrap().exists());
     }
 
     #[test]

@@ -444,8 +444,6 @@ fn install_engram_into(
     let install_error = |e| format!("{} {}: {e}", words.error_install, target.display());
     let lock_vacant_target = || -> io::Result<fs::File> {
         let lock = lock_binary(&target)?;
-        #[cfg(windows)]
-        recover_binary(bin, &target)?;
         match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(lock),
             Err(e) => Err(e),
@@ -453,7 +451,7 @@ fn install_engram_into(
         }
     };
 
-    // Recover interrupted installs even offline, but never lock across a download.
+    // Check for a competing install before downloading, then recheck under the lock.
     drop(lock_vacant_target().map_err(install_error)?);
     let (_staging, found, version) = download()?;
     let scratch = Staging(binary_staging(bin).map_err(install_error)?);
@@ -491,7 +489,10 @@ pub(super) fn engram_download_staging(toolchain: &Path, words: &Words) -> Result
     fs::create_dir_all(toolchain)
         .and_then(|()| binary_staging(toolchain))
         .map(Staging)
-        .map_err(|e| format!("{} {}: {e}", words.error_create, toolchain.display()))
+        .map_err(|e| {
+            let context = format!("{} {}", words.error_create, toolchain.display());
+            engram_io_error(&context, e, words)
+        })
 }
 
 /// The latest Engram release built for `os` and `arch`, downloaded,
@@ -500,6 +501,42 @@ pub(super) fn engram_download_staging(toolchain: &Path, words: &Words) -> Result
 pub fn download_engram(
     os: &str,
     arch: &str,
+    log: &Log,
+    words: &Words,
+) -> Result<(Staging, PathBuf, String), String> {
+    download_engram_for(os, arch, EngramDownload::FreshOrRemote, log, words)
+}
+
+pub(super) enum EngramDownload {
+    FreshOrRemote,
+    InPlace,
+}
+
+impl Release {
+    pub(super) fn engram_checksums(
+        &self,
+        purpose: EngramDownload,
+        words: &Words,
+    ) -> Result<Option<&str>, String> {
+        let url = self
+            .assets
+            .iter()
+            .find(|(name, _)| name.ends_with("checksums.txt"))
+            .map(|(_, url)| url.as_str());
+        if url.is_none() && matches!(purpose, EngramDownload::InPlace) {
+            return Err(format!(
+                "Engram {} {}",
+                self.version, words.error_no_checksums
+            ));
+        }
+        Ok(url)
+    }
+}
+
+pub(super) fn download_engram_for(
+    os: &str,
+    arch: &str,
+    purpose: EngramDownload,
     log: &Log,
     words: &Words,
 ) -> Result<(Staging, PathBuf, String), String> {
@@ -515,18 +552,14 @@ pub fn download_engram(
         .find(|(n, _)| *n == name)
         .map(|(_, u)| u.clone())
         .ok_or_else(|| format!("Engram {} {} {name}.", release.version, words.has_no))?;
-    let sums_url = release
-        .assets
-        .iter()
-        .find(|(n, _)| n.ends_with("checksums.txt"))
-        .map(|(_, u)| u.clone());
+    let sums_url = release.engram_checksums(purpose, words)?;
     let staging = engram_download_staging(&toolchain, words)?;
     let archive = staging.0.join(&name);
     log(format!("{} {name}…", words.download_downloading));
     let digest = download(&url, &archive, log, words)?;
     match sums_url {
         Some(sums_url) => {
-            verify(&name, &digest, &get_text(&sums_url, false, words)?, words)?;
+            verify(&name, &digest, &get_text(sums_url, false, words)?, words)?;
             log(words.download_verified.clone());
         }
         None => log(words.download_no_checksums.clone()),
@@ -572,70 +605,6 @@ fn plain_entry(path: &Path) -> io::Result<fs::Metadata> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(metadata)
-}
-
-/// Bind the recovery record to the destination and both files. No stored paths.
-#[cfg(windows)]
-fn recovery_record(target: &Path, previous: &Path, next: &Path) -> io::Result<[u8; 32]> {
-    use sha2::{Digest as _, Sha256};
-    let mut record = Sha256::new();
-    record.update(target.as_os_str().as_encoded_bytes());
-    const MAX_BINARY: u64 = 512 * 1024 * 1024;
-    for path in [previous, next] {
-        let metadata = plain_entry(path)?;
-        if !metadata.is_file() || metadata.len() > MAX_BINARY {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut file = fs::File::open(path)?.take(MAX_BINARY + 1);
-        let mut hash = Sha256::new();
-        let mut buffer = [0u8; 16 * 1024];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if file.limit() == 0 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        record.update(hash.finalize());
-    }
-    Ok(record.finalize().into())
-}
-
-#[cfg(windows)]
-fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
-    if target.try_exists()? {
-        return Ok(());
-    }
-    // The install directory may be a junction; only trust plain recovery entries inside it.
-    let names = regex::Regex::new(r"^\.gentle-install-[0-9]+-[0-9]+$").expect("staging name");
-    for entry in fs::read_dir(dir)?.flatten() {
-        let scratch = entry.path();
-        if !names.is_match(&entry.file_name().to_string_lossy())
-            || !plain_entry(&scratch).is_ok_and(|m| m.is_dir())
-        {
-            continue;
-        }
-        let marker = scratch.join("restore");
-        let backup = scratch.join("previous");
-        let staged = scratch.join("next");
-        let mut record = [0u8; 32];
-        if plain_entry(&marker).is_ok_and(|m| m.is_file() && m.len() == 32)
-            && fs::File::open(&marker)
-                .and_then(|mut f| f.read_exact(&mut record))
-                .is_ok()
-            && recovery_record(target, &backup, &staged).is_ok_and(|hash| hash == record)
-        {
-            move_exclusive(&backup, target)?;
-            let _ = fs::remove_file(marker);
-            let _ = fs::remove_file(staged);
-            let _ = fs::remove_dir(scratch);
-            break;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -1134,6 +1103,20 @@ fn lock_binary(target: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
+pub(super) fn engram_io_error(context: &str, e: io::Error, words: &Words) -> String {
+    let hint = if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33 | 1224)) {
+        &words.engram_close
+    } else if matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        &words.engram_permissions
+    } else {
+        return format!("{context}: {e}");
+    };
+    format!("{context}: {e}. {hint}")
+}
+
 pub(super) fn upgrade_binary(
     found: &Path,
     approved: &UpgradeTarget,
@@ -1143,7 +1126,8 @@ pub(super) fn upgrade_binary(
     let target = &approved.path;
     let path = target.display();
     let error = format!("{} Engram: {path}", words.install_cant_replace);
-    let failure = |e| format!("{error}: {e}");
+    let failure = |e| engram_io_error(&error, e, words);
+    let invalid = || format!("{error}. {}", words.engram_invalid_update);
     let dir = target.parent().ok_or_else(|| error.clone())?;
     let scratch = Staging(binary_staging(dir).map_err(failure)?);
     let name = if cfg!(windows) { "next.exe" } else { "next" };
@@ -1156,7 +1140,7 @@ pub(super) fn upgrade_binary(
         .and_then(|file| backup_binary(file, &candidate))
         .map_err(failure)?;
     if !valid(&next) {
-        return Err(error);
+        return Err(invalid());
     }
     let _lock = lock_binary(target).map_err(failure)?;
     let current = open_pinned_binary(target, &approved.original).map_err(failure)?;
@@ -1198,36 +1182,30 @@ pub(super) fn upgrade_binary(
     let saved = |p: &Path| verify_copy(snapshot(), checked(p, &copy)?);
     saved(&restore).map_err(failure)?;
     installed(target).map_err(failure)?;
+    let mut recovery = format!("{} {}", words.engram_original, backup.display());
     if let Err(e) = replace_binary(&next, target, installed, update) {
         if let Some(displaced) = pending_displacement(&next) {
             std::mem::forget(scratch);
             if fs::symlink_metadata(&next).is_ok() && update(&next).is_err() {
-                return Err(format!(
-                    "{error} ({}; {}: {e})",
-                    next.display(),
-                    displaced.display()
-                ));
+                recovery = format!("{recovery}; {}", next.display());
             }
-            return Err(format!("{error} ({}: {e})", displaced.display()));
+            return Err(format!(
+                "{}. {recovery}; {}",
+                failure(e),
+                displaced.display()
+            ));
         }
         if update(&next).is_err() {
             std::mem::forget(scratch);
-            return Err(format!("{error} ({}: {e})", next.display()));
+            return Err(format!("{}. {recovery}; {}", failure(e), next.display()));
         }
-        return Err(
-            if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
-                format!("{error}: {e}. {}", words.engram_close)
-            } else {
-                failure(e)
-            },
-        );
+        return Err(failure(e));
     }
     if valid(target) {
         return Ok(());
     }
     // Never exchange the independent backup itself: a second writer can
     // modify the restored file before we undo a conflicting rollback.
-    let mut recovery = backup.display().to_string();
     let rollback = (|| -> io::Result<()> {
         let vacant = match fs::symlink_metadata(target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -1259,9 +1237,9 @@ pub(super) fn upgrade_binary(
         if let Some(displaced) = pending_displacement(&restore) {
             recovery = format!("{recovery}; {}", displaced.display());
         }
-        return Err(format!("{error} ({recovery}: {e})"));
+        return Err(format!("{}. {recovery}", failure(e)));
     }
-    Err(error)
+    Err(invalid())
 }
 
 fn copy_executable(found: &Path, mut output: fs::File) -> io::Result<()> {
@@ -1467,7 +1445,7 @@ pub fn install_maestro_into(target: &Path, log: &Log, words: &Words) -> Result<(
     let url = asset(NAME)
         .ok_or_else(|| format!("Maestro {} {} {NAME}.", release.version, words.has_no))?;
     let sums = asset("checksums_sha256.txt")
-        .ok_or_else(|| format!("Maestro {} {}", release.version, words.maestro_no_checksums))?;
+        .ok_or_else(|| format!("Maestro {} {}", release.version, words.error_no_checksums))?;
     let staging = Staging::new(&toolchain, "maestro-download", words)?;
     let archive = staging.0.join(NAME);
     log(format!(
@@ -1914,27 +1892,6 @@ mod tests {
         assert_eq!(binary_id(&current).unwrap(), binary_id(&original).unwrap());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn fresh_engram_install_recovers_an_interrupted_swap_before_network_access() {
-        let dir = binary_test_dir("fresh-offline");
-        let target = dir.0.join("engram.exe");
-        let scratch = binary_staging(&dir.0).unwrap();
-        let backup = scratch.join("previous");
-        let staged = scratch.join("next");
-        fs::write(&backup, b"installed").unwrap();
-        fs::write(&staged, b"update").unwrap();
-        let record = recovery_record(&target, &backup, &staged).unwrap();
-        fs::write(scratch.join("restore"), record).unwrap();
-
-        let _ = install_engram_into(&dir.0, &|_| {}, &Words::english(), || {
-            assert!(target.is_file(), "download started before recovery");
-            Err("offline".into())
-        });
-        assert_eq!(fs::read(target).unwrap(), b"installed");
-        assert!(!scratch.exists());
-    }
-
     #[test]
     fn rollback_restores_the_original_when_the_engram_download_disappears() {
         let dir = binary_test_dir("lost-download");
@@ -1958,9 +1915,10 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             format!(
-                "{} Engram: {}",
+                "{} Engram: {}. {}",
                 words.install_cant_replace,
-                target.display()
+                target.display(),
+                words.engram_invalid_update
             )
         );
     }
@@ -2066,9 +2024,10 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             format!(
-                "{} Engram: {}",
+                "{} Engram: {}. {}",
                 words.install_cant_replace,
-                target.display()
+                target.display(),
+                words.engram_invalid_update
             )
         );
         assert_eq!(fs::read(&target).unwrap(), b"old");
@@ -2181,7 +2140,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(fs::read(&target).unwrap(), b"first");
         assert!(error.contains(&staged.display().to_string()), "{error}");
+        let backup = staged.with_file_name("previous");
         assert_eq!(fs::read(staged).unwrap(), b"second");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        assert!(
+            error.contains(&format!("Saved original: {}", backup.display())),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2212,9 +2177,11 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"first");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
         assert_eq!(fs::read(&restore).unwrap(), b"second");
-        for path in [&backup, &restore] {
-            assert!(error.contains(&path.display().to_string()), "{error}");
-        }
+        assert!(error.contains(&restore.display().to_string()), "{error}");
+        assert!(
+            error.contains(&format!("Saved original: {}", backup.display())),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
@@ -2446,6 +2413,28 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn read_only_engram_reports_permissions_not_a_sharing_violation() {
+        let dir = binary_test_dir("read-only");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&target, read_only).unwrap();
+        let words = Words::english();
+        let result = upgrade_binary(&found, &target, &words, |_| true);
+        fs::set_permissions(&target, permissions).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(error.contains("write permissions"), "{error}");
+        assert!(!error.contains(&words.engram_close), "{error}");
+        assert_eq!(fs::read(target).unwrap(), b"old");
+    }
+
     #[test]
     fn upgrades_validate_both_paths_and_restore_the_original() {
         let dir = binary_test_dir("upgrade");
@@ -2477,7 +2466,18 @@ mod tests {
                 checks != reject
             });
             assert_eq!(checks, reject.min(2));
-            assert_eq!(result.is_ok(), reject == 3);
+            if reject == 3 {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains(&target.display().to_string()), "{error}");
+                assert!(
+                    error.ends_with(
+                        "The downloaded Engram failed its version check. Try downloading it again."
+                    ),
+                    "{error}"
+                );
+            }
             let expected = if reject == 3 { b"new" } else { b"old" };
             assert_eq!(fs::read(&target).unwrap(), expected);
         }
@@ -2608,37 +2608,13 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn fresh_engram_install_ignores_invalid_recovery_records() {
-        let dir = binary_test_dir("invalid-record");
-        let target = dir.0.join("engram.exe");
-        let scratch = binary_staging(&dir.0).unwrap();
-        let backup = scratch.join("previous");
-        let staged = scratch.join("next");
-        let marker = scratch.join("restore");
-        fs::write(&staged, b"update").unwrap();
-        fs::write(&backup, b"installed").unwrap();
-        let record = recovery_record(&target, &backup, &staged).unwrap();
-        let wrong_target = recovery_record(&dir.0.join("other.exe"), &backup, &staged).unwrap();
-        let retry = || {
-            let error =
-                install_engram_into(&dir.0, &|_| {}, &Words::english(), || Err("offline".into()))
-                    .unwrap_err();
-            assert_eq!(error, "offline");
-            assert!(!target.exists());
-        };
-
-        fs::write(&marker, b"../unrelated").unwrap();
-        retry();
-        fs::write(&marker, wrong_target).unwrap();
-        retry();
-        fs::write(&marker, record).unwrap();
-        fs::write(&backup, b"unrelated").unwrap();
-        retry();
-        assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
-        assert_eq!(fs::read(&staged).unwrap(), b"update");
-        assert_eq!(fs::read(&marker).unwrap(), record);
+    fn fresh_and_remote_engram_downloads_allow_a_missing_checksum_list() {
+        let release = parse_release(r#"{"tag_name":"v3.7.2","assets":[]}"#).unwrap();
+        assert_eq!(
+            release.engram_checksums(EngramDownload::FreshOrRemote, &Words::english()),
+            Ok(None)
+        );
     }
 
     #[test]
