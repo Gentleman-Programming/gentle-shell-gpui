@@ -22,6 +22,9 @@
 //! [`VIEW_BACKLOG`] of its records wait for the phone; one further behind
 //! is let go ([`Watching::fell_behind`]) and comes back for a fresh
 //! snapshot.
+//!
+//! A byte stream to a port of one of those machines goes over connections of
+//! its own to that machine's server ([`streams`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,6 +45,7 @@ pub mod center;
 pub mod details;
 pub mod letters;
 pub mod recent;
+mod streams;
 
 /// This machine's id among the machines.
 pub const THIS: &str = "this";
@@ -256,7 +260,7 @@ fn now_ms() -> u64 {
 type Pending = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
 
 /// Why the hub could not do what the phone asked.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// No such machine in the list, or one the hub doesn't reach.
     Unknown(String),
@@ -268,8 +272,21 @@ pub enum Failure {
     Unsupported(String),
 }
 
+impl Failure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Unknown(why)
+            | Self::Unreachable(why)
+            | Self::Refused(why)
+            | Self::Unsupported(why) => why,
+        }
+    }
+}
+
 struct Peer {
     relay: Connection,
+    /// Its server opens its ports (`plain::runs_tcp`).
+    tcp: bool,
     bot_definitions: bool,
     bot_assignments: bool,
     bot_assignment_replies: bool,
@@ -294,6 +311,8 @@ struct Link {
     stopped: AtomicBool,
     /// Its server is this one.
     itself: AtomicBool,
+    /// Its connections for streams.
+    pools: Arc<streams::Pools>,
 }
 
 impl Link {
@@ -301,6 +320,7 @@ impl Link {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.lock().unwrap().take();
         self.connection.lock().unwrap().take();
+        self.pools.close(streams::LET_GO);
     }
 
     /// Send `message`, which carries `id`, and wait for the message
@@ -1230,6 +1250,7 @@ impl Hub {
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
             itself: AtomicBool::new(false),
+            pools: streams::Pools::new(streams::POOL_IDLE),
         });
         self.links.lock().unwrap().push(link.clone());
         let hub = Arc::downgrade(self);
@@ -1390,6 +1411,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 };
                 *link.connection.lock().unwrap() = Some(Peer {
                     relay: connection,
+                    tcp: plain::runs_tcp(&hello),
                     bot_definitions: wire::supports_bot_definitions(&hello),
                     bot_assignments: wire::supports_bot_assignments(&hello),
                     bot_assignment_replies: hello["botAssignmentReplies"] == true,
