@@ -4977,6 +4977,7 @@
   "remote.page_link.host_away": "{host}, the host, isn’t connected. Check that it is on and connected, and try again.",
   "remote.page_link.not_offered": "{host}, the host, makes no links for this computer. Update Gentle Shell on {host}, and check that this computer reaches it as its owner.",
   "remote.page_link.late": "It took too long to answer. Try again.",
+  "remote.page_link.refused": "Its link wasn’t accepted. Click it again.",
   "remote.page_link.no_reason": "The host gave no link and didn’t say why.",
   "genui.kanban.add_card_to": "Add card to {}",
   "genui.table.ask_row_named": "Ask about row {}",

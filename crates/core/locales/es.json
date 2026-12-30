@@ -4977,6 +4977,7 @@
   "remote.page_link.host_away": "{host}, el host, no está conectado. Comprueba que esté encendido y conectado, y prueba de nuevo.",
   "remote.page_link.not_offered": "{host}, el host, no hace enlaces para este equipo. Actualiza Gentle Shell en {host} y comprueba que este equipo entra en él como su dueño.",
   "remote.page_link.late": "Tardó demasiado en responder. Prueba de nuevo.",
+  "remote.page_link.refused": "Su enlace no se aceptó. Haz clic en él otra vez.",
   "remote.page_link.no_reason": "El host no dio ningún enlace ni dijo por qué.",
   "genui.kanban.add_card_to": "Agregar tarjeta a {}",
   "genui.table.ask_row_named": "Preguntar sobre la fila {}",

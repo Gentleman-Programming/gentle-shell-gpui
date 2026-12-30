@@ -529,6 +529,67 @@ fn the_same_link_again_goes_to_its_card(cx: &mut TestAppContext) {
     assert_eq!(desk.cards().len(), 2);
 }
 
+/// The host's gateway refuses the address of one use (used, or too old): what
+/// it says isn't the page, so the card goes, one the page had before too, and
+/// a notice says to click the link again. Only while it opens, and only that
+/// server says so.
+#[gpui::test]
+fn a_link_the_gateway_refuses_leaves_no_card(cx: &mut TestAppContext) {
+    const REFUSED: &str = "https://h:8444/__gentle/refused/code";
+    let mut desk = Desk::new(cx);
+    let open = |desk: &mut Desk| {
+        desk.click(LINK);
+        let asked = desk.one();
+        desk.gives(&asked, 8444);
+        assert_eq!(desk.cards().len(), 1);
+    };
+    let refused = |desk: &mut Desk| {
+        desk.goes(0, REFUSED);
+        assert!(desk.cards().is_empty());
+        let said = desk.told("Click it again");
+        assert!(
+            said.starts_with(&format!("Couldn’t open {PAGE}: ")),
+            "{said}"
+        );
+    };
+    open(&mut desk);
+    refused(&mut desk);
+    // Its page is there: nothing it goes to later takes it away.
+    open(&mut desk);
+    desk.goes(0, ADDRESS);
+    desk.goes(0, REFUSED);
+    assert_eq!(desk.cards().len(), 1);
+    // The same link again, in that card.
+    open(&mut desk);
+    refused(&mut desk);
+    open(&mut desk);
+    desk.goes(0, "https://elsewhere/__gentle/refused/code");
+    assert_eq!(desk.cards().len(), 1, "another server");
+    assert_eq!(desk.toasts(), 0);
+}
+
+/// Hidden before its page is there, a card has nothing to show later: it
+/// goes, and says nothing.
+#[gpui::test]
+fn a_card_hidden_while_its_page_opens_goes(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let workspace = desk.workspace.clone();
+    for arrived in [false, true] {
+        desk.click(LINK);
+        let asked = desk.one();
+        desk.gives(&asked, 8444);
+        if arrived {
+            desk.goes(0, ADDRESS);
+        }
+        desk.press("Hide · it stays in the top bar");
+        assert_eq!(desk.cards().len(), usize::from(arrived));
+        assert_eq!(desk.toasts(), 0);
+        workspace.read_with(&desk.cx, |ws, _| {
+            assert!(ws.stages.iter().all(|stage| !stage.shown));
+        });
+    }
+}
+
 /// Another page took the address of a card's: that card isn't the first
 /// page's any more, nor called by it, and its link opens another.
 #[gpui::test]

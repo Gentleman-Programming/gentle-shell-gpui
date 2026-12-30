@@ -329,6 +329,10 @@ impl Workspace {
                         BrowserEvent::Promote => this.promote_browser(panel, window, cx),
                         BrowserEvent::Hide => this.set_stage_shown(id, false, window, cx),
                         BrowserEvent::Close => this.remove_stage(id, window, cx),
+                        BrowserEvent::LinkRefused => {
+                            this.remove_stage(id, window, cx);
+                            super::machine_pages::link_refused(panel, window, cx);
+                        }
                         BrowserEvent::ReorderDock(source) => {
                             this.reorder_browser_dock(*source, id, cx)
                         }
@@ -437,6 +441,11 @@ impl Workspace {
             return;
         };
         let panel = self.stages[index].panel.clone();
+        // Its page never got there, and hidden it can't: the address that
+        // opens it is good once.
+        if !shown && panel.read(cx).is_opening(cx) {
+            return self.remove_stage(id, window, cx);
+        }
         if !shown && panel.read(cx).is_maximized() {
             self.focus_active(window, cx);
         }

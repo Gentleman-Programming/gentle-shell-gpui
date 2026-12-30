@@ -255,6 +255,14 @@ impl Workspace {
     }
 }
 
+/// The host's gateway refused the link the page of `panel` was being opened
+/// by: used, or too old.
+pub(super) fn link_refused(panel: &Entity<BrowserPanel>, window: &mut Window, cx: &mut App) {
+    let page = panel.read(cx).title(cx);
+    let why = language::text(cx, "remote.page_link.refused");
+    not_opened(&page, &why, window, cx);
+}
+
 /// Say that `page` wasn't opened, and why.
 fn not_opened(page: &str, why: &str, window: &mut Window, cx: &mut App) {
     let text = language::text(cx, "phone.ui.pages_refused");

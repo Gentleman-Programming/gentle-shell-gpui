@@ -173,8 +173,8 @@ impl WebSurface {
     }
 
     /// Tell `opened` once a page opened with [`Self::open_once`] is at its own
-    /// address. Takes effect on the next native view.
-    pub fn follow_opening(&mut self, opened: async_channel::Sender<()>) {
+    /// address, or won't be. Takes effect on the next native view.
+    pub(super) fn follow_opening(&mut self, opened: async_channel::Sender<super::Opened>) {
         self.opening.opened = Some(opened);
     }
 
@@ -194,6 +194,11 @@ impl WebSurface {
     /// The page is still being opened by an address of one use.
     pub fn is_opening(&self) -> bool {
         self.opening.once.borrow().is_some()
+    }
+
+    /// It is `once` that opens the page.
+    pub(super) fn opens_by(&self, once: &str) -> bool {
+        self.opening.once.borrow().as_deref() == Some(once)
     }
 
     /// What the native view does when the page goes to `url`, for tests.
