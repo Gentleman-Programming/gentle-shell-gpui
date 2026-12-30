@@ -1061,6 +1061,9 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .pages-foot > * { margin: 0; white-space: pre-line; overflow-wrap: anywhere }
 .pages-foot > p { padding-block: 0 }
 .pages-foot > .ghost { justify-self: start }
+/* In a conversation, in line with the message box under it. */
+.tx ~ .pages-foot { padding-inline: max(var(--gap), calc((100% - var(--col)) / 2)) }
+.tx ~ .pages-foot > .loading { padding-inline: 0 }
 
 /* A wide screen: the same screens with the room used on purpose. The lists
    run in two columns, a conversation keeps its reading column, a folder

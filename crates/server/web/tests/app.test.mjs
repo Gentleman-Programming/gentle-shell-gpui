@@ -10734,3 +10734,8 @@ test('a notice opened in the conversation says only its own words, and how much 
   assert.equal(ofClass(short, 'tool-detail')[0].textContent, 'short');
   assert.match(ofClass(cut, 'tool-detail')[0].textContent, /^The first 400 of 401 linesline 0\n/);
 });
+
+test('what a conversation says of a local link is in line with its message box at every width', () => {
+  const sides = /max\(var\(--gap\), calc\(\(100% - var\(--col\)\) \/ 2\)\)/;
+  assert.equal(rule('.tx ~ .pages-foot').match(sides)?.[0], rule('.composer').match(sides)[0]);
+});
