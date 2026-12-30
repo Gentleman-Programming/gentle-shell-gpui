@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 /// and a row from an older database without one reads the same.
 const DEFAULT_STATUS: &str = "NotStarted";
 
-const MIGRATIONS: [(u64, &str); 3] = [
+const MIGRATIONS: [(u64, &str); 4] = [
     (
         1,
         "CREATE TABLE projects (
@@ -53,6 +53,14 @@ const MIGRATIONS: [(u64, &str); 3] = [
         data BLOB NOT NULL
     );",
     ),
+    (
+        4,
+        r#"CREATE TABLE examples (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        tree TEXT NOT NULL
+    );
+    INSERT INTO examples (id, tree) VALUES (1, '[{"id":1,"name":"User login and register","folder":null,"children":[{"id":2,"name":"Login","children":[{"id":3,"name":"Validate credentials","children":[]},{"id":4,"name":"Session token","children":[]}]},{"id":5,"name":"Register","children":[{"id":6,"name":"Form validation","children":[]},{"id":7,"name":"Email confirmation","children":[]}]}]},{"id":8,"name":"User maintenance (crud)","folder":null,"children":[{"id":9,"name":"List users","children":[]},{"id":10,"name":"Create user","children":[]},{"id":11,"name":"Edit user","children":[{"id":12,"name":"Validate fields","children":[]}]},{"id":13,"name":"Delete user","children":[]}]}]');"#,
+    ),
 ];
 
 const DELETE_SUBTREE_NOTES: &str = "WITH RECURSIVE subtree(id) AS (
@@ -90,6 +98,8 @@ pub enum Error {
     Image(String),
     /// A file that can't be attached, by name.
     File(String),
+    /// The saved example can't be read back, by the parser's reason.
+    Example(String),
 }
 
 /// The status of a project or node, stored by name so a later state can be
@@ -134,6 +144,7 @@ impl fmt::Display for Error {
             Self::File(name) => {
                 write!(f, "{name} isn't a text file, so it can't be attached")
             }
+            Self::Example(reason) => write!(f, "the example can't be read: {reason}"),
         }
     }
 }
@@ -219,50 +230,43 @@ impl Store {
 
     pub fn add_project(&self, name: &str, folder: Option<&str>) -> Result<i64, Error> {
         let name = checked_name(name)?;
-        let position: i64 = self
-            .conn
-            .query_row(NEXT_PROJECT_POSITION, [], |row| row.get(0))?;
-        // Projects and nodes share one id space, as `add_node` does.
-        let id: i64 = self.conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
-        debug_assert_eq!(
-            self.conn.execute(
-                "INSERT INTO projects (id, name, folder, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, name, folder, position, DEFAULT_STATUS],
-            )?,
-            1
-        );
-        Ok(id)
+        insert_project(&self.conn, name, folder)
     }
 
     pub fn add_node(&self, parent: i64, name: &str) -> Result<i64, Error> {
         let name = checked_name(name)?;
-        let depth = self.depth_of(parent).ok_or(Error::NotFound)?;
-        if depth >= MAX_DEPTH {
-            return Err(Error::Depth);
-        }
-        let position: i64 = if depth == 0 {
+        insert_node(&self.conn, parent, name)
+    }
+
+    /// Remove every project, node, note, image, file and status, in one
+    /// transaction; the example stays.
+    pub fn delete_all(&self) -> Result<(), Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        clear(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace everything with the example tree, in one transaction: what
+    /// [`Self::delete_all`] removes goes, then the example is inserted with
+    /// fresh ids from the one space, every status Not Started.
+    pub fn load_example(&self) -> Result<(), Error> {
+        let example = self.example()?;
+        let tx = self.conn.unchecked_transaction()?;
+        clear(&tx)?;
+        insert_tree(&tx, &example)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The example tree saved with the database.
+    pub fn example(&self) -> Result<Vec<Project>, Error> {
+        let json: String =
             self.conn
-                .query_row(NEXT_ROOT_POSITION, params![parent], |row| row.get(0))?
-        } else {
-            self.conn
-                .query_row(NEXT_NODE_POSITION, params![parent], |row| row.get(0))?
-        };
-        let id: i64 = self.conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
-        let changed = if depth == 0 {
-            self.conn.execute(
-                "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
-                params![id, parent, name, position, DEFAULT_STATUS],
-            )?
-        } else {
-            self.conn.execute(
-                "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
-                 SELECT ?2, project_id, id, ?3, ?4, ?5 FROM nodes WHERE id = ?1",
-                params![parent, id, name, position, DEFAULT_STATUS],
-            )?
-        };
-        debug_assert_eq!(changed, 1);
-        Ok(id)
+                .query_row("SELECT tree FROM examples WHERE id = 1", [], |row| {
+                    row.get(0)
+                })?;
+        serde_json::from_str(&json).map_err(|error| Error::Example(error.to_string()))
     }
 
     /// Move the node `id` under `new_parent` (`None`: a root of its project)
@@ -287,7 +291,7 @@ impl Store {
         let (new_parent, new_depth, owner) = match new_parent {
             None => (None, 1, project),
             Some(parent) => {
-                let depth = self.depth_of(parent).ok_or(Error::NotFound)?;
+                let depth = depth_of(&self.conn, parent).ok_or(Error::NotFound)?;
                 // A project's own row has no node row; its id owns the project.
                 let owner = self
                     .conn
@@ -355,14 +359,6 @@ impl Store {
         {
             return Err(Error::NotFound);
         }
-        Ok(())
-    }
-
-    pub fn set_folder(&self, project: i64, folder: Option<&str>) -> Result<(), Error> {
-        not_found_if_empty(self.conn.execute(
-            "UPDATE projects SET folder = ?1 WHERE id = ?2",
-            params![folder, project],
-        )?)?;
         Ok(())
     }
 
@@ -520,7 +516,7 @@ impl Store {
         images: &[Vec<u8>],
         files: &[(String, Vec<u8>)],
     ) -> Result<(), Error> {
-        self.depth_of(id).ok_or(Error::NotFound)?;
+        depth_of(&self.conn, id).ok_or(Error::NotFound)?;
         let pngs = images
             .iter()
             .map(|data| to_png(data))
@@ -553,36 +549,104 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
 
-    fn depth_of(&self, mut id: i64) -> Option<usize> {
-        let is_project = self
-            .conn
-            .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| {
-                Ok(())
-            })
+/// Append a project with the next free id of the one space projects and
+/// nodes share.
+fn insert_project(conn: &Connection, name: &str, folder: Option<&str>) -> Result<i64, Error> {
+    let position: i64 = conn.query_row(NEXT_PROJECT_POSITION, [], |row| row.get(0))?;
+    // Projects and nodes share one id space, as `insert_node` does.
+    let id: i64 = conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
+    debug_assert_eq!(
+        conn.execute(
+            "INSERT INTO projects (id, name, folder, position, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, folder, position, DEFAULT_STATUS],
+        )?,
+        1
+    );
+    Ok(id)
+}
+
+/// Append a node under `parent` (a project's or a node's id) with the next
+/// free id of the one space.
+fn insert_node(conn: &Connection, parent: i64, name: &str) -> Result<i64, Error> {
+    let depth = depth_of(conn, parent).ok_or(Error::NotFound)?;
+    if depth >= MAX_DEPTH {
+        return Err(Error::Depth);
+    }
+    let position: i64 = if depth == 0 {
+        conn.query_row(NEXT_ROOT_POSITION, params![parent], |row| row.get(0))?
+    } else {
+        conn.query_row(NEXT_NODE_POSITION, params![parent], |row| row.get(0))?
+    };
+    let id: i64 = conn.query_row(NEXT_FREE_ID, [], |row| row.get(0))?;
+    let changed = if depth == 0 {
+        conn.execute(
+            "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+            params![id, parent, name, position, DEFAULT_STATUS],
+        )?
+    } else {
+        conn.execute(
+            "INSERT INTO nodes (id, project_id, parent_id, name, position, status)
+             SELECT ?2, project_id, id, ?3, ?4, ?5 FROM nodes WHERE id = ?1",
+            params![parent, id, name, position, DEFAULT_STATUS],
+        )?
+    };
+    debug_assert_eq!(changed, 1);
+    Ok(id)
+}
+
+/// Empty every table of the pane's content; the example stays.
+fn clear(tx: &Transaction<'_>) -> Result<(), Error> {
+    for table in ["note_images", "note_files", "notes", "nodes", "projects"] {
+        tx.execute(&format!("DELETE FROM {table}"), [])?;
+    }
+    Ok(())
+}
+
+/// Insert a tree in order, each row with a fresh id.
+fn insert_tree(tx: &Transaction<'_>, tree: &[Project]) -> Result<(), Error> {
+    fn branch(tx: &Transaction<'_>, parent: i64, nodes: &[Node]) -> Result<(), Error> {
+        for node in nodes {
+            let id = insert_node(tx, parent, &node.name)?;
+            branch(tx, id, &node.children)?;
+        }
+        Ok(())
+    }
+    for project in tree {
+        let id = insert_project(tx, &project.name, project.folder.as_deref())?;
+        branch(tx, id, &project.children)?;
+    }
+    Ok(())
+}
+
+fn depth_of(conn: &Connection, mut id: i64) -> Option<usize> {
+    let is_project = conn
+        .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| {
+            Ok(())
+        })
+        .optional()
+        .ok()?
+        .is_some();
+    if is_project {
+        return Some(0);
+    }
+    let mut depth = 1;
+    loop {
+        let parent = conn
+            .query_row(
+                "SELECT parent_id FROM nodes WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
             .optional()
-            .ok()?
-            .is_some();
-        if is_project {
-            return Some(0);
-        }
-        let mut depth = 1;
-        loop {
-            let parent = self
-                .conn
-                .query_row(
-                    "SELECT parent_id FROM nodes WHERE id = ?1",
-                    params![id],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .optional()
-                .ok()??;
-            let Some(next) = parent else {
-                return Some(depth);
-            };
-            depth += 1;
-            id = next;
-        }
+            .ok()??;
+        let Some(next) = parent else {
+            return Some(depth);
+        };
+        depth += 1;
+        id = next;
     }
 }
 
@@ -805,34 +869,8 @@ mod tests {
         let store = Store::in_memory().unwrap();
         assert!(matches!(store.add_node(42, "x"), Err(Error::NotFound)));
         assert!(matches!(store.rename(42, "x"), Err(Error::NotFound)));
-        assert!(matches!(
-            store.set_folder(42, Some("/x")),
-            Err(Error::NotFound)
-        ));
         assert!(matches!(store.delete(42), Err(Error::NotFound)));
         assert!(store.tree().unwrap().is_empty());
-    }
-
-    #[test]
-    fn rename_and_folder_persist_after_reopening_the_file() {
-        let scratch = Scratch::new("reopen");
-        let (p, a) = {
-            let store = Store::open(scratch.db()).unwrap();
-            let p = store.add_project("P", None).unwrap();
-            let a = store.add_node(p, "a").unwrap();
-            store.rename(p, "Renamed").unwrap();
-            store.rename(a, "A2").unwrap();
-            store.set_folder(p, Some("/work/p")).unwrap();
-            (p, a)
-        };
-
-        let store = Store::open(scratch.db()).unwrap();
-        assert_eq!(
-            store.tree().unwrap(),
-            vec![project(p, "Renamed", Some("/work/p"), vec![leaf(a, "A2")])]
-        );
-        store.set_folder(p, None).unwrap();
-        assert_eq!(store.tree().unwrap()[0].folder, None);
     }
 
     #[test]
@@ -907,7 +945,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(tables, 2);
         assert!(store.tree().unwrap().is_empty());
         assert_eq!(store.add_project("P", None).unwrap(), 1);
@@ -940,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_database_is_migrated_to_v3_with_its_tree_intact() {
+    fn a_v1_database_is_migrated_to_v4_with_its_tree_intact() {
         let scratch = Scratch::new("v1");
         {
             let v1 = Connection::open(scratch.db()).unwrap();
@@ -962,7 +1000,7 @@ mod tests {
         let store = Store::open(scratch.db()).unwrap();
         assert_eq!(
             rows(&store, "PRAGMA user_version"),
-            3,
+            4,
             "a database created with the v1 schema only"
         );
         assert_eq!(
@@ -1080,7 +1118,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unset, 2);
-        assert_eq!(rows(&store, "PRAGMA user_version"), 3);
+        assert_eq!(rows(&store, "PRAGMA user_version"), 4);
         // A status nobody knows reads as Not Started too.
         store
             .conn
@@ -1264,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_database_is_migrated_to_v3_with_its_note_and_images_intact() {
+    fn a_v2_database_is_migrated_to_v4_with_its_note_and_images_intact() {
         let scratch = Scratch::new("v2");
         {
             let v2 = Connection::open(scratch.db()).unwrap();
@@ -1282,7 +1320,7 @@ mod tests {
         }
 
         let store = Store::open(scratch.db()).unwrap();
-        assert_eq!(rows(&store, "PRAGMA user_version"), 3);
+        assert_eq!(rows(&store, "PRAGMA user_version"), 4);
         let note = store.note(4).unwrap();
         assert_eq!(note.text, "Kept");
         assert_eq!(note.images.len(), 1);
@@ -1574,5 +1612,162 @@ mod tests {
         ));
         assert_eq!(store.tree().unwrap(), before);
         assert_eq!(positions(&store, &[a, x]), (vec![0, 0], true));
+    }
+
+    // ── Example and start over ─────────────────────────────────────────────
+
+    /// The shape of a tree: each name with its depth, ids aside.
+    fn shape(tree: &[Project]) -> Vec<(usize, &str)> {
+        fn below<'a>(
+            nodes: &'a [gentle_core::projects::Node],
+            depth: usize,
+            out: &mut Vec<(usize, &'a str)>,
+        ) {
+            for node in nodes {
+                out.push((depth, node.name.as_str()));
+                below(&node.children, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        for project in tree {
+            out.push((0, project.name.as_str()));
+            below(&project.children, 1, &mut out);
+        }
+        out
+    }
+
+    /// The example as the user saved it: two main tasks, their subtasks.
+    const EXAMPLE: [(usize, &str); 13] = [
+        (0, "User login and register"),
+        (1, "Login"),
+        (2, "Validate credentials"),
+        (2, "Session token"),
+        (1, "Register"),
+        (2, "Form validation"),
+        (2, "Email confirmation"),
+        (0, "User maintenance (crud)"),
+        (1, "List users"),
+        (1, "Create user"),
+        (1, "Edit user"),
+        (2, "Validate fields"),
+        (1, "Delete user"),
+    ];
+
+    #[test]
+    fn the_seeded_example_is_the_two_main_tasks_tree() {
+        let store = Store::in_memory().unwrap();
+        let example = store.example().unwrap();
+        assert_eq!(shape(&example), EXAMPLE);
+        // Structure only: no folder linked.
+        assert!(example.iter().all(|project| project.folder.is_none()));
+    }
+
+    #[test]
+    fn loading_the_example_replaces_the_content_and_repeats_identically() {
+        let store = Store::in_memory().unwrap();
+        let mine = store.add_project("Mine", Some("/mine")).unwrap();
+        let gone = store.add_node(mine, "gone").unwrap();
+        store.save_note(gone, "Kept", &[png(1)], &[]).unwrap();
+        store.set_status(mine, Status::Finished).unwrap();
+
+        store.load_example().unwrap();
+        let loaded = store.tree().unwrap();
+        assert_eq!(shape(&loaded), EXAMPLE);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM notes"), 0);
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM note_images"), 0);
+        // Fresh ids from the one space, every one its own; nothing started.
+        fn ids(nodes: &[gentle_core::projects::Node], out: &mut Vec<i64>) {
+            for node in nodes {
+                out.push(node.id);
+                ids(&node.children, out);
+            }
+        }
+        let mut all: Vec<i64> = loaded.iter().map(|project| project.id).collect();
+        for project in &loaded {
+            ids(&project.children, &mut all);
+        }
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!((all.len(), unique.len()), (EXAMPLE.len(), EXAMPLE.len()));
+        let first_ids = all;
+        let statuses = store.statuses().unwrap();
+        assert_eq!(statuses.len(), EXAMPLE.len());
+        assert!(
+            statuses
+                .values()
+                .all(|status| *status == Status::NotStarted)
+        );
+
+        // Again: the same tree, no duplicates.
+        store.load_example().unwrap();
+        let again = store.tree().unwrap();
+        assert_eq!(shape(&again), EXAMPLE);
+        // The same ids both times: the pane's old ids are all gone before.
+        assert_eq!(
+            again.iter().map(|project| project.id).collect::<Vec<_>>(),
+            first_ids.iter().take(2).copied().collect::<Vec<_>>()
+        );
+        assert_eq!(count(&store, "projects"), 2);
+        assert_eq!(count(&store, "nodes"), EXAMPLE.len() as i64 - 2);
+        assert_eq!(shape(&store.example().unwrap()), EXAMPLE);
+    }
+
+    #[test]
+    fn delete_all_removes_everything_but_the_example() {
+        let store = Store::in_memory().unwrap();
+        let mine = store.add_project("Mine", Some("/mine")).unwrap();
+        let a = store.add_node(mine, "a").unwrap();
+        store
+            .save_note(a, "Kept", &[png(1)], &[text_file("steps.md", "one")])
+            .unwrap();
+        store.set_status(a, Status::Cancelled).unwrap();
+        let example = store.example().unwrap();
+
+        store.delete_all().unwrap();
+        assert!(store.tree().unwrap().is_empty());
+        assert!(store.statuses().unwrap().is_empty());
+        for table in ["projects", "nodes", "notes", "note_images", "note_files"] {
+            assert_eq!(
+                rows(&store, &format!("SELECT COUNT(*) FROM {table}")),
+                0,
+                "{table} is empty"
+            );
+        }
+        assert_eq!(rows(&store, "SELECT COUNT(*) FROM examples"), 1);
+        assert_eq!(store.example().unwrap(), example);
+
+        // An empty store is fine too, and adding goes on from the top.
+        store.delete_all().unwrap();
+        assert_eq!(store.add_project("New", None).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_version_3_database_migrates_and_holds_the_example() {
+        let scratch = Scratch::new("v3");
+        let kept = {
+            let old = Connection::open(scratch.db()).unwrap();
+            for (target, sql) in MIGRATIONS.iter().take(3) {
+                old.execute_batch(sql).unwrap();
+                old.pragma_update(None, "user_version", *target as i64)
+                    .unwrap();
+            }
+            old.query_row(
+                "INSERT INTO projects (id, name, position) VALUES (7, 'Kept', 0) RETURNING id",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+
+        let store = Store::open(scratch.db()).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        // What was there stays, beside the example.
+        assert_eq!(names(&store.tree().unwrap()), [(kept, "Kept")]);
+        assert_eq!(shape(&store.example().unwrap()), EXAMPLE);
     }
 }

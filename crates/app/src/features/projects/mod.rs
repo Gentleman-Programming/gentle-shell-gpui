@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use gentle_core::projects::{self, Project, Rollup};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -35,14 +36,7 @@ const KEY_CONTEXT: &str = "Projects && !Input";
 actions!(
     projects,
     [
-        Toggle,
-        SelectPrev,
-        SelectNext,
-        NewChild,
-        Rename,
-        ChooseFolder,
-        OpenFolder,
-        Delete
+        Toggle, SelectPrev, SelectNext, NewChild, Rename, OpenFolder, Delete
     ]
 );
 
@@ -549,25 +543,6 @@ impl ProjectsView {
         self.reload(cx);
     }
 
-    /// Link `folder` to the project `id`: what "Choose folder" writes. Any
-    /// other row, or a failed write, changes nothing.
-    pub fn set_folder(&mut self, id: i64, folder: PathBuf, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        if !self.tree.iter().any(|project| project.id == id) {
-            return;
-        }
-        // Kept as picked, spelled like the workspaces' roots.
-        if store
-            .set_folder(id, Some(&folder.to_string_lossy()))
-            .is_err()
-        {
-            return;
-        }
-        self.reload(cx);
-    }
-
     /// Set the status of the node `id` (a status dot's click); a failed
     /// write changes nothing.
     pub fn set_status(&mut self, id: i64, status: Status, cx: &mut Context<Self>) {
@@ -792,31 +767,100 @@ impl ProjectsView {
         true
     }
 
-    /// The folder picker for the selected project, as the Files header's
-    /// picks its root; cancelling writes nothing.
-    fn choose_folder(&mut self, _: &ChooseFolder, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected else {
-            return;
-        };
-        if self.store.is_none() || !self.tree.iter().any(|project| project.id == id) {
+    /// Remove every main task with its subtasks, statuses, notes, images and
+    /// files: what "Delete all" writes. It can't be undone, so with content
+    /// on the pane the app's confirmation asks first and cancelling writes
+    /// nothing ([`Self::delete_all_now`] is what it agrees to). An empty
+    /// pane has nothing to do.
+    pub fn delete_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_none() || self.tree.is_empty() {
             return;
         }
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(language::text(cx, "workspace.open_folder").into()),
+        self.confirm(
+            "projects.delete_all_confirm_title",
+            "projects.delete_all_confirm_why",
+            "projects.delete_all",
+            Self::delete_all_now,
+            window,
+            cx,
+        );
+    }
+
+    /// Delete all without asking.
+    pub fn delete_all_now(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if store.delete_all().is_err() {
+            return;
+        }
+        self.expanded.clear();
+        self.selected = None;
+        self.reload(cx);
+    }
+
+    /// Replace the pane's content with the saved example tree, its rows
+    /// shown at once. With content on the pane the app's confirmation asks
+    /// first, since what the list holds can't be recovered; an empty pane
+    /// loads without asking.
+    pub fn load_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_none() {
+            return;
+        }
+        if self.tree.is_empty() {
+            self.load_example_now(cx);
+            return;
+        }
+        self.confirm(
+            "projects.load_example_confirm_title",
+            "projects.load_example_confirm_why",
+            "projects.load_example",
+            Self::load_example_now,
+            window,
+            cx,
+        );
+    }
+
+    /// Load the example without asking.
+    pub fn load_example_now(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if store.load_example().is_err() {
+            return;
+        }
+        self.expanded.clear();
+        self.selected = None;
+        self.reload(cx);
+    }
+
+    /// The app's confirmation dialog (the one deleting a workspace asks
+    /// with): `title`, `why` and the agreeing button `ok` from the catalogs;
+    /// agreeing runs `then` on the pane, cancelling writes nothing.
+    fn confirm(
+        &mut self,
+        title: &'static str,
+        why: &'static str,
+        ok: &'static str,
+        then: fn(&mut Self, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let (title, why) = (language::text(cx, title), language::text(cx, why));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let this = this.clone();
+            alert
+                .title(title.clone())
+                .description(why.clone())
+                .ok_text(language::text(cx, ok))
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, then);
+                    true
+                })
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, _, cx| this.set_folder(id, path, cx));
-        })
-        .detach();
     }
 
     /// Ask the owner to open the folder of the project `id`.
@@ -906,7 +950,7 @@ impl ProjectsView {
     }
 
     /// The right-click menu for the row `id`: add a child (under the depth
-    /// limit), rename, a project's folder (choose it, or open it once set),
+    /// limit), rename, a project's folder (open it once set),
     /// delete. Items dispatch the pane's actions.
     fn row_menu(&self, id: i64, menu: PopupMenu, cx: &App, rem_size: Pixels) -> PopupMenu {
         let item = |key: &'static str, icon: IconName, action: Box<dyn Action>| {
@@ -934,15 +978,6 @@ impl ProjectsView {
             IconName::Pencil,
             Box::new(Rename),
         ));
-        let menu = if node.is_project {
-            menu.item(item(
-                "projects.menu_choose_folder",
-                IconName::FolderPlus,
-                Box::new(ChooseFolder),
-            ))
-        } else {
-            menu
-        };
         let menu = if node.is_project && node.folder.is_some() {
             menu.item(item(
                 "projects.menu_open_folder",
@@ -961,6 +996,7 @@ impl ProjectsView {
 
     fn header_button(id: &'static str, icon: IconName, tooltip: String) -> ActionButton {
         ActionButton::new(id)
+            .debug_selector(move || id.into())
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))
@@ -1042,7 +1078,13 @@ impl ProjectsView {
         .child(
             div()
                 .debug_selector(move || format!("projects-row-icon-{kind}-{id}"))
-                .child(Icon::new(icon).small().text_color(ui::muted())),
+                // A sheet takes the "Shortcuts" chip's color; a folder stays muted.
+                .child(Icon::new(icon).small().text_color(if kind == "file" {
+                    // The Shortcuts chip at rest (the leader chip).
+                    ui::accent()
+                } else {
+                    ui::muted()
+                })),
         );
         if renaming {
             return shell.children(self.render_name_field(cx));
@@ -1056,7 +1098,12 @@ impl ProjectsView {
                     .min_w_0()
                     .truncate()
                     .text_size(rems(13. / 16.))
-                    .text_color(ui::fg())
+                    // A main task in the foreground, the rows under it softer.
+                    .text_color(if row.depth == 0 {
+                        ui::fg()
+                    } else {
+                        ui::muted()
+                    })
                     .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(node.name.clone()),
             )
@@ -1254,7 +1301,6 @@ impl ProjectsView {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::new_child))
             .on_action(cx.listener(Self::rename))
-            .on_action(cx.listener(Self::choose_folder))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::delete_selected))
             .relative()
@@ -1310,6 +1356,22 @@ impl Render for ProjectsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg())
                     .child(title),
+            )
+            .child(
+                Self::header_button(
+                    "projects-new-example",
+                    IconName::BookOpen,
+                    language::text(cx, "projects.load_example"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.load_example(window, cx))),
+            )
+            .child(
+                Self::header_button(
+                    "projects-delete-all",
+                    IconName::Trash,
+                    language::text(cx, "projects.delete_all"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.delete_all(window, cx))),
             )
             .child(
                 Self::header_button(
@@ -1405,8 +1467,8 @@ const CIRCLE_RING: Pixels = px(1.5);
 /// and red, from the app's semantic tokens.
 fn status_color(status: Status) -> Hsla {
     match status {
-        Status::NotStarted => ui::fg(),
-        Status::InProgress => ui::warning(),
+        Status::NotStarted => ui::muted(),
+        Status::InProgress => ui::champagne(),
         Status::Finished => ui::success(),
         Status::Cancelled => ui::danger(),
     }
@@ -1484,6 +1546,7 @@ mod tests {
         DropPlace, Item, ProjectsEvent, ProjectsView, Rollup, Status, Store, TOOLTIPS_BUILT,
     };
     use gpui_kit::AppContext as _;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
         Entity, Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px,
     };
@@ -1672,42 +1735,6 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(alpha, cx)));
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), [PathBuf::from("/tmp/alpha")]);
-    }
-
-    #[gpui::test]
-    fn a_folder_set_through_the_handler_is_kept_and_opens(cx: &mut TestAppContext) {
-        let (store, [_, _, _, beta]) = seeded();
-        let (view, cx) = host(cx, Some(store));
-        let chosen = PathBuf::from("/tmp/beta-chosen");
-        let folder = |cx: &mut VisualTestContext| {
-            view.read_with(cx, |view, _| {
-                view.tree
-                    .iter()
-                    .find(|p| p.id == beta)
-                    .unwrap()
-                    .folder
-                    .clone()
-            })
-        };
-        assert_eq!(folder(cx).as_deref(), None);
-        // Not a project: nothing is written.
-        cx.update(|_, cx| view.update(cx, |view, cx| view.set_folder(9_999, chosen.clone(), cx)));
-        assert_eq!(folder(cx).as_deref(), None);
-        cx.update(|_, cx| view.update(cx, |view, cx| view.set_folder(beta, chosen.clone(), cx)));
-        assert_eq!(folder(cx).as_deref(), Some("/tmp/beta-chosen"));
-        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
-        let seen = opened.clone();
-        cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
-                if let ProjectsEvent::OpenFolder(path) = event {
-                    seen.borrow_mut().push(path.clone());
-                }
-            })
-            .detach();
-        });
-        cx.update(|_, cx| view.update(cx, |view, cx| view.open_folder(beta, cx)));
-        cx.run_until_parked();
-        assert_eq!(*opened.borrow(), [chosen]);
     }
 
     #[gpui::test]
@@ -2324,5 +2351,190 @@ mod tests {
         assert_eq!(tree(&view, cx), before);
         assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
         assert_eq!(view.read_with(cx, |view, _| view.drag_over), None);
+    }
+
+    // ── Header: example, delete all, new main task ────────────────────────
+
+    /// The example's rows with every node expanded, in tree order.
+    const EXAMPLE_ROWS: [&str; 13] = [
+        "User login and register",
+        "Login",
+        "Validate credentials",
+        "Session token",
+        "Register",
+        "Form validation",
+        "Email confirmation",
+        "User maintenance (crud)",
+        "List users",
+        "Create user",
+        "Edit user",
+        "Validate fields",
+        "Delete user",
+    ];
+
+    /// Expand every node of the pane's tree that has children.
+    fn expand_all(view: &Entity<ProjectsView>, cx: &mut VisualTestContext) {
+        let ids: Vec<i64> = view.read_with(cx, |view, _| {
+            view.tree
+                .iter()
+                .flat_map(|project| {
+                    std::iter::once(project.id).chain(
+                        project
+                            .children
+                            .iter()
+                            .filter(|node| !node.children.is_empty())
+                            .map(|node| node.id),
+                    )
+                })
+                .collect()
+        });
+        for id in ids {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        cx.run_until_parked();
+    }
+
+    /// Whether the window shows a dialog.
+    fn asking(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// Answer the open dialog with `key` (Enter agrees, Escape cancels) and
+    /// wait out its exit.
+    fn answer(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(1_000));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// The pane over the seeded store, under the app's root as the app
+    /// opens it: a confirmation can then ask over the window.
+    fn rooted_seeded(cx: &mut TestAppContext) -> (Entity<ProjectsView>, &mut VisualTestContext) {
+        let (store, _) = seeded();
+        rooted(store, cx)
+    }
+
+    #[gpui::test]
+    fn the_header_buttons_sit_right_aligned_example_delete_all_new_task(cx: &mut TestAppContext) {
+        let (view, cx) = rooted_seeded(cx);
+        let example = bounds(cx, "projects-new-example").expect("Load example is drawn");
+        let delete = bounds(cx, "projects-delete-all").expect("Delete all is drawn");
+        let new = bounds(cx, "projects-new-project").expect("New main task is drawn");
+        assert!(
+            example.right() <= delete.left(),
+            "{example:?} then {delete:?}"
+        );
+        assert!(delete.right() <= new.left(), "{delete:?} then {new:?}");
+        // Right-aligned: the last button ends at the pane's right edge (the
+        // window's: the pane fills it), after the header's inner padding.
+        let edge = cx.update(|window, _| window.viewport_size().width);
+        assert!(new.right() <= edge, "{new:?} inside the {edge:?} pane");
+        assert!(
+            edge - new.right() <= gpui_kit::px(12.),
+            "{new:?} sits at the right edge of the {edge:?} pane"
+        );
+        drop(view);
+    }
+
+    #[gpui::test]
+    fn each_header_button_builds_its_own_tooltip_text(cx: &mut TestAppContext) {
+        let (_view, cx) = rooted_seeded(cx);
+        let keys = [
+            "projects.load_example",
+            "projects.delete_all",
+            "projects.new_project",
+        ];
+        let labels: Vec<String> = keys
+            .iter()
+            .map(|key| cx.update(|_, cx| crate::shared::language::text(cx, key)))
+            .collect();
+        for (i, label) in labels.iter().enumerate() {
+            assert!(!label.is_empty(), "{label:?} for {}", keys[i]);
+            assert!(!labels[..i].contains(label), "{label:?} twice");
+        }
+        assert_eq!(labels[2], "New main task");
+    }
+
+    #[gpui::test]
+    fn delete_all_through_the_handler_empties_the_rows_and_the_store(cx: &mut TestAppContext) {
+        let (view, cx) = rooted_seeded(cx);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.delete_all(window, cx)));
+        cx.run_until_parked();
+        // It asks first; nothing goes before the answer.
+        assert!(asking(cx), "Delete all asks before removing everything");
+        assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
+        answer(cx, "enter");
+        assert!(!asking(cx), "the dialog closed");
+        assert_eq!(rows(&view, cx), Vec::<String>::new());
+        assert!(view.read_with(cx, |view, _| view.tree.clone()).is_empty());
+        // On an empty pane it does nothing, and doesn't ask.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.delete_all(window, cx)));
+        cx.run_until_parked();
+        assert!(!asking(cx));
+        assert_eq!(rows(&view, cx), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn cancelling_the_delete_all_confirmation_keeps_the_rows(cx: &mut TestAppContext) {
+        let (view, cx) = rooted_seeded(cx);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.delete_all(window, cx)));
+        cx.run_until_parked();
+        assert!(asking(cx));
+        answer(cx, "escape");
+        assert!(!asking(cx), "the dialog closed");
+        assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
+        assert_eq!(view.read_with(cx, |view, _| view.tree.clone()).len(), 2);
+    }
+
+    #[gpui::test]
+    fn load_example_fills_the_rows_with_the_example_tree(cx: &mut TestAppContext) {
+        let (view, cx) = rooted_seeded(cx);
+        // With content: it asks, and cancelling keeps the list.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.load_example(window, cx)));
+        cx.run_until_parked();
+        assert!(asking(cx), "Load example asks before replacing everything");
+        answer(cx, "escape");
+        assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.load_example(window, cx)));
+        cx.run_until_parked();
+        assert!(asking(cx));
+        answer(cx, "enter");
+        assert!(!asking(cx));
+        assert_eq!(
+            rows(&view, cx),
+            ["User login and register", "User maintenance (crud)"]
+        );
+        expand_all(&view, cx);
+        assert_eq!(rows(&view, cx), EXAMPLE_ROWS);
+        // Loading again on the filled pane gives the same rows, no duplicates.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.load_example(window, cx)));
+        cx.run_until_parked();
+        assert!(asking(cx));
+        answer(cx, "enter");
+        assert_eq!(
+            rows(&view, cx),
+            ["User login and register", "User maintenance (crud)"]
+        );
+        expand_all(&view, cx);
+        assert_eq!(rows(&view, cx), EXAMPLE_ROWS);
+        // An empty pane loads without asking.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.delete_all_now(cx)));
+        cx.run_until_parked();
+        assert!(rows(&view, cx).is_empty());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.load_example(window, cx)));
+        cx.run_until_parked();
+        assert!(!asking(cx));
+        assert_eq!(
+            rows(&view, cx),
+            ["User login and register", "User maintenance (crud)"]
+        );
     }
 }

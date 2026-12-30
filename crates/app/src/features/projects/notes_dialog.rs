@@ -525,6 +525,8 @@ impl NotesDialog {
             .child(
                 Textarea::new(self.input.as_ref().expect("built on the first draw"))
                     .appearance(false)
+                    // What is typed reads as a soft white, not the brightest text.
+                    .text_color(ui::fg().opacity(0.85))
                     .size_full(),
             )
     }
