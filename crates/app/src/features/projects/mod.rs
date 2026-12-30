@@ -1470,7 +1470,7 @@ const CIRCLE_RING: Pixels = px(1.5);
 fn status_color(status: Status) -> Hsla {
     match status {
         Status::NotStarted => dim(ui::fg(), 0.96).opacity(SOFT_WHITE),
-        Status::InProgress => dim(ui::warning(), 0.71),
+        Status::InProgress => dim(ui::warning(), 0.78),
         Status::Finished => dim(ui::success(), 0.75),
         Status::Cancelled => dim(ui::danger(), 0.77),
     }
