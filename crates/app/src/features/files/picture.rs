@@ -50,7 +50,10 @@ pub(crate) fn decode(bytes: Vec<u8>, kind: ImageKind) -> Result<Arc<Image>, Refu
         ImageKind::Raster | ImageKind::Ico => {
             let bytes = match sniff(&bytes) {
                 Some(_) => bytes,
-                None => to_png(&bytes).unwrap_or(bytes),
+                None => {
+                    header_within_budget(&bytes)?;
+                    to_png(&bytes).unwrap_or(bytes)
+                }
             };
             let format = sniff(&bytes).ok_or(Refused::NotAnImage)?;
             bound(&bytes, format)?;
@@ -76,17 +79,8 @@ fn not_an_image<E>(_: E) -> Refused {
 /// within the pixel budgets. The size is read from the header first, so a
 /// big one is refused before a pixel is decoded. Call it off the UI thread.
 fn bound(bytes: &[u8], format: ImageFormat) -> Result<(), Refused> {
-    use image::ImageDecoder;
-
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(not_an_image)?;
-    let decoder = reader.into_decoder().map_err(not_an_image)?;
-    let (width, height) = decoder.dimensions();
-    let canvas = u64::from(width) * u64::from(height);
-    if too_many_pixels(canvas, 1) {
-        return Err(Refused::TooLarge);
-    }
+    header_within_budget(bytes)?;
+    let canvas = canvas_of(bytes).unwrap_or_default();
     if format == ImageFormat::Gif {
         // Frames are decoded one at a time to count them; the count stops at
         // the first frame past the budget.
@@ -103,6 +97,30 @@ fn bound(bytes: &[u8], format: ImageFormat) -> Result<(), Refused> {
         image::load_from_memory(bytes).map_err(not_an_image)?;
     }
     Ok(())
+}
+
+/// The size `bytes`' header declares, as a count of pixels; `None` for
+/// bytes no picture's header starts.
+fn canvas_of(bytes: &[u8]) -> Option<u64> {
+    use image::ImageDecoder;
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    Some(u64::from(width) * u64::from(height))
+}
+
+/// Whether the picture `bytes`' header declares is within [`STILL_PIXELS`],
+/// read without decoding: the check to make before any expensive work on
+/// it. Bytes no picture's header starts pass here; what reads them later
+/// says they're no picture.
+fn header_within_budget(bytes: &[u8]) -> Result<(), Refused> {
+    match canvas_of(bytes) {
+        Some(canvas) if too_many_pixels(canvas, 1) => Err(Refused::TooLarge),
+        _ => Ok(()),
+    }
 }
 
 /// Whether a `canvas`-pixel picture, or an animation of `frames` of them,
@@ -424,6 +442,26 @@ mod tests {
         // hide the whole SVG.
         let broken = embedding("png", b"\x89PNG\r\n\x1a\n");
         assert!(decode(broken, ImageKind::Svg).is_ok());
+    }
+
+    /// A BMP whose header says `width` × `height`; its pixels aren't read,
+    /// since the size alone refuses it.
+    fn bmp_saying(width: i32, height: i32) -> Vec<u8> {
+        let mut bytes = picture(image::ImageFormat::Bmp);
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    /// BMP, TIFF and ICO become PNG first. A big one is refused by its own
+    /// header, before that conversion decodes it.
+    #[test]
+    fn a_picture_too_big_is_refused_before_it_is_converted() {
+        assert_eq!(
+            decode(bmp_saying(20_000, 4_000), ImageKind::Raster),
+            Err(Refused::TooLarge)
+        );
+        assert!(decode(bmp_saying(2, 2), ImageKind::Raster).is_ok());
     }
 
     #[test]
