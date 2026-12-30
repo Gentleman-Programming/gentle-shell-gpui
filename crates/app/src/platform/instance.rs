@@ -89,6 +89,11 @@ pub enum Role {
 /// record (`instance.json`).
 pub const AGENT_ENV: &str = "GENTLE_SHELL_GPUI_INSTANCE";
 
+/// Set to this app's record too, for its agents, its terminals and its
+/// server, only to tell whose a process is once its parent ended
+/// (`features/resource_meter`). No command follows it, unlike [`AGENT_ENV`].
+pub const STARTED_BY_ENV: &str = "GENTLE_SHELL_GPUI_STARTED_BY";
+
 /// This app's record: what its own launch claims, and what its agents get
 /// in [`AGENT_ENV`].
 pub fn record_path() -> Option<PathBuf> {

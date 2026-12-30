@@ -88,6 +88,29 @@ pub(crate) fn on() -> Setting {
     Setting::default().turned(true)
 }
 
+/// `says` as the bar of this system says it.
+pub(crate) fn on_this_system(says: &str, cx: &App) -> String {
+    bar::with_shared(says.into(), super::sampler::RESIDENT, cx)
+}
+
+/// Windows and Linux count what processes share in each, more than their own
+/// windows tell; macOS doesn't.
+#[gpui_kit::test]
+fn the_memory_says_what_it_includes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        load(None, cx);
+        let says = |resident, cx: &App| bar::with_shared("9 GB".into(), resident, cx);
+        for (language, shared) in [
+            ("es", "9 GB (la compartida cuenta en cada proceso)"),
+            ("en", "9 GB (shared memory counts in each process)"),
+        ] {
+            crate::shared::language::use_for_test(language, cx);
+            assert_eq!(says(true, cx), shared);
+            assert_eq!(says(false, cx), "9 GB");
+        }
+    });
+}
+
 /// Orange over half of the computer and red over three quarters, each figure
 /// by itself, and always in words too.
 #[gpui_kit::test]
@@ -112,10 +135,8 @@ fn each_figure_has_the_color_of_its_own_level(cx: &mut TestAppContext) {
             };
             meter.measured(sample(9.2, 26 * GB / 10), cx);
             let figures = bar::Figures::new(meter, cx);
-            assert_eq!(
-                figures.says,
-                "Gentle Shell usa el 9\u{a0}% de la CPU y 2,6\u{a0}GB de memoria"
-            );
+            let says = "Gentle Shell usa el 9\u{a0}% de la CPU y 2,6\u{a0}GB de memoria";
+            assert_eq!(figures.says, on_this_system(says, cx));
             let levels =
                 |figures: bar::Figures| (figures.cpu.unwrap().level, figures.memory.unwrap().level);
             assert_eq!(levels(figures), (Level::Normal, Level::Normal));

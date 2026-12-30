@@ -3501,6 +3501,7 @@
   "meter.says.cpu": "Gentle Shell uses {cpu} of the CPU",
   "meter.says.memory": "Gentle Shell uses {memory} of memory",
   "meter.says.measuring": "Measuring the CPU and memory Gentle Shell uses",
+  "meter.says.shared": "{figures} (shared memory counts in each process)",
   "music.title": "Music",
   "music.subtitle": "Composed live by gentle-stream",
   "music.stop_tip": "Stop the music",

@@ -111,10 +111,10 @@ pub fn launch_spec(
         // on Windows). WSL forwards it to Windows programs below;
         // other backends cannot reach the app's loopback port.
         if let Some(record) = crate::platform::instance::record_path() {
-            spec.env.push((
-                crate::platform::instance::AGENT_ENV.into(),
-                record.into_os_string(),
-            ));
+            use crate::platform::instance::{AGENT_ENV, STARTED_BY_ENV};
+            let record = record.into_os_string();
+            spec.env.push((STARTED_BY_ENV.into(), record.clone()));
+            spec.env.push((AGENT_ENV.into(), record));
         }
         return Ok(spec);
     };

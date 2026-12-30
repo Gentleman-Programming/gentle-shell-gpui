@@ -2,7 +2,7 @@
 //! of the app, its server, its agents with all they run, and its terminals.
 //! Off until it is turned on (Configuration › Appearance, `resourceMeter` in
 //! the app's `settings.json`); one sampler for every window, off the UI
-//! thread, which exists only while the figures are in sight. The rules (whose
+//! thread, which measures only while the figures are in sight. The rules (whose
 //! a process is, the figures, what fits) are `gentle_core::resource_meter`.
 
 use std::path::PathBuf;
@@ -34,8 +34,13 @@ pub(crate) struct ResourceMeter {
     /// What the title bar had room for when last drawn.
     room: Rc<bar::Room>,
     bar: Option<Entity<bar::Bar>>,
-    /// The sampler and its timer, while it measures.
+    /// Whether the window can be seen: not minimized nor, where the system
+    /// tells, covered whole.
+    seen: bool,
+    /// The readings and their timer, while it measures.
     sampling: Option<Task<()>>,
+    /// The sampler between two readings, and while the window isn't seen.
+    sampler: Option<Sampler>,
     /// The last reading.
     now: Option<Sample>,
     /// Where a test's sampler reads.
@@ -60,7 +65,9 @@ fn load(store: Option<PathBuf>, cx: &mut App) {
         setting,
         room: Rc::default(),
         bar: None,
+        seen: true,
         sampling: None,
+        sampler: None,
         now: None,
         #[cfg(test)]
         told: None,
@@ -97,20 +104,28 @@ pub fn set(setting: Setting, cx: &mut App) {
 }
 
 impl ResourceMeter {
-    /// Measure while the figures or their icons are in sight; otherwise stop
-    /// and forget what was measured.
+    /// Measure while the figures or their icons are in sight. Without them it
+    /// stops and forgets what was measured; with them in a window nobody
+    /// sees, it only rests.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let seen = self.setting.measures() && self.room.drawn() != Fit::Hidden;
-        if seen == self.sampling.is_some() {
+        if !self.setting.measures() || self.room.drawn() == Fit::Hidden {
+            self.sampler = None;
+            let measured = self.now.take().is_some();
+            if self.sampling.take().is_some() || measured {
+                cx.notify();
+            }
             return;
         }
-        if !seen {
+        if !self.seen {
             self.sampling = None;
-            self.now = None;
-            cx.notify();
             return;
         }
-        let mut sampler = Sampler::new(self.source());
+        if self.sampling.is_some() {
+            return;
+        }
+        let sampler = self.sampler.take();
+        let mut sampler = sampler.unwrap_or_else(|| Sampler::new(self.source()));
+        sampler.resume();
         self.sampling = Some(cx.spawn(async move |this, cx| {
             loop {
                 let reading = cx.background_executor().spawn(async move {
@@ -118,15 +133,19 @@ impl ResourceMeter {
                     (sampler, sample)
                 });
                 let (back, sample) = reading.await;
-                sampler = back;
                 let wait = if sample.cpu_known { EVERY } else { FIRST };
-                if this
-                    .update(cx, |this, cx| this.measured(sample, cx))
-                    .is_err()
-                {
+                let measured = this.update(cx, |this, cx| {
+                    this.sampler = Some(back);
+                    this.measured(sample, cx);
+                });
+                if measured.is_err() {
                     return;
                 }
                 cx.background_executor().timer(wait).await;
+                let Ok(Some(back)) = this.update(cx, |this, _| this.sampler.take()) else {
+                    return;
+                };
+                sampler = back;
             }
         }));
     }
@@ -142,6 +161,10 @@ impl ResourceMeter {
     }
 
     fn measured(&mut self, sample: Sample, cx: &mut Context<Self>) {
+        // After a rest, the last figures stay until there is a CPU use.
+        if !sample.cpu_known && self.now.is_some() {
+            return;
+        }
         let before = bar::Figures::new(self, cx);
         self.now = Some(sample);
         // The bar isn't drawn again for the same figures.

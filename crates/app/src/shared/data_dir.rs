@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
+pub const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
 
 /// Whether this build runs as an isolated copy (`GENTLE_SHELL_GPUI_DATA_DIR`).
 pub fn overridden() -> bool {

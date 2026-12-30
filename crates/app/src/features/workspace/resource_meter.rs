@@ -7,13 +7,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gentle_core::resource_meter::{Fit, KEY, Setting};
-use gpui_kit::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{
+    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowVisibility, px,
+    size,
+};
 
 use super::command_center::tests::heard;
 use super::render::tests::{drawn_workspace, long_named_space};
 use super::{TabLayout, Workspace};
 use crate::features::resource_meter::tests::{
-    GB, MB, Told, app_alone, drawn, measuring, notified, on, says, watch,
+    GB, MB, Told, app_alone, drawn, measuring, notified, on, on_this_system, says, watch,
 };
 use crate::features::resource_meter::{self, setting};
 use crate::shared::{language, themes};
@@ -304,6 +307,43 @@ fn a_reading_draws_the_meter_only_when_its_figures_change(cx: &mut TestAppContex
     assert_eq!((meter.get(), whole.get()), (1, 0));
 }
 
+/// Minimized or covered whole, nobody sees the figures: nothing is measured
+/// until the window is seen again, and what it said stays meanwhile.
+#[gpui_kit::test]
+fn it_rests_while_the_window_is_not_seen(cx: &mut TestAppContext) {
+    let told = Told::default();
+    told.say(app_alone(9., GB));
+    let (_, mut cx) = window(&told, None, 1400., 1., cx);
+    turn(on(), &mut cx);
+    wait(7, &mut cx);
+    let (reads, before) = (told.reads(), cx.update(|_, cx| says(cx)));
+
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    assert!(!cx.update(|_, cx| measuring(cx)));
+    told.say(app_alone(50., 2 * GB));
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(told.reads(), reads);
+
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    draw(&mut cx);
+    assert!(cx.update(|_, cx| measuring(cx)));
+    // The CPU takes two readings: until then, the last figures.
+    assert_eq!(told.reads(), reads + 1);
+    assert_eq!(cx.update(|_, cx| says(cx)), before);
+    wait(1, &mut cx);
+    assert_eq!(told.reads(), reads + 2);
+    let now = cx.update(|_, cx| says(cx));
+    assert!(now.contains("50\u{a0}%"), "{now}");
+
+    // Turned off meanwhile, it stays off.
+    cx.simulate_visibility_change(WindowVisibility::Hidden);
+    cx.update(|_, cx| resource_meter::set(on().turned(false), cx));
+    cx.simulate_visibility_change(WindowVisibility::Visible);
+    draw(&mut cx);
+    assert!(!cx.update(|_, cx| measuring(cx)));
+}
+
 /// Off, nothing runs; on, it measures every 5 s; and nothing again once it is
 /// off. What was chosen is saved for the next launch, and a press on the
 /// meter does nothing.
@@ -324,10 +364,8 @@ fn it_measures_only_while_it_is_on(cx: &mut TestAppContext) {
     assert!(measured(&mut cx));
     // One at once and another for the CPU, a second later.
     assert_eq!(told.reads(), 1);
-    assert_eq!(
-        cx.update(|_, cx| says(cx)),
-        "Gentle Shell usa 1,0\u{a0}GB de memoria"
-    );
+    let memory = "Gentle Shell usa 1,0\u{a0}GB de memoria";
+    cx.update(|_, cx| assert_eq!(says(cx), on_this_system(memory, cx)));
     wait(1, &mut cx);
     assert_eq!(told.reads(), 2);
     wait(20, &mut cx);

@@ -3,7 +3,7 @@
 //! bar has room for. The app measures (`features/resource_meter`); nothing
 //! here reads the system.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -108,30 +108,102 @@ pub struct Reading {
     pub memory: u64,
 }
 
-/// Add up `table`: each process that is one of `roots` or runs under one,
-/// once.
-pub fn read(table: &[Process], roots: Roots, cores: usize) -> Reading {
-    let by_pid: HashMap<u32, &Process> = table.iter().map(|p| (p.pid, p)).collect();
-    let ours = |process: &Process| {
-        let mut at = process;
-        // No climb is longer than the table: two that name each other as
-        // their parent end it.
-        for _ in 0..table.len() {
-            if at.pid == roots.app || Some(at.pid) == roots.server {
-                return true;
+/// A process, by its pid and when it started: pids are used again.
+pub type Key = (u32, u64);
+
+pub fn key(process: &Process) -> Key {
+    (process.pid, process.started)
+}
+
+/// What the processes without a parent said when asked whether this app's
+/// agents or terminals started them; `None` is one that can't tell.
+pub type Asked = HashMap<Key, Option<bool>>;
+
+/// A process and those it runs under, up to one of the roots or to one
+/// without a parent.
+struct Line<'a> {
+    up: Vec<&'a Process>,
+    rooted: bool,
+}
+
+impl<'a> Line<'a> {
+    fn all(table: &'a [Process], roots: Roots) -> impl Iterator<Item = Self> {
+        let by_pid: HashMap<u32, &Process> = table.iter().map(|p| (p.pid, p)).collect();
+        table.iter().map(move |process| {
+            let mut up = vec![process];
+            loop {
+                let at = up[up.len() - 1];
+                if at.pid == roots.app || Some(at.pid) == roots.server {
+                    return Self { up, rooted: true };
+                }
+                // The pid a child kept of a parent that ended may be a
+                // younger program's by now. Two that name each other as
+                // their parent end the climb.
+                let parent = at.parent.and_then(|pid| by_pid.get(&pid).copied());
+                let parent = parent.filter(|parent| {
+                    parent.started <= at.started
+                        && !adopts(parent)
+                        && up.iter().all(|below| below.pid != parent.pid)
+                });
+                match parent {
+                    Some(parent) => up.push(parent),
+                    None => return Self { up, rooted: false },
+                }
             }
-            // The pid a child kept of a parent that ended may be a younger
-            // program's by now.
-            let parent = at.parent.and_then(|pid| by_pid.get(&pid));
-            match parent.filter(|parent| parent.started <= at.started) {
-                Some(parent) => at = parent,
-                None => return false,
-            }
+        })
+    }
+
+    /// Who answers for the process: the furthest up that can tell, or that
+    /// wasn't asked yet.
+    fn teller(&self, asked: &Asked) -> Option<Key> {
+        let mut down = self.up.iter().rev().map(|process| key(process));
+        down.find(|key| asked.get(key) != Some(&None))
+    }
+}
+
+/// Whether the system gives `process` the children of those that end: on
+/// macOS and Linux process 1, or a Linux session's own `systemd`. Windows
+/// gives them to nobody.
+fn adopts(process: &Process) -> bool {
+    process.pid == 1 || process.name == "systemd"
+}
+
+/// Those of `table` to ask, before [`ours`], whether this app's agents or
+/// terminals started them: one without a parent, and what it runs if it
+/// can't tell. To call again until there are none.
+pub fn unasked(table: &[Process], roots: Roots, asked: &Asked) -> HashSet<Key> {
+    Line::all(table, roots)
+        .filter(|line| !line.rooted)
+        .filter_map(|line| line.teller(asked))
+        .filter(|teller| !asked.contains_key(teller))
+        .collect()
+}
+
+/// Which of `table` are Gentle Shell's: each of `roots`, what runs under
+/// one, and what lost its parent and said so in `asked`.
+pub fn ours(table: &[Process], roots: Roots, asked: &Asked) -> HashSet<Key> {
+    let mut ours = HashSet::new();
+    let mut cannot_tell = Vec::new();
+    for line in Line::all(table, roots) {
+        let teller = line.teller(asked);
+        let said = teller.and_then(|teller| asked.get(&teller).copied().flatten());
+        if line.rooted || said == Some(true) {
+            // Those above that can't tell are the ones that started it.
+            ours.extend(line.up.iter().map(|process| key(process)));
+        } else if teller.is_none() {
+            cannot_tell.push(line);
         }
-        false
-    };
+    }
+    // One that can't tell is of who started it.
+    cannot_tell.retain(|line| line.up.iter().any(|process| ours.contains(&key(process))));
+    ours.extend(cannot_tell.iter().map(|line| key(line.up[0])));
+    ours
+}
+
+/// Add up those of `table` that are `ours`.
+pub fn read(table: &[Process], ours: &HashSet<Key>, cores: usize) -> Reading {
     let mut reading = Reading::default();
-    for process in table.iter().filter(|process| ours(process)) {
+    for process in table.iter().filter(|process| ours.contains(&key(process))) {
         reading.cpu += process.cpu;
         reading.memory += process.rss;
     }
@@ -257,6 +329,120 @@ mod tests {
         server: Some(20),
     };
 
+    /// Read `table`, asking each process that has to be asked what `says`
+    /// has of it, by its pid; with how many were asked.
+    fn read_asking(table: &[Process], says: &[(u32, Option<bool>)]) -> (Reading, Vec<u32>) {
+        let (mut asked, mut whom) = (Asked::new(), Vec::new());
+        loop {
+            let ask = unasked(table, ROOTS, &asked);
+            if ask.is_empty() {
+                break;
+            }
+            for (pid, started) in ask {
+                let said = says.iter().find(|(whose, _)| *whose == pid);
+                asked.insert((pid, started), said.and_then(|(_, said)| *said));
+                whom.push(pid);
+            }
+        }
+        whom.sort_unstable();
+        (read(table, &ours(table, ROOTS, &asked), 1), whom)
+    }
+
+    fn read_tree(table: &[Process], roots: Roots, cores: usize) -> Reading {
+        read(table, &ours(table, roots, &Asked::new()), cores)
+    }
+
+    /// Under Git Bash on Windows a process in the middle ends and its
+    /// children keep its pid: nobody's, or a younger program's.
+    #[test]
+    fn what_a_script_leaves_running_counts() {
+        let started = |started, process| Process { started, ..process };
+        let app = process(10, 1, 0., 100);
+        // Its shell (40) with what it runs (41, 42), whose parent (99) ended.
+        let branch = [
+            process(40, 99, 0., 10),
+            process(41, 40, 100., 1000),
+            process(42, 40, 100., 30),
+        ];
+        let ours = [(40, Some(true))];
+        let whole = Reading {
+            cpu: 200.,
+            memory: 1140 * MB,
+        };
+        let mut table = vec![app.clone()];
+        table.extend(branch.clone());
+        assert_eq!(read_asking(&table, &ours), (whole, vec![40]));
+        // That pid is a program's that started later, even one of ours.
+        for parent in [1, 10] {
+            let later = started(200, process(99, parent, 0., 0));
+            let mut table = table.clone();
+            table.push(later);
+            let mut whom = vec![40];
+            whom.extend((parent == 1).then_some(99));
+            assert_eq!(read_asking(&table, &ours), (whole, whom));
+        }
+        // Somebody else's.
+        let alone = Reading {
+            cpu: 0.,
+            memory: 100 * MB,
+        };
+        for said in [Some(false), None] {
+            let (reading, _) = read_asking(&table, &[(40, said), (41, said), (42, said)]);
+            assert_eq!(reading, alone, "{said:?}");
+        }
+    }
+
+    /// macOS gives an orphan to process 1, and a Linux session to its own
+    /// `systemd`: neither answers for what it was given.
+    #[test]
+    fn what_the_system_adopts_is_asked_itself() {
+        let named = |name: &str, process| Process {
+            name: name.into(),
+            ..process
+        };
+        let table = [
+            named("launchd", process(1, 0, 0., 20)),
+            process(10, 1, 0., 100),
+            process(40, 1, 0., 10),
+            process(41, 40, 0., 5),
+            named("systemd", process(50, 1, 0., 20)),
+            process(51, 50, 0., 7),
+            process(52, 50, 0., 900),
+            process(53, 52, 0., 900),
+        ];
+        let says = [
+            (1, Some(false)),
+            (40, Some(true)),
+            (50, Some(false)),
+            (51, Some(true)),
+            (52, Some(false)),
+        ];
+        let (reading, whom) = read_asking(&table, &says);
+        assert_eq!(reading.memory, 122 * MB);
+        assert_eq!(whom, [1, 40, 50, 51, 52], "once each, and only orphans");
+    }
+
+    /// Git Bash's programs and macOS's own don't tell: what they run does,
+    /// for them too.
+    #[test]
+    fn one_that_cannot_tell_is_told_by_what_it_runs() {
+        let table = [
+            process(10, 1, 0., 100),
+            process(40, 99, 0., 10),
+            process(41, 40, 0., 20),
+            process(42, 41, 0., 1000),
+            // Another one it runs that can't tell, and a copy of the app.
+            process(43, 40, 0., 3),
+            process(44, 40, 0., 500),
+            // Nobody knows whose.
+            process(60, 98, 0., 700),
+        ];
+        let says = [(42, Some(true)), (44, Some(false))];
+        let (reading, whom) = read_asking(&table, &says);
+        assert_eq!(reading.memory, 1133 * MB);
+        assert_eq!(whom, [40, 41, 42, 43, 44, 60]);
+    }
+
     #[test]
     fn every_process_under_the_app_or_its_server_counts_once() {
         // The app (10) with a terminal's shell (11), its command (12) and the
@@ -281,17 +467,17 @@ mod tests {
             cpu: 19.,
             memory: 2321 * MB,
         };
-        assert_eq!(read(&table, ROOTS, 10), whole);
+        assert_eq!(read_tree(&table, ROOTS, 10), whole);
         // The same with a server that outlived the app that started it.
         table[5].parent = Some(1);
-        assert_eq!(read(&table, ROOTS, 10), whole);
+        assert_eq!(read_tree(&table, ROOTS, 10), whole);
         // Without one there is only the app and what it runs.
         let alone = Roots {
             server: None,
             ..ROOTS
         };
-        assert_eq!(read(&table, alone, 10).memory, 156 * MB);
-        assert_eq!(read(&table, alone, 0).cpu, 30.);
+        assert_eq!(read_tree(&table, alone, 10).memory, 156 * MB);
+        assert_eq!(read_tree(&table, alone, 0).cpu, 30.);
     }
 
     #[test]
@@ -306,7 +492,7 @@ mod tests {
         };
         let loops = [process(50, 51, 0., 500), process(51, 50, 0., 500)];
         let table: Vec<Process> = [app, server, orphan].into_iter().chain(loops).collect();
-        assert_eq!(read(&table, ROOTS, 4).memory, 115 * MB);
+        assert_eq!(read_tree(&table, ROOTS, 4).memory, 115 * MB);
     }
 
     #[test]

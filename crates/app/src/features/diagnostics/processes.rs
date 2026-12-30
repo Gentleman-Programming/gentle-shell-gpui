@@ -1,6 +1,7 @@
 //! The computer's processes, as a recording and the title bar's meter
 //! (`features/resource_meter`) read them.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 
 use gentle_core::diagnostics::Process;
@@ -81,29 +82,48 @@ pub struct Launch<const N: usize> {
 
 /// How process `pid` was started. `None` when it can't be read, now or ever.
 pub fn launch<const N: usize>(pid: u32, variables: [&str; N]) -> Option<Launch<N>> {
-    let (pid, own) = (Pid::from_u32(pid), sysinfo::get_current_pid().ok()?);
+    launches(&[pid], variables).remove(&pid)
+}
+
+/// How each of `pids` was started, without those that can't be read, now or
+/// ever. One read for all: on Windows and Linux each goes through every
+/// process of the computer.
+pub fn launches<const N: usize>(pids: &[u32], variables: [&str; N]) -> HashMap<u32, Launch<N>> {
     let mut system = System::new();
+    let mut read: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
+    let own = sysinfo::get_current_pid().ok();
+    read.extend(own);
     system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid, own]),
+        ProcessesToUpdate::Some(&read),
         ProcessRefreshKind::new()
             .with_user(UpdateKind::Always)
             .with_cmd(UpdateKind::Always)
             .with_environ(UpdateKind::Always),
     );
-    let process = system.process(pid)?;
-    let this_users = process.user_id()? == system.process(own)?.user_id()?;
-    if this_users && (process.cmd().is_empty() || process.environ().is_empty()) {
-        return None;
-    }
-    let values = variables.map(|variable| {
-        process.environ().iter().find_map(|entry| {
-            let (name, value) = entry.to_str()?.split_once('=')?;
-            (name == variable).then(|| OsString::from(value))
-        })
-    });
-    Some(Launch {
-        this_users,
-        arguments: process.cmd().to_vec(),
-        values,
-    })
+    let user = |pid| system.process(pid)?.user_id();
+    let Some(this_user) = own.and_then(user) else {
+        return HashMap::new();
+    };
+    let launch = |pid: u32| {
+        let process = system.process(Pid::from_u32(pid))?;
+        // One whose user can't be read isn't this one's.
+        let this_users = process.user_id() == Some(this_user);
+        if this_users && (process.cmd().is_empty() || process.environ().is_empty()) {
+            return None;
+        }
+        let values = variables.map(|variable| {
+            process.environ().iter().find_map(|entry| {
+                let (name, value) = entry.to_str()?.split_once('=')?;
+                (name == variable).then(|| OsString::from(value))
+            })
+        });
+        let arguments = process.cmd().to_vec();
+        let launch = Launch {
+            this_users,
+            arguments,
+            values,
+        };
+        Some((pid, launch))
+    };
+    pids.iter().copied().filter_map(launch).collect()
 }
