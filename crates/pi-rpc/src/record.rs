@@ -108,6 +108,33 @@ impl UiMethod {
         )
     }
 
+    /// Whether this dialog claims to be the Engram vault's passphrase
+    /// prompt: any dialog whose title carries [`VAULT_PASSPHRASE_MARKER`].
+    /// Its answer may be a secret, so it never reaches a tap, a relay or a
+    /// log: only the window that asked for `unlock_vault` sees it, and that
+    /// window shows a field only for [`Self::vault_passphrase_nonce`].
+    pub fn is_vault_passphrase(&self) -> bool {
+        match self {
+            Self::Select { title, .. }
+            | Self::Confirm { title, .. }
+            | Self::Input { title, .. }
+            | Self::Editor { title, .. } => title.contains(VAULT_PASSPHRASE_MARKER),
+            _ => false,
+        }
+    }
+
+    /// The nonce of a well-formed passphrase prompt: an `input` titled
+    /// [`VAULT_PASSPHRASE_TITLE`] directly followed by it. Whether the nonce
+    /// is one the session announced is the window's to check.
+    pub fn vault_passphrase_nonce(&self) -> Option<&str> {
+        match self {
+            Self::Input { title, .. } => title
+                .strip_prefix(VAULT_PASSPHRASE_TITLE)
+                .filter(|nonce| !nonce.is_empty()),
+            _ => None,
+        }
+    }
+
     /// Whether this dialog can take `answer`: any can be cancelled, a
     /// confirm takes yes or no, a select one of its options, an input or an
     /// editor any text.
@@ -122,6 +149,14 @@ impl UiMethod {
         }
     }
 }
+
+/// What every title claiming to be the vault passphrase prompt carries.
+pub const VAULT_PASSPHRASE_MARKER: &str = "gentle-shell.vault-passphrase";
+
+/// The start of the passphrase prompt's title: the session's `input` after
+/// `unlock_vault` is titled this followed by the nonce its
+/// `vault_passphrase_requested` event announced.
+pub const VAULT_PASSPHRASE_TITLE: &str = "gentle-shell.vault-passphrase/v1:";
 
 /// Parse one LF-terminated record (the terminator and an optional CR are stripped).
 pub fn parse_record(line: &[u8]) -> Result<Record> {
@@ -202,5 +237,36 @@ mod tests {
             panic!()
         };
         assert!(matches!(req.method, UiMethod::Unknown));
+    }
+
+    #[test]
+    fn any_dialog_carrying_the_marker_is_a_vault_prompt_but_only_an_input_has_a_nonce() {
+        let parse = |line: &str| match parse_record(line.as_bytes()).unwrap() {
+            Record::Ui(request) => request.method,
+            other => panic!("unexpected {other:?}"),
+        };
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let marked = parse(&format!(
+            r#"{{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:{nonce}","placeholder":"Engram vault passphrase"}}"#
+        ));
+        assert!(marked.is_vault_passphrase());
+        assert_eq!(marked.vault_passphrase_nonce(), Some(nonce));
+        // Marked without a usable nonce: still kept from taps, never a field.
+        for claimed in [
+            r#"{"type":"extension_ui_request","id":"v2","method":"input","title":"gentle-shell.vault-passphrase/v1"}"#,
+            r#"{"type":"extension_ui_request","id":"v3","method":"input","title":"gentle-shell.vault-passphrase/v1:"}"#,
+            r#"{"type":"extension_ui_request","id":"v4","method":"input","title":"Enter gentle-shell.vault-passphrase/v2:abc"}"#,
+            r#"{"type":"extension_ui_request","id":"v5","method":"editor","title":"gentle-shell.vault-passphrase/v1:0123"}"#,
+            r#"{"type":"extension_ui_request","id":"v6","method":"confirm","title":"gentle-shell.vault-passphrase/v1:0123"}"#,
+            r#"{"type":"extension_ui_request","id":"v7","method":"select","title":"gentle-shell.vault-passphrase","options":["a"]}"#,
+        ] {
+            let method = parse(claimed);
+            assert!(method.is_vault_passphrase(), "{claimed}");
+            assert_eq!(method.vault_passphrase_nonce(), None, "{claimed}");
+        }
+        let plain =
+            parse(r#"{"type":"extension_ui_request","id":"v8","method":"input","title":"Name?"}"#);
+        assert!(!plain.is_vault_passphrase());
+        assert_eq!(plain.vault_passphrase_nonce(), None);
     }
 }

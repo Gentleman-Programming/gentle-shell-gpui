@@ -7614,7 +7614,9 @@ fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Te
         "state": {"sessionId": "s1", "isStreaming": false},
         "questions": [],
     });
-    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    view.update_in(cx, |view, window, cx| {
+        view.apply_snapshot(&snapshot, window, cx)
+    });
     assert!(drawn(cx, "user-text-0"), "the conversation is still drawn");
     view.read_with(cx, |view, _| {
         assert!(
@@ -7659,12 +7661,12 @@ fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppC
         let what = format!("file first {file_first}, running {running}");
         let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
             "state": {"sessionId": "s1", "isStreaming": running}});
-        view.update(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
             if file_first {
                 view.backend.preload = Preload::Reading;
                 view.show_preloaded(messages.to_vec(), cx);
             }
-            view.apply_snapshot(&snapshot, cx);
+            view.apply_snapshot(&snapshot, window, cx);
         });
         assert_eq!(status(&view, cx), expected, "{what}");
         // The answer to a `get_messages` asked before the snapshot came.
@@ -7675,7 +7677,9 @@ fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppC
         // Brought up to date after its turn ended elsewhere.
         let mut over = snapshot.clone();
         over["state"]["isStreaming"] = json!(false);
-        view.update(cx, |view, cx| view.apply_snapshot(&over, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.apply_snapshot(&over, window, cx)
+        });
         assert_eq!(status(&view, cx), ToolStatus::Failed, "{what}, over");
     }
 }
@@ -7740,12 +7744,12 @@ fn a_snapshot_sending_the_file_images_by_reference_keeps_the_conversation(cx: &m
     ]})];
     let mut sent = file.clone();
     pi_rpc::remote::images::by_reference(&mut sent[0], &mut |_, _, _| {});
-    view.update(cx, |view, cx| {
+    view.update_in(cx, |view, window, cx| {
         view.backend.preload = Preload::Reading;
         view.show_preloaded(file, cx);
         view.expanded.insert(0);
         let snapshot = json!({"messages": sent, "state": {"sessionId": "s1"}, "questions": []});
-        view.apply_snapshot(&snapshot, cx);
+        view.apply_snapshot(&snapshot, window, cx);
         assert!(
             view.expanded.contains(&0),
             "the conversation was started over"
@@ -7760,14 +7764,14 @@ fn a_snapshot_sending_the_file_images_by_reference_keeps_the_conversation(cx: &m
 fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut TestAppContext) {
     use super::state::Preload;
     let (view, cx) = tab(cx);
-    view.update(cx, |view, cx| {
+    view.update_in(cx, |view, window, cx| {
         view.backend.preload = Preload::Reading;
         view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
         let snapshot = json!({"messages": [
             {"role": "user", "content": "first"},
             {"role": "user", "content": "second"},
         ], "state": {"sessionId": "s1"}, "questions": []});
-        view.apply_snapshot(&snapshot, cx);
+        view.apply_snapshot(&snapshot, window, cx);
         assert_eq!(view.prompt_history.older(""), Some("second"));
     });
 }
@@ -7779,7 +7783,7 @@ fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut
 fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppContext) {
     use super::state::Preload;
     let (view, cx) = tab(cx);
-    view.update(cx, |view, cx| {
+    view.update_in(cx, |view, window, cx| {
         view.served = Some("s1".into());
         view.backend.preload = Preload::Reading;
         let file = vec![json!({"role": "user", "content": "first"})];
@@ -7787,7 +7791,7 @@ fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppCo
         view.expanded.insert(0);
         view.messages_answered(Ok(json!({"messages": file.clone()})));
         let snapshot = json!({"messages": file, "state": {"sessionId": "s1"}, "questions": []});
-        view.apply_snapshot(&snapshot, cx);
+        view.apply_snapshot(&snapshot, window, cx);
         assert!(
             view.expanded.contains(&0),
             "the conversation was started over"
@@ -7801,7 +7805,7 @@ fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppCo
 fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppContext) {
     use super::state::Preload;
     let (view, cx) = tab(cx);
-    view.update(cx, |view, cx| {
+    view.update_in(cx, |view, window, cx| {
         view.backend.preload = Preload::Reading;
         view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
         view.prompt_history.record("/settings");
@@ -7809,7 +7813,7 @@ fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppCont
             {"role": "user", "content": "first"},
             {"role": "user", "content": "second"},
         ], "state": {"sessionId": "s1"}, "questions": []});
-        view.apply_snapshot(&snapshot, cx);
+        view.apply_snapshot(&snapshot, window, cx);
         assert_eq!(view.prompt_history.older(""), Some("/settings"));
     });
 }

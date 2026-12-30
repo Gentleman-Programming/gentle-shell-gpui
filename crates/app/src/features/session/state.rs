@@ -380,6 +380,9 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    /// What people read instead of the title in `method`: the vault
+    /// passphrase prompt's own is a marker, not text.
+    pub(super) title: Option<String>,
     /// In Unix milliseconds, as a server says when a question came: an
     /// `Instant` stops while the computer sleeps.
     pub(super) asked_at: u64,
@@ -574,6 +577,7 @@ pub(in crate::features::session) mod desktop {
     pub(in crate::features::session) mod reads;
     pub(in crate::features::session) mod review;
     pub(in crate::features::session) mod sections;
+    pub(in crate::features::session) mod vault;
     /// Voice dictation, in `state/desktop/voice.rs`.
     pub(in crate::features::session) mod voice;
 
@@ -757,6 +761,8 @@ pub(in crate::features::session) mod desktop {
         output: output::Output,
         /// The review-mode switch (`get_review_mode`/`set_review_mode`).
         review: review::Review,
+        /// The Engram vault and this session's grants.
+        vault: vault::Vault,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
     }
@@ -789,6 +795,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot_sections: false,
                 output: output::Output::default(),
                 review: review::Review::default(),
+                vault: vault::Vault::default(),
                 voice: voice::Voice::default(),
             }
         }
@@ -816,6 +823,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot_sections = false;
             self.output.reset();
             self.review.reset();
+            self.vault.reset();
             self.voice.reset();
         }
 
@@ -895,6 +903,7 @@ pub(in crate::features::session) mod desktop {
                             self.sections.set_capabilities(&capabilities);
                             self.output.set_capabilities(capabilities.clone());
                             self.review.set_capabilities(capabilities.clone());
+                            self.vault.set_capabilities(capabilities.clone());
                             self.voice.set_capabilities(capabilities.clone());
                             self.design.set_capabilities(capabilities);
                             Applied {
@@ -932,7 +941,7 @@ pub(in crate::features::session) mod desktop {
                         Err(error) => self.unavailable(Report::Snapshot(error)),
                     },
                     // The permission, supervision, subscription, design,
-                    // config, review, changes, output (job output,
+                    // config, review, vault, changes, output (job output,
                     // subagent thread) and voice methods are served by their
                     // own slices; this channel only probes and sequences.
                     Some(DesktopMethod::GetPermissionMode)
@@ -967,6 +976,10 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::ReloadCredentials)
                     | Some(DesktopMethod::GetTelemetry)
                     | Some(DesktopMethod::SetTelemetry)
+                    | Some(DesktopMethod::GetVaultState)
+                    | Some(DesktopMethod::UnlockVault)
+                    | Some(DesktopMethod::SetVaultGrant)
+                    | Some(DesktopMethod::LockVault)
                     | Some(DesktopMethod::VoiceStatus)
                     | Some(DesktopMethod::VoiceInstall)
                     | Some(DesktopMethod::VoiceStart)
@@ -1626,6 +1639,50 @@ pub(in crate::features::session) mod desktop {
             self.output.outer(&mut self.session, generation, handled)
         }
 
+        /// The vault slice, for the chip.
+        pub(in crate::features::session) fn vault(&self) -> &vault::Vault {
+            &self.vault
+        }
+
+        /// The vault slice, to queue a change or check a passphrase prompt.
+        pub(in crate::features::session) fn vault_mut(&mut self) -> &mut vault::Vault {
+            &mut self.vault
+        }
+
+        /// Send what the vault slice owes once the probe has landed, no
+        /// resync is owed and no other request is in flight.
+        pub(in crate::features::session) fn vault_pump(&mut self) -> vault::Applied {
+            if self.step != Step::Ready || self.pending_resync {
+                return vault::Applied::default();
+            }
+            self.vault.pump(&mut self.session)
+        }
+
+        /// One incoming UI request for the vault slice.
+        pub(in crate::features::session) fn vault_apply_decoded(
+            &mut self,
+            decoded: Result<Option<DesktopRecord>, DesktopRpcError>,
+        ) -> vault::Applied {
+            self.vault.apply_decoded(&mut self.session, decoded)
+        }
+
+        /// The pending timeout for a vault request.
+        pub(in crate::features::session) fn vault_expire(
+            &mut self,
+            generation: u64,
+        ) -> vault::Applied {
+            self.vault.expire(&mut self.session, generation)
+        }
+
+        /// Pi answered the outer prompt of a vault request.
+        pub(in crate::features::session) fn vault_outer(
+            &mut self,
+            generation: u64,
+            handled: bool,
+        ) -> vault::Applied {
+            self.vault.outer(&mut self.session, generation, handled)
+        }
+
         /// The review-mode slice, for the chip and its confirmation.
         pub(in crate::features::session) fn review(&self) -> &review::Review {
             &self.review
@@ -1799,6 +1856,7 @@ pub(in crate::features::session) mod desktop {
             self.design.rearm();
             self.config.rearm();
             self.review.rearm();
+            self.vault.rearm();
             self.voice.rearm();
             if self.session.pending().is_some() {
                 // A request is in flight. A channel probe or resync already

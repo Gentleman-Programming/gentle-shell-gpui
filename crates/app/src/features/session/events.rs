@@ -95,7 +95,7 @@ impl SessionView {
                 self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
-                self.extension.dialogs.clear();
+                self.clear_dialogs(window, cx);
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
@@ -188,7 +188,7 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
-            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, window, cx),
             // As a snapshot does for the agent behind it, but what the tab
             // shows stays. It marks the tab `live`: a question that follows
             // is one this agent just asked.
@@ -315,6 +315,10 @@ impl SessionView {
             self.handle_desktop_ui(&request, cx);
             return;
         }
+        if request.method.is_vault_passphrase() {
+            self.vault_passphrase_prompt(request, window, cx);
+            return;
+        }
         if request.method.is_dialog() {
             if let Some(timeout) = request.timeout {
                 let id = request.id.clone();
@@ -360,6 +364,7 @@ impl SessionView {
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,
+                title: None,
                 asked_at,
                 known,
             });
@@ -688,6 +693,23 @@ impl SessionView {
                 self.sync_config(cx);
                 self.sync_output(cx);
             }
+            DesktopRoute::Vault => {
+                let applied = self.desktop.vault_apply_decoded(decoded);
+                match applied.report.as_ref() {
+                    // Events were lost: the channel owns the get_snapshot
+                    // resync, and the vault is read again behind it.
+                    Some(desktop::vault::Report::OutOfOrderSequence) => {
+                        let sends = self.desktop.resync();
+                        self.send_desktop(sends, cx);
+                    }
+                    _ => self.apply_vault(applied, cx),
+                }
+                self.sync_supervision(cx);
+                self.sync_design(cx);
+                self.sync_config(cx);
+                self.sync_output(cx);
+                self.sync_voice(cx);
+            }
             DesktopRoute::Reads => {
                 let applied = self.desktop.reads_apply_decoded(decoded);
                 self.apply_reads(applied, cx);
@@ -710,6 +732,7 @@ impl SessionView {
             }
         }
         self.sync_review(cx);
+        self.sync_vault(cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request
@@ -781,6 +804,115 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
+    /// A dialog claiming to be the vault passphrase prompt. A field is shown
+    /// only for this tab's own unlock, with the nonce the session announced
+    /// for it, on a session running on this machine; anything else is
+    /// answered `cancelled` unseen, so nothing typed ever answers it.
+    fn vault_passphrase_prompt(
+        &mut self,
+        request: UiRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(link) = self.link() else {
+            return;
+        };
+        if self.remote.is_some() {
+            // The session runs on another machine: the passphrase would
+            // travel there, so it is typed there instead.
+            let _ = link.respond_ui(&request.id, UiAnswer::Cancelled);
+            if self.desktop.vault().unlocking() {
+                let report = desktop::vault::report(desktop::vault::Report::UnlockOnItsMachine);
+                self.apply_vault(report, cx);
+            }
+            return;
+        }
+        let nonce = request.method.vault_passphrase_nonce();
+        if !self.desktop.vault_mut().prompt_arrived(nonce) {
+            let _ = link.respond_ui(&request.id, UiAnswer::Cancelled);
+            return;
+        }
+        if let Some(timeout) = request.timeout {
+            let id = request.id.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(timeout))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let Some(index) = this.extension.dialogs.iter().position(|d| d.id == id) else {
+                        return;
+                    };
+                    // Unanswered: Pi resolved it as cancelled.
+                    this.extension.dialogs.remove(index);
+                    if let Some(link) = this.link() {
+                        link.expire_ui(&id);
+                    }
+                    this.forget_vault_passphrase(window, cx);
+                    this.vault_prompt_closed(cx);
+                    if index == 0 {
+                        this.prepare_dialog(window, cx);
+                    }
+                    this.sync_chrome(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let first = self.extension.dialogs.is_empty();
+        self.extension.dialogs.push_back(Dialog {
+            id: request.id,
+            method: request.method,
+            title: Some(language::text(cx, "session.dialogs.vault_title")),
+            asked_at: super::agents::now_ms(),
+            known: true,
+        });
+        if first {
+            self.prepare_dialog(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Answer the front passphrase prompt with what was typed, once, and
+    /// empty the field.
+    pub(super) fn submit_vault_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_prompt = self
+            .extension
+            .dialogs
+            .front()
+            .is_some_and(|dialog| dialog.method.is_vault_passphrase());
+        if !is_prompt {
+            return;
+        }
+        let value = self.vault_passphrase.read(cx).value().to_string();
+        self.answer_dialog(UiAnswer::Value(value), window, cx);
+    }
+
+    /// Drop every dialog (the backend restarted or exited, or a snapshot
+    /// replaced what it asked): a passphrase typed meanwhile is forgotten,
+    /// and an unlock whose prompt went with them times out again.
+    pub(super) fn clear_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self
+            .extension
+            .dialogs
+            .iter()
+            .any(|dialog| dialog.method.is_vault_passphrase());
+        self.extension.dialogs.clear();
+        self.forget_vault_passphrase(window, cx);
+        if prompt {
+            self.vault_prompt_closed(cx);
+        }
+    }
+
+    /// Empty the passphrase field (and its undo history).
+    pub(super) fn forget_vault_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_passphrase.read(cx).value().is_empty() {
+            return;
+        }
+        self.vault_passphrase.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
     /// The feed may keep on record what the `closed` dialog asked.
     fn dialog_closed(&mut self, closed: Option<Dialog>) {
         let Some(closed) = closed else {
@@ -798,11 +930,21 @@ impl SessionView {
     /// Initialize even off screen, but only move the keyboard within this
     /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Whatever comes next, a passphrase typed for an earlier prompt is
+        // gone.
+        self.forget_vault_passphrase(window, cx);
         if self.extension.dialogs.is_empty() && self.desktop.sections().question_pending() {
             self.desktop.sections_mut().restart_grace();
             self.mention_after_grace(cx);
         }
         let field = match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(method) if method.is_vault_passphrase() => {
+                let placeholder = language::text(cx, "session.dialogs.vault_placeholder");
+                self.vault_passphrase.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder, window, cx);
+                });
+                None
+            }
             Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
             Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),
             _ => None,
@@ -817,6 +959,11 @@ impl SessionView {
         if self.focus_handle.contains_focused(window, cx)
             || self
                 .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .vault_passphrase
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -837,7 +984,8 @@ impl SessionView {
 
     /// Answer the question `id` ([`Self::question`]) if it is still the one in
     /// front and `answer` fits it. Otherwise, or when the backend can't take
-    /// the answer, nothing changes and it returns false.
+    /// the answer, nothing changes and it returns false. A vault passphrase
+    /// is typed only in its own field, so nothing answers it from here.
     pub(crate) fn answer_question(
         &mut self,
         id: &str,
@@ -845,11 +993,11 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let fits = self
-            .extension
-            .dialogs
-            .front()
-            .is_some_and(|dialog| dialog.id == id && dialog.method.accepts(&answer));
+        let fits = self.extension.dialogs.front().is_some_and(|dialog| {
+            dialog.id == id
+                && !dialog.method.is_vault_passphrase()
+                && dialog.method.accepts(&answer)
+        });
         let delivered = fits
             && self
                 .link()
@@ -874,6 +1022,10 @@ impl SessionView {
         let Some(dialog) = self.extension.dialogs.remove(index) else {
             return;
         };
+        if dialog.method.is_vault_passphrase() {
+            self.forget_vault_passphrase(window, cx);
+            self.vault_prompt_closed(cx);
+        }
         if let Some(link) = self.link()
             && let Err(error) = link.respond_ui(&dialog.id, answer)
         {
@@ -1203,6 +1355,7 @@ pub(in crate::features::session) enum DesktopRoute {
     Design,
     Config,
     Review,
+    Vault,
     Output,
     Reads,
     Voice,
@@ -1272,6 +1425,14 @@ pub(in crate::features::session) fn route_desktop_widget(
                 DesktopRoute::Review
             } else if matches!(
                 pending,
+                Some(DesktopMethod::GetVaultState)
+                    | Some(DesktopMethod::UnlockVault)
+                    | Some(DesktopMethod::SetVaultGrant)
+                    | Some(DesktopMethod::LockVault)
+            ) {
+                DesktopRoute::Vault
+            } else if matches!(
+                pending,
                 Some(DesktopMethod::GetJobOutput) | Some(DesktopMethod::GetSubagentThread)
             ) {
                 DesktopRoute::Output
@@ -1320,6 +1481,12 @@ pub(in crate::features::session) fn route_desktop_widget(
             if event.event == desktop::review::REVIEW_MODE_CHANGED =>
         {
             DesktopRoute::Review
+        }
+        Ok(Some(DesktopRecord::Event(event)))
+            if event.event == desktop::vault::VAULT_STATE_CHANGED
+                || event.event == desktop::vault::VAULT_PASSPHRASE_REQUESTED =>
+        {
+            DesktopRoute::Vault
         }
         Ok(Some(DesktopRecord::Event(event))) if event.event == desktop::voice::VOICE_UPDATE => {
             DesktopRoute::Voice

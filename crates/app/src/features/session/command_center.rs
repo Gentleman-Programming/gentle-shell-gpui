@@ -321,6 +321,11 @@ impl SessionView {
             });
         };
         let (title, kind) = match &dialog.method {
+            // Its answer is a secret: only the masked field of its own view
+            // takes it.
+            method if method.is_vault_passphrase() => {
+                (dialog.title.as_ref()?, QuestionKind::OpenSession)
+            }
             UiMethod::Select { title, options } => (title, QuestionKind::list(options)),
             UiMethod::Confirm { title, message } => (
                 title,
