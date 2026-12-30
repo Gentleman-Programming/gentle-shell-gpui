@@ -218,7 +218,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Modifiers, TestAppContext};
+
+    use crate::shared::ui;
 
     use super::super::view::tests::{check, open_checks, settle};
     use crate::features::setup::{CheckId, Status};
@@ -246,6 +248,16 @@ mod tests {
         });
         settle(cx);
         assert!(view.read_with(cx, |v, cx| v.render_log(&engram, 1, cx).is_some()));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.log_notice(CheckId::Engram),
+                Some(("Restart Engram manually", ui::warning()))
+            );
+        });
+        let copy = cx.debug_bounds("onboarding-log-copy").expect("Copy log");
+        cx.simulate_click(copy.center(), Modifiers::none());
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("Restart Engram manually"));
         view.update(cx, |view, cx| view.install_everything(cx));
         settle(cx);
         assert_eq!(announced.load(Ordering::SeqCst), 2);
@@ -263,6 +275,14 @@ mod tests {
         view.read_with(cx, |v, cx| {
             assert!(v.render_log(&engram, 1, cx).is_some());
             assert!(v.render_log(&git, 1, cx).is_some());
+            assert_eq!(
+                v.log_notice(CheckId::Engram),
+                Some(("Restart Engram manually", ui::warning()))
+            );
+            assert_eq!(
+                v.log_notice(CheckId::Git),
+                Some(("Git failed", ui::danger()))
+            );
         });
     }
 }

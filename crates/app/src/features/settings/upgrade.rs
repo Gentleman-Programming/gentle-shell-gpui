@@ -16,6 +16,7 @@ use super::claude::forget_claude_auth;
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
 use crate::features::session::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
+use crate::features::setup::EngramUpgrade;
 use crate::features::updates::UpdateOffer;
 use crate::features::updates::status::offer_from_status;
 use crate::shared::{language, ui};
@@ -820,23 +821,8 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.engram.upgrading = false;
-                let mut shown = lines[lines.len().saturating_sub(8)..].to_vec();
-                let (message, needs_attention) = match result {
-                    Ok(upgrade) => match upgrade.restart_warning {
-                        Some(warning) => (warning, true),
-                        None => (
-                            format!(
-                                "Engram {} {}",
-                                upgrade.version,
-                                language::text(cx, "settings.updates.engram.installed")
-                            ),
-                            false,
-                        ),
-                    },
-                    Err(error) => (error, true),
-                };
-                shown.push(message);
-                this.engram.result = Some((shown, needs_attention));
+                let shown = lines[lines.len().saturating_sub(8)..].to_vec();
+                this.engram.result = Some((result, shown));
                 this.reload(cx);
                 cx.notify();
             });
@@ -890,20 +876,40 @@ impl SettingsView {
                 &skip,
             )
         });
-        div().children(card).children(
-            self.engram
-                .result
-                .clone()
-                .map(|(lines, failed)| div().mt_2().child(upgrade_output(lines, failed))),
-        )
+        let output = self.engram.result.as_ref().map(|(result, lines)| {
+            let (message, color) = engram_output(result, cx);
+            div().mt_2().child(
+                upgrade_output(lines.clone(), result.is_err())
+                    .child(div().text_color(color).child(message)),
+            )
+        });
+        div().children(card).children(output)
+    }
+}
+
+fn engram_output(result: &Result<EngramUpgrade, String>, cx: &App) -> (String, Hsla) {
+    match result {
+        Ok(upgrade) => match &upgrade.restart_warning {
+            // Both server notices already include the installed version.
+            Some(warning) => (warning.clone(), ui::warning()),
+            None => (
+                format!(
+                    "Engram {} {}",
+                    upgrade.version,
+                    language::text(cx, "settings.updates.engram.installed")
+                ),
+                ui::muted(),
+            ),
+        },
+        Err(error) => (error.clone(), ui::danger()),
     }
 }
 
 /// Engram's update: running, how it ended, a failed skip.
 pub(super) struct EngramUpdate {
     upgrading: bool,
-    /// The last lines and whether installation or restart needs attention.
-    result: Option<(Vec<String>, bool)>,
+    /// Keep the outcome separate from the installer's last lines.
+    result: Option<(Result<EngramUpgrade, String>, Vec<String>)>,
     skip_error: Option<String>,
     _job: Task<()>,
 }
@@ -1130,6 +1136,52 @@ mod tests {
         check_control, in_flight, tab_speaks_for, upgrade_outcome,
     };
     use gentle_core::version::offer_for;
+
+    #[gpui::test]
+    fn engram_restart_notices_keep_the_installed_version_and_manual_guidance(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::setup::EngramUpgrade;
+        use crate::shared::{language, ui};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("en", cx);
+            for key in ["setup.engram.server_older", "setup.engram.server_unknown"] {
+                let notice = language::text(cx, key).replace("{version}", "3.7.2");
+                let result = Ok(EngramUpgrade {
+                    version: "3.7.2".into(),
+                    restart_warning: Some(notice.clone()),
+                });
+                assert_eq!(super::engram_output(&result, cx), (notice, ui::warning()));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn engram_success_and_failure_keep_their_own_messages_and_colors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::setup::EngramUpgrade;
+        use crate::shared::{language, ui};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("en", cx);
+            let installed = Ok(EngramUpgrade {
+                version: "3.7.2".into(),
+                restart_warning: None,
+            });
+            assert_eq!(
+                super::engram_output(&installed, cx),
+                ("Engram 3.7.2 is installed.".into(), ui::muted())
+            );
+            assert_eq!(
+                super::engram_output(&Err("Install failed".into()), cx),
+                ("Install failed".into(), ui::danger())
+            );
+        });
+    }
 
     /// The active tab's `get_update_status` answer: the Windows install's
     /// channel, versions and last check.
