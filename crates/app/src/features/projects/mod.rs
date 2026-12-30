@@ -1470,19 +1470,21 @@ const CIRCLE_RING: Pixels = px(1.5);
 fn status_color(status: Status) -> Hsla {
     match status {
         Status::NotStarted => dim(ui::fg(), 0.96).opacity(SOFT_WHITE),
-        Status::InProgress => dim(ui::warning(), 0.78),
+        Status::InProgress => dim(ui::warning(), 1.5).opacity(0.72),
         Status::Finished => dim(ui::success(), 0.75),
         Status::Cancelled => dim(ui::danger(), 0.77),
     }
 }
 
-/// `color` with its light scaled to `factor` (its alpha kept).
+/// `color` with its light scaled to `factor` (clamped to full) and its
+/// alpha kept.
 fn dim(color: Hsla, factor: f32) -> Hsla {
     let rgba = color.to_rgb();
+    let scale = |c: f32| (c * factor).min(1.);
     Hsla::from(Rgba {
-        r: rgba.r * factor,
-        g: rgba.g * factor,
-        b: rgba.b * factor,
+        r: scale(rgba.r),
+        g: scale(rgba.g),
+        b: scale(rgba.b),
         a: rgba.a,
     })
 }
