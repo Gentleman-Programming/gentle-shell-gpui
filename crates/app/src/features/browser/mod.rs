@@ -1418,6 +1418,9 @@ impl BrowserPanel {
                         } else {
                             this.start_drag(DragKind::Move, event.position, cx);
                         }
+        // Which page of which machine comes before the address, and the
+        // buttons take a row of their own when both don't fit in one.
+        let named = self.machine_page.is_some() && self.editing.is_none();
                     }),
                 )
             })
@@ -1445,6 +1448,7 @@ impl BrowserPanel {
                                 self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
                             }),
                     )
+            .when(named, |header| header.flex_wrap())
             })
             .when(!docked || zoomed, |header| {
                 header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
@@ -1452,7 +1456,16 @@ impl BrowserPanel {
             .child(
                 // In a narrow card the title gives way before the buttons.
                 h_flex()
-                    .flex_1()
+                    .map(|text| {
+                        if named {
+                            // As wide as the title, the address in what is
+                            // left; one too long for a row leaves the icon its
+                            // place.
+                            text.flex_auto().max_w(relative(0.85))
+                        } else {
+                            text.flex_1()
+                        }
+                    })
                     .min_w_0()
                     .gap_1()
                     .overflow_hidden()
@@ -1461,7 +1474,8 @@ impl BrowserPanel {
                         // room to be read and clicked.
                         div()
                             .min_w_0()
-                            .max_w(relative(0.5))
+                            .debug_selector(|| "browser-title".into())
+                            .when(!named, |title| title.max_w(relative(0.5)))
                             .text_size(rems(12.5 / 16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::fg())
@@ -1532,6 +1546,7 @@ impl BrowserPanel {
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
                                 .map(|button| {
                                     self.tipped(button, language::text(cx, "browser.take_over_tip"))
+                            .when(named, |address| address.w_0())
                                 }),
                         )
                     })
@@ -1556,6 +1571,7 @@ impl BrowserPanel {
                             }),
                     )
                     .child(
+                    .when(named, |buttons| buttons.ml_auto())
                         ActionButton::new("browser-reload")
                             .disabled(self.address_field.is_some())
                             .ghost()
@@ -2204,6 +2220,88 @@ mod tests {
             panel.update(cx, |panel, cx| {
                 let page = crate::features::remote::MachinePage {
                     machine: "ssh://me@box".into(),
+    /// What another machine's page is called is read whole before any of its
+    /// address, in a card of any width and at any interface size, and no
+    /// button leaves the card. In any other card the title has half at most.
+    #[gpui::test]
+    fn a_machine_pages_name_is_read_before_its_address(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        const ADDRESS: &str = "https://studio.tail1234.ts.net:8444/docs/a/long/path";
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::set_card_layout(
+                gentle_core::browser::CardLayout {
+                    docked: true,
+                    ..Default::default()
+                },
+                false,
+                cx,
+            );
+        });
+        for name in ["box", "the-studio-of-the-second-floor-on-the-left"] {
+            let (panel, cx) =
+                cx.add_window_view(|_, cx| BrowserPanel::new(ADDRESS.into(), None, cx));
+            panel.update(cx, |panel, cx| {
+                let page = crate::features::remote::MachinePage {
+                    machine: "ssh://me@box".into(),
+                    name: name.into(),
+                    port: 5173,
+                    path: "/docs/a/long/path".into(),
+                };
+                panel.open_machine_page(page, ADDRESS.into(), "", cx);
+            });
+            for scale in [1., 1.5] {
+                let mut drawn = |width: f32| {
+                    cx.simulate_resize(size(px(width), px(700.)));
+                    cx.update(|window, cx| {
+                        window.set_rem_size(px(16. * scale));
+                        window.refresh();
+                        let _ = window.draw(cx);
+                    });
+                    let mut bounds = |name| cx.debug_bounds(name).expect(name);
+                    for button in [
+                        "browser-dock-toggle",
+                        "browser-to-pane",
+                        "Close",
+                        "Copy address",
+                    ] {
+                        let at = bounds(button);
+                        assert!(
+                            at.left() >= px(0.) && at.right() <= px(width),
+                            "{button} of {width} at {scale}: {at:?}"
+                        );
+                    }
+                    (bounds("browser-title"), bounds("browser-address"))
+                };
+                let (whole, address) = drawn(2400.);
+                assert!(address.size.width > px(400.), "{address:?}");
+                for width in [320., 400., 700., 1000.] {
+                    let (title, address) = drawn(width);
+                    if name == "box" {
+                        assert_eq!(title.size.width, whole.size.width, "{width} at {scale}");
+                    } else {
+                        assert!(
+                            title.size.width >= whole.size.width.min(px(width * 0.7)),
+                            "{width} at {scale}: {title:?}"
+                        );
+                        assert!(title.right() <= px(width));
+                    }
+                    assert!(address.right() <= px(width) + px(8.), "{address:?}");
+                }
+            }
+        }
+        let long = "a long label ".repeat(20);
+        let (_, cx) = cx.add_window_view(|_, cx| BrowserPanel::new(ADDRESS.into(), Some(long), cx));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let title = cx.debug_bounds("browser-title").unwrap().size.width;
+        let address = cx.debug_bounds("browser-address").unwrap().size.width;
+        assert!(address >= title - px(8.), "{title:?} {address:?}");
+    }
+
                     name: "box".into(),
                     port: 5173,
                     path: "/docs".into(),
