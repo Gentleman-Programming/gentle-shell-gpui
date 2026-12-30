@@ -264,7 +264,8 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
+//!   what linked machines call it, once its agent said so.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -377,8 +378,8 @@
 //!   `{"type":"tcp_closed","stream":"…","reason":"…"}` once it ended
 //!   (`tcp_close`, the port closed it, or it failed, the client broke its
 //!   window included), after which nothing more of it comes: a clean end
-//!   ([`TCP_CLOSED`], [`TCP_PORT_CLOSED`], [`TCP_PORT_CLOSED_EARLY`]: what
-//!   came is all the port sent) or a failure, any other reason
+//!   ([`TCP_CLOSED`], [`TCP_PORT_CLOSED`]: what came is all the port sent)
+//!   or a failure, any other reason
 //!   ([`tcp_closed_cleanly`]). Read with [`parse_tcp_reply`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed. An `attach`
@@ -482,25 +483,20 @@ pub const TCP_OVERRUN: &str = "more data came than the stream's window allows";
 pub const TCP_OVERACK: &str = "more bytes were acknowledged than the stream sent";
 
 /// Why a TCP stream ended (`tcp_closed`'s reason) when its port closed
-/// it: a clean end ([`tcp_closed_cleanly`]).
+/// it: a clean end ([`tcp_closed_cleanly`]), also when it closed before
+/// taking all it was sent (as a port that answers before reading a whole
+/// request).
 pub const TCP_PORT_CLOSED: &str = "the port closed the connection";
-
-/// Why a TCP stream ended when its port closed it after it stopped taking
-/// what it was sent (a write to it failed, as when a port answers before
-/// reading a whole request and closes): what it sent is all there, what it
-/// wasn't sent was dropped. A clean end too ([`tcp_closed_cleanly`]).
-pub const TCP_PORT_CLOSED_EARLY: &str =
-    "the port closed the connection before taking all it was sent";
 
 /// Why a TCP stream ended when its client closed it (`tcp_close`).
 pub const TCP_CLOSED: &str = "closed";
 
 /// Whether a `tcp_closed` `reason` is a clean end of the stream (its port
-/// closed it, [`TCP_PORT_CLOSED`] or [`TCP_PORT_CLOSED_EARLY`], or its
-/// client did, [`TCP_CLOSED`]): what came before it is all the port sent.
-/// Any other reason is a failure, after which more may have been coming.
+/// closed it, [`TCP_PORT_CLOSED`], or its client did, [`TCP_CLOSED`]): what
+/// came before it is all the port sent. Any other reason is a failure, after
+/// which more may have been coming.
 pub fn tcp_closed_cleanly(reason: &str) -> bool {
-    [TCP_PORT_CLOSED, TCP_PORT_CLOSED_EARLY, TCP_CLOSED].contains(&reason)
+    [TCP_PORT_CLOSED, TCP_CLOSED].contains(&reason)
 }
 
 /// How long a server waits for its Engram to answer an `engram` read.
@@ -1539,9 +1535,9 @@ pub fn tcp_opened(id: &str, stream: &str) -> Value {
 }
 
 /// `error` for `tcp_open` `id` to `port`, one of that machine's own: `why`
-/// for a person, and its `code` in `ownPort`, which no other refusal carries.
-pub fn tcp_own_port(id: &str, port: u16, code: &str, why: &str) -> Value {
-    json!({"type": "error", "id": id, "ownPort": code,
+/// for a person, and `"ownPort": true`, which no other refusal carries.
+pub fn tcp_own_port(id: &str, port: u16, why: &str) -> Value {
+    json!({"type": "error", "id": id, "ownPort": true,
         "message": format!("port {port} can't be opened: {why}")})
 }
 
@@ -2069,8 +2065,7 @@ pub struct WebStatus {
 /// serves (`on`), and why it doesn't although it is switched on (phone
 /// access doesn't serve, its port is taken, or is phone access's too).
 /// While it serves, on which ports (`ports`: that one first, and those of the
-/// next ones it could take; an older server doesn't say, and has that one
-/// alone), and which of the next ones it doesn't serve on, each with why
+/// next ones it could take), and which of the next ones it doesn't serve on, each with why
 /// (`leftOut`: `[{"port","why"}]`; not said when none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayStatus {
@@ -2112,11 +2107,12 @@ impl GatewayStatus {
             port: first,
             on,
             error: gateway["error"].as_str().map(str::to_string),
-            ports: match gateway["ports"].as_array() {
-                Some(ports) => ports.iter().filter_map(port).collect(),
-                None if on => vec![first],
-                None => Vec::new(),
-            },
+            ports: gateway["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(port)
+                .collect(),
             left_out: gateway["leftOut"]
                 .as_array()
                 .into_iter()
@@ -4148,14 +4144,6 @@ pub fn error_with_details(
             error[field] = text.clone();
         }
     }
-    // A stream's data or close refused: which stream, never its data.
-    if matches!(
-        message["type"].as_str(),
-        Some("tcp_data" | "tcp_ack" | "tcp_close")
-    ) && let Ok(stream) = id(message, "stream")
-    {
-        error["stream"] = json!(stream);
-    }
     add_stop_details(&mut error, exit_code, stderr);
     error
 }
@@ -4461,12 +4449,6 @@ mod tests {
         assert_eq!(serving.to_json()["gateway"], said);
         let hosting = json!({"type": "hosting", "web": serving.to_json()});
         assert_eq!(WebStatus::parse(&hosting), Some(serving.clone()));
-        // An older server doesn't say on which: its one port.
-        let mut quiet = hosting.clone();
-        let gateway = quiet["web"]["gateway"].as_object_mut().unwrap();
-        gateway.remove("ports");
-        let ports = WebStatus::parse(&quiet).and_then(|web| Some(web.gateway?.ports));
-        assert_eq!(ports, Some(vec![47474]));
         let mut one_taken = serving.clone();
         one_taken.gateway.as_mut().unwrap().left_out = vec![(47476, "taken".into())];
         said["leftOut"] = json!([{"port": 47476, "why": "taken"}]);
@@ -5906,12 +5888,11 @@ mod tests {
                 "{message}"
             );
         }
-        // A refusal names the stream it is about, never the data.
+        // A refusal never repeats the data.
         let refused = json!({"type": "tcp_data", "stream": "s1", "data": "secret!"});
         assert_eq!(
             error(&refused, "data must be base64 of 1 to 16384 bytes"),
-            json!({"type": "error", "stream": "s1",
-                "message": "data must be base64 of 1 to 16384 bytes"})
+            json!({"type": "error", "message": "data must be base64 of 1 to 16384 bytes"})
         );
         assert_eq!(
             error(&tcp_open("o1", 22), "no"),
@@ -5965,8 +5946,8 @@ mod tests {
     }
 
     /// An acknowledgement reads back as built, both ways: `bytes` a whole
-    /// number from 1 to [`TCP_WINDOW`], no other field; a refusal names
-    /// its stream; one a client couldn't send is no server's reply either.
+    /// number from 1 to [`TCP_WINDOW`], no other field; one a client
+    /// couldn't send is no server's reply either.
     #[test]
     fn tcp_acks_round_trip_and_refuse_what_is_not_one() {
         assert_eq!(
@@ -6025,13 +6006,6 @@ mod tests {
             );
             assert_eq!(parse_tcp_reply(&message), None, "{message}");
         }
-        assert_eq!(
-            error(
-                &json!({"type": "tcp_ack", "stream": "s1", "bytes": 0}),
-                bytes
-            ),
-            json!({"type": "error", "stream": "s1", "message": bytes})
-        );
         // A side acknowledges before the other could wait on bytes it took.
         const { assert!(TCP_ACK_STEP <= TCP_WINDOW - TCP_CHUNK) };
     }
