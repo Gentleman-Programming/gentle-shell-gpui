@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use gentle_core::backend::Backend;
 use gentle_core::engram::{
     Observation, ProjectSummary, parse_observations, parse_projects, recent_page,
 };
@@ -20,6 +21,7 @@ use crate::features::backend::Folder;
 pub(super) struct Words {
     pub(super) not_running: String,
     pub(super) no_answer: String,
+    pub(super) another_user: String,
     pub(super) answered: String,
     pub(super) without_json: String,
 }
@@ -58,10 +60,24 @@ fn stopped(error: &ureq::Error) -> bool {
         if io.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
-/// This computer's Engram's status and JSON body for `read` (`None` when
+/// This computer's Engram's status and JSON body for `read`, unless it is
+/// another user's. When agents run in a backend, the Engram that answers may
+/// be the backend's, which `engram` here doesn't know.
+fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
+    let health = || ask("/health", None, words).map(|(_, body)| body);
+    if crate::features::backend::saved() == Backend::Local
+        && pi_rpc::engram::is_another_users(health)?
+    {
+        return Err(words.another_user.clone());
+    }
+    let token = std::env::var("ENGRAM_HTTP_TOKEN").ok();
+    ask(&read.path(), token.filter(|t| !t.is_empty()), words)
+}
+
+/// This computer's Engram's status and JSON body for `path` (`None` when
 /// the body isn't JSON): straight there, never through a proxy the
 /// environment names, which would get the token.
-fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
+fn ask(path: &str, token: Option<String>, words: &Words) -> Result<(u16, Option<Value>), String> {
     let agent: ureq::Agent = crate::shared::http::config()
         .proxy(None)
         .max_redirects(0)
@@ -69,10 +85,8 @@ fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
-    let mut request = agent.get(format!("{}{}", base_url(), read.path()));
-    if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
-        && !token.is_empty()
-    {
+    let mut request = agent.get(format!("{}{path}", base_url()));
+    if let Some(token) = token {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     let mut response = request.call().map_err(|error| {
@@ -184,6 +198,7 @@ pub(super) mod tests {
         super::Words {
             not_running: "not running".into(),
             no_answer: "didn't answer".into(),
+            another_user: "another user's".into(),
             answered: "answered".into(),
             without_json: "without JSON".into(),
         }
@@ -193,6 +208,11 @@ pub(super) mod tests {
     /// `Authorization` header, answering `{"project":"shop"}`. Its port, and
     /// what it heard.
     fn listening() -> (u16, mpsc::Receiver<(String, Option<String>)>) {
+        listening_as("{}")
+    }
+
+    /// [`listening`], with `health` as its answer to `/health`.
+    fn listening_as(health: &'static str) -> (u16, mpsc::Receiver<(String, Option<String>)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (heard, hearing) = mpsc::channel();
@@ -211,8 +231,12 @@ pub(super) mod tests {
                         auth = Some(value.trim().to_string());
                     }
                 }
+                let body = if first.starts_with("GET /health ") {
+                    health
+                } else {
+                    r#"{"project":"shop"}"#
+                };
                 let _ = heard.send((first, auth));
-                let body = r#"{"project":"shop"}"#;
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -266,6 +290,102 @@ pub(super) mod tests {
             "{said}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// The Engram on this computer's port is read unless it is known to be
+    /// another user's (its `/health` names another `instance_id` than
+    /// `engram instance-id`, run once): of that one nothing shows, and nothing
+    /// but `/health` is asked, without the token. `ENGRAM_URL`, or agents that
+    /// run in a backend, make it the one to read whoever's it is.
+    #[cfg(unix)]
+    #[test]
+    fn another_users_engram_shows_nothing_and_is_asked_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::Backend;
+
+        const TEST: &str = "features::memory::client::tests::another_users_engram_shows_nothing_and_is_asked_nothing_else";
+        const THEIRS: &str = "GENTLE_TEST_ENGRAM_THEIRS";
+        const BACKEND: &str = "GENTLE_TEST_ENGRAM_BACKEND";
+        if std::env::var_os(CHILD).is_some() {
+            if std::env::var_os(BACKEND).is_some() {
+                let distro = Backend::Wsl {
+                    distro: "Ubuntu".into(),
+                };
+                crate::features::backend::save(&distro).unwrap();
+            }
+            let (folder, words) = (Folder::here(std::env::temp_dir()), words());
+            let project = super::current_project(&folder, &words);
+            if std::env::var_os(THEIRS).is_none() {
+                assert_eq!(project, Ok(Some("shop".to_string())));
+                assert_eq!(super::projects(&folder, &words), Ok(Vec::new()));
+                return;
+            }
+            let why = "another user's".to_string();
+            assert_eq!(project, Err(why.clone()));
+            assert_eq!(super::projects(&folder, &words), Err(why.clone()));
+            assert_eq!(super::observation(&folder, 1, &words), None);
+            for query in ["", "tea"] {
+                let page = super::load(&folder, Some("shop"), query, 60, &words);
+                assert_eq!(page, Err(why.clone()));
+            }
+            return;
+        }
+        const OWN: &str = "echo 0123456789abcdef0123456789abcdef";
+        const SAME: &str = r#"{"instance_id":"0123456789abcdef0123456789abcdef"}"#;
+        const OTHER: &str = r#"{"instance_id":"fedcba9876543210fedcba9876543210"}"#;
+        let old = "echo 'unknown command: instance-id'; exit 1";
+        // What `engram instance-id` does, what `/health` says, what else is
+        // set, whether it is another user's and whether `/health` is asked.
+        for (own, health, set, theirs, checked) in [
+            (OWN, OTHER, "", true, true),
+            (OWN, SAME, "", false, true),
+            (OWN, r#"{"status":"ok"}"#, "", false, true),
+            (old, OTHER, "", false, false),
+            (OWN, OTHER, "ENGRAM_URL", false, false),
+            (OWN, OTHER, BACKEND, false, false),
+        ] {
+            let case = format!("{own}, {health}, {set}");
+            let home = crate::TestDir::new();
+            let engram = home.0.join("engram");
+            let script = format!("#!/bin/sh\necho \"$@\" >> \"$0.runs\"\n{own}\n");
+            std::fs::write(&engram, script).unwrap();
+            std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (port, heard) = listening_as(health);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", &home.0)
+                .env("GENTLE_SHELL_GPUI_DATA_DIR", &home.0)
+                .env("ENGRAM_BIN", &engram)
+                .env("ENGRAM_PORT", port.to_string())
+                .env("ENGRAM_HTTP_TOKEN", "secret")
+                .env_remove("ENGRAM_URL");
+            if theirs {
+                child.env(THEIRS, "1");
+            }
+            if !set.is_empty() {
+                child.env(set, format!("http://127.0.0.1:{port}"));
+            }
+            let output = child.output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{case}: {said}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let heard: Vec<_> = heard.try_iter().collect();
+            let (health, reads): (Vec<_>, Vec<_>) = heard
+                .iter()
+                .partition(|(first, _)| first.starts_with("GET /health "));
+            assert_eq!(!health.is_empty(), checked, "{case}: {heard:?}");
+            assert_eq!(reads.is_empty(), theirs, "{case}: {heard:?}");
+            assert!(health.iter().all(|(_, token)| token.is_none()), "{case}");
+            let runs = std::fs::read_to_string(home.0.join("engram.runs")).unwrap_or_default();
+            let once = if set.is_empty() { "instance-id\n" } else { "" };
+            assert_eq!(runs, once, "{case}");
+        }
     }
 
     /// A server that is there but doesn't answer Engram's request is not a
