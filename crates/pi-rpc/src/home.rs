@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::file_cache::Stamp;
-use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script};
+use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script, missing_managed_files};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Homes {
@@ -49,9 +49,16 @@ fn config_path_in(over: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
     }
 }
 
-/// The last resolution and the config file stamp it read; everything else
-/// it depends on is this process's environment.
-static HOMES: Mutex<Option<(Option<Stamp>, Homes)>> = Mutex::new(None);
+/// The last resolution, with the stamp of the agent dir's settings it read;
+/// everything else it depends on is this process's environment.
+static HOMES: Mutex<Option<(HomesKey, Resolved)>> = Mutex::new(None);
+type Resolved = (Option<Stamp>, Homes);
+
+/// What the homes change with while the app runs: the launcher config file
+/// (another one once gentle-ai's managed install is chosen), its stamp, and
+/// the install in its own folder, which can appear or go with no config file
+/// before or after.
+type HomesKey = (PathBuf, Option<Stamp>, Option<PathBuf>);
 
 /// The homes of the backend agents run on (a WSL distro's, as this computer
 /// reaches them), when the app runs them there: see [`use_backend_homes`].
@@ -94,7 +101,7 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 /// gentle-ai's managed install (its own homes, whatever the app
 /// inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
-/// isolated default. Cached until that config file changes.
+/// isolated default. Cached until that config file or the install changes.
 pub fn resolve_homes() -> Homes {
     if let Some(homes) = BACKEND_HOMES
         .lock()
@@ -103,24 +110,42 @@ pub fn resolve_homes() -> Homes {
     {
         return homes;
     }
-    memo_by_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
+    this_computer_homes()
 }
 
-/// `slot`'s value while `path` keeps the stamp it had when `compute` last ran.
-fn memo_by_stamp<T: Clone>(
-    slot: &Mutex<Option<(Option<Stamp>, T)>>,
-    path: &Path,
+/// This computer's own homes, also while the app reads a backend's: an
+/// agent started here keeps its credentials here. Cached like
+/// [`resolve_homes`].
+pub fn this_computer_homes() -> Homes {
+    let resolve = || {
+        let homes = resolve_homes_uncached();
+        (Stamp::of(&homes.agent.join("settings.json")), homes)
+    };
+    let config = launcher_config_path();
+    let stamp = Stamp::of(&config);
+    let key: HomesKey = (config, stamp, crate::launch::bundled_launcher());
+    let (read, homes) = memo(&HOMES, key.clone(), resolve);
+    if Stamp::of(&homes.agent.join("settings.json")) == read {
+        return homes;
+    }
+    *HOMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    memo(&HOMES, key, resolve).1
+}
+
+/// `slot`'s value while `key` is the one it had when `compute` last ran.
+fn memo<K: PartialEq, T: Clone>(
+    slot: &Mutex<Option<(K, T)>>,
+    key: K,
     compute: impl FnOnce() -> T,
 ) -> T {
-    let stamp = Stamp::of(path);
     let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, value)) = cached.as_ref()
-        && *at == stamp
+        && *at == key
     {
         return value.clone();
     }
     let value = compute();
-    *cached = Some((stamp, value.clone()));
+    *cached = Some((key, value.clone()));
     value
 }
 
@@ -157,21 +182,22 @@ fn resolve_homes_uncached() -> Homes {
 }
 
 /// gentle-pi `resolveGentlePiConfigHome` / `standaloneConfigHome`:
-/// `GENTLE_PI_CONFIG_HOME` wins; a self-contained install (the launcher the
-/// app runs, [`crate::launch::bundled_launcher`]) keeps it in
-/// `<prefix>/config/gentle-ai` (`bundledPiConfigDir`); an isolated
+/// `GENTLE_PI_CONFIG_HOME` wins; a self-contained install keeps it in its own
+/// folder ([`bundled_home`]), unless the agent dir's settings load another
+/// gentle-pi, whose config is in `~/.pi/gentle-ai`; an isolated
 /// `~/.gentle-shell/agent` keeps its config beside it; `--link` and custom
 /// homes share `~/.pi/gentle-ai`.
 fn config_home(agent: &Path, isolated: bool) -> PathBuf {
     if let Some(dir) = std::env::var_os("GENTLE_PI_CONFIG_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
-        .is_none_or(|bin| bin.is_empty())
-        .then(crate::launch::bundled_launcher)
-        .flatten();
-    if let Some(dir) = bundled.as_deref().and_then(bundled_config_home) {
-        return dir;
+    config_home_in(agent, isolated, bundled_home(), &home_dir())
+}
+
+fn config_home_in(agent: &Path, isolated: bool, bundled: Option<PathBuf>, home: &Path) -> PathBuf {
+    let shared = home.join(".pi").join("gentle-ai");
+    if let Some(dir) = bundled {
+        return if loads_npm_copy(agent) { shared } else { dir };
     }
     let parent = agent.parent();
     let beside = agent.file_name().is_some_and(|n| n == "agent")
@@ -180,8 +206,44 @@ fn config_home(agent: &Path, isolated: bool) -> PathBuf {
             .is_some_and(|n| n == ".gentle-shell");
     match parent {
         Some(parent) if isolated && beside => parent.join("gentle-ai"),
-        _ => home_dir().join(".pi").join("gentle-ai"),
+        _ => shared,
     }
+}
+
+/// The config folder of the self-contained install whose launcher the app
+/// runs ([`crate::launch::bundled_launcher`]): `bundledPiConfigDir`.
+fn bundled_home() -> Option<PathBuf> {
+    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
+        .is_none_or(|bin| bin.is_empty())
+        .then(crate::launch::bundled_launcher)
+        .flatten();
+    bundled.as_deref().and_then(bundled_config_home)
+}
+
+/// Whether the settings of `agent` load gentle-pi from npm, so the launcher
+/// doesn't load its own: its `findGentlePiDeclaration` and `decideTakeOver`.
+/// The first package that is gentle-pi says; for one in a folder the launcher
+/// loads its own instead. The same in every home mode.
+fn loads_npm_copy(agent: &Path) -> bool {
+    let settings = std::fs::read_to_string(agent.join("settings.json")).unwrap_or_default();
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+    let packages = settings["packages"].as_array().into_iter().flatten();
+    let sources = packages.filter_map(|package| package.as_str().or(package["source"].as_str()));
+    for source in sources {
+        if let Some(npm) = source.strip_prefix("npm:") {
+            if npm == "gentle-pi" || npm.starts_with("gentle-pi@") {
+                return true;
+            }
+        } else if !source.starts_with("git:") && !source.contains("://") {
+            let manifest = agent.join(source).join("package.json");
+            let manifest = std::fs::read_to_string(manifest).unwrap_or_default();
+            let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap_or_default();
+            if manifest["name"] == "gentle-pi" {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// `<prefix>/config/gentle-ai` for a self-contained install's launcher at
@@ -193,6 +255,8 @@ fn bundled_config_home(launcher: &Path) -> Option<PathBuf> {
 
 /// The marker a finished adoption leaves in the new config folder.
 const ADOPTED_MARKER: &str = ".adopted-standalone-config";
+const PROFILES_FILE: &str = "profiles.json";
+const PROFILES_KIND: &str = "gentle-pi.agent_model_profiles";
 
 /// Gentle Shell's self-contained install (4.7) keeps its config in
 /// `<prefix>/config/gentle-ai` and never reads the folder an older launcher
@@ -202,6 +266,11 @@ const ADOPTED_MARKER: &str = ".adopted-standalone-config";
 /// and the old folder is left as it was. Returns what was copied.
 pub fn adopt_standalone_config() -> std::io::Result<Vec<PathBuf>> {
     let homes = resolve_homes();
+    let shared = home_dir().join(".pi").join("gentle-ai");
+    if homes.config == shared && bundled_home().is_some() {
+        // Its gentle-pi is another, and that folder is everybody's.
+        return Ok(Vec::new());
+    }
     let legacy = homes.agent.parent().map(|parent| parent.join("gentle-ai"));
     match legacy {
         Some(legacy) if legacy != homes.config && legacy.is_dir() => {
@@ -213,13 +282,15 @@ pub fn adopt_standalone_config() -> std::io::Result<Vec<PathBuf>> {
 
 /// Copy into `target` every file of `legacy` it doesn't have yet, recursively
 /// (lock and temporary files skipped), once: a marker in `target` keeps a
-/// file the user later deletes from coming back.
+/// file the user later deletes from coming back. An empty seeded placeholder
+/// `profiles.json` at the root of `target` is replaced when `legacy` has
+/// real saved profiles.
 fn adopt_into(legacy: &Path, target: &Path) -> std::io::Result<Vec<PathBuf>> {
     if target.join(ADOPTED_MARKER).exists() {
         return Ok(Vec::new());
     }
     let mut copied = Vec::new();
-    copy_missing(legacy, target, &mut copied)?;
+    copy_missing(legacy, target, true, &mut copied)?;
     std::fs::write(
         target.join(ADOPTED_MARKER),
         format!("copied from {}\n", legacy.display()),
@@ -227,7 +298,12 @@ fn adopt_into(legacy: &Path, target: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(copied)
 }
 
-fn copy_missing(from: &Path, to: &Path, copied: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn copy_missing(
+    from: &Path,
+    to: &Path,
+    is_root: bool,
+    copied: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -239,14 +315,176 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut Vec<PathBuf>) -> std::io::R
         let (source, dest) = (entry.path(), to.join(&name));
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_missing(&source, &dest, copied)?;
-        } else if kind.is_file() && !dest.exists() {
-            // `fs::copy` keeps the permission bits (0600 policies stay private).
-            std::fs::copy(&source, &dest)?;
-            copied.push(dest);
+            copy_missing(&source, &dest, false, copied)?;
+        } else if kind.is_file() {
+            if !dest.exists() {
+                // `fs::copy` keeps the permission bits (0600 policies stay private).
+                std::fs::copy(&source, &dest)?;
+                copied.push(dest);
+            } else if is_root
+                && text == PROFILES_FILE
+                && let Some((expected_dest, source_bytes)) =
+                    seeded_profiles_replacement(&source, &dest)?
+            {
+                replace_file_atomically(&source, &dest, &expected_dest, &source_bytes)?;
+                copied.push(dest);
+            }
         }
     }
     Ok(())
+}
+
+fn is_valid_profiles_doc(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get("kind").and_then(|v| v.as_str()) == Some(PROFILES_KIND)
+        && obj.get("version").and_then(|v| v.as_f64()) == Some(1.0)
+        && obj
+            .get("profiles")
+            .is_some_and(serde_json::Value::is_object)
+}
+
+/// Whether `value` is an empty seeded bootstrap `profiles.json` (`profiles` is
+/// empty or only `{"current": {}}`, with no `active`, no non-empty `workflow`,
+/// and no unknown top-level keys).
+fn is_empty_seeded_profiles(value: &serde_json::Value) -> bool {
+    if !is_valid_profiles_doc(value) {
+        return false;
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for (key, val) in obj {
+        match key.as_str() {
+            "kind" | "version" => {}
+            "active" => {
+                if !val.is_null() {
+                    return false;
+                }
+            }
+            "workflow" => {
+                if !val.is_null() && !val.as_object().is_some_and(|w| w.is_empty()) {
+                    return false;
+                }
+            }
+            "profiles" => {
+                let Some(profiles) = val.as_object() else {
+                    return false;
+                };
+                let empty_or_current = profiles.is_empty()
+                    || (profiles.len() == 1
+                        && profiles
+                            .get("current")
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|c| c.is_empty()));
+                if !empty_or_current {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_valid_profile_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !matches!(name, "constructor" | "prototype")
+}
+
+/// Whether `value` is a valid `profiles.json` document containing at least one
+/// valid saved profile (either a non-`current` profile with a valid name and
+/// object value, or a `current` profile with routing or workflow settings).
+fn has_valid_saved_profiles(value: &serde_json::Value) -> bool {
+    if !is_valid_profiles_doc(value) {
+        return false;
+    }
+    let Some(profiles) = value["profiles"].as_object() else {
+        return false;
+    };
+    // Match gentle-core's normalize_workflow: unknown modes and defaults are discarded.
+    let current = &value["workflow"]["current"];
+    let current_has_workflow = match current["orchestratorMode"].as_str() {
+        Some("full-delegation") => true,
+        Some("organic") => current["controlledEngineering"].as_bool() == Some(true),
+        _ => false,
+    };
+    profiles.iter().any(|(name, config)| {
+        if !is_valid_profile_name(name) {
+            return false;
+        }
+        let Some(routing) = config.as_object() else {
+            return false;
+        };
+        name != "current" || !routing.is_empty() || current_has_workflow
+    })
+}
+
+fn seeded_profiles_replacement(
+    source: &Path,
+    dest: &Path,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    if !dest.symlink_metadata()?.is_file() {
+        return Ok(None);
+    }
+    let dest_bytes = std::fs::read(dest)?;
+    let Ok(dest_json) = serde_json::from_slice::<serde_json::Value>(&dest_bytes) else {
+        return Ok(None);
+    };
+    if !is_empty_seeded_profiles(&dest_json) {
+        return Ok(None);
+    }
+    let source_bytes = std::fs::read(source)?;
+    let Ok(source_json) = serde_json::from_slice::<serde_json::Value>(&source_bytes) else {
+        return Ok(None);
+    };
+    Ok(has_valid_saved_profiles(&source_json).then_some((dest_bytes, source_bytes)))
+}
+
+fn replace_file_atomically(
+    source: &Path,
+    dest: &Path,
+    expected_dest: &[u8],
+    source_bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(source_bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = std::fs::metadata(source) {
+            std::fs::set_permissions(&temp, meta.permissions())?;
+        }
+        if std::fs::read(dest)? != expected_dest {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "profiles.json changed during adoption",
+            ));
+        }
+        std::fs::rename(&temp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -292,6 +530,13 @@ struct Located {
 }
 
 fn locate(spec: &LaunchSpec) -> Located {
+    // Its paths are the backend's; one here by the same name is another's.
+    if spec.install_in_backend() {
+        return Located {
+            script: None,
+            root: None,
+        };
+    }
     if let Some(bundled) = &spec.bundled {
         return Located {
             script: None,
@@ -432,7 +677,22 @@ fn pi_package_with(
     pi_override: Option<OsString>,
     find_program: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
+    pi_package_with_candidates(spec, pi_override, find_program, |_| true)
+}
+
+fn pi_package_with_candidates(
+    spec: &LaunchSpec,
+    pi_override: Option<OsString>,
+    find_program: impl Fn(&str) -> Option<PathBuf>,
+    include_candidate: impl Fn(&Path) -> bool,
+) -> anyhow::Result<PathBuf> {
     let launcher = spec.launcher.display();
+    if spec.install_in_backend() {
+        return Err(anyhow::anyhow!(
+            "could not locate the Pi package: the launcher {launcher} is in the \
+             backend agents run in, not on this computer"
+        ));
+    }
     let own_pi_only = spec.bundled.is_some();
     if !own_pi_only && let Some(pi) = pi_override.filter(|pi| !pi.is_empty()) {
         // An override that names another Pi is never swapped for the adjacent one.
@@ -452,7 +712,7 @@ fn pi_package_with(
     let located = locate(spec);
     let mut tried = String::new();
     if let Some(root) = &located.root {
-        for candidate in pi_candidates(root) {
+        for candidate in pi_candidates(root).filter(|candidate| include_candidate(candidate)) {
             if candidate.join("dist").join("index.js").is_file() {
                 return Ok(candidate);
             }
@@ -483,11 +743,25 @@ fn pi_package_with(
              which is not in a gentle-pi package{path}",
             script.display()
         ),
-        (None, None) => anyhow::anyhow!(
-            "could not locate the Pi package: the launcher {launcher} is neither a \
-             link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
-             that runs it{path}"
-        ),
+        (None, None) => match missing_managed_files(&spec.launcher) {
+            // gentle-ai's own install, broken: say what is gone, not that
+            // the launcher is of a kind the app doesn't know.
+            Some(missing) => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is gentle-ai's \
+                 managed Gentle Shell install, which is missing {}; repair or reinstall it \
+                 from gentle-ai",
+                missing
+                    .iter()
+                    .map(|file| file.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is neither a \
+                 link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
+                 that runs it{path}"
+            ),
+        },
     })
 }
 
@@ -496,6 +770,19 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::time::{Duration, SystemTime};
+
+    /// Agents of this computer still open after the saved backend moves to a
+    /// WSL distro sign in with this computer's credentials, not the distro's.
+    #[test]
+    fn this_computers_homes_are_its_own_while_a_backends_are_read() {
+        let backend = backend_homes(PathBuf::from("distro/.pi/agent"));
+        use_backend_homes(Some(backend.clone()));
+        let (read, own) = (resolve_homes(), this_computer_homes());
+        use_backend_homes(None);
+        assert_eq!(read, backend);
+        assert_ne!(own, backend);
+        assert_eq!(own, resolve_homes());
+    }
 
     #[test]
     fn standalone_config_is_adopted_once_without_overwriting() {
@@ -532,6 +819,132 @@ mod tests {
     }
 
     #[test]
+    fn adoption_replaces_empty_seeded_profiles_with_legacy_profiles() {
+        let root = std::env::temp_dir().join(format!("gs-adopt-seeded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (legacy, target) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        let seeded =
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}}}"#;
+        let saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"fast","profiles":{"current":{},"fast":{"orchestrator":{"model":"openai/gpt-5"}}},"workflow":{"fast":{"orchestratorMode":"delegate"}}}"#;
+        std::fs::write(legacy.join("profiles.json"), saved).unwrap();
+        std::fs::write(target.join("profiles.json"), seeded).unwrap();
+
+        let copied = adopt_into(&legacy, &target).unwrap();
+        assert_eq!(copied, vec![target.join("profiles.json")]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("profiles.json")).unwrap(),
+            saved
+        );
+        // Second run is a no-op because the adoption marker is now written.
+        std::fs::write(target.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy, &target).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target.join("profiles.json")).unwrap(),
+            seeded
+        );
+        // A meaningful workflow alone is enough to preserve an otherwise empty current profile.
+        for (idx, saved) in [
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"full-delegation"}}}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"organic","controlledEngineering":true}}}"#,
+        ].into_iter().enumerate() {
+            let target = root.join(format!("workflow-{idx}"));
+            std::fs::create_dir(&target).unwrap();
+            let dest = target.join("profiles.json");
+            std::fs::write(legacy.join("profiles.json"), saved).unwrap();
+            std::fs::write(&dest, seeded).unwrap();
+            assert_eq!(adopt_into(&legacy, &target).unwrap(), [target.join("profiles.json")]);
+            assert_eq!(std::fs::read_to_string(dest).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adoption_keeps_non_empty_target_profiles_and_ignores_invalid_or_empty_legacy() {
+        let root = std::env::temp_dir().join(format!("gs-adopt-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seeded =
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}}}"#;
+        let saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"work","profiles":{"work":{"orchestrator":{"model":"anthropic/claude"}}}}"#;
+
+        // 1. Target already has real profiles: never overwritten.
+        let (legacy1, target1) = (root.join("old1"), root.join("new1"));
+        std::fs::create_dir_all(&legacy1).unwrap();
+        std::fs::create_dir_all(&target1).unwrap();
+        let target_saved = r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"active":"mine","profiles":{"mine":{}}}"#;
+        std::fs::write(legacy1.join("profiles.json"), saved).unwrap();
+        std::fs::write(target1.join("profiles.json"), target_saved).unwrap();
+        assert!(adopt_into(&legacy1, &target1).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target1.join("profiles.json")).unwrap(),
+            target_saved
+        );
+
+        // 2. Legacy is invalid JSON: empty seeded target is left intact.
+        let (legacy2, target2) = (root.join("old2"), root.join("new2"));
+        std::fs::create_dir_all(&legacy2).unwrap();
+        std::fs::create_dir_all(&target2).unwrap();
+        std::fs::write(legacy2.join("profiles.json"), "{broken").unwrap();
+        std::fs::write(target2.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy2, &target2).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target2.join("profiles.json")).unwrap(),
+            seeded
+        );
+
+        // 3. Legacy is also an empty seeded placeholder: not copied.
+        let (legacy3, target3) = (root.join("old3"), root.join("new3"));
+        std::fs::create_dir_all(&legacy3).unwrap();
+        std::fs::create_dir_all(&target3).unwrap();
+        std::fs::write(legacy3.join("profiles.json"), seeded).unwrap();
+        std::fs::write(target3.join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy3, &target3).unwrap().is_empty());
+
+        // 4. Nested backups/profiles.json is never replaced when already present.
+        let (legacy4, target4) = (root.join("old4"), root.join("new4"));
+        std::fs::create_dir_all(legacy4.join("backups")).unwrap();
+        std::fs::create_dir_all(target4.join("backups")).unwrap();
+        std::fs::write(legacy4.join("backups").join("profiles.json"), saved).unwrap();
+        std::fs::write(target4.join("backups").join("profiles.json"), seeded).unwrap();
+        assert!(adopt_into(&legacy4, &target4).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(target4.join("backups").join("profiles.json")).unwrap(),
+            seeded
+        );
+
+        // 5. Legacy with empty `profiles` and dangling `active` (or only invalid
+        //    profile entries) has no valid saved profiles and must not replace
+        //    the seeded destination.
+        for (idx, legacy_content) in [
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{},"active":"missing"}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"not-a-mode"}}}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"current":{}},"workflow":{"current":{"orchestratorMode":"organic"}}}"#,
+            r#"{"kind":"gentle-pi.agent_model_profiles","version":1,"profiles":{"bad name!":{"orchestrator":{"model":"openai/gpt-5"}},"work":"not-an-object"}}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (legacy_n, target_n) = (
+                root.join(format!("old_invalid_{idx}")),
+                root.join(format!("new_invalid_{idx}")),
+            );
+            std::fs::create_dir_all(&legacy_n).unwrap();
+            std::fs::create_dir_all(&target_n).unwrap();
+            std::fs::write(legacy_n.join("profiles.json"), legacy_content).unwrap();
+            std::fs::write(target_n.join("profiles.json"), seeded).unwrap();
+            assert!(adopt_into(&legacy_n, &target_n).unwrap().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(target_n.join("profiles.json")).unwrap(),
+                seeded
+            );
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn launcher_config_follows_gentle_shell_config_like_the_launcher() {
         let home = Path::new("/home/me");
         let default = PathBuf::from("/home/me/.gentle-shell/config.json");
@@ -554,6 +967,45 @@ mod tests {
             bundled_config_home(Path::new("/Local/gentle-shell/bin/gentle-shell.cmd")),
             Some(PathBuf::from("/Local/gentle-shell/config/gentle-ai"))
         );
+    }
+
+    /// The launcher of a self-contained install loads its own gentle-pi, but
+    /// not when the settings name the one of npm: that one keeps its config in
+    /// `~/.pi/gentle-ai`, whatever the home mode.
+    #[test]
+    fn a_bundled_install_that_loads_the_npm_copy_shares_its_config() {
+        let root = std::env::temp_dir().join(format!("gs-npm-copy-{}", std::process::id()));
+        let agent = root.join(".gentle-shell").join("agent");
+        std::fs::create_dir_all(root.join("checkout")).unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let manifest = root.join("checkout").join("package.json");
+        std::fs::write(manifest, r#"{"name": "gentle-pi"}"#).unwrap();
+        let own = root.join("prefix");
+        let shared = root.join(".pi").join("gentle-ai");
+        let local = "../../checkout";
+        for (packages, npm) in [
+            (r#"["npm:gentle-pi"]"#.to_string(), true),
+            (r#"["npm:other", "npm:gentle-pi@5.5.0"]"#.into(), true),
+            (r#"[{"source": "npm:gentle-pi@5.5.0"}]"#.into(), true),
+            (r#"["npm:gentle-pi-x", "npm:other"]"#.into(), false),
+            (r#"["git:github.com/x/gentle-pi"]"#.into(), false),
+            (r#"["https://github.com/x/gentle-pi"]"#.into(), false),
+            (format!(r#"["{local}", "npm:gentle-pi"]"#), false),
+            (format!(r#"["npm:gentle-pi", "{local}"]"#), true),
+            ("[]".into(), false),
+            ("not json".into(), false),
+        ] {
+            let settings = format!(r#"{{"packages": {packages}}}"#);
+            std::fs::write(agent.join("settings.json"), settings).unwrap();
+            for isolated in [true, false] {
+                let config = config_home_in(&agent, isolated, Some(own.clone()), &root);
+                assert_eq!(&config, if npm { &shared } else { &own }, "{packages}");
+            }
+        }
+        // Without settings it is its own.
+        std::fs::remove_file(agent.join("settings.json")).unwrap();
+        assert_eq!(config_home_in(&agent, false, Some(own.clone()), &root), own);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -596,23 +1048,23 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pi-rpc-homes-{}.json", std::process::id()));
         let slot = Mutex::new(None);
         let read = || std::fs::read_to_string(&path).ok();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
 
         std::fs::write(&path, "link").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // Same mtime and length: the cached resolution stands.
         std::fs::write(&path, "path").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // `gentle-shell home` rewrote it.
         set_mtime(&path, 2_000_001);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("path"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("path"));
 
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
     }
 
     /// `config.json` as `gentle-shell home` writes it: a `home` key, beside
@@ -935,6 +1387,31 @@ mod tests {
     }
 
     #[test]
+    fn production_resolves_pi_above_the_launcher_fixture() {
+        let root = scratch("ancestor-pi");
+        let fixture = root.join("fixture");
+        gentle_pi_at(&fixture.join("node_modules").join("gentle-pi"));
+        let shim = fixture.join("gentle-shell.ps1");
+        write(
+            &shim,
+            "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
+        );
+        let ancestor_pi = root.join("node_modules/@earendil-works/pi-coding-agent");
+        pi_at(&ancestor_pi);
+        let spec = path_spec(shim);
+        assert_eq!(
+            dunce::canonicalize(pi_without_overrides(&spec).unwrap()).unwrap(),
+            dunce::canonicalize(&ancestor_pi).unwrap()
+        );
+        let fixture = dunce::canonicalize(&fixture).unwrap();
+        assert!(
+            pi_package_with_candidates(&spec, None, |_| None, |path| path.starts_with(&fixture))
+                .is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_missing_pi_names_the_launcher_and_what_was_tried() {
         let root = scratch("missing");
         // Not a link nor a shim.
@@ -963,12 +1440,17 @@ mod tests {
             &shim,
             "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
         );
-        let error = pi_without_overrides(&path_spec(shim.clone()))
-            .unwrap_err()
-            .to_string();
+        let real = dunce::canonicalize(&root).unwrap();
+        let error = pi_package_with_candidates(
+            &path_spec(shim.clone()),
+            None,
+            |_| None,
+            |path| path.starts_with(&real),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains(&shim.display().to_string()), "{error}");
         assert!(error.contains("no pi on the PATH"), "{error}");
-        let real = dunce::canonicalize(&root).unwrap();
         for tried in [
             "node_modules/gentle-pi/node_modules/@earendil-works/pi-coding-agent",
             "node_modules/@earendil-works/pi-coding-agent",
@@ -1019,11 +1501,15 @@ mod tests {
             "@node \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
         );
         let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
         let found = |pi: Option<&str>, on_path: Option<&Path>| {
             let on_path = on_path.map(Path::to_path_buf);
-            pi_package_with(&spec, pi.map(OsString::from), move |name| {
-                (name == "pi").then(|| on_path.clone()).flatten()
-            })
+            pi_package_with_candidates(
+                &spec,
+                pi.map(OsString::from),
+                move |name| (name == "pi").then(|| on_path.clone()).flatten(),
+                |path| path.starts_with(&fixture),
+            )
             .map(|pi| real(&pi))
         };
 
@@ -1052,6 +1538,7 @@ mod tests {
                 node: root.join("node"),
                 package: package.clone(),
                 managed: false,
+                in_backend: false,
             }),
             ..spec.clone()
         };
@@ -1106,11 +1593,15 @@ mod tests {
         );
         write(&install.join("current-version"), "1.8.0\n");
         let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
         let found = |pi: Option<&Path>| {
             let on_path = launcher.clone();
-            pi_package_with(&spec, pi.map(|pi| pi.as_os_str().to_owned()), move |name| {
-                (name == "pi").then(|| on_path.clone())
-            })
+            pi_package_with_candidates(
+                &spec,
+                pi.map(|pi| pi.as_os_str().to_owned()),
+                move |name| (name == "pi").then(|| on_path.clone()),
+                |path| path.starts_with(&fixture),
+            )
             .map(|pi| real(&pi))
         };
 

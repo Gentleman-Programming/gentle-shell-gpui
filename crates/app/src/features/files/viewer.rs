@@ -9,7 +9,7 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -26,7 +26,9 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::component::text::{
+    FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState, TextViewStyle,
+};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -297,6 +299,20 @@ impl FileView {
         };
         this.load_there(false, window, cx);
         this
+    }
+
+    /// Why it shows none of its file, as its notice says it; `None` while it
+    /// shows it, reads it or offers to load it anyway.
+    pub fn refused(&self) -> Option<String> {
+        match &self.body {
+            Body::Notice {
+                title,
+                detail,
+                load_anyway: false,
+                ..
+            } => Some(format!("{title}: {detail}")),
+            _ => None,
+        }
     }
 
     /// Another machine's file read there off the UI thread, then shown.
@@ -1139,6 +1155,7 @@ impl FileView {
             .scrollable(true)
             .selectable(true)
             .stream_fade(false)
+            .style(TextViewStyle::default().table_cell(ui::prose_table_cell()))
             .image_source(move |uri| {
                 diagrams.image(uri).unwrap_or_else(|| {
                     if here {
@@ -1235,7 +1252,7 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
-        let action_count = 2
+        let action_count = 3
             + usize::from(edit.is_some())
             + usize::from(has_mode)
             + usize::from(diff_mode.is_some());
@@ -1488,8 +1505,9 @@ impl FileView {
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),
                 )
             })
-            // Another machine's file isn't one here to open.
+            // Another machine's file isn't one here to open or show.
             .when(self.machine_folder().is_none(), |d| {
+                let folder_path = path.clone();
                 d.child(
                     ActionButton::new("file-view-reveal")
                         .ghost()
@@ -1497,6 +1515,14 @@ impl FileView {
                         .icon(Icon::new(IconName::ExternalLink))
                         .tooltip(language::text(cx, "files.viewer.open_default"))
                         .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
+                )
+                .child(
+                    ActionButton::new("file-view-reveal-folder")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .tooltip(language::text(cx, super::tree::reveal_key()))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&folder_path))),
                 )
             })
             .child({
@@ -1875,7 +1901,11 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             Detail::Text(e.to_string()),
         )
     };
-    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    let mut file = open_without_waiting(path).map_err(unreadable)?;
+    // PR #1310, round 3: the kind is read off the opened handle, so a file
+    // that became a named pipe between a link's check and this read is
+    // refused here, and never waited for.
+    let meta = file.metadata().map_err(unreadable)?;
     if meta.is_dir() {
         return Err(Notice::new(
             IconName::FolderOpen,
@@ -1883,8 +1913,30 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             Detail::Text(path.display().to_string()),
         ));
     }
+    if !meta.is_file() {
+        return Err(unreadable(std::io::Error::other("not a regular file")));
+    }
     fits(meta.len(), preview::FILE, asked)?;
-    text_of(std::fs::read(path).map_err(unreadable)?)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    text_of(bytes)
+}
+
+/// The file opened for reading, waiting for no writer: a named pipe's
+/// open would block the UI thread until a writer comes.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Windows has no named pipes on the file system's paths.
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// A file of `len` bytes loads within `limits` (past the soft one only
@@ -2427,13 +2479,14 @@ fn pathspec(root: &Folder, abs: &Path, rel: &str) -> String {
     }
 }
 
-/// git's output for `args` in `root`, `None` when git failed; on another
-/// machine, the notice for why it couldn't be read there.
+/// git's output for `args` in `root`, `None` when git failed; the notice
+/// for why it couldn't be read when it was stopped or, on another machine,
+/// couldn't be read there.
 fn read(root: &Folder, args: &[&str]) -> Result<Option<String>, Notice> {
     git::read(root, args).map_err(unread)
 }
 
-/// Why a read on another machine shows nothing, as the pane says it.
+/// Why a read shows nothing, as the pane says it.
 fn unread(why: git::Unread) -> Notice {
     match why {
         git::Unread::Cut => Notice::new(
@@ -2441,10 +2494,25 @@ fn unread(why: git::Unread) -> Notice {
             "files.viewer.notice.too_large_diff",
             Detail::Key("files.viewer.notice.cut_on_machine"),
         ),
+        git::Unread::TooSlow => Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.diff_unreadable",
+            Detail::Key("files.viewer.notice.too_slow"),
+        ),
         git::Unread::Machine(why) => Notice::new(
             IconName::CircleAlert,
             "files.viewer.notice.diff_unreadable",
             Detail::Text(why),
+        ),
+        // Over the read cap, which is the patch's hard limit: refused as
+        // a patch over it is.
+        git::Unread::TooLarge(size) => Notice::too_large(
+            "files.viewer.notice.too_large_diff",
+            "files.viewer.notice.over_diff_before",
+            "files.viewer.notice.over_diff_after",
+            size,
+            preview::PATCH,
+            Fit::Refuse,
         ),
     }
 }
@@ -2573,6 +2641,29 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// PR #1310, round 3: the viewer reads a regular file only, off the
+    /// handle it opened, and waits for no writer: a named pipe is refused
+    /// on the UI thread without blocking the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_unreadable_and_never_blocks_the_read() {
+        let dir = temp_dir("pipe");
+        let pipe = dir.join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // Safety: `name` is a valid path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sent, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(read_text(&pipe, false));
+        });
+        let answer = answers.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&answer, Ok(Err(notice)) if notice.title == "files.viewer.notice.unreadable"),
+            "{answer:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     const MODIFIED: &str = "diff --git a/src/lib.rs b/src/lib.rs

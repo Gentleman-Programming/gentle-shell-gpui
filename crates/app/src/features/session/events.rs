@@ -7,6 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopMethod, DesktopRecord, DesktopRpcError, decode_widget};
+use pi_rpc::extensions::{MODELS_RELOAD_WIDGET, RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
@@ -30,7 +31,7 @@ impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
     /// repaint at once (tests feed batches this way).
     #[cfg(test)]
-    pub(super) fn handle_batch(
+    pub(crate) fn handle_batch(
         &mut self,
         batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
@@ -60,12 +61,8 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_if_due(window, cx) {
                 // The rest of the batch belongs to the backend being replaced.
-                self.restart_backend(window, cx);
                 break;
             }
         }
@@ -75,8 +72,14 @@ impl SessionView {
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match incoming {
-            Incoming::Event(event) => self.handle_event(&event, window, cx),
-            Incoming::Ui(request) => self.handle_ui(request, window, cx),
+            Incoming::Event(event) => {
+                self.handle_event(&event, window, cx);
+                self.tell_letters(&event, cx);
+            }
+            Incoming::Ui(request) => {
+                self.handle_ui(request, window, cx);
+                self.tell_launched(cx);
+            }
             Incoming::Stderr(line) => {
                 if self.backend.stderr.len() == STDERR_LINES {
                     self.backend.stderr.pop_front();
@@ -84,16 +87,37 @@ impl SessionView {
                 self.backend.stderr.push_back(line);
             }
             Incoming::Exited(code) => {
+                self.hold_unseen_queue();
                 self.backend.status = BackendStatus::Exited(code);
+                self.identity.backend_gone();
+                self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
+                self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
+                self.give_back_held(cx);
             }
         }
+    }
+
+    /// Pi emits no event when the session's model changes (an extension
+    /// fallback calling `setModel` only records it in the session); the next
+    /// assistant message names the model that answered. Another one means
+    /// the model chip's state is stale, so `get_state` is read again.
+    fn message_from_another_model(&self, message: &Value) -> bool {
+        let Some(current) = self.models.current.as_ref() else {
+            return false;
+        };
+        message["provider"]
+            .as_str()
+            .is_some_and(|provider| provider != current.provider)
+            || message["model"]
+                .as_str()
+                .is_some_and(|model| model != current.id)
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -128,7 +152,9 @@ impl SessionView {
             }
             effects
         };
+        self.extension.live |= event["type"] != pi_rpc::remote::SNAPSHOT;
         match event["type"].as_str() {
+            Some("agent_start") => self.interrupted = false,
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
@@ -161,11 +187,24 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
+            // Its server found out more of them.
+            Some("available_models_changed") => self.refresh_models(cx),
             Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            // As a snapshot does for the agent behind it, but what the tab
+            // shows stays. It marks the tab `live`: a question that follows
+            // is one this agent just asked.
+            Some(pi_rpc::remote::AGENT_REPLACED) => {
+                // Its server lists the agent before it says this.
+                self.sync_agent(cx);
+                self.reset_desktop_channel();
+                self.permission.reset(self.desktop.session());
+                self.refresh_commands(cx);
+            }
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
-                    self.extension.dialogs.remove(index);
+                    let closed = self.extension.dialogs.remove(index);
+                    self.dialog_closed(closed);
                     if index == 0 {
                         self.prepare_dialog(window, cx);
                     }
@@ -186,6 +225,12 @@ impl SessionView {
             }
             Some("thinking_level_changed") => {
                 self.models.thinking = event["level"].as_str().unwrap_or("off").to_string();
+            }
+            Some("message_start" | "message_end")
+                if event["message"]["role"] == "assistant"
+                    && self.message_from_another_model(&event["message"]) =>
+            {
+                self.refresh_model(cx);
             }
             Some("bash_execution_update") => {
                 if let (Some(index), Some(delta)) = (self.active_shell, event["delta"].as_str()) {
@@ -244,9 +289,12 @@ impl SessionView {
             self.bound_live_history(cx);
             self.activity.phase = None;
             self.activity.queue.clear();
+            self.desktop.set_turn_ended();
+            self.live.unseen = None;
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
+                self.identity.finished();
                 cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
                 crate::features::alerts::fire(
@@ -275,18 +323,23 @@ impl SessionView {
         if request.method.is_dialog() {
             if let Some(timeout) = request.timeout {
                 let id = request.id.clone();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(timeout))
                         .await;
-                    let _ = this.update(cx, |this, cx| {
-                        let open = this.extension.dialogs.len();
-                        this.extension.dialogs.retain(|d| d.id != id);
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let front = this.extension.dialogs.front().is_some_and(|d| d.id == id);
+                        let mut dialogs = this.extension.dialogs.iter();
+                        let at = dialogs.position(|d| d.id == id);
+                        let closed = at.and_then(|at| this.extension.dialogs.remove(at));
+                        let expired = closed.is_some();
+                        this.dialog_closed(closed);
                         // Unanswered: Pi resolved it, and the devices hear so.
-                        if this.extension.dialogs.len() < open
-                            && let Some(link) = this.link()
-                        {
+                        if expired && let Some(link) = this.link() {
                             link.expire_ui(&id);
+                        }
+                        if front && expired {
+                            this.prepare_dialog(window, cx);
                         }
                         this.sync_chrome(cx);
                         cx.notify();
@@ -300,12 +353,26 @@ impl SessionView {
                 window.is_window_active(),
                 cx,
             );
+            // Its server says since when the first one waits, not the others.
+            let waited = !self.extension.live && self.follows_a_server();
+            let asked_before = self.extension.asked_before.remove(&request.id);
+            let asked_before = asked_before.or_else(|| {
+                let listed = (waited && first).then(|| self.listed_waiting_since(cx));
+                Some((listed.flatten()?, true))
+            });
+            let (asked_at, known) =
+                asked_before.unwrap_or_else(|| (super::agents::now_ms(), !waited));
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,
+                asked_at,
+                known,
             });
             if first {
-                if window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx) {
+                if window.focused(cx).is_some()
+                    && !self.focus_handle.contains_focused(window, cx)
+                    && !self.told_by_command_center(cx)
+                {
                     // Tab titles, including restored ones, can be the first prompt.
                     let name = if let Some(at) = &self.remote {
                         format!("{} · {}", at.session, at.machine_name)
@@ -362,17 +429,43 @@ impl SessionView {
                     }
                 }
             }
-            UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {
-                Some(text) => {
-                    if key == "gentle:mode" {
-                        self.mode = gentle_core::gentle_state::PermissionMode::from_status(&text);
+            UiMethod::SetStatus { key, text } => {
+                let text = text.filter(|t| !t.trim().is_empty());
+                // The permission mode decides things, so it is read exactly
+                // as sent: cleaning never turns another text into a mode.
+                if key == "gentle:mode"
+                    && let Some(text) = &text
+                {
+                    self.mode = gentle_core::gentle_state::PermissionMode::from_status(text);
+                }
+                // TUI-oriented agents color their status: what is shown is
+                // plain text, and one with nothing but styling is none.
+                match text
+                    .map(|t| gentle_core::text::plain(&t))
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    Some(text) => {
+                        self.extension.statuses.insert(key, text);
                     }
-                    self.extension.statuses.insert(key, text);
+                    None => {
+                        self.extension.statuses.remove(&key);
+                    }
                 }
-                None => {
-                    self.extension.statuses.remove(&key);
+            }
+            UiMethod::SetWidget { ref key, .. } if key == RUN_AGENTS_WIDGET => {
+                if let Some(told) = RunAgents::told(&request.method) {
+                    self.activity.run_agents = told;
                 }
-            },
+            }
+            UiMethod::SetWidget {
+                ref key, ref lines, ..
+            } if key == MODELS_RELOAD_WIDGET => {
+                if let Some([id, result]) = lines.as_deref()
+                    && let Ok(id) = id.parse()
+                {
+                    self.models_reload_answered(id, result, cx);
+                }
+            }
             UiMethod::SetWidget { key, lines, .. } => {
                 let lines = lines.filter(|l| !l.is_empty());
                 if key == gentle_core::genui::OUTCOME_WIDGET {
@@ -432,7 +525,13 @@ impl SessionView {
             _ => true,
         };
         let pending = self.desktop.session().pending().map(|(_, method)| method);
-        match route_desktop_widget(&decoded, pending) {
+        // Whoever's request is pending, a late first status is the voice's.
+        let route = if self.desktop.voice().answers_late(&decoded) {
+            DesktopRoute::Voice
+        } else {
+            route_desktop_widget(&decoded, pending)
+        };
+        match route {
             DesktopRoute::Permission => {
                 // Capture the intent before the slice consumes it, so a server
                 // `unsupported_method` can still fall back to the legacy
@@ -498,6 +597,10 @@ impl SessionView {
                         }
                     }
                     _ => self.apply_supervision(applied, cx),
+                }
+                // Read from outside its tab, it has no timer to look again.
+                if self.agents_panel.read_outside.is_some() {
+                    self.sync_subagent_thread(cx);
                 }
                 self.sync_supervision(cx);
                 self.sync_design(cx);
@@ -697,9 +800,27 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
+    /// The feed may keep on record what the `closed` dialog asked.
+    fn dialog_closed(&mut self, closed: Option<Dialog>) {
+        let Some(closed) = closed else {
+            return;
+        };
+        if let UiMethod::Select { title, .. }
+        | UiMethod::Confirm { title, .. }
+        | UiMethod::Input { title, .. }
+        | UiMethod::Editor { title, .. } = &closed.method
+        {
+            self.desktop.sections_mut().dialog_closed(title);
+        }
+    }
+
     /// Initialize even off screen, but only move the keyboard within this
     /// session. Explicitly revealing the pane focuses the same target later.
     fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension.dialogs.is_empty() && self.desktop.sections().question_pending() {
+            self.desktop.sections_mut().restart_grace();
+            self.mention_after_grace(cx);
+        }
         let field = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => Some((None, placeholder.clone())),
             Some(UiMethod::Editor { prefill, .. }) => Some((prefill.clone(), None)),
@@ -733,6 +854,35 @@ impl SessionView {
         self.answer_dialog_at(0, answer, window, cx);
     }
 
+    /// Answer the question `id` ([`Self::question`]) if it is still the one in
+    /// front and `answer` fits it. Otherwise, or when the backend can't take
+    /// the answer, nothing changes and it returns false.
+    pub(crate) fn answer_question(
+        &mut self,
+        id: &str,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let fits = self
+            .extension
+            .dialogs
+            .front()
+            .is_some_and(|dialog| dialog.id == id && dialog.method.accepts(&answer));
+        let delivered = fits
+            && self
+                .link()
+                .is_some_and(|link| link.respond_ui(id, answer).is_ok());
+        if delivered {
+            let closed = self.extension.dialogs.pop_front();
+            self.dialog_closed(closed);
+            self.prepare_dialog(window, cx);
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+        delivered
+    }
+
     fn answer_dialog_at(
         &mut self,
         index: usize,
@@ -749,6 +899,7 @@ impl SessionView {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
+        self.dialog_closed(Some(dialog));
         if index == 0 {
             self.prepare_dialog(window, cx);
         }
@@ -926,7 +1077,7 @@ impl SessionView {
             // the conversation for the agent.
             DiagramEvent::Send(command) => {
                 let surface = surface.clone();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, _, cx| {
                     surface.sent(result, cx);
                 });
             }
@@ -950,15 +1101,14 @@ impl SessionView {
                 cx.notify();
             }
             DiagramEvent::Request(command) => {
-                let this = cx.entity().downgrade();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, this, cx| {
                     let note = match result {
                         Ok(()) => {
                             Notification::success(language::text(cx, "session.events.docs_asked"))
                         }
                         Err(error) => Notification::warning(error),
                     };
-                    let _ = this.update(cx, |this, cx| this.toast(note, cx));
+                    this.toast(note, cx);
                 });
             }
             DiagramEvent::OpenRef(code_ref) => {
@@ -1043,10 +1193,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let command = self.genui.insert_command(template);
-        let this = cx.entity().downgrade();
-        self.run_extension_command(command, cx, move |result, cx| {
+        self.run_extension_command(command, cx, |result, this, cx| {
             if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| this.toast(Notification::warning(error), cx));
+                this.toast(Notification::warning(error), cx);
             }
         });
     }
@@ -1240,9 +1389,18 @@ impl TurnActivity {
 }
 
 /// The text a shell tool's result carries: the command's output.
-fn tool_output(event: &Value) -> String {
+pub(super) fn tool_output(event: &Value) -> String {
+    let mut out = content_text(&event["result"]["content"]);
+    if let Some(output) = event["result"]["output"].as_str() {
+        out.push_str(output);
+    }
+    out
+}
+
+/// The text a message or a result holds, whole or in parts.
+pub(super) fn content_text(content: &Value) -> String {
     let mut out = String::new();
-    match &event["result"]["content"] {
+    match content {
         serde_json::Value::Array(parts) => {
             for part in parts {
                 if let Some(text) = part["text"].as_str() {
@@ -1253,9 +1411,6 @@ fn tool_output(event: &Value) -> String {
         }
         serde_json::Value::String(text) => out.push_str(text),
         _ => {}
-    }
-    if let Some(output) = event["result"]["output"].as_str() {
-        out.push_str(output);
     }
     out
 }

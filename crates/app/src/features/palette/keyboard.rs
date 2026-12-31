@@ -4,7 +4,41 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 
-use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView};
+use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView, Renaming};
+
+/// The keys that forget the selected recent folder: ⌘⇧⌫ on macOS,
+/// Ctrl+Shift+Backspace elsewhere. Shift keeps them clear of the search
+/// field's own ⌘⌫ / Ctrl+⌫ (delete to the line or word start).
+const FORGET_FOLDER: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-backspace"
+} else {
+    "ctrl-shift-backspace"
+};
+
+fn forget_folder_keystroke() -> Keystroke {
+    Keystroke::parse(FORGET_FOLDER).expect("a valid keystroke")
+}
+
+/// [`FORGET_FOLDER`] as one text (`⇧⌘⌫`, `Ctrl+Shift+Backspace`), for the
+/// tooltip of the row's X.
+pub(super) fn forget_folder_keys() -> String {
+    gpui_kit::component::kbd::Kbd::format(&forget_folder_keystroke())
+}
+
+/// [`FORGET_FOLDER`] as footer key caps, one per key: ⇧ ⌘ ⌫ on a Mac,
+/// Ctrl Shift Backspace elsewhere.
+pub(super) fn forget_folder_caps() -> Vec<SharedString> {
+    let keys = forget_folder_keys();
+    if cfg!(target_os = "macos") {
+        keys.chars()
+            .map(|c| SharedString::from(c.to_string()))
+            .collect()
+    } else {
+        keys.split('+')
+            .map(|cap| SharedString::from(cap.to_owned()))
+            .collect()
+    }
+}
 
 impl PaletteView {
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -31,6 +65,22 @@ impl PaletteView {
         }
     }
 
+    /// What ⌘⇧⌫ (Ctrl+Shift+Backspace elsewhere) does: forget the selected
+    /// recent folder, as its X does, and keep the switcher open. False when
+    /// the selected row is no recent folder, so the key goes on to the query.
+    fn forget_selected_folder(&mut self, cx: &mut Context<Self>) -> bool {
+        let last = self.rows.len().saturating_sub(1);
+        let Some(PaletteAction::OpenFolder(folder)) = self
+            .rows
+            .get(self.selected.min(last))
+            .map(|row| row.action.clone())
+        else {
+            return false;
+        };
+        self.forget_folder(folder, cx);
+        true
+    }
+
     fn cycle_category(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let len = CATEGORIES.len();
         let index = CATEGORIES
@@ -45,44 +95,35 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(name) = self
-            .workspaces
-            .iter()
-            .find(|w| w.index == index)
-            .map(|w| w.name.clone())
-        else {
+    pub(super) fn start_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.workspaces.iter().find(|w| w.id == id) else {
             return;
         };
-        let state = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        state.update(cx, |state, cx| {
+        let from = row.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(from.clone()));
+        input.update(cx, |state, cx| {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.renaming = Some((index, state));
+        self.renaming = Some(Renaming { id, from, input });
         cx.notify();
     }
 
     fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((index, state)) = self.renaming.take() else {
+        let Some(Renaming { id, from, input }) = self.renaming.take() else {
             return;
         };
-        let name = state.read(cx).value().trim().to_string();
-        if commit && !name.is_empty() {
-            if let Some(row) = self.workspaces.iter_mut().find(|w| w.index == index) {
-                row.name = name.clone();
-            }
-            self.refresh_rows(cx);
+        let typed = input.read(cx).value();
+        let name = typed.trim();
+        // An untouched field renames nothing: the workspace may have got
+        // another name since it opened.
+        if commit && !name.is_empty() && typed != from {
             cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
-                index,
-                name,
+                id,
+                name: name.to_string(),
             }));
         }
+        cx.emit(PaletteEvent::RenameClosed);
         self.query.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -122,6 +163,11 @@ impl PaletteView {
             "p" if modifiers.control && !renaming => self.move_selection(-1, cx),
             "n" if modifiers.control && !renaming => self.move_selection(1, cx),
             "tab" if !renaming => self.cycle_category(!modifiers.shift, window, cx),
+            // Plain Backspace and Delete keep editing the query.
+            "backspace"
+                if !renaming
+                    && modifiers == forget_folder_keystroke().modifiers
+                    && self.forget_selected_folder(cx) => {}
             // With a query typed, ←/→ keep moving the caret; Tab still switches.
             "left" | "right"
                 if !renaming && !modifiers.modified() && self.query.read(cx).value().is_empty() =>

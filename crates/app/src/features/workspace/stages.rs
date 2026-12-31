@@ -103,6 +103,16 @@ impl Stage {
     }
 }
 
+/// What `gentle-browser` answers where no page can run inside the app
+/// ([`external::window_on_wayland`]).
+const CANT_RUN_PAGES: &str = "the in-app browser can't run here: it needs X11 and the app's \
+     window is on Wayland, so gentle-browser can't open or drive pages";
+
+/// The same, for a page that went to the user's browser instead.
+const OPENED_OUTSIDE: &str = "the in-app browser can't run here: it needs X11 and the app's \
+     window is on Wayland. The page was sent to the user's own browser instead, where \
+     gentle-browser can't read or drive it; don't open it again";
+
 /// A URL without its scheme, for status lines.
 fn address(url: &str) -> String {
     url.trim_start_matches("http://")
@@ -122,10 +132,21 @@ impl Workspace {
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
+    /// The card that shows `url` to the user. One in the split of a tab isn't
+    /// on the Command center, which stays: the page gets a card beside it.
+    fn stage_in_sight(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stages
+            .iter()
+            .filter(|stage| self.home.is_none() || stage.panel.read(cx).pane().is_none())
+            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
     /// Show a page in its own card. `reveal` is false for pages an agent
     /// opened (a dev server's URL, `gentle-open`): those wait in the tray. A
     /// page that is already open (the design canvas too) reuses its card;
-    /// a web page reloads.
+    /// a web page reloads. Where no card can show a page
+    /// ([`external::window_on_wayland`]), `reveal` opens it outside the app.
     pub(super) fn open_web(
         &mut self,
         url: String,
@@ -134,13 +155,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, entity)) = self.stage_for(&url, cx) {
+        let found = if reveal {
+            self.stage_in_sight(&url, cx)
+        } else {
+            self.stage_for(&url, cx)
+        };
+        if let Some((id, entity)) = found {
             if !entity.read(cx).is_design() {
                 entity.update(cx, |panel, cx| panel.navigate(url, None, cx));
             }
             if reveal {
                 self.set_stage_shown(id, true, window, cx);
             }
+            return;
+        }
+        if reveal && external::window_on_wayland(cx) {
+            self.open_outside(url, false, cx);
             return;
         }
         let panel = cx.new(|cx| BrowserPanel::new(url, None, cx));
@@ -177,7 +207,10 @@ impl Workspace {
     /// Gentle Design's canvas: kept in the tray when it opens, reloaded in
     /// place when it refreshes, removed when it stops. On **In my browser**
     /// each new open opens it in the browser outside the app (the page then
-    /// reloads itself), a refresh opens nothing ([`opens_outside`]).
+    /// reloads itself), a refresh opens nothing ([`opens_outside`]). A design
+    /// card left in the tray from before (opened while pages stayed inside)
+    /// gives way to that, so the choice holds; one the user is looking at or
+    /// an agent drives keeps the canvas.
     pub(super) fn show_design_canvas(
         &mut self,
         canvas: CanvasNotice,
@@ -209,17 +242,34 @@ impl Workspace {
         };
         // The design card, or a card already showing the canvas's page
         // (`gentle-open` of its URL), which becomes the design card.
-        let card = self
+        let found = self
             .stages
             .iter()
-            .find_map(|stage| design(stage, cx))
-            .or_else(|| self.stage_for(&url, cx).map(|(_, panel)| panel));
+            .find(|stage| stage.panel.read(cx).is_design())
+            .map(|stage| (stage.id, stage.panel.clone()))
+            .or_else(|| self.stage_for(&url, cx));
+        let outside = external::agent_pages(cx).outside();
+        let card = match found {
+            Some((id, panel))
+                if outside
+                    && opens_outside(&canvas)
+                    && !panel.read(cx).is_driven()
+                    && self
+                        .stages
+                        .iter()
+                        .any(|stage| stage.id == id && !stage.shown) =>
+            {
+                self.remove_stage(id, window, cx);
+                None
+            }
+            found => found.map(|(_, panel)| panel),
+        };
         let label = Some(language::text(cx, "workspace.browser.design_canvas"));
         match (card, canvas) {
             (Some(entity), CanvasNotice::Open { .. }) => {
                 entity.update(cx, |panel, cx| panel.navigate(url, label, cx))
             }
-            (None, canvas) if external::agent_pages(cx).outside() => {
+            (None, canvas) if outside => {
                 if opens_outside(&canvas)
                     && self.canvas_outside.opens(&url, std::time::Instant::now())
                 {
@@ -259,7 +309,7 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
+                        BrowserEvent::OpenAddress(url) => match this.stage_in_sight(url, cx) {
                             // Another card shows it: a blank card gives way,
                             // a page keeps its own.
                             Some((existing, _)) if existing != id => {
@@ -277,6 +327,18 @@ impl Workspace {
                                     }
                                 }
                                 this.set_stage_shown(existing, true, window, cx);
+                                // It opened outside: the blank card had the
+                                // keyboard and no other card takes it.
+                                if external::window_on_wayland(cx) {
+                                    this.focus_active(window, cx);
+                                }
+                            }
+                            // Only a blank card shows on Wayland: it gives
+                            // way to the browser its page opens in.
+                            _ if external::window_on_wayland(cx) => {
+                                this.remove_stage(id, window, cx);
+                                this.open_outside(url.clone(), false, cx);
+                                this.focus_active(window, cx);
                             }
                             _ => {
                                 panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
@@ -372,11 +434,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn maximized_browser(&self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
+    pub(super) fn maximized_browser(&mut self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
         let location = (self.current, self.tab().map(|t| t.id));
-        for stage in &self.stages {
+        for stage in &mut self.stages {
             if stage.shown && stage.panel.read(cx).is_maximized() {
                 if stage.maximized_in.is_some_and(|origin| origin != location) {
+                    // While the window draws, nobody is told that it changed.
+                    stage.maximized_in = None;
                     stage.panel.update(cx, |panel, cx| panel.restore(cx));
                 } else {
                     return Some(stage.panel.clone());
@@ -397,6 +461,13 @@ impl Workspace {
             return;
         };
         let panel = self.stages[index].panel.clone();
+        // Its card can't show the page: it opens outside, and the card stays
+        // in the tray. A blank card has only its address field to show.
+        if shown && external::window_on_wayland(cx) && !panel.read(cx).url().is_empty() {
+            let url = panel.read(cx).url().to_string();
+            self.open_outside(url, false, cx);
+            return;
+        }
         if !shown && panel.read(cx).is_maximized() {
             self.focus_active(window, cx);
         }
@@ -480,18 +551,6 @@ impl Workspace {
         })
     }
 
-    /// Whether a shown card fills the window, over the panes. A card docked
-    /// again keeps its maximized flag but draws in its column.
-    pub(super) fn card_maximized(&self, cx: &App) -> bool {
-        self.stages.iter().any(|stage| {
-            let panel = stage.panel.read(cx);
-            stage.shown
-                && !panel.responsive_suspended()
-                && panel.mode() == floating::Mode::Floating
-                && panel.is_maximized()
-        })
-    }
-
     /// A switcher command for the card it was opened on.
     pub(super) fn run_card_command(
         &mut self,
@@ -569,6 +628,17 @@ impl Workspace {
                     let _ = reply.send(answer);
                     return;
                 }
+                if external::window_on_wayland(cx) {
+                    let answer = match url.filter(|_| show) {
+                        Some(url) => {
+                            self.open_outside(url, false, cx);
+                            OPENED_OUTSIDE
+                        }
+                        None => CANT_RUN_PAGES,
+                    };
+                    let _ = reply.send(error("unsupported", answer));
+                    return;
+                }
                 let profile = profile.as_deref().map(Profile::parse);
                 let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
                 // No page by that name, but one already shows the URL (the
@@ -626,7 +696,9 @@ impl Workspace {
                         (id, panel)
                     }
                 };
-                if show {
+                // One in the split of a tab stays there: an agent doesn't take
+                // the user out of the Command center.
+                if show && (self.home.is_none() || panel.read(cx).pane().is_none()) {
                     self.set_stage_shown(id, true, window, cx);
                 }
                 let tab = self.tab_label(id, cx);
@@ -662,12 +734,22 @@ impl Workspace {
                         panel.update(cx, |panel, cx| panel.set_driven(false, cx));
                         let _ = reply.send(ok(json!({ "released": tab })));
                     }
+                    _ if external::window_on_wayland(cx) => {
+                        let _ = reply.send(error("unsupported", CANT_RUN_PAGES));
+                    }
                     op => {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
                         }
-                        // The user picks on a page they can see.
+                        // The user picks on a page they can see: one in the
+                        // split of a tab goes to it, and another one that
+                        // covers it goes back to its place.
                         if matches!(op, Op::Pick { .. }) {
+                            if let Some(over) = self.maximized_browser(cx)
+                                && over != panel
+                            {
+                                over.update(cx, |over, cx| over.restore(cx));
+                            }
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -690,7 +772,7 @@ impl Workspace {
     }
 
     /// A page by the name it was opened with, or its number in `tabs`.
-    fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+    pub(super) fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         let tab = tab.trim();
         self.stages
             .iter()
@@ -1239,7 +1321,8 @@ impl Workspace {
                     "browser-dock-divider",
                     cx,
                     move |this, at, cx| {
-                        this.browser_dock_drag = Some((at.x.as_f32(), width, room));
+                        let saved = card_layout(cx).dock_width;
+                        this.browser_dock_drag = Some((at.x.as_f32(), width, room, saved));
                         cx.notify();
                     },
                 ))
@@ -1264,7 +1347,7 @@ impl Workspace {
     /// While the docked column's divider is dragged, a layer over the window
     /// follows the pointer; the width is saved when it is let go.
     pub(super) fn browser_dock_drag_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (start_x, start_width, room) = self.browser_dock_drag?;
+        let (start_x, start_width, room, start_saved) = self.browser_dock_drag?;
         Some(floating::pointer_layer(
             CursorStyle::ResizeLeftRight,
             cx,
@@ -1272,11 +1355,15 @@ impl Workspace {
             move |_, at, cx| {
                 // The column grows leftwards from the window's right edge.
                 let asked = start_width + start_x - at.x.as_f32();
-                if card_layout(cx).dock_width > start_width && asked >= start_width {
-                    return;
-                }
+                // Drawn narrower than saved, the column is at its widest for
+                // now: asking for at least that keeps the saved width.
+                let dock_width = if start_saved > start_width && asked >= start_width {
+                    start_saved
+                } else {
+                    floating::dock_width(asked, room)
+                };
                 let layout = CardLayout {
-                    dock_width: floating::dock_width(asked, room),
+                    dock_width,
                     ..card_layout(cx)
                 };
                 if layout != card_layout(cx) {
@@ -1694,6 +1781,12 @@ mod tests {
                     next_id: 1,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -1705,6 +1798,7 @@ mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    history_choices: Vec::new(),
                     sidebar_visible: false,
                     layout_profiles: crate::features::workspaces::LayoutProfiles::from_saved(
                         &crate::features::workspaces::SavedState {
@@ -1747,6 +1841,8 @@ mod tests {
                     leader: None,
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
+                    remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -1755,6 +1851,7 @@ mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),
@@ -2012,35 +2109,79 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
-    /// Toasts draw over the page; its native view would hide them, so it
-    /// hides while one is up and comes back when they are gone.
+    /// A page with the keyboard gives it back to where it was in the app when
+    /// the app is clicked, something covers the page, it hides or it goes;
+    /// covering a page without the keyboard moves nothing.
+    #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn a_toast_hides_the_page_under_it(cx: &mut TestAppContext) {
-        use super::super::view::tests::workspace_window;
-        use gpui_kit::VisualTestContext;
-        use gpui_kit::component::{WindowExt as _, notification::Notification};
+    fn a_page_gives_the_keyboard_back_to_the_app(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
 
-        let (workspace, mut cx) = workspace_window(cx);
-        let page = cx.update(|window, cx| {
-            workspace.update(cx, |ws, cx| {
-                ws.open_web("about:blank#toast".into(), None, true, window, cx);
-                ws.stage_for("about:blank#toast", cx).unwrap().1
+        let (mut cx, panel, _) = idle_page(cx);
+        let surface = panel.read_with(&cx, |panel, _| panel.surface().clone());
+        let app = cx.update(|window, cx| window.focused(cx).expect("the app has the keyboard"));
+        let host = |cx: &mut VisualTestContext| {
+            let page = cx.update(|window, cx| {
+                surface.update(cx, |surface, cx| surface.host_test_page(window, cx))
+            });
+            cx.run_until_parked();
+            page
+        };
+        let click_page = |cx: &mut VisualTestContext, page: &gpui_kit::FocusHandle| {
+            cx.update(|window, cx| window.focus(page, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.read(cx).has_keyboard(window, cx), "the page has it")
+            });
+        };
+        let given_back = |cx: &mut VisualTestContext, how: &str| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(
+                    app.is_focused(window),
+                    "{how}: {:?}",
+                    window.context_stack()
+                )
+            });
+        };
+        let cover = |cx: &mut VisualTestContext, covered| {
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| surface.set_covered(covered, cx));
+            })
+        };
+
+        let page = host(&mut cx);
+        cover(&mut cx, true);
+        given_back(&mut cx, "it never left");
+
+        click_page(&mut cx, &page);
+        let title_bar = gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.));
+        cx.simulate_mouse_down(title_bar, gpui_kit::MouseButton::Left, Modifiers::none());
+        given_back(&mut cx, "the app was clicked");
+
+        click_page(&mut cx, &page);
+        let inside = panel.read_with(&cx, |panel, _| panel.geometry.page.get().unwrap().center());
+        cx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(page.is_focused(window), "the page was clicked"));
+
+        click_page(&mut cx, &page);
+        cover(&mut cx, true);
+        given_back(&mut cx, "covered");
+
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.hide(cx)));
+        given_back(&mut cx, "hidden");
+
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.show(cx)));
+        cx.run_until_parked();
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_profile(gentle_core::browser::Profile::Private, cx)
             })
         });
-        let covered = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            page.read_with(cx, |p, cx| p.surface().read(cx).is_covered())
-        };
-        assert!(!covered(&mut cx), "nothing is over the page yet");
-        cx.update(|window, cx| {
-            window.push_notification(Notification::warning("Blocked: T12").autohide(false), cx)
-        });
-        assert!(covered(&mut cx), "the page must not draw over the toast");
-        cx.update(|window, cx| window.clear_notifications(cx));
-        // It still draws while it slides out.
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(2));
-        assert!(!covered(&mut cx), "the page comes back with the toast gone");
+        given_back(&mut cx, "started again in another profile");
     }
 
     /// Insertion order is deliberately the opposite of paint order: even a
@@ -2200,6 +2341,98 @@ mod tests {
             placed,
             "an idle page must not keep requesting frames"
         );
+    }
+
+    /// A toast is readable over a page it touches: it floats over it on
+    /// macOS, the page is clipped around it on Linux and hides on Windows.
+    /// The page is whole again when the toast leaves, and then idles.
+    #[gpui::test]
+    fn a_toast_hides_only_the_page_it_touches_and_only_on_windows(cx: &mut TestAppContext) {
+        use gpui_kit::component::{WindowExt as _, button::Button, notification::Notification};
+        use gpui_kit::{InteractiveElement as _, Modifiers, point, px};
+
+        let (mut cx, panel, placements) = idle_page(cx);
+        let under = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under_toasts.clone())
+        };
+        let count = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let shows = !cfg!(target_os = "windows");
+        let mode = |cx: &mut gpui_kit::VisualTestContext, mode| {
+            cx.update(|_, cx| panel.update(cx, |p, cx| p.set_mode(mode, cx)));
+            cx.run_until_parked();
+        };
+        mode(&mut cx, crate::shared::floating::Mode::Docked);
+        assert!(under(&mut cx).is_empty() && placements.get().1);
+
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let press = pressed.clone();
+        cx.update(|window, cx| {
+            window.push_notification(
+                Notification::warning("Blocked: T12")
+                    .title("Build")
+                    .action(move |_, _, _| {
+                        let press = press.clone();
+                        Button::new("toast-action")
+                            .label("Open")
+                            .debug_selector(|| "toast-action".into())
+                            .on_click(move |_, _, _| press.set(true))
+                    }),
+                cx,
+            )
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        let toasts = under(&mut cx);
+        assert_eq!(toasts.len(), 1, "the docked page is under the toast");
+        assert_eq!(placements.get().1, shows, "hidden only on Windows");
+        assert!(!panel.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
+        let card = toasts[0];
+        let action = cx
+            .debug_bounds("toast-action")
+            .expect("the action is drawn");
+        assert!(
+            card.contains(&action.origin) && card.contains(&action.bottom_right()),
+            "the hole holds the action: {card:?} {action:?}"
+        );
+        cx.simulate_click(action.center(), Modifiers::none());
+        assert!(pressed.get(), "the toast keeps its action");
+
+        // The close button sits at the card's top right, inside the hole.
+        let close = point(card.right() - px(22.), card.top() + px(22.));
+        cx.simulate_mouse_move(close, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(close, Modifiers::none());
+        // It still draws while it slides out.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(under(&mut cx).is_empty(), "the page is whole again");
+        assert_eq!(count(&mut cx), 0, "the close button closes the toast");
+        let before = placements.get().0;
+        assert!(placements.get().1);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            placements.get().0,
+            before,
+            "an idle page requests no frames"
+        );
+
+        // A floating card at the bottom right is clear of the toast.
+        mode(&mut cx, crate::shared::floating::Mode::Floating);
+        cx.update(|window, cx| {
+            window.push_notification(Notification::info("Copied").autohide(false), cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(
+            under(&mut cx).is_empty(),
+            "nothing touches the floating page"
+        );
+        assert!(placements.get().1, "and it stays visible on every system");
     }
 
     #[gpui::test]
@@ -3324,6 +3557,121 @@ mod tests {
         }
     }
 
+    /// A `gentle-browser` operation answered at once.
+    fn ask(
+        ws: &Entity<Workspace>,
+        op: serde_json::Value,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> serde_json::Value {
+        let (reply, answer) = std::sync::mpsc::channel();
+        ws.update_in(cx, |w, window, cx| w.browser_request(op, reply, window, cx));
+        cx.run_until_parked();
+        answer.try_recv().expect("an answer")
+    }
+
+    /// Issue #632: on native Wayland no card can show a page, so what the
+    /// user opens (a link, `/web`) goes to their browser and no card stays.
+    #[gpui::test]
+    fn on_wayland_a_page_the_user_opens_goes_to_their_browser(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        ws.update_in(&mut cx, |w, window, cx| {
+            w.open_web("https://example.com/docs".into(), None, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// New page still asks for the address; the page opens outside and its
+    /// blank card goes.
+    #[gpui::test]
+    fn on_wayland_a_typed_address_opens_outside_and_closes_the_blank_card(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        open_blank(&mut cx);
+        ws.read_with(&cx, |w, _| assert!(w.stages[0].shown));
+        cx.simulate_input("localhost:5173/app");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("http://localhost:5173/app")
+        );
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// Typing the address of a page waiting in the tray opens it outside
+    /// too, and the app gets the keyboard the blank card had.
+    #[gpui::test]
+    fn on_wayland_a_typed_address_of_a_tray_page_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        cx.update(|window, cx| gentle_open(&ws, CANVAS, window, cx));
+        open_blank(&mut cx);
+        cx.simulate_input(CANVAS);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(CANVAS));
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.stages.len(), 1);
+            assert!(!ws.stages[0].shown);
+            assert!(ws.focus.is_focused(window));
+        });
+    }
+
+    /// `gentle-browser open` leaves no card, and says the page is where the
+    /// agent can't drive it; one asked for out of sight opens nowhere.
+    #[gpui::test]
+    fn on_wayland_an_agents_open_goes_outside_and_says_so(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        let url = "https://example.com/";
+        let hidden = ask(
+            &ws,
+            json!({"op": "open", "url": url, "show": false}),
+            &mut cx,
+        );
+        assert_eq!(hidden["error"]["kind"], "unsupported");
+        assert_eq!(hidden["error"]["message"], super::CANT_RUN_PAGES);
+        assert_eq!(cx.opened_url(), None);
+        let shown = ask(
+            &ws,
+            json!({"op": "open", "url": url, "name": "docs"}),
+            &mut cx,
+        );
+        assert_eq!(shown["error"]["kind"], "unsupported");
+        assert_eq!(shown["error"]["message"], super::OPENED_OUTSIDE);
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// A page an agent left in the tray waits there as anywhere; showing it
+    /// opens the browser, never its card, and no agent can drive it.
+    #[gpui::test]
+    fn on_wayland_a_page_in_the_tray_opens_outside_when_shown(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        let url = "http://localhost:3000/";
+        cx.update(|window, cx| gentle_open(&ws, url, window, cx));
+        for op in ["snapshot", "pick"] {
+            let answer = ask(&ws, json!({"op": op, "tab": "1"}), &mut cx);
+            assert_eq!(answer["error"]["kind"], "unsupported", "{op}");
+        }
+        assert_eq!(cx.opened_url(), None);
+        click(&mut cx, "pages-tray");
+        click(&mut cx, "page-row-1");
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        ws.read_with(&cx, |w, cx| {
+            assert_eq!(w.stages.len(), 1);
+            assert!(!w.stages[0].shown);
+            assert!(!w.stages[0].panel.read(cx).is_driven());
+        });
+    }
+
     fn canvas_opened(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
         let notice = CanvasNotice::Open {
             url: CANVAS.into(),
@@ -3457,6 +3805,59 @@ mod tests {
         });
     }
 
+    /// "In my browser" chosen after a design card was left in the tray: the
+    /// next open of the canvas goes to the browser and the card goes away,
+    /// instead of keeping every later canvas (and its web process) inside.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_left_in_the_tray_gives_way(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            let refresh = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: true,
+            };
+            workspace.update(cx, |w, cx| w.show_design_canvas(refresh, 1, window, cx));
+            assert_eq!(
+                workspace.read(cx).stages.len(),
+                1,
+                "a refresh opens nothing"
+            );
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert!(workspace.stages.is_empty());
+            assert!(workspace.opened_outside.contains(CANVAS));
+        });
+    }
+
+    /// A design card on screen, or one an agent drives, keeps the canvas on
+    /// "In my browser": nobody loses the page they are looking at or using.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_in_use_keeps_the_canvas(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, true, window, cx));
+            canvas_opened(workspace, window, cx);
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, false, window, cx));
+            let (reply, _answer) = std::sync::mpsc::channel();
+            let op = serde_json::json!({"op": "open", "url": CANVAS, "show": false});
+            workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+            assert!(!workspace.read(cx).stages[0].shown);
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert!(workspace.stages[0].panel.read(cx).is_design());
+            assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
     /// "In my browser": the open, the closed tab's open again, a refresh and
     /// the two reports of one open, as `show_design_canvas` decides them
     /// before starting the browser.
@@ -3486,5 +3887,99 @@ mod tests {
         assert!(opens(reopen(), second * 20));
         assert!(opens(open(), second * 30));
         assert!(!opens(CanvasNotice::Stopped, second * 40));
+    }
+
+    /// Issue #1082: dragging the docked column's divider leftwards widens it
+    /// for the whole drag, not just its first step; while the Files sidebar
+    /// squeezes it, a drag keeps the wider saved width for when room is back.
+    #[gpui::test]
+    fn browser_dock_divider_widens_for_the_whole_drag(cx: &mut TestAppContext) {
+        use super::super::view::tests::isolated;
+        use super::{card_layout, set_card_layout};
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+
+        // Ending a drag saves the layout to settings.json.
+        if isolated(
+            "features::workspace::stages::tests::browser_dock_divider_widens_for_the_whole_drag",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| {
+                crate::features::files::FileTreeView::new(std::env::temp_dir(), window, cx)
+            });
+            let mut layout = card_layout(cx);
+            layout.docked = true;
+            layout.dock_width = 600.;
+            set_card_layout(layout, false, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.sidebar = Some(tree);
+                ws.open_web("about:blank#dock".into(), None, true, window, cx);
+            });
+        });
+        let column = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                workspace.read(cx).browser_dock_room.get().1
+            })
+        };
+        let saved = |cx: &mut VisualTestContext| cx.update(|_, cx| card_layout(cx).dock_width);
+        let toggle_files = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.toggle_sidebar(window, cx);
+                    // Skip the slide: the test checks where it lands.
+                    ws.files_sidebar_motion
+                        .advance(std::time::Instant::now(), true);
+                })
+            })
+        };
+        // Moves the divider by each step in turn (negative: leftwards, wider).
+        let drag = |cx: &mut VisualTestContext, steps: &[f32]| {
+            let card = cx.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.stages[0].panel.read(cx).geometry.card.get().unwrap()
+            });
+            let mut at = point(card.left() - px(3.), card.center().y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            for step in steps {
+                at.x += px(*step);
+                cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+                cx.run_until_parked();
+            }
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            column(cx)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+
+        assert!(near(column(&mut cx), 600.));
+        let wide = drag(&mut cx, &[-40.; 5]);
+        assert!(near(wide, 800.), "every step widens: {wide}");
+
+        toggle_files(&mut cx);
+        let squeezed = column(&mut cx);
+        assert!(
+            squeezed < wide,
+            "the sidebar squeezes the column: {squeezed}"
+        );
+        // At its widest for now: asking for more, or narrowing and coming
+        // back, keeps the saved width.
+        assert!(near(drag(&mut cx, &[-40.; 3]), squeezed));
+        assert!(near(drag(&mut cx, &[10., -10.]), squeezed));
+        assert!(near(saved(&mut cx), 800.), "saved: {}", saved(&mut cx));
+
+        toggle_files(&mut cx);
+        assert!(
+            near(column(&mut cx), 800.),
+            "the room is back, so is the width"
+        );
+        let wider = drag(&mut cx, &[-20.; 5]);
+        assert!(near(wider, 900.), "it still widens: {wider}");
+        assert!(near(drag(&mut cx, &[20.; 3]), 840.), "and narrows");
     }
 }

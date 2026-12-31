@@ -9,23 +9,40 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::DesktopMethod;
+use pi_rpc::remote::relay::Agent;
 use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
+use gentle_core::agent_help::{Need, need};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::notices::Mark;
+use gentle_core::resources::Resource;
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
 mod agents_dock;
-mod attachments;
+pub(crate) mod attach;
+pub(crate) mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
+pub(crate) mod command_center;
 mod events;
 mod fork;
+mod held;
 mod history;
+mod identity;
 pub mod input_style;
 mod lifecycle;
+
+/// A conversation a tab's running backend had open at some moment: that
+/// backend, not kept alive, and the conversation and file it showed.
+pub(crate) struct RunningConversation {
+    pub(crate) file: PathBuf,
+    backend: state::WeakLink,
+    /// [`identity::Identity::shown`] then.
+    conversation: u64,
+}
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -34,6 +51,7 @@ pub(crate) struct InertTestBackend(pub std::rc::Rc<std::cell::Cell<usize>>);
 #[cfg(test)]
 impl Global for InertTestBackend {}
 
+pub(crate) mod message;
 mod reads;
 mod rpc;
 mod sleep;
@@ -42,11 +60,14 @@ mod submit;
 pub mod thinking_view;
 pub mod todo_style;
 mod view;
-mod voice;
+pub(crate) mod voice;
+pub(crate) use view::attach as attach_view;
 pub use view::todo_styles::{TodoBrief, tab_ring};
+pub(crate) use view::{prose, voice_confirm_card};
 #[cfg(test)]
-mod view_tests;
+pub(super) mod view_tests;
 
+pub(crate) use agents::now_ms;
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
 pub(crate) use reads::READ_DECIDE_WAIT;
@@ -54,7 +75,18 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [
+        Abort,
+        Stop,
+        ToggleAgents,
+        ToggleVoice,
+        DeleteToLineStart,
+        DeleteToLineEnd,
+        ClearComposer
+    ]
+);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -68,6 +100,11 @@ const TITLE_CHARS: usize = 48;
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
+    /// Sign in to this agent where the session runs, or install it there.
+    SignIn(Agent),
+    /// The composer's profile switch goes on in the Profiles screen, with
+    /// what it already read and asked.
+    ShowProfiles(Entity<crate::features::profiles::ProfilesView>),
     /// An extension's `notify`, for the window's notification center.
     /// Warnings and errors are also toasted by the tab itself.
     Notice {
@@ -75,7 +112,7 @@ pub enum SessionEvent {
         message: String,
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
-    /// [`SessionView::is_running`], [`SessionView::session_file`],
+    /// [`SessionView::is_running`], [`SessionView::question`], [`SessionView::session_file`],
     /// [`SessionView::conversation`], [`SessionView::cwd`] or
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
@@ -84,6 +121,30 @@ pub enum SessionEvent {
     /// the tab moves to the front when tabs are ordered by activity.
     /// Streaming output, failed sends and stopped turns don't emit it.
     Activity,
+    /// It wrote to one of its helpers or to another session, or got something
+    /// from them, now: nothing its history has says it.
+    Wrote(gentle_core::command_center::Letter),
+    /// Its conversation has a new message of the user now, wherever it was
+    /// written: nothing its history has says it.
+    UserWrote,
+    /// Its agent runs an `ssh` now: `to` this destination as written there, in a
+    /// command that names these `sessions` of a server, by their ids.
+    RanSsh {
+        to: String,
+        sessions: Vec<String>,
+    },
+    /// It is done with the `message` that the Command center gave it
+    /// ([`SessionView::send_message`]), or that it started with. `refused` is
+    /// why it didn't go, and then it goes back to where it was written;
+    /// none when it did, when it was no message for the agent, and when the
+    /// agent or its connection went before it answered.
+    Settled {
+        message: message::Message,
+        refused: Option<command_center::Refused>,
+    },
+    /// What came of the voice the Command center borrowed
+    /// ([`SessionView::lend_voice`]).
+    Dictated(voice::Dictated),
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -147,13 +208,27 @@ pub enum SessionEvent {
 #[derive(PartialEq)]
 struct Chrome {
     title: String,
+    agent: Option<Agent>,
     running: bool,
+    /// Or a prompt is on its way to its turn: the Command center says so.
+    busy: bool,
     needs_you: bool,
+    /// The question in front, by id: one can follow another with
+    /// `needs_you` unchanged.
+    question: Option<String>,
     session_file: Option<PathBuf>,
     conversation: u64,
     models: u64,
     skills: usize,
     todo: Option<TodoBrief>,
+    /// A run that starts and ends in one batch changes nothing else here,
+    /// yet the window must hear of it (issue #586).
+    last_finished: (u64, u64),
+    /// An agent that fails while idle changes nothing else here either.
+    failed: bool,
+    /// What its voice is at, once it offers it, and whether it installs its
+    /// model: the Command center borrows it.
+    voice: Option<(gentle_core::voice::VoicePhase, bool)>,
 }
 
 pub struct SessionView {
@@ -169,6 +244,12 @@ pub struct SessionView {
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
     history: history::History,
+    /// The live item [`Self::last_said`] reads.
+    said_at: Option<usize>,
+    /// What its live conversation points to, by the item that does.
+    points: Vec<(usize, Resource)>,
+    /// What it tells of the messages between sessions, by the item that does.
+    marks: Vec<(usize, Mark)>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -201,6 +282,8 @@ pub struct SessionView {
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
+    /// The agent it runs; `None` is Gentle Shell.
+    agent: Option<Agent>,
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
@@ -211,6 +294,18 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server's stop cut the last turn of this conversation, as the
+    /// snapshot said, and it hasn't run since: said over the composer. How
+    /// things stand, not something the conversation has.
+    interrupted: bool,
+    /// The attachment whose snapshot the tab shows; `None` until one came.
+    shown_attachment: Option<u64>,
+    /// The conversation's messages were read since it last started over.
+    conversation_read: bool,
+    /// The messages sent and not accepted yet, in the order sent, and the
+    /// number of the last one (`held.rs`).
+    held: Vec<held::HeldDraft>,
+    held_seq: u64,
     /// Its server last listed the session asleep: no agent of its own runs,
     /// and a message of this tab would start one (`sleep.rs`).
     asleep: bool,
@@ -224,6 +319,9 @@ pub struct SessionView {
     /// A Workspace agent on this machine's server starts with the state
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
+    /// What runs now came from outside the composer
+    /// ([`Self::run_from_outside`]), until it goes to the agent.
+    from_outside: Option<message::Message>,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -241,22 +339,29 @@ pub struct SessionView {
     end_remote: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
-    /// of its session id and them (`rpc::conversation_key`).
+    /// of its session id and them (`rpc::conversation_key`). `None` until the
+    /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
     /// The draft region voice owns while recording: the live partial text,
     /// replaced by each event, committed or removed when recording ends.
-    /// `None` when voice owns nothing — including after a user edit inside
-    /// the region detaches it, leaving their text as-is.
-    voice_provisional: Option<voice::Provisional>,
+    /// Voice owns nothing after a user edit inside the region detaches it,
+    /// leaving their text as-is.
+    voice_provisional: crate::shared::dictation::Provisional,
     /// A send while recording cut the transcription: its final text is
     /// committed over the provisional region and auto-submitted once.
     voice_send_pending: bool,
     /// Voice is writing the composer right now: its own Change events must
     /// not detach the provisional region.
     voice_writing: bool,
+    /// Voice was last asked for by the Command center, for its own input
+    /// ([`Self::lend_voice`]): nothing it hears is for this composer.
+    voice_lent: bool,
+    /// The dictation keys went down and haven't come up (see
+    /// [`voice::VoiceKeys`]).
+    voice_keys: Option<voice::VoiceKeys>,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -285,6 +390,9 @@ pub struct SessionView {
     /// dropped while its check is out takes the flag with it: nothing else
     /// holds or inherits it.
     checking_files: bool,
+    /// The conversation of each drop being read and uploaded to the session's
+    /// machine: until they end, a message there would go without its files.
+    uploading: Vec<u64>,
     /// Long pastes waiting to go with the next prompt, each sent in place
     /// of its `[Pasted text #N]` token: the N-th is `pasted[N - 1]`.
     pasted: Vec<attachments::PastedText>,
@@ -320,10 +428,15 @@ pub struct SessionView {
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
-    /// Which conversation the tab shows, counting each time another one
-    /// replaces it on this backend (`/new`, `/clone`, switching to
-    /// another session); a restart or resume on the same one keeps it.
-    conversation: u64,
+    /// The saved conversation the tab was opened for, until its Shell goes
+    /// to it (`reads.rs`).
+    awaited: Option<reads::Awaited>,
+    /// The file last asked of the backend, and its number: the tab goes to it
+    /// for as long as `identity` awaits that answer.
+    opening: Option<(u64, PathBuf)>,
+    /// Which conversation the tab shows; a restart or resume on the same one
+    /// keeps it.
+    identity: identity::Identity,
     title: Option<String>,
     /// The title the tab had when the window last saved it: shown from the
     /// first frame of a restored tab, so it doesn't step through the folder
@@ -367,6 +480,7 @@ pub struct SessionView {
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
     model_search: Entity<InputState>,
+    profile_search: Entity<InputState>,
     history_search: Entity<InputState>,
     /// The `notify` output of the extension command last sent.
     capture: Option<builtins::Capture>,
@@ -430,12 +544,16 @@ impl SessionView {
         let model_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "session.tab.search_models"))
         });
+        let profile_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(cx, "profiles.switch.search"))
+        });
         let history_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "session.tab.search_prompts"))
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.close_lent_voice();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -451,15 +569,21 @@ impl SessionView {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::Change => {
+                        // Measured before `sync_tokens`: its renumbering is
+                        // the app's rewrite, not typing.
+                        let edited_len = this.composer.read(cx).value().len();
                         this.sync_tokens(window, cx);
                         this.voice_provisional_check(cx);
-                        this.blow_kiss(cx);
+                        this.blow_kiss(edited_len, cx);
                         cx.notify();
                     }
                     InputEvent::Focus | InputEvent::Blur => {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
                             this.start_composer_pulse(cx);
+                        } else {
+                            // Their release may never arrive here.
+                            this.release_voice_keys(cx);
                         }
                         cx.notify();
                     }
@@ -502,8 +626,8 @@ impl SessionView {
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press
             // (and a pending first Esc). The composer's editing chords
-            // (Ctrl+U, Ctrl+K, Ctrl+C) beat them all: what is typed is
-            // cleared before the interrupt takes the press.
+            // resolve against the keymap before the interrupt: what is typed
+            // is cleared before the interrupt takes the press.
             // The model picker's, the `@` file menu's and the `/` menu's
             // ↑/↓/Enter must beat the focused search field and composer (and
             // the `@` menu's arrows beat ↑/↓ prompt history).
@@ -511,8 +635,10 @@ impl SessionView {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.escape_key(&event.keystroke, cx);
-                        this.composer_edit_key(&event.keystroke, window, cx)
-                            || this.interrupt_key(&event.keystroke, window, cx)
+                        let edited = this.composer_edit_key(&event.keystroke, window, cx);
+                        let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
+                        edited
+                            || interrupted
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -524,6 +650,8 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
+            // An action isn't told which key ran it; this comes right after.
+            cx.observe_keystrokes(|this, event, _, _| this.voice_key_pressed(event)),
             // Configuration › Agent UI changed: tell this tab's extension.
             crate::features::genui::mode::follow(cx, |this, _, cx| this.sync_genui_mode(cx)),
             // The diagram renderer was installed (or failed), or the theme
@@ -541,10 +669,12 @@ impl SessionView {
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
-            // A language chosen later: the composer and the two pickers keep
-            // the prompt they were made with until they are given the new one.
+            // A language chosen later: the composer and the pickers keep
+            // the prompt they were made with until they are given the new one,
+            // and the live line its title.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
-                this.refresh_placeholders(window, cx)
+                this.refresh_placeholders(window, cx);
+                this.sync_relay(cx);
             }),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
@@ -557,6 +687,9 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             history: Default::default(),
+            said_at: None,
+            points: Vec::new(),
+            marks: Vec::new(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -569,15 +702,22 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             runs_on: None,
+            agent: None,
             web_shown: false,
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            interrupted: false,
+            shown_attachment: None,
+            conversation_read: false,
+            held: Vec::new(),
+            held_seq: 0,
             asleep: false,
             waking: None,
             wake_attempt: 0,
             wake_asked: false,
             awaiting_workspace_snapshot: false,
+            from_outside: None,
             served: None,
             attach_served: false,
             served_file: None,
@@ -586,9 +726,11 @@ impl SessionView {
             remote_shown: None,
             composer,
             composer_focused: false,
-            voice_provisional: None,
+            voice_provisional: Default::default(),
             voice_send_pending: false,
             voice_writing: false,
+            voice_lent: false,
+            voice_keys: None,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -597,6 +739,7 @@ impl SessionView {
             attachments: Vec::new(),
             files: Vec::new(),
             checking_files: false,
+            uploading: Vec::new(),
             pasted: Vec::new(),
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
@@ -623,7 +766,9 @@ impl SessionView {
             session_name: None,
             session_file: None,
             fork_pending: false,
-            conversation: 0,
+            awaited: None,
+            opening: None,
+            identity: Default::default(),
             title: None,
             restored_title: None,
             title_asked: None,
@@ -645,6 +790,7 @@ impl SessionView {
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,
+            profile_search,
             history_search,
             capture: None,
             capture_seq: 0,
@@ -667,6 +813,9 @@ impl SessionView {
         let models = language::text(cx, "session.tab.search_models");
         self.model_search
             .update(cx, |state, cx| state.set_placeholder(models, window, cx));
+        let profiles = language::text(cx, "profiles.switch.search");
+        self.profile_search
+            .update(cx, |state, cx| state.set_placeholder(profiles, window, cx));
         let prompts = language::text(cx, "session.tab.search_prompts");
         self.history_search
             .update(cx, |state, cx| state.set_placeholder(prompts, window, cx));
@@ -683,6 +832,109 @@ impl SessionView {
         self.live_layer.clone()
     }
 
+    /// The machine and session its server lists the tab's agent as.
+    fn listed(&self) -> Option<(&str, &str)> {
+        match (&self.served, &self.remote) {
+            (Some(served), _) => Some((gentle_core::remote_machines::THIS_MACHINE, served)),
+            (None, Some(at)) => Some((&at.machine, &at.session)),
+            (None, None) => None,
+        }
+    }
+
+    /// The name of the model the session goes on with once its work ends,
+    /// whoever chose it.
+    pub(super) fn next_model(&self, cx: &App) -> Option<String> {
+        let (machine, session) = self.listed()?;
+        let next = crate::features::remote::next_model(machine, session, cx)?;
+        let (provider, id) = next.split_once('/')?;
+        let mut models = self.models.available.iter();
+        let known = models.find(|model| model.provider == provider && model.id == id);
+        Some(known.map_or(id, |model| &model.name).to_string())
+    }
+
+    /// The agent this tab runs when it isn't Gentle Shell.
+    pub fn agent(&self) -> Option<Agent> {
+        self.agent
+    }
+
+    /// Run `agent` instead of Gentle Shell, from the first start on. It runs
+    /// in this computer's server, wherever Gentle Shell's agents run.
+    pub fn run_by(&mut self, agent: Option<Agent>) {
+        self.agent = agent;
+        if agent.is_some() {
+            self.runs_on = Some(gentle_core::backend::Backend::Local);
+        }
+    }
+
+    /// What the tab's agent needs to work, when `why` it failed says so, and in
+    /// words.
+    fn agent_help(&self, why: &str, cx: &App) -> Option<(Need, String)> {
+        let agent = self.agent?;
+        let need = need(agent.program(), why)?;
+        let key = match need {
+            Need::SignIn => "session.agent.not_signed_in",
+            Need::Install => "session.agent.not_installed",
+            Need::NormalUser => "session.agent.as_root",
+        };
+        let name = language::provider_name(cx, agent.provider());
+        Some((need, language::text(cx, key).replace("{agent}", &name)))
+    }
+
+    /// Whether the tab's agent runs on this computer, not on another machine
+    /// nor in WSL, a container or through a command.
+    pub(crate) fn runs_here(&self) -> bool {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        self.remote.as_ref().is_none_or(|at| at.machine == here)
+            && self.credential_backend() == gentle_core::backend::Backend::Local
+    }
+
+    /// Whether somebody is signed in to `agent` on this computer, as the list
+    /// of models of its server says; `None` when it doesn't, or the tab runs
+    /// elsewhere.
+    pub(crate) fn signed_in_here(&self, agent: Agent) -> Option<bool> {
+        // Claude lists its models to its own tab signed in or not.
+        if !self.runs_here()
+            || !self.models.loaded
+            || self.agent == Some(Agent::Claude) && agent == Agent::Claude
+        {
+            return None;
+        }
+        let provider = agent.provider();
+        if (self.models.available.iter()).any(|model| model.provider == provider) {
+            return Some(true);
+        }
+        let mut missing = self.models.missing.iter();
+        missing
+            .any(|missing| missing.provider == provider && missing.sign_in)
+            .then_some(false)
+    }
+
+    /// Somebody signed in to Claude or Antigravity where the session runs, or
+    /// installed it: one that stopped for want of that starts again, and the
+    /// others read the models there are now.
+    pub(crate) fn agent_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let why = self.failure(cx).filter(|_| self.agent_failed());
+        let help = why.and_then(|why| self.agent_help(&why, cx));
+        if help.is_some_and(|(need, _)| need != Need::NormalUser) {
+            self.restart_stopped(window, cx);
+        } else if self.backend.started && !self.asleep {
+            self.refresh_models(cx);
+        }
+    }
+
+    /// Take the agent the session's server lists it with: it may have been
+    /// started, or started again, from another device.
+    pub(super) fn sync_agent(&mut self, cx: &mut Context<Self>) {
+        let listed = self
+            .listed()
+            .and_then(|(machine, id)| crate::features::remote::session_agent(machine, id, cx));
+        if let Some(agent) = listed.filter(|agent| *agent != self.agent) {
+            self.run_by(agent);
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+    }
+
     /// A tab following another machine's session `at`; `cwd` is the
     /// workspace's folder. It attaches when first shown.
     pub fn new_remote(
@@ -693,6 +945,7 @@ impl SessionView {
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.remote = Some(at);
+        this.sync_agent(cx);
         this
     }
 
@@ -710,6 +963,7 @@ impl SessionView {
         this.served = Some(id);
         this.attach_served = true;
         this.served_file = file;
+        this.sync_agent(cx);
         this
     }
 
@@ -766,7 +1020,10 @@ impl SessionView {
     /// there"; left running, nothing is sent.
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
-    pub fn close_agent(&self, cx: &mut App) {
+    pub fn close_agent(&mut self, cx: &mut App) {
+        // Before the close: with another client on the session, it only lets
+        // go of this one, whose cancel its server then refuses.
+        self.close_lent_voice();
         if self.keep_running {
             return;
         }
@@ -813,7 +1070,6 @@ impl SessionView {
     }
 
     /// Whether a remote tab waits for its machine to be reachable again.
-    #[cfg(test)]
     pub(crate) fn reconnecting(&self) -> bool {
         self.reconnecting
     }
@@ -855,16 +1111,25 @@ impl SessionView {
     pub fn set_restored_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         self.restored_title = title;
         self.sync_chrome(cx);
-        let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
+        self.title_from_file(cx);
+    }
+
+    /// Without a title kept, the session file gives it: also when what is
+    /// loaded doesn't start with the first prompt. Another machine's file is
+    /// not here to read.
+    pub(super) fn title_from_file(&mut self, cx: &mut Context<Self>) {
+        let (None, None, Some(file)) = (&self.restored_title, &self.remote, self.session_file())
+        else {
             return;
         };
+        let conversation = self.conversation();
         cx.spawn(async move |this, cx| {
             let title = cx
                 .background_executor()
                 .spawn(async move { crate::features::sessions::file_title(&file) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.restored_title.is_none() {
+                if this.restored_title.is_none() && this.conversation() == conversation {
                     this.restored_title = title;
                     this.sync_chrome(cx);
                 }
@@ -888,6 +1153,15 @@ impl SessionView {
     /// Credentials belong to the backend fixed when this agent starts, not
     /// necessarily the choice currently saved for newly opened agents.
     pub(crate) fn credential_backend(&self) -> gentle_core::backend::Backend {
+        // This computer's server runs its agents here: a tab attached to one
+        // started no agent of its own to say so.
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|at| at.machine == gentle_core::remote_machines::THIS_MACHINE)
+        {
+            return gentle_core::backend::Backend::Local;
+        }
         self.runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
@@ -907,6 +1181,14 @@ impl SessionView {
 
     pub fn is_running(&self) -> bool {
         self.transcript.running
+    }
+
+    /// The last run that finished (settled, neither stopped by the person nor
+    /// cut by the backend going away): its number, counting from 1, and its
+    /// [`Self::conversation`]. What marks a tab as finished unseen (issue
+    /// #586), also when the run began and ended between two reads.
+    pub fn last_finished(&self) -> (u64, u64) {
+        self.identity.last_finished()
     }
 
     /// The backend answered (its model list came back), or it isn't coming
@@ -937,7 +1219,24 @@ impl SessionView {
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
     pub fn has_conversation(&self) -> bool {
-        self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
+        self.in_turn()
+            || !self.hero_shown()
+            || self.backend.pending_session.is_some()
+            || self.going_to().is_some()
+    }
+
+    /// Nothing was said here, is on its way or may still turn up: another
+    /// conversation can take this tab's place and nobody loses anything. A
+    /// tab that doesn't know yet what its session holds isn't blank, nor is
+    /// one whose backend stopped.
+    pub(crate) fn is_blank(&self) -> bool {
+        let new = self.session_file.is_none() && self.served.is_none() && !self.is_remote();
+        (self.conversation_read || new)
+            && !self.has_conversation()
+            && self.launching_session().is_none()
+            && self.backend.pending_prompt.is_none()
+            && self.conversation() == self.conversation_shown()
+            && !self.stopped()
     }
 
     /// A dialog (a question, a confirmation) waits for an answer.
@@ -998,13 +1297,17 @@ impl SessionView {
     /// Commands for the `/` menu and the palette: Pi's built-ins the app
     /// runs, then the session's Pi and extension commands. Unsupported user
     /// commands remain visible as SOON; internal channels are excluded.
+    /// Another agent's has the ones of the app that work with it, and its own.
     pub fn commands(&self) -> Vec<gentle_core::commands::SlashCommand> {
-        let mut rows = gentle_core::commands::menu(
-            builtins::BUILTINS,
-            &self.desktop.sections().pi_commands(),
-            &self.desktop.sections().extension_commands(),
-            &self.commands,
-        );
+        let mut rows = match self.agent {
+            Some(_) => gentle_core::commands::agent_menu(builtins::BUILTINS, &self.commands),
+            None => gentle_core::commands::menu(
+                builtins::BUILTINS,
+                &self.desktop.sections().pi_commands(),
+                &self.desktop.sections().extension_commands(),
+                &self.commands,
+            ),
+        };
         // Every skill row says where it comes from, or that Pi did not say.
         for row in rows.iter_mut().filter(|row| row.name.starts_with("skill:")) {
             row.source = Some(
@@ -1041,12 +1344,9 @@ impl SessionView {
             self.note(format!("/{name} {not_available}"), cx);
             return;
         }
-        let weak = cx.entity().downgrade();
-        self.run_extension_command(format!("/{name}"), cx, move |result, cx| {
+        self.run_extension_command(format!("/{name}"), cx, |result, this, cx| {
             if let Err(error) = result {
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, cx| this.note(error, cx));
-                });
+                this.note(error, cx);
             }
         });
     }
@@ -1062,10 +1362,17 @@ impl SessionView {
     /// The conversation this tab shows: a resume still in flight (or waiting
     /// for the backend to start) wins over the live session file.
     pub fn session_file(&self) -> Option<PathBuf> {
-        self.backend
-            .pending_session
-            .clone()
-            .or_else(|| self.session_file.clone())
+        let file = self.file_ahead().or(self.session_file.as_ref());
+        file.cloned()
+    }
+
+    /// The file of the conversation the tab is going to, by its file: waiting
+    /// for the backend to start, or asked of it and not answered yet.
+    fn file_ahead(&self) -> Option<&PathBuf> {
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|(asked, _)| self.identity.awaits(*asked));
+        let waiting = self.backend.pending_session.as_ref();
+        waiting.or(opening.map(|(_, file)| file))
     }
 
     /// The conversation a start is launching to resume, while that launch is
@@ -1094,6 +1401,21 @@ impl SessionView {
         self.backend.launching_session = Some(path);
     }
 
+    /// Its list of models came, as `get_available_models` answers it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_for_test(&mut self, data: &serde_json::Value) {
+        let all = |key: &str| data[key].as_array().cloned().unwrap_or_default();
+        let models = all("models");
+        self.models.available = (models.iter())
+            .filter_map(state::ModelInfo::parse)
+            .collect();
+        let missing = all("unavailable");
+        self.models.missing = (missing.iter())
+            .filter_map(state::MissingModels::parse)
+            .collect();
+        self.models.loaded = true;
+    }
+
     /// The conversation file its running backend has open now: `None`
     /// while the backend is not up or is still switching to another one.
     /// Renaming that file goes through `set_session_name` ([`Self::rename`]),
@@ -1105,10 +1427,37 @@ impl SessionView {
         self.session_file.as_ref()
     }
 
+    /// The conversation its running backend has open now, to ask later
+    /// whether it still does ([`Self::still_runs`]). `None` as in
+    /// [`Self::live_session_file`].
+    pub(crate) fn running_conversation(&self) -> Option<RunningConversation> {
+        Some(RunningConversation {
+            file: self.live_session_file()?.clone(),
+            backend: self.link()?.downgrade(),
+            conversation: self.identity.shown(),
+        })
+    }
+
+    /// Whether the same backend still has `running` open, with no switch to
+    /// another conversation asked of it since.
+    pub(crate) fn still_runs(&self, running: &RunningConversation) -> bool {
+        self.live_session_file() == Some(&running.file)
+            && self.link().is_some_and(|link| running.backend.is(&link))
+            && self.conversation() == running.conversation
+    }
+
+    /// The backend says it shows session `id`, kept in `file`, as its
+    /// `get_state` answer does: for tests of what a window does meanwhile.
+    #[cfg(all(test, unix))]
+    pub(crate) fn shows_for_test(&mut self, id: &str, file: PathBuf) {
+        self.identity.identified(id);
+        self.session_file = Some(file);
+    }
+
     /// See the field: which conversation the tab shows, so the window can
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
-        self.conversation
+        self.identity.current()
     }
 
     /// The agent is at work here (a turn or a `!command`): the theme's
@@ -1155,16 +1504,14 @@ impl SessionView {
         models
     }
 
-    pub fn model_choices(&self) -> Vec<(String, String, String, bool)> {
+    pub fn model_choices(&self) -> Vec<gentle_core::profiles::ModelChoice> {
         self.ordered_models()
-            .iter()
-            .map(|m| {
-                (
-                    m.provider.clone(),
-                    m.id.clone(),
-                    m.name.clone(),
-                    m.reasoning,
-                )
+            .into_iter()
+            .map(|m| gentle_core::profiles::ModelChoice {
+                provider: m.provider,
+                id: m.id,
+                name: m.name,
+                thinking_levels: m.thinking_levels,
             })
             .collect()
     }
@@ -1200,13 +1547,25 @@ impl SessionView {
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
             title: self.title(),
+            agent: self.agent,
             running: self.is_running(),
-            needs_you: self.needs_you(),
+            busy: self.busy(),
+            needs_you: self.needs_you() && !self.out_of_reach(cx),
+            question: self.question().map(|question| question.id),
             session_file: self.session_file(),
-            conversation: self.conversation,
+            conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
+            last_finished: self.last_finished(),
+            failed: self.agent_failed() || self.turn_error().is_some(),
+            voice: {
+                let voice = self.desktop.voice();
+                let machine = voice.machine();
+                voice
+                    .available()
+                    .then(|| (machine.phase(), machine.installing()))
+            },
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);
@@ -1294,6 +1653,21 @@ impl SessionView {
     pub fn escape_closed_over(&mut self) {
         self.live.escape_closed = Some(std::time::Instant::now());
         self.live.escape_down = true;
+    }
+
+    /// An Esc typed here is about to close something open over this tab,
+    /// which keeps the keyboard: it settles as [`Self::escape_closed_over`]
+    /// says, and a first press armed before goes with it. False for a key
+    /// repeat, which closes nothing.
+    pub(crate) fn escape_closes_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.escape_down {
+            return false;
+        }
+        self.escape_closed_over();
+        if self.live.escape_stop.reset() {
+            cx.notify();
+        }
+        true
     }
 
     /// Whether an Esc counts as held here, and whether one closed something
@@ -1395,9 +1769,18 @@ impl SessionView {
     }
 
     /// Any key but Esc, ahead of the key bindings: a pending first Esc
-    /// starts over (its hint goes) and the next Esc is a new press.
+    /// starts over (its hint goes) and the next Esc is a new press. An Esc
+    /// that closes a menu or picker here never reaches [`Self::abort`]: once
+    /// it has run, it counts as held too, until it comes up.
     fn escape_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            let closed = self.live.escape_closed;
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| {
+                    this.live.escape_down |= this.live.escape_closed != closed;
+                });
+            });
             return;
         }
         self.live.escape_down = false;
@@ -1426,6 +1809,7 @@ impl SessionView {
     fn interrupt_key(
         &mut self,
         keystroke: &Keystroke,
+        composer_consumed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1439,9 +1823,38 @@ impl SessionView {
             }
             return false;
         }
-        if !self.focus_handle.contains_focused(window, cx)
+        if composer_consumed
+            || !self.focus_handle.contains_focused(window, cx)
             || (cfg!(not(target_os = "macos")) && self.has_selected_text(window, cx))
         {
+            return false;
+        }
+        let reserved = window.has_pending_keystrokes() || {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(keystroke), &window.context_stack());
+            pending
+                || bindings
+                    .first()
+                    .is_some_and(|binding| crate::app::is_user_binding(binding, cx))
+                || (bindings.is_empty()
+                    && map
+                        .all_bindings_for_input(std::slice::from_ref(keystroke))
+                        .iter()
+                        .any(|binding| {
+                            binding.action().as_any().is::<NoAction>()
+                                && crate::app::is_user_binding(binding, cx)
+                                && binding.predicate().is_none_or(|predicate| {
+                                    predicate.depth_of(&window.context_stack()).is_some()
+                                })
+                        }))
+        };
+        if reserved {
+            self.live.interrupt_held = false;
+            if self.live.double_interrupt.reset() {
+                cx.notify();
+            }
             return false;
         }
         let held = std::mem::replace(&mut self.live.interrupt_held, true);
@@ -1474,8 +1887,9 @@ impl SessionView {
         true
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field, or the conversation: what Ctrl+C copies off macOS.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field, or the conversation: what Ctrl+C copies
+    /// off macOS.
     fn has_selected_text(&self, window: &mut Window, cx: &mut App) -> bool {
         self.field_has_selection(cx)
             || !gpui_kit::base::TextSelection::selected_text(window, cx)
@@ -1483,18 +1897,20 @@ impl SessionView {
                 .is_empty()
     }
 
-    /// Text selected in the composer, a dialog's field, the prompt history or
-    /// model search field: the field copies it.
+    /// Text selected in the composer, a dialog's field, the prompt history,
+    /// model or profile search field: the field copies it.
     fn field_has_selection(&self, cx: &App) -> bool {
         self.composer.read(cx).is_copyable()
             || self.dialog_input.read(cx).is_copyable()
             || self.history_search.read(cx).is_copyable()
             || self.model_search.read(cx).is_copyable()
+            || self.profile_search.read(cx).is_copyable()
     }
 
     /// Copy (⌘C / Ctrl+C) ahead of the focused field and the window's own
     /// handler: text selected in the conversation goes to the clipboard with
-    /// a toast saying so. A field's selection, or none, is left to them.
+    /// a toast saying so. Fields copy their own selections; the focused
+    /// composer's copy also gets the same confirmation.
     fn copy_selection(
         &mut self,
         _: &gpui_kit::base::input::Copy,
@@ -1502,6 +1918,12 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if self.field_has_selection(cx) {
+            if self.composer.focus_handle(cx).is_focused(window)
+                && self.composer.read(cx).is_copyable()
+            {
+                let copied = language::text(cx, "session.view.copied");
+                self.toast(Notification::success(copied), cx);
+            }
             return;
         }
         let text = gpui_kit::base::TextSelection::selected_text(window, cx);
@@ -1515,9 +1937,12 @@ impl SessionView {
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
     /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        if self.is_voice_key(&event.keystroke.key) {
+            self.release_voice_keys(cx);
+        }
     }
 }
 
