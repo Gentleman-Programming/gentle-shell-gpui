@@ -35,6 +35,7 @@ There is no setting to turn off the update check, the downloads of missing files
 | --- | --- | --- |
 | Agents | Your prompts, and the files and output the agent uses | The AI provider you chose |
 | Setup and optional tools | Download requests | Node.js, npm, GitHub, Homebrew, Adoptium, and other publishers |
+| Player tools for ♪ (**Install** or **Update** of yt-dlp and mpv) | Download requests | GitHub (yt-dlp); winget or Homebrew and their sources (mpv) |
 | Contribution calendar from GitHub | Your Git email or GitHub user | GitHub |
 | In-app browser, HTML panels, and theme links | Whatever the page you or an agent opens requests | That site |
 | Phone notifications | Session title, status, and machine name. Web Push is encrypted end to end; ntfy is not, and with Tailscale it also carries a link with the host name and the machine and session IDs | Google or Apple, or your ntfy server |
