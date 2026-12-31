@@ -9,11 +9,12 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
-    /// Whether the Projects pane is the right tool on screen: the saved
-    /// dock says so and no pane that overrides the dock is on.
+    /// Whether the Projects pane is the right tool on screen: the dock
+    /// says so and no pane that overrides the dock is on. Whether the pane
+    /// is built yet doesn't matter (it is built after the Files tree learns
+    /// whether it is visible).
     pub(super) fn projects_docked(&self) -> bool {
-        self.sidebar_projects.is_some()
-            && !self.sidebar_memory_active
+        !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
             && self.layout_profiles.current().dock == LayoutTool::Projects
@@ -71,7 +72,14 @@ impl Workspace {
         if self.sidebar_projects.is_some() {
             return;
         }
-        let root = self.focused_machine(cx).is_none().then(|| self.root());
+        // Only the open workspace's root: with none (no workspace at all),
+        // `None` and the unavailable pane, never the folder the app was
+        // launched from.
+        let root = self
+            .focused_machine(cx)
+            .is_none()
+            .then(|| self.space().map(|space| space.root.clone()))
+            .flatten();
         let view = cx.new(|cx| ProjectsView::new(root, cx));
         self.mount_projects(view, window, cx);
     }
@@ -215,10 +223,11 @@ impl Workspace {
     /// `bytes` from a note as a file a pane can show: under the OS temp
     /// directory, in a new folder per file (a pane keeps its file) so two
     /// files never share a name, named after `name` (its file name only).
+    /// On Unix the folders and the file are this user's alone ([`Self::private_folder`]).
     fn notes_file_path(name: String, bytes: Vec<u8>) -> std::io::Result<PathBuf> {
         let dir =
             std::env::temp_dir().join(format!("gentle-shell-note-files-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        Self::private_folder(&dir)?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(std::io::Error::other)?
@@ -228,11 +237,52 @@ impl Workspace {
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "note.txt".to_string());
-        let path = dir.join(format!("{stamp}")).join(name);
         // The per-file folder is new too, not only `dir`.
-        std::fs::create_dir_all(path.parent().expect("a file under its folder"))?;
-        std::fs::write(&path, bytes)?;
+        let folder = dir.join(format!("{stamp}"));
+        Self::private_folder(&folder)?;
+        let path = folder.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        std::io::Write::write_all(&mut options.open(&path)?, &bytes)?;
         Ok(path)
+    }
+
+    /// The folder `dir`, made if missing, for this user alone: on Unix mode
+    /// `0700`, and a folder already there is refused unless it is this
+    /// user's and no one else can write into it (its name is a guessable
+    /// one, so another account could have made it first).
+    fn private_folder(dir: &std::path::Path) -> std::io::Result<()> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let folder = std::fs::symlink_metadata(dir)?;
+            if !folder.is_dir()
+                || folder.uid() != unsafe { libc::getuid() }
+                || folder.mode() & 0o022 != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "it is not a folder only this user can write to",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,6 +534,17 @@ impl Workspace {
                     memory.read_for(folder, cx);
                 }
             });
+        }
+        // Projects keeps the files of the workspace on screen: a tab of
+        // another machine makes them unavailable and one of this computer's
+        // brings them back; a tab change alone emits no root change, so the
+        // machine the shown tab works on is what is watched.
+        let elsewhere = self.focused_machine(cx).is_some();
+        let changed = self.sidebar_projects.as_ref().is_some_and(|(pane, ..)| {
+            pane.update(cx, |pane, _| pane.on_another_machine(elsewhere))
+        });
+        if changed && let Some(space) = self.space() {
+            self.reroot_projects(&space.root.clone(), cx);
         }
         let Some((shown, history)) = self.sidebar_history.clone() else {
             return;
@@ -1878,8 +1939,8 @@ mod projects_dock_tests {
     use gpui_kit::{Entity, Pixels, VisualTestContext, px};
 
     use super::super::{
-        Invisible, LayoutTool, Overlay, Space, Workspace, render::tests::drawn_workspaces,
-        tab_panel::tests::space_with,
+        FocusProjects, Invisible, LayoutTool, Overlay, Space, Workspace,
+        render::tests::drawn_workspaces, tab_panel::tests::space_with,
     };
     use crate::features::projects::notes_dialog::NotesDialog;
     use crate::features::projects::{ProjectsEvent, ProjectsView, Store};
@@ -2352,6 +2413,103 @@ mod projects_dock_tests {
         let again = settled(&mut cx, "projects-notes-panel")
             .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
         assert_eq!(again, first, "as it first opened, not as it was left");
+    }
+
+    /// Without an open workspace the pane has no root: it shows the
+    /// unavailable pane instead of keeping its list in the folder the app
+    /// was launched from.
+    #[gpui_kit::test]
+    fn without_a_workspace_the_pane_has_no_root(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, Vec::new(), 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                ws.ensure_sidebar_projects(window, cx);
+            })
+        });
+        let root = workspace.read_with(&cx, |ws, _| {
+            let pane = ws.sidebar_projects.as_ref().expect("the pane").0.clone();
+            pane.read_with(&cx, |pane, _| pane.root().map(|root| root.to_path_buf()))
+        });
+        assert_eq!(root, None);
+    }
+
+    /// The Files tree is hidden whenever the dock's tool is Projects, also
+    /// before the Projects pane is built (a restored dock at startup), so it
+    /// doesn't keep polling behind it.
+    #[gpui_kit::test]
+    fn files_are_hidden_while_the_dock_says_projects_even_unbuilt(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                ws.sidebar_projects = None;
+                ws.sidebar_visible = true;
+                ws.layout_profiles.current_mut().dock = LayoutTool::Projects;
+                assert!(
+                    !ws.files_sidebar_visible(),
+                    "the dock's tool hides Files, built or not"
+                );
+                ws.layout_profiles.current_mut().dock = LayoutTool::Files;
+                assert!(ws.files_sidebar_visible(), "Files shows again");
+            })
+        });
+    }
+
+    /// The Project Tasks action, dispatched on the workspace as its shortcut
+    /// does, shows the tool in the dock.
+    #[gpui_kit::test]
+    fn the_projects_action_shows_the_tool_in_the_dock(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.select_right_tool(LayoutTool::Files, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(FocusProjects);
+        cx.run_until_parked();
+        let tool = workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx));
+        assert_eq!(tool, LayoutTool::Projects);
+    }
+
+    /// A note's file is written for this user alone: its folders `0700`, the
+    /// file `0600`; a process folder another account made, or one others can
+    /// write into, is refused.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_notes_file_is_this_users_alone(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        cx.update(|_| {
+            let dir = std::env::temp_dir()
+                .join(format!("gentle-shell-note-files-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            let path = Workspace::notes_file_path("note.txt".into(), b"hi".to_vec()).unwrap();
+            let mode = |path: &std::path::Path| {
+                std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&dir), 0o700, "the process folder");
+            assert_eq!(mode(path.parent().unwrap()), 0o700, "the file's folder");
+            assert_eq!(mode(&path), 0o600, "the file");
+            assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+            // Another account's folder, or one others can write into: refused.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let refused = Workspace::notes_file_path("note.txt".into(), b"hi".to_vec());
+            assert!(matches!(
+                refused,
+                Err(refused) if refused.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        });
     }
 
     /// Switching workspaces closes the Notes dialog: its Save holds a node of

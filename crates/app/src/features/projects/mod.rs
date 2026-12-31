@@ -283,6 +283,9 @@ pub struct ProjectsView {
     /// change that replaces everything (Load example, Delete all) is refused
     /// until a read says what the database holds.
     unread: bool,
+    /// Whether the shown tab works on another machine, as last told by the
+    /// owner ([`Self::on_another_machine`]); `None` until then.
+    elsewhere: Option<bool>,
     expanded: HashSet<i64>,
     /// The row actions apply to.
     selected: Option<i64>,
@@ -336,6 +339,16 @@ impl ProjectsView {
         self.reload(cx);
     }
 
+    /// The owner tells whether the shown tab works on another machine:
+    /// `true` when that changed since the last time, when the owner re-roots
+    /// the pane (a tab change emits no root change of its own). The first
+    /// tell changes nothing: the pane was built for the machine shown.
+    pub fn on_another_machine(&mut self, elsewhere: bool) -> bool {
+        let changed = self.elsewhere == Some(!elsewhere);
+        self.elsewhere = Some(elsewhere);
+        changed
+    }
+
     /// The workspace whose files the pane keeps (`None`: the unavailable
     /// pane, over no workspace of this computer).
     pub fn root(&self) -> Option<&std::path::Path> {
@@ -359,6 +372,7 @@ impl ProjectsView {
             picked: false,
             tree: Vec::new(),
             unread: false,
+            elsewhere: None,
             expanded: HashSet::new(),
             selected: None,
             rows: Vec::new(),
