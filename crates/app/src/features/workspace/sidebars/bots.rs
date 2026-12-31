@@ -2472,6 +2472,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            machine: None,
         };
         cx.update(|window, cx| {
             window.activate_window();
