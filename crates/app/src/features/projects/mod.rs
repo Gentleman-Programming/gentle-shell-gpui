@@ -74,11 +74,13 @@ pub enum ProjectsEvent {
     Notes { id: i64, view: Entity<NotesDialog> },
 }
 
-/// A node row being dragged, to land on another row of its project.
-#[derive(Clone, PartialEq, Eq)]
+/// A node row being dragged, to land on another row of its project; with
+/// it the store it started in ([`Self::generation`]), so a drag that
+/// outlives a store change is refused by the rows of the next one.
 struct NodeDrag {
     id: i64,
     name: String,
+    generation: u64,
 }
 
 /// Where on the row under the pointer a dragged node would land.
@@ -338,8 +340,6 @@ impl ProjectsView {
         // must not stay to be acted on in the new database.
         self.reset_list();
         self.picked = picked;
-        self.expanded.clear();
-        self.selected = None;
         self.editing = None;
         self.drag_over = None;
         self.reload(cx);
@@ -729,6 +729,27 @@ impl ProjectsView {
         matches!(self.move_target(dragged, target, place), Ok(Some(_))).then_some(place)
     }
 
+    /// A dragged node let go on the row `id`: nothing once the store
+    /// changed under the drag (its id means another row there, or none),
+    /// else as [`Self::drop_node`], where `drag_over` says or into it.
+    fn drop_dragged(
+        &mut self,
+        drag: &NodeDrag,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.generation != self.generation {
+            self.drag_over = None;
+            return;
+        }
+        let place = self
+            .drag_over
+            .filter(|(_, row, _)| *row == id)
+            .map_or(DropPlace::Into, |(_, _, place)| place);
+        self.drop_node(drag.id, id, place, window, cx);
+    }
+
     /// Drop the dragged node `dragged` on the row `target` at `place`;
     /// the mouse handlers hand this over. The move goes through the store,
     /// the node stays visible under its new parent and is the one selected.
@@ -985,6 +1006,7 @@ impl ProjectsView {
         let _ = std::fs::create_dir_all(root.join(tasks_db_path::FOLDER));
         let prompt =
             language::text(cx, "projects.open_db_prompt").replace("{}", &default.to_string_lossy());
+        let generation = self.generation;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -998,9 +1020,27 @@ impl ProjectsView {
             let Some(picked) = paths.pop() else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| this.open_db_at(picked, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.db_picked(generation, picked, window, cx)
+            });
         })
         .detach();
+    }
+
+    /// The file chosen in the prompt of [`Self::open_db`]: opened for the
+    /// store that asked, or nothing once the store changed meanwhile, as
+    /// [`Self::folder_picked`].
+    pub fn db_picked(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.open_db_at(path, window, cx)
     }
 
     /// Show the database at `path` from now on, remembering it in the
@@ -1046,12 +1086,14 @@ impl ProjectsView {
         true
     }
 
-    /// Drop the list shown, for a store change: tree, rows and the unread
-    /// mark of the old store (the expansion and selection go with them).
+    /// Drop the list shown, for a store change: tree, rows, the unread
+    /// mark, the expansion and the selection of the old store.
     fn reset_list(&mut self) {
         self.tree.clear();
         self.rows.clear();
         self.unread = false;
+        self.expanded.clear();
+        self.selected = None;
         self.generation += 1;
     }
 
@@ -1481,6 +1523,7 @@ impl ProjectsView {
                     NodeDrag {
                         id,
                         name: node.name.clone(),
+                        generation: self.generation,
                     },
                     |drag, _, _, cx| cx.new(|_| DragGhost(drag.name.clone().into())),
                 )
@@ -1493,11 +1536,7 @@ impl ProjectsView {
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &NodeDrag, window, cx| {
-                let place = this
-                    .drag_over
-                    .filter(|(_, row, _)| *row == id)
-                    .map_or(DropPlace::Into, |(_, _, place)| place);
-                this.drop_node(drag.id, id, place, window, cx);
+                this.drop_dragged(drag, id, window, cx)
             }))
     }
 
@@ -3001,6 +3040,140 @@ mod tests {
         let other = Store::open(local).unwrap();
         assert_eq!(other.tree().unwrap()[0].folder, None, "not linked there");
         clean();
+    }
+
+    /// A drag that outlives a change of store drops nothing in the new one,
+    /// whose rows may carry the dragged id.
+    #[gpui::test]
+    fn a_drag_across_a_store_change_moves_nothing(cx: &mut TestAppContext) {
+        let (store, [one, a, b, a1, _, two, x]) = movable();
+        let (view, cx) = expanded_view(cx, store, [one, a, b, a1, 0, two, x]);
+        let (root, clean) = scratch("drag-switched");
+        // The new workspace's database, built as the first was: same ids.
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let other = Store::open(local.clone()).unwrap();
+        let other_one = other.add_project("One", None).unwrap();
+        let other_a = other.add_node(other_one, "a").unwrap();
+        other.add_node(other_one, "b").unwrap();
+        let other_a1 = other.add_node(other_a, "a1").unwrap();
+        other.add_node(other_a1, "a2").unwrap();
+        let other_two = other.add_project("Two", None).unwrap();
+        other.add_node(other_two, "x").unwrap();
+        drop(other);
+        let pressing = MouseButton::Left;
+        let on = |cx: &mut VisualTestContext, name: &str| -> Point<gpui_kit::Pixels> {
+            let selector: &'static str = Box::leak(format!("projects-row-{name}").into_boxed_str());
+            bounds(cx, selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .center()
+        };
+        let (b_row, a_row) = (on(cx, "b"), on(cx, "a"));
+        cx.simulate_mouse_down(b_row, pressing, Modifiers::default());
+        cx.simulate_mouse_move(
+            a_row + point(px(20.), px(0.)),
+            pressing,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| cx.has_active_drag()), "a node row drags");
+        // The workspace changes under the held button.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(root.clone()), cx)));
+        cx.run_until_parked();
+        for id in [other_one, other_a, other_a1, other_two] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        cx.simulate_mouse_move(a_row, pressing, Modifiers::default());
+        cx.run_until_parked();
+        let before = tree(&view, cx);
+        assert_eq!(rows(&view, cx), ["One", "a", "a1", "a2", "b", "Two", "x"]);
+        cx.simulate_mouse_up(a_row, pressing, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(tree(&view, cx), before, "the old drag moves nothing here");
+        let fresh = Store::open(local).unwrap();
+        let fresh = fresh.tree().unwrap();
+        assert_eq!(fresh[0].children.len(), 2, "One keeps a and b");
+        clean();
+    }
+
+    /// A database picked for a workspace is opened for that one alone: when
+    /// the store changed while the prompt was up, the pick changes nothing.
+    #[gpui::test]
+    fn a_database_picked_across_a_store_change_opens_nothing(cx: &mut TestAppContext) {
+        let (store, _) = seeded();
+        let (view, cx) = rooted(store, cx);
+        let (first, clean_first) = scratch("pick-db-first");
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(first.clone()), cx)));
+        let (root, clean) = scratch("pick-db-switched");
+        let elsewhere = root.join("elsewhere.db");
+        database(&elsewhere, "Other");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_db(window, cx)));
+        // Switched to another workspace before choosing.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(root.clone()), cx)));
+        cx.simulate_path_prompt_response(|_| Some(vec![elsewhere.clone()]));
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&view, cx),
+            [] as [String; 0],
+            "the workspace's own empty database is shown"
+        );
+        assert!(
+            !root
+                .join(gentle_core::tasks_db_path::FOLDER)
+                .join(gentle_core::tasks_db_path::FILE)
+                .exists(),
+            "nothing recorded for the workspace the pick didn't start in"
+        );
+        clean();
+        clean_first();
+    }
+
+    /// Opening another database starts its list afresh: the expansion and
+    /// selection of the last one don't reach its rows, even where ids match.
+    #[gpui::test]
+    fn another_database_opens_with_nothing_expanded_or_selected(cx: &mut TestAppContext) {
+        let (first, clean_first) = scratch("open-db-fresh");
+        let local = first
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let own = Store::open(local).unwrap();
+        let alpha = own.add_project("Alpha", None).unwrap();
+        let backend = own.add_node(alpha, "Backend").unwrap();
+        let api = own.add_node(backend, "API").unwrap();
+        own.add_project("Beta", None).unwrap();
+        drop(own);
+        let (view, cx) = workspace_pane(&first, cx);
+        for id in [alpha, backend] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        click(cx, "projects-row-API");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected),
+            Some(api),
+            "selected first"
+        );
+        assert_eq!(rows(&view, cx), ["Alpha", "Backend", "API", "Beta"]);
+        let (other_root, clean_other) = scratch("open-db-fresh-other");
+        let other_db = other_root.join("other.db");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other = Store::open(other_db.clone()).unwrap();
+        let one = other.add_project("One", None).unwrap();
+        let a = other.add_node(one, "a").unwrap();
+        other.add_node(a, "a1").unwrap();
+        other.add_node(one, "b").unwrap();
+        drop(other);
+        pick(&view, other_db, cx);
+        assert_eq!(
+            rows(&view, cx),
+            ["One"],
+            "nothing of the old expansion and selection carries over: {:?}",
+            view.read_with(cx, |view, _| (view.expanded.clone(), view.selected))
+        );
+        clean_other();
+        clean_first();
     }
 
     /// When the list can't be read (the database is locked), the rows shown
