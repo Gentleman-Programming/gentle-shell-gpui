@@ -347,6 +347,7 @@ impl ProfilesView {
     }
 
     /// The models its picker lists.
+    #[cfg(all(test, unix))]
     pub(crate) fn models_listed(&self) -> Vec<String> {
         self.models.iter().map(ModelChoice::route_id).collect()
     }
