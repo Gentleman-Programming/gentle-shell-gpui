@@ -8,7 +8,9 @@ use super::super::super::SessionKey;
 use super::super::super::all_sessions::tests::{listed, serve};
 use super::super::tests::change_saved;
 use super::*;
+use crate::features::remote::SessionRef;
 use crate::features::session::SessionEvent;
+use crate::features::workspace::view::tests::isolated;
 
 const OPUS: &str = "anthropic/claude-opus-5-5";
 const SOL: &str = "openai-codex/gpt-6.2-sol";
@@ -157,11 +159,73 @@ fn on_an_agent_it_lists_that_agents_models(cx: &mut TestAppContext) {
     assert_eq!(home.profiles(), (vec![SOL.into()], Some(two)));
 }
 
+/// An agent that floats in a canvas is one of this computer's: its models are
+/// listed, and no other agent's tab is built to ask.
+#[gpui::test]
+fn an_agent_in_a_canvas_is_asked_too(cx: &mut TestAppContext) {
+    let (workspace, cx, started) = launched(cx);
+    let mut home = Home {
+        workspace,
+        cx,
+        agents: Vec::new(),
+        dir: crate::TestDir::new(),
+        started,
+        marks: 0,
+    };
+    let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    // No other tab gets built on the way to the canvas.
+    act(&home.workspace, &mut home.cx, |ws, _, _| {
+        ws.spaces[0].tabs.clear();
+        ws.spaces[0].active = 0;
+        change_saved(ws, 21, |pane| pane.served = Some("on".into()));
+    });
+    let _end = home.answers(THIS_MACHINE, None, &[listed("on", Activity::Idle, None)]);
+    let agent = home.floats_in_a_canvas();
+    home.back_home();
+    let started = home.started.get();
+    home.opens_profiles_of_new();
+    let built = home
+        .workspace
+        .read_with(&home.cx, |ws, _| ws.spaces[1].tabs[0].is_built());
+    assert!(!built, "it follows one already");
+    assert_eq!(home.started.get(), started);
+    home.offers(&agent, &[OPUS]);
+    assert_eq!(home.profiles(), (vec![OPUS.into()], None));
+}
+
+/// A tab attached to a session of this computer's server lists its models too.
+#[gpui::test]
+fn an_attachment_to_this_computer_is_one_of_its_agents(cx: &mut TestAppContext) {
+    let mut home = Home::over_agents_here(cx);
+    let at = SessionRef {
+        machine: THIS_MACHINE.into(),
+        machine_name: "This machine".into(),
+        session: "on".into(),
+        title: "on".into(),
+    };
+    let agent = act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.open_relay_session(at, true, window, cx);
+        ws.active_session().unwrap()
+    });
+    assert!(agent.read_with(&home.cx, |agent, _| agent.is_remote()));
+    home.back_home();
+    home.offers(&agent, &[OPUS]);
+    home.opens_profiles_of_new();
+    assert_eq!(home.profiles(), (vec![OPUS.into()], None));
+}
+
 /// The app opened again and no tab is built: it follows an agent that this
 /// computer's server runs, awake, and lists what that one says. None is
 /// started, restarted or woken.
 #[gpui::test]
 fn with_no_tab_built_it_asks_an_agent_that_runs(cx: &mut TestAppContext) {
+    // Its tab looks for Gentle Shell before it attaches.
+    if isolated(concat!(
+        "features::workspace::command_center::screen_tests::profile_models::",
+        "with_no_tab_built_it_asks_an_agent_that_runs"
+    )) {
+        return;
+    }
     let (workspace, cx, started) = launched(cx);
     let mut home = Home {
         workspace,

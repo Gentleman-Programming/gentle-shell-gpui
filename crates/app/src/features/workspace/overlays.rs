@@ -1488,10 +1488,11 @@ impl Workspace {
         if let Some(session) = session {
             return session_models(session.read(cx));
         }
-        let agents = self.panes.iter().filter_map(|(id, pane)| {
-            let agent = pane.session.as_ref()?.read(cx);
+        let agents = self.panes.keys().filter_map(|id| {
+            let agent = self.pane_agent(*id, cx)?;
+            let agent = agent.read(cx);
             let models = session_models(agent);
-            (!models.is_empty() && all_sessions::runs_here(agent)).then_some((id, models))
+            (!models.is_empty() && agent.runs_here()).then_some((id, models))
         });
         // The same one each time, so that their order stays.
         let first = agents.min_by_key(|(id, _)| **id);

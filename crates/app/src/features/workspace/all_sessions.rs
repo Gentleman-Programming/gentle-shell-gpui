@@ -392,9 +392,10 @@ impl Workspace {
     /// runs, when no tab follows one yet: after the app opens again none is
     /// built. It starts and wakes none.
     pub(super) fn follow_one_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let follows = self.sessions().into_iter().any(|agent| {
+        let mut agents = self.panes.keys().filter_map(|id| self.pane_agent(*id, cx));
+        let follows = agents.any(|agent| {
             let agent = agent.read(cx);
-            agent.started() && !agent.stopped() && runs_here(agent)
+            agent.started() && !agent.stopped() && agent.runs_here()
         });
         if follows {
             return;
@@ -424,12 +425,6 @@ impl Workspace {
             agent.update(cx, |agent, cx| agent.ensure_started(window, cx));
         }
     }
-}
-
-/// Whether `agent` runs on this computer itself: on no other machine, WSL
-/// distro or container.
-pub(super) fn runs_here(agent: &SessionView) -> bool {
-    !agent.is_remote() && matches!(agent.credential_backend(), Backend::Local)
 }
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
