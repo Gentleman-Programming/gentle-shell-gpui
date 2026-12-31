@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use gentle_core::backend::LOGIN_VARS;
 use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
 use serde_json::{Value, json};
@@ -8927,6 +8928,98 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
     // The launch is saved, for a restart of the server.
     let saved = std::fs::read_to_string(scratch.0.join("state").join("sessions.json")).unwrap();
     assert!(saved.contains("GENTLE_UI_MODE"), "{saved}");
+}
+
+/// The proxy and certificate variables ([`LOGIN_VARS`]) an agent a tab asks
+/// for starts with, as `NAME=value` lines: the login shell exports what
+/// `profile` does, and the server, in WSL or not, has only `own` of them.
+/// Fake values only: whatever this machine sets is dropped.
+fn agent_login_vars(name: &str, wsl: bool, profile: &str, own: &[(&str, &str)]) -> String {
+    let names = LOGIN_VARS.join(" ");
+    let scratch = Scratch::new(name);
+    let home = scratch.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".profile"),
+        format!("unset {names}\necho 'Welcome!'\n{profile}\n"),
+    )
+    .unwrap();
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(
+        project.join("startup"),
+        format!(
+            "for name in {names}; do\n\
+             if value=$(printenv \"$name\"); then printf '%s=%s\\n' \"$name\" \"$value\"; fi\n\
+             done > login-vars\n"
+        ),
+    )
+    .unwrap();
+    let mut command = scratch.command("stdio");
+    for name in LOGIN_VARS.into_iter().chain(["ENV", "WSL_DISTRO_NAME"]) {
+        command.env_remove(name);
+    }
+    command.env("HOME", &home).env("SHELL", "/bin/sh");
+    command.envs(own.iter().copied());
+    if wsl {
+        command.env("WSL_DISTRO_NAME", "Ubuntu");
+    }
+    let (client, hello) = Scratch::greet(command);
+    let launch = relay::Launch {
+        env: vec![("GENTLE_UI_MODE".into(), "chosen".into())],
+        ..relay::Launch::default()
+    };
+    let open = relay::open_with("o1", project.to_str().unwrap(), &launch, None);
+    client.send(&open).unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    client
+        .send(&relay::attach(session.as_str().unwrap()))
+        .unwrap();
+    // It read its first command, so it wrote what it started with.
+    let snapshot = next(&client, "snapshot");
+    assert_eq!(snapshot["messages"][0]["content"], "chosen");
+    // A proxy's password is in nothing the server says or keeps: its hello,
+    // its log, the saved sessions, the agent's arguments.
+    let mut said = hello.to_string() + &snapshot.to_string();
+    for entry in std::fs::read_dir(scratch.0.join("state")).unwrap() {
+        said += &String::from_utf8_lossy(&std::fs::read(entry.unwrap().path()).unwrap_or_default());
+    }
+    assert!(said.contains("listening at"), "the log is there");
+    assert!(!said.contains("s3cret"));
+    std::fs::read_to_string(project.join("login-vars")).unwrap()
+}
+
+/// A server in WSL usually runs under systemd, without what the user's
+/// profile exports: an agent it starts for a tab still reaches its model
+/// through the proxy, as one started from a terminal there.
+#[test]
+fn an_agent_in_wsl_starts_with_the_login_shells_proxy_and_certificates() {
+    let profile = "export HTTPS_PROXY='http://ana:s3cret%40@proxy.test:8080'\n\
+                   export NODE_EXTRA_CA_CERTS=\"/fake/it's a ca.pem\" NO_PROXY=\n\
+                   export AWS_SECRET_ACCESS_KEY=other";
+    let ca = "NODE_EXTRA_CA_CERTS=/fake/it's a ca.pem\n";
+    assert_eq!(
+        agent_login_vars("lv-login", true, profile, &[]),
+        format!("HTTPS_PROXY=http://ana:s3cret%40@proxy.test:8080\n{ca}")
+    );
+    // What the server's own environment sets stays, in either case.
+    let own = ("HTTPS_PROXY", "http://own.test:1");
+    assert_eq!(
+        agent_login_vars("lv-own", true, profile, &[own]),
+        format!("HTTPS_PROXY=http://own.test:1\n{ca}")
+    );
+    let own = ("https_proxy", "http://own.test:2");
+    assert_eq!(
+        agent_login_vars("lv-case", true, profile, &[own]),
+        format!("https_proxy=http://own.test:2\n{ca}")
+    );
+    // A login shell without them adds nothing.
+    assert_eq!(agent_login_vars("lv-none", true, "", &[]), "");
+    // Nor does one outside WSL (a test run inside it can't look like that).
+    if !Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+        && !Path::new("/proc/sys/fs/binfmt_misc/WSLInterop-late").exists()
+    {
+        assert_eq!(agent_login_vars("lv-out", false, profile, &[]), "");
+    }
 }
 
 #[test]
