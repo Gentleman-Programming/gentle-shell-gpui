@@ -33,6 +33,9 @@ function ui(name, vars = {}) {
   // In one pass: what a value says is never taken for a place or a pattern.
   return fill(text, vars);
 }
+// The permission modes, from the one that asks the most, in the app's words.
+const MODES = ['normal', 'auto', 'yolo', 'super-yolo'];
+const modeText = (mode, what = '') => (words || botTexts)?.[`session.permissions.mode_${mode.replace('-', '_')}${what}`] ?? mode;
 const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 
 // ---------------------------------------------------------------------------
@@ -354,7 +357,7 @@ function showBanner() {
 // POSTs and GETs, with the host's refusal as the error
 
 // `why` something failed, with what to do when the session couldn't start in
-// its permission mode: the phone never chooses one.
+// its permission mode: it doesn't run, so it takes none from here.
 const withMode = (why) => (/\bit was put to sleep again:/.test(why) ? `${sentence(why)} ${ui('mode_refused')}` : why);
 
 async function request(url, body) {
@@ -5631,7 +5634,7 @@ export function conversation(machineId, sessionId) {
         row(ui('details_folder'), session?.cwd ? pathView(session.cwd) : ''),
         row(ui('details_model'), model ? modelName(model) : ''),
         row(ui('details_next'), session?.nextModel ? listedName(session.nextModel) || withNames(session.nextModel) : ''),
-        row(ui('details_permissions'), bar.mode)),
+        row(ui('details_permissions'), bar.mode && modeText(bar.mode))),
       c.ended || c.gone ? null
         : h('button', { class: 'btn sec warn', type: 'button', onclick: () => {
           sheet.close();
@@ -5739,7 +5742,10 @@ export function conversation(machineId, sessionId) {
     }
     if (said?.event === 'profile_binding_changed') readProfile();
     else if (said?.event === 'profile_applied') refreshAgent();
-    else if (said?.event === 'permission_mode_changed') bar.mode = said.data?.mode || null;
+    else if (said?.event === 'permission_mode_changed') {
+      bar.mode = said.data?.mode || null;
+      drawBar();
+    }
   }
 
   let profileChip = null;
@@ -5756,6 +5762,7 @@ export function conversation(machineId, sessionId) {
       items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
     }
     if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
+    if (bar.mode && offers('set_permission_mode')) items.push(chip('shield', modeText(bar.mode), ui('mode_chip', { mode: modeText(bar.mode) }), showModes, bar.mode === 'super-yolo' ? 'warn' : ''));
     if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
     profileChip = null;
     if (offers('get_config')) {
@@ -5955,6 +5962,30 @@ export function conversation(machineId, sessionId) {
         }
       },
     }, level))));
+  }
+
+  function showModes() {
+    const antigravity = (bar.model || c.state?.model)?.provider === 'antigravity';
+    const sheet = openSheet(ui('details_permissions'), [
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => {
+        const lacks = antigravity && mode === 'super-yolo';
+        return h('button', {
+          class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
+          onclick: async () => {
+            try {
+              await ask('set_permission_mode', { mode });
+              bar.mode = mode;
+              sheet.close();
+              drawBar();
+            } catch (error) {
+              sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+            }
+          },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, lacks ? '_lacks' : '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null);
+      })),
+      h('p', { class: 'hint' }, ui('mode_hint')),
+    ]);
   }
 
   async function showStats() {
