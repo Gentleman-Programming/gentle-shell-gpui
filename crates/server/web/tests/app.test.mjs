@@ -10711,6 +10711,99 @@ test('the Plan sheet names each task’s state', async (t) => {
   assert.deepEqual(classed(env.appEl, 'ps').map(textOf), ['Done', 'Doing', 'Blocked', 'Pending', 'Dropped']);
 });
 
+test('a phase reads in the reader’s language, and an unknown one keeps the Shell’s label', (t) => {
+  t.after(() => app.useTexts(null));
+  app.useTexts(botCatalog);
+  const phases = ['authorizing', 'exploring', 'researching', 'deciding', 'planning', 'implementing', 'checking', 'closing'];
+  assert.deepEqual(phases.map((p) => app.phaseText(p, `${p}…`)), [
+    'Authorizing…', 'Exploring…', 'Researching…', 'Deciding…', 'Planning…', 'Implementing…', 'Checking…', 'Closing…',
+  ]);
+  assert.equal(app.phaseText('mystery', 'polishing…'), 'polishing…');
+  assert.equal(app.phaseText('implementing', ''), 'Implementing…');
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  assert.equal(app.phaseText('implementing', 'implementing…'), 'Implementando…');
+  assert.equal(app.phaseText('checking', 'checking…'), 'Comprobando…');
+});
+
+test('a working session shows its ODD phase beside the Plan pill and in the working strip', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x',
+    since: Date.now() - 5000, phase: 'implementing', phaseLabel: 'implementing…' });
+  env.stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Build it', status: 'in_progress' }, { title: 'Map it', status: 'done' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = classed(env.root, 'todo-pill')[0];
+  assert.equal(pill.hidden, false);
+  assert.match(textOf(pill), /Implementing…/);
+  assert.match(textOf(pill), /1\/2/);
+  assert.match(textOf(pill), /Build it/);
+  const strip = classed(env.root, 'strip')[0];
+  assert.equal(strip.hidden, false);
+  assert.match(textOf(strip), /Working/);
+  assert.match(textOf(strip), /Implementing…/);
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  env.view.machines();
+  await settled();
+  assert.match(textOf(classed(env.root, 'todo-pill')[0]), /Implementando…/);
+  assert.match(textOf(classed(env.root, 'strip')[0]), /Implementando…/);
+  app.useTexts(botCatalog);
+});
+
+test('the conversation’s plan comes from the feed when the session lists one', async (t) => {
+  const reads = [];
+  const session = { id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000,
+    todo: { done: 1, doing: 1, blocked: 0, total: 2, rev: 7, now: 'Feed build' } };
+  const env = page(t, [studio([session])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads.push(path);
+      return answer({ todo: [{ title: 'Feed build', status: 'in_progress' }, { title: 'Feed map', status: 'done' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'Stale tool task', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = classed(env.root, 'todo-pill')[0];
+  assert.match(textOf(pill), /1\/2/);
+  assert.match(textOf(pill), /Feed build/);
+  assert.doesNotMatch(textOf(pill), /Stale tool task/);
+  assert.deepEqual(reads, ['api/session-details?machine=m&session=s1']);
+  await pill.click();
+  assert.deepEqual(classed(env.appEl, 'pt').map(textOf), ['Feed build', 'Feed map']);
+});
+
+test('without a feed to-do the conversation keeps the transcript’s plan and reads no details', async (t) => {
+  let reads = 0;
+  const env = page(t, [studio([{ id: 's1', state: 'working', title: 'Plan', cwd: '/w', since: Date.now() - 1000 }])], (path) => {
+    if (path.startsWith('api/session-details?')) {
+      reads += 1;
+      return answer({ todo: [{ title: 'Details only', status: 'in_progress' }] });
+    }
+    return answer({});
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [
+    { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+      { title: 'From transcript', status: 'in_progress' }] } } },
+  ], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const pill = classed(env.root, 'todo-pill')[0];
+  assert.match(textOf(pill), /From transcript/);
+  assert.doesNotMatch(textOf(pill), /Details only/);
+  assert.equal(reads, 0);
+});
+
 // Last: the folder chosen here is kept until the page closes, for any test after.
 test('Command center: a session starts in the folder chosen, and with no place for it the text waits', async (t) => {
   const near = boxed([], { id: 'near', name: 'near' });

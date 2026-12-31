@@ -35,6 +35,14 @@ function ui(name, vars = {}) {
 }
 const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 
+const PHASES = new Set(['authorizing', 'exploring', 'researching', 'deciding', 'planning', 'implementing', 'checking', 'closing']);
+export function phaseText(phase, label) {
+  const key = PHASES.has(phase) ? `phase_${phase}` : '';
+  const text = key ? ui(key) : '';
+  if (key && text !== key) return text;
+  return typeof label === 'string' ? label.trim() : '';
+}
+
 // ---------------------------------------------------------------------------
 // Formatting
 
@@ -4701,9 +4709,10 @@ export function conversation(machineId, sessionId) {
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
   const stripLabel = h('span', { role: 'status' });
+  const stripPhase = h('span', { class: 'ph', hidden: true });
   const elapsedText = h('span', { class: 'el' });
   const stripNow = h('span', { class: 'now' });
-  const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, elapsedText, stripNow);
+  const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, stripPhase, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
   const queued = h('section', { class: 'queued', 'aria-label': ui('queue_label') });
   const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
@@ -5182,6 +5191,7 @@ export function conversation(machineId, sessionId) {
     cut.hidden = !says;
     if (cut.textContent !== says) cut.textContent = says;
     drawHeader();
+    readFeedPlan();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
     const over = Boolean(c.ended) || c.gone;
@@ -5202,6 +5212,9 @@ export function conversation(machineId, sessionId) {
     }
     const label = ui(waits ? 'strip_needs' : 'strip_working');
     if (stripLabel.textContent !== label) stripLabel.textContent = label;
+    const phase = waits ? '' : phaseNow();
+    if (stripPhase.textContent !== phase) stripPhase.textContent = phase;
+    stripPhase.hidden = !phase;
     const running = [...c.tools.values()].reverse().find((t) => t.status === 'running');
     stripNow.textContent = waits ? ui('strip_waiting_answer') : running ? toolLine(running).subject : '';
     tick();
@@ -5690,19 +5703,49 @@ export function conversation(machineId, sessionId) {
 
   // -- plan
 
+  let feedPlan = null;
+  function readFeedPlan() {
+    const summary = meta().session?.todo;
+    if (!summary || typeof summary !== 'object') {
+      feedPlan = null;
+      return;
+    }
+    const want = JSON.stringify([machineId, sessionId, summary.rev, summary]);
+    if (feedPlan?.want === want) return;
+    feedPlan = { want, data: null };
+    request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`)
+      .then((data) => {
+        if (left || feedPlan?.want !== want) return;
+        feedPlan.data = data;
+        drawChrome();
+      }, () => {});
+  }
+  const planTasks = () => {
+    const data = meta().session?.todo ? feedPlan?.data : null;
+    return Array.isArray(data?.todo) ? data.todo : c.todo;
+  };
+  const phaseNow = () => {
+    const session = meta().session;
+    const data = feedPlan?.data;
+    return phaseText(session?.phase || data?.phase, session?.phaseLabel || data?.phaseLabel);
+  };
+
   function drawTodo() {
-    if (!c.todo?.length) {
+    const tasks = planTasks();
+    const phase = phaseNow();
+    if (!tasks?.length) {
       todoBar.hidden = true;
       return;
     }
-    const { done, total, current } = todoProgress(c.todo);
+    const { done, total, current } = todoProgress(tasks);
     todoBar.hidden = false;
-    todoBar.replaceChildren(icon('list'), h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : 'All done'), icon('chev', 'go'));
+    todoBar.replaceChildren(icon('list'), phase ? h('span', { class: 'ph' }, phase) : null,
+      h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : 'All done'), icon('chev', 'go'));
     todoBar.setAttribute('aria-label', `Plan: ${done} of ${total} done${current ? `, now: ${current.title}` : ''}. Show the plan`);
   }
 
   function showTodo() {
-    openSheet('Plan', planList(c.todo || []));
+    openSheet('Plan', planList(planTasks() || []));
   }
 
   // -- the composer bar
