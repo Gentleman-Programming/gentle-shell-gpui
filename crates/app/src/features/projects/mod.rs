@@ -345,6 +345,11 @@ impl ProjectsView {
         self.reload(cx);
     }
 
+    /// The tree's focus, for the owner to hand the keyboard to it.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     /// The owner tells whether the shown tab works on another machine:
     /// `true` when that changed since the last time, when the owner re-roots
     /// the pane (a tab change emits no root change of its own). The first
@@ -1017,7 +1022,9 @@ impl ProjectsView {
         };
         let store = match store {
             Ok(store) => store,
-            Err(error) => return Self::open_db_failed(&error.to_string(), window, cx),
+            Err(error) => {
+                return Self::open_db_failed(Self::open_db_error(&error, cx), window, cx);
+            }
         };
         let recorded = self
             .root
@@ -1026,7 +1033,11 @@ impl ProjectsView {
                 store::record(root, &path)
             });
         if let Err(error) = recorded {
-            return Self::open_db_failed(&error, window, cx);
+            return Self::open_db_failed(
+                language::text(cx, "projects.open_db_failed").replace("{}", &error),
+                window,
+                cx,
+            );
         }
         self.store = Some(store);
         self.picked = true;
@@ -1051,12 +1062,23 @@ impl ProjectsView {
         self.generation
     }
 
-    /// Say why an Open project tasks db choice didn't open.
-    fn open_db_failed(error: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let reason = language::text(cx, "projects.open_db_failed").replace("{}", error);
+    /// Say why an Open project tasks db choice didn't open, `reason` being
+    /// the whole notice.
+    fn open_db_failed(reason: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         window.push_notification(Notification::error(reason), cx);
         cx.notify();
         false
+    }
+
+    /// The notice for a database that didn't open: a file that isn't this
+    /// app's has its own text, the rest say the store's reason.
+    fn open_db_error(error: &store::Error, cx: &App) -> String {
+        match error {
+            store::Error::NotOurs => language::text(cx, "projects.open_db_not_ours"),
+            error => {
+                language::text(cx, "projects.open_db_failed").replace("{}", &error.to_string())
+            }
+        }
     }
 
     /// The app's confirmation dialog (the one deleting a workspace asks

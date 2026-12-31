@@ -2165,6 +2165,9 @@ mod projects_dock_tests {
     /// the note file's own name; two files of one name never share a path.
     #[test]
     fn a_note_file_is_written_and_readable_under_its_own_name() {
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path =
             Workspace::notes_file_path("notes/steps.md".to_string(), b"one".to_vec()).unwrap();
         assert_eq!(
@@ -2475,7 +2478,19 @@ mod projects_dock_tests {
         cx.run_until_parked();
         let tool = workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx));
         assert_eq!(tool, LayoutTool::Projects);
+        cx.update(|window, cx| {
+            let pane = workspace
+                .read_with(cx, |ws, _| ws.sidebar_projects.as_ref().unwrap().0.clone());
+            assert!(
+                pane.read(cx).focus_handle().is_focused(window),
+                "the tree has the keyboard"
+            );
+        });
     }
+
+    /// The process folder the note-file tests share (named after this
+    /// process): one at a time, since one of them removes and changes it.
+    static NOTE_FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A note's file is written for this user alone: its folders `0700`, the
     /// file `0600`; a process folder another account made, or one others can
@@ -2484,6 +2499,9 @@ mod projects_dock_tests {
     #[gpui_kit::test]
     fn a_notes_file_is_this_users_alone(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt as _;
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cx.update(|_| {
             let dir = std::env::temp_dir()
                 .join(format!("gentle-shell-note-files-{}", std::process::id()));
