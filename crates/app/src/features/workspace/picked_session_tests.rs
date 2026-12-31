@@ -727,7 +727,7 @@ fn a_file_picked_twice_opens_once(cx: &mut TestAppContext) {
     played.servers[0].holds = Some(|message| message["command"]["type"] == "switch_session");
     let pick = |played: &mut Played| {
         let (past, cwd) = (past.clone(), cwd.clone());
-        played.act(|ws, window, cx| ws.open_conversation(past, cwd, window, cx));
+        played.act(|ws, window, cx| ws.open_conversation(past, cwd, None, window, cx));
     };
     pick(&mut played);
     played.until_all("the agent asked", |played| {

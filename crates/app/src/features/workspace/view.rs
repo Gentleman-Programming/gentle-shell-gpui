@@ -4636,6 +4636,7 @@ done"#;
                 cx.emit(SessionsEvent::Open {
                     path: file.clone(),
                     cwd: root.clone(),
+                    owner: None,
                 })
             });
         });

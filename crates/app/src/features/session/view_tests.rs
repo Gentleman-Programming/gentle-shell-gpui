@@ -6,6 +6,7 @@ pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;
 mod models_reload;
+mod owner_resume;
 pub(in crate::features) mod profile_switch;
 mod remote_files;
 pub(in crate::features) mod remote_profiles;

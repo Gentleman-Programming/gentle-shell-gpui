@@ -1965,6 +1965,7 @@ pub(super) mod tests {
                         Some(path) => SessionsEvent::Open {
                             path: path.clone(),
                             cwd: std::env::temp_dir(),
+                            owner: None,
                         },
                         None => SessionsEvent::NewSession,
                     })
@@ -1998,7 +1999,7 @@ pub(super) mod tests {
                 }
             });
             act(&workspace, &mut cx, |ws, window, cx| {
-                ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+                ws.open_conversation(file.clone(), std::env::temp_dir(), None, window, cx);
                 if at_home {
                     ws.activate(0, window, cx);
                 } else {
@@ -2026,7 +2027,7 @@ pub(super) mod tests {
             act(&workspace, &mut cx, |ws, window, cx| {
                 change_saved(ws, 11, |pane| pane.session = Some(open.clone()));
                 ws.go_to_tab(if blank { 12 } else { 11 }, window, cx);
-                ws.open_conversation(picked.clone(), std::env::temp_dir(), window, cx);
+                ws.open_conversation(picked.clone(), std::env::temp_dir(), None, window, cx);
             });
             workspace.read_with(&cx, |ws, cx| {
                 let tabs: Vec<_> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
@@ -2053,7 +2054,7 @@ pub(super) mod tests {
         act(&workspace, &mut cx, |ws, window, cx| {
             change_saved(ws, 21, |pane| pane.session = Some(held.clone()));
             ws.go_to_tab(11, window, cx);
-            ws.open_conversation(held.clone(), std::env::temp_dir(), window, cx);
+            ws.open_conversation(held.clone(), std::env::temp_dir(), None, window, cx);
         });
         workspace.read_with(&cx, |ws, _| {
             assert_eq!((ws.current, ws.tab().unwrap().id), (1, 21));
@@ -2096,7 +2097,7 @@ pub(super) mod tests {
                         Some(tab) => ws.go_to_tab(tab, window, cx),
                         None => ws.show_command_center(window, cx),
                     }
-                    ws.open_conversation(chosen.clone(), std::env::temp_dir(), window, cx);
+                    ws.open_conversation(chosen.clone(), std::env::temp_dir(), None, window, cx);
                 });
                 let tab = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
                 assert_eq!(tab, shown, "{chosen:?} from {front:?}");
@@ -2118,7 +2119,7 @@ pub(super) mod tests {
             change_saved(ws, 11, |pane| pane.session = Some(file.clone()));
             change_saved(ws, 12, |pane| pane.session = Some(respelled.clone()));
             ws.go_to_tab(12, window, cx);
-            ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+            ws.open_conversation(file.clone(), std::env::temp_dir(), None, window, cx);
         });
         workspace.read_with(&cx, |ws, _| assert_eq!(ws.tab().unwrap().id, 12));
     }
@@ -2134,7 +2135,7 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 change_saved(ws, 11, |pane| pane.session = Some(file.clone()));
-                ws.open_conversation(file.clone(), std::env::temp_dir(), window, cx);
+                ws.open_conversation(file.clone(), std::env::temp_dir(), None, window, cx);
                 assert_eq!(ws.tab().map(|tab| tab.id), Some(11));
             })
         });

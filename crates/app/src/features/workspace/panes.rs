@@ -177,7 +177,7 @@ impl Workspace {
     ) -> PaneId {
         let session = cx.new(|cx| SessionView::new(cwd.clone(), prompt, window, cx, start_now));
         if let Some(path) = resume.clone() {
-            session.update(cx, |s, cx| s.resume_when_ready(path, cx));
+            session.update(cx, |s, cx| s.resume_when_ready(path, None, cx));
         }
         self.agent_pane(session, cwd, resume, window, cx)
     }

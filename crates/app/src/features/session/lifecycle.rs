@@ -882,9 +882,29 @@ impl SessionView {
     fn open_pending_session(&mut self, cx: &mut Context<Self>) {
         // Kept until the switch lands, so the window saves this
         // path rather than the blank session it replaces.
-        if let Some(path) = self.backend.pending_session.clone() {
-            self.open_session(path, cx);
+        let Some(path) = self.backend.pending_session.clone() else {
+            return;
+        };
+        // Its owner, when the resume came with one, decides again now.
+        let owner = self.backend.pending_owner.as_ref();
+        let owner = owner
+            .filter(|(file, _)| *file == path)
+            .map(|(_, owner)| owner);
+        if let Some(why) = owner.and_then(|owner| self.elsewhere_than(owner, cx)) {
+            self.backend.pending_session = None;
+            self.backend.pending_owner = None;
+            self.give_back_moved(cx);
+            self.note(why, cx);
+            return;
         }
+        self.open_session(path, cx);
+    }
+
+    /// Why a conversation kept by a store owned by `owner` can't reach this
+    /// tab's agent, which runs, or will start, on another backend; `None`
+    /// when it can.
+    fn elsewhere_than(&self, owner: &gentle_core::backend::Backend, cx: &App) -> Option<String> {
+        crate::features::sessions::backend_refusal(owner, &self.credential_backend(), cx)
     }
 
     pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
@@ -1104,11 +1124,27 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Switch to `path` as soon as the backend is ready.
-    pub fn resume_when_ready(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Switch to `path` as soon as the backend is ready. `owner`, the backend
+    /// whose store keeps it (`None`: not known), has to keep it where this
+    /// tab runs, now and again right before the switch is asked: otherwise
+    /// the tab says why and stays as it is.
+    pub fn resume_when_ready(
+        &mut self,
+        path: PathBuf,
+        owner: Option<gentle_core::backend::Backend>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(why) = owner
+            .as_ref()
+            .and_then(|owner| self.elsewhere_than(owner, cx))
+        {
+            self.note(why, cx);
+            return;
+        }
         if !self.awaiting_workspace_snapshot && self.link().is_some() {
             self.open_session(path, cx);
         } else {
+            self.backend.pending_owner = owner.map(|owner| (path.clone(), owner));
             self.backend.pending_session = Some(path);
         }
     }
@@ -1155,6 +1191,12 @@ impl SessionView {
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
+    }
+
+    /// Its agent runs on `backend`, as a launch there leaves it.
+    #[cfg(test)]
+    pub(crate) fn runs_on_for_test(&mut self, backend: gentle_core::backend::Backend) {
+        self.runs_on = Some(backend);
     }
 
     /// Follow `served`, listed by this machine's server, as this tab's

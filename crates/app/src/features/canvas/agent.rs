@@ -219,7 +219,7 @@ impl CanvasView {
                     let mut session = SessionView::new(cwd, None, window, cx, false);
                     session.set_canvas(canvas);
                     if let Some(path) = resume {
-                        session.resume_when_ready(path, cx);
+                        session.resume_when_ready(path, None, cx);
                     }
                     session.ensure_started(window, cx);
                     session

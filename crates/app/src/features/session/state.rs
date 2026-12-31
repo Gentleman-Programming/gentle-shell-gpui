@@ -132,6 +132,10 @@ pub(super) struct Backend {
     pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
+    /// The backend whose store keeps the conversation `pending_session`
+    /// names, when it was opened from another tab's list: switched to only
+    /// while this tab runs where that backend keeps it.
+    pub(super) pending_owner: Option<(PathBuf, gentle_core::backend::Backend)>,
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
@@ -188,6 +192,7 @@ impl Backend {
             pending_prompt: prompt.map(Message::from),
             prompt_for: 0,
             pending_session: None,
+            pending_owner: None,
             launching_session: None,
             opening: false,
             restart_pending: false,

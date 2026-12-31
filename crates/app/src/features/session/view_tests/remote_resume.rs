@@ -784,7 +784,7 @@ fn a_tab_has_the_file_picked_while_it_can_come(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| {
             view.identity.identified("had");
             view.session_file = Some(file("had"));
-            view.resume_when_ready(file("b"), cx);
+            view.resume_when_ready(file("b"), None, cx);
         });
         let asked = RefCell::new(None);
         let keeps = |message: &Value| {

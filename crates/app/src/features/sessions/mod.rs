@@ -52,6 +52,8 @@ mod summary;
 mod tests;
 mod view;
 
+pub(crate) use view::session_path_for_tab;
+
 /// What the session file at `path` is called, read from the file alone:
 /// its name, else its first prompt. `None` when it has neither or can't be
 /// read.
@@ -61,25 +63,116 @@ pub fn file_title(path: &Path) -> Option<String> {
 }
 
 /// The saved sessions of `cwd`'s project, newest first, with their files
-/// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
+/// resolved so a tab's spelling of one still matches, the backend `cwd`'s
 /// agents run on (whose own spelling of an open tab's file
-/// [`newest_unopened`] maps back). Blocking: call off the UI thread.
+/// [`newest_unopened`] maps back), and the owner of the store that listed
+/// them (`SessionStore::home`, the backend that keeps its sessions;
+/// `cwd`'s backend only when its own home was found), listed with `app_home`
+/// (the home the app reads and its owner, one `backend::app_agent_home`
+/// snapshot) when it is the backend's own. Blocking: call off the UI thread.
 pub(crate) fn project_sessions(
-    agent_home: &Path,
+    app_home: &(PathBuf, gentle_core::backend::Backend),
     cwd: &Path,
-) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
-    // Resolved once: the listing and the open-path mapping use the same one.
+) -> (
+    Vec<SessionSummary>,
+    gentle_core::backend::Backend,
+    gentle_core::backend::Backend,
+) {
+    // Resolved once: the listing, the store and the open-path mapping use
+    // the same one.
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
+    let store = discovery::SessionStore::for_backend(app_home, &backend);
+    let owner = store.home().1;
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+    let sessions = discovery::list_project_sessions(&store, &project, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
             session
         })
         .collect();
-    (sessions, backend)
+    (sessions, backend, owner)
+}
+
+/// The window's agent tab `active` when it works in `cwd`, a folder of this
+/// computer: the one tab that may take a conversation of that folder, and
+/// only while it is blank ([`opening`]).
+pub(crate) fn receiver(
+    active: Option<&Entity<SessionView>>,
+    cwd: &Path,
+    cx: &App,
+) -> Option<Entity<SessionView>> {
+    active
+        .filter(|tab| {
+            let tab = tab.read(cx);
+            !tab.is_remote() && tab.cwd() == cwd
+        })
+        .cloned()
+}
+
+/// Where a conversation opens when no tab shows it ([`opening`]).
+pub(crate) enum Opening {
+    /// In the folder's blank agent tab.
+    InTab(Entity<SessionView>),
+    /// In a new agent tab of its folder.
+    NewTab,
+}
+
+/// Where a conversation kept by a store owned by `owner` (`None`: not
+/// known) opens, worked on in `cwd`, when no tab shows it: in `blank`, the
+/// folder's blank agent tab, when the backend that tab runs on keeps it (one
+/// not launched yet starts on the saved choice); else in a new tab, when the
+/// backend `cwd` starts on keeps it. `Err`: why neither can.
+pub(crate) fn opening(
+    owner: Option<&gentle_core::backend::Backend>,
+    blank: Option<Entity<SessionView>>,
+    cwd: &Path,
+    cx: &App,
+) -> Result<Opening, String> {
+    let keeps = |backend: &gentle_core::backend::Backend| {
+        owner.is_none_or(|owner| owner.keeps_conversation_on(backend))
+    };
+    if let Some(tab) = blank.filter(|tab| keeps(&tab.read(cx).credential_backend())) {
+        return Ok(Opening::InTab(tab));
+    }
+    match owner.and_then(|owner| other_backend_refusal(owner, cwd, cx)) {
+        Some(why) => Err(why),
+        None => Ok(Opening::NewTab),
+    }
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot open in a new
+/// tab of `cwd`: that folder would run on another backend
+/// ([`Backend::keeps_conversation_on`]), naming both and how to open it
+/// there. `None` when it can open.
+///
+/// [`Backend::keeps_conversation_on`]: gentle_core::backend::Backend::keeps_conversation_on
+pub(crate) fn other_backend_refusal(
+    owner: &gentle_core::backend::Backend,
+    cwd: &Path,
+    cx: &App,
+) -> Option<String> {
+    backend_refusal(owner, &crate::features::backend::for_tab(cwd), cx)
+}
+
+/// Why a conversation kept by a store owned by `owner` cannot reach an agent
+/// on `backend`, naming both and how to open it there; `None` when it can.
+pub(crate) fn backend_refusal(
+    owner: &gentle_core::backend::Backend,
+    backend: &gentle_core::backend::Backend,
+    cx: &App,
+) -> Option<String> {
+    if owner.keeps_conversation_on(backend) {
+        return None;
+    }
+    let owner_name = owner.label_text(&|key| crate::shared::language::text(cx, key));
+    let backend_name = backend.label_text(&|key| crate::shared::language::text(cx, key));
+    Some(
+        crate::shared::language::text(cx, "sessions.error.other_backend")
+            .replace("{owner}", &owner_name)
+            .replace("{backend}", &backend_name),
+    )
 }
 
 /// An open tab's session file as this computer spells it: a tab on
@@ -159,12 +252,14 @@ fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json
 }
 
 pub enum SessionsEvent {
-    /// Resume `path`: in the tab that shows it, in the agent tab at `cwd`
-    /// while it is blank (RPC `switch_session {sessionPath: path}`), or in a
-    /// new tab rooted at `cwd`.
+    /// Resume `path`, as this computer spells it: in the tab that shows it,
+    /// in the agent tab at `cwd` while it is blank (RPC `switch_session
+    /// {sessionPath}`), or in a new tab rooted at `cwd`. `owner`, the backend
+    /// whose store keeps it (`None`: not known), decides which ([`opening`]).
     Open {
         path: PathBuf,
         cwd: PathBuf,
+        owner: Option<gentle_core::backend::Backend>,
     },
     /// Resume the session `id`, which the tab's Shell listed for `cwd` and
     /// finds in `scope`, without touching what the tab shows: in the tab that
@@ -192,6 +287,39 @@ pub enum SessionsEvent {
 pub struct OpenTab {
     pub file: PathBuf,
     pub session: Option<WeakEntity<SessionView>>,
+}
+
+impl OpenTab {
+    /// The tab's file as this computer spells it ([`reported_on_host`]) when
+    /// the tab is built; a saved tab not built yet, and one closed meanwhile,
+    /// keep it as it is.
+    pub(crate) fn host_file(&self, cx: &App) -> PathBuf {
+        let tab = self.session.as_ref().and_then(|tab| tab.upgrade());
+        tab.map_or_else(
+            || self.file.clone(),
+            |tab| reported_on_host(&self.file, tab.read(cx)),
+        )
+    }
+}
+
+/// `file`, a session file as the agent of `tab` reports it, as this computer
+/// spells it: read by the backend that agent runs on, or starts on. One of
+/// another machine's session stays as it is.
+pub(crate) fn reported_on_host(file: &Path, tab: &SessionView) -> PathBuf {
+    if tab.is_remote() {
+        file.to_path_buf()
+    } else {
+        on_host(file, &tab.credential_backend())
+    }
+}
+
+/// `file`, a session file as work in the folder `tab_cwd` names it, as this
+/// computer spells it: a WSL distro's folder names it as that distro does (`/home/me/sessions/a.jsonl` is
+/// `\\wsl.localhost\<distro>\home\me\sessions\a.jsonl`); any other as it is.
+pub(crate) fn tab_file_on_host(file: &Path, tab_cwd: Option<&Path>) -> PathBuf {
+    tab_cwd
+        .and_then(|cwd| gentle_core::backend::Backend::for_folder(&cwd.to_string_lossy()))
+        .map_or_else(|| file.to_path_buf(), |distro| on_host(file, &distro))
 }
 
 /// Which row an action is about, from either source.
@@ -269,6 +397,9 @@ pub struct SessionsView {
     source: Source,
     /// The files' summaries (`Source::Files`).
     sessions: Vec<SessionSummary>,
+    /// The home of the store `sessions` were listed from: their rename and
+    /// delete read it rather than asking for it again.
+    files_home: Option<manage::SessionHome>,
     /// The listed files that are `current` under any spelling, resolved
     /// when the list loads so drawing a row never touches the disk.
     current_rows: Vec<PathBuf>,
