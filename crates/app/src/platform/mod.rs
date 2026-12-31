@@ -17,6 +17,8 @@ pub mod instance;
 #[cfg(target_os = "linux")]
 pub mod page_clipboard;
 pub mod power;
+#[cfg(target_os = "macos")]
+pub mod presence;
 pub mod redirection_guard;
 pub mod shell_idle;
 pub mod shims;

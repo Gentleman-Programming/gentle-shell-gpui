@@ -513,6 +513,9 @@ impl Render for Workspace {
             .capture_any_mouse_down(|_, window, cx| {
                 crate::features::browser::reclaim_keyboard(window, cx)
             })
+            .capture_key_down(|_, _, cx| crate::features::presence::touched(cx))
+            .capture_any_mouse_down(|_, _, cx| crate::features::presence::touched(cx))
+            .on_scroll(|_, _, cx| crate::features::presence::touched(cx))
             .on_action(cx.listener(Self::behind_screen(Self::on_new_tab)))
             .on_action(cx.listener(Self::on_open_remote_session))
             .on_action(cx.listener(Self::on_browse_machine))

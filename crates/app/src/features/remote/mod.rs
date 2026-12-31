@@ -361,6 +361,7 @@ pub fn init(cx: &mut App) {
         true,
         cx,
     );
+    crate::features::presence::init(cx);
 }
 
 /// [`init`] with the settings file and this computer's identity folder
@@ -716,6 +717,10 @@ pub fn web_public_url(web: &wire::WebStatus) -> Option<String> {
 /// many phones subscribed changes on the phone). Not connected, nothing.
 pub fn ask_notify(cx: &App) {
     let _ = machines::tell_this_machine(&wire::notify(), cx);
+}
+
+pub(crate) fn report_presence(active: bool, cx: &App) {
+    let _ = machines::tell_this_machine(&wire::presence(active), cx);
 }
 
 /// Send through ntfy as `ntfy` says, or with `None` no longer; the server

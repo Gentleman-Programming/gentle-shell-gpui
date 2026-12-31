@@ -211,7 +211,9 @@
 //!   answered `notify` ([`NotifyStatus`]: the access token is never sent
 //!   back, only whether one is kept); `{"type":"notify_test","channel":"ntfy"}`
 //!   (or `"push"`, every subscribed phone) sends a test, answered
-//!   `notify_tested` with whether it went and why not ([`notify_tested`]).
+//!   `notify_tested` with whether it went and why not ([`notify_tested`]);
+//!   from this machine's desktop app only, `{"type":"presence","active":bool}`
+//!   reports interaction or away, pausing phone notifications while active.
 //! - To a server, the machine list it keeps as the host ([`MachineList`]),
 //!   read by any client but a paired device and changed only by the
 //!   machine's own programs or its owner over the tailnet:
@@ -867,6 +869,9 @@ pub enum DeviceMessage {
     /// Send a test through `channel`.
     NotifyTest {
         channel: NotifyChannel,
+    },
+    Presence {
+        active: bool,
     },
     /// Run a program on the server's machine.
     Exec {
@@ -2515,6 +2520,11 @@ impl DeviceMessage {
                 channel: NotifyChannel::parse(message["channel"].as_str())
                     .ok_or("channel must be \"push\" or \"ntfy\"")?,
             },
+            "presence" => Self::Presence {
+                active: message["active"]
+                    .as_bool()
+                    .ok_or("presence needs active true or false")?,
+            },
             "exec" => Self::Exec {
                 id: match message["id"].as_str() {
                     Some(id) if !id.is_empty() && id.len() <= EXEC_ID_LIMIT => id.to_string(),
@@ -3228,6 +3238,12 @@ pub fn set_ntfy(ntfy: Option<&NtfySetting>) -> Value {
 /// `notify_test`, to a server: send a test through `channel`.
 pub fn notify_test(channel: NotifyChannel) -> Value {
     json!({"type": "notify_test", "channel": channel.as_str()})
+}
+
+/// `presence`, to a server on this machine: desktop interaction (`active`)
+/// or away.
+pub fn presence(active: bool) -> Value {
+    json!({"type": "presence", "active": active})
 }
 
 /// `notify`, from a server.
@@ -4026,6 +4042,22 @@ mod tests {
             Some(Default::default())
         );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
+    }
+
+    #[test]
+    fn presence_reports_desktop_interaction_or_away() {
+        for active in [true, false] {
+            assert!(matches!(
+                DeviceMessage::parse(&presence(active)),
+                Ok(DeviceMessage::Presence { active: got }) if got == active
+            ));
+        }
+        for bad in [
+            json!({"type": "presence"}),
+            json!({"type": "presence", "active": "yes"}),
+        ] {
+            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
