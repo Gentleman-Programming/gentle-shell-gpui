@@ -547,23 +547,77 @@ const wasAnswered = (error) => (error.code
 // however it was closed. `turn` shows another page in the same sheet, with a
 // way `back` ({label, go}) and its own footer; `hold` puts the focus on the
 // title when what had it was redrawn away.
+const motionReduced = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+function exitSpring(el, done, ms = 300) {
+  let ended = false;
+  let timer = 0;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    el.removeEventListener?.('transitionend', onEnd);
+    done();
+  };
+  const onEnd = (event) => { if (event.target === el) finish(); };
+  el.addEventListener?.('transitionend', onEnd);
+  timer = setTimeout(finish, ms);
+  return { finish, cancel() { ended = true; clearTimeout(timer); el.removeEventListener?.('transitionend', onEnd); } };
+}
 let sheetOpen = null;
+let sheetClosing = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', lang = null, onClose = null, returnFocus = null } = {}) {
-  sheetOpen?.();
+export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', lang = null, onClose = null, returnFocus = null, spring = false, reuse = null } = {}) {
+  if (reuse && sheetClosing?.reuse === reuse) return sheetClosing.reopen();
+  sheetOpen?.(true);
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
   append(body, content);
   const app = document.querySelector('.app');
   const behind = [...(app.children || [])].filter((el) => !el.inert);
-  const close = () => {
-    if (sheetOpen !== close) return;
+  let closing = false;
+  let timer = 0;
+  let handle = null;
+  const finish = () => {
+    if (!closing && sheetOpen !== close) return;
+    closing = false;
+    clearTimeout(timer);
+    back.removeEventListener?.('transitionend', onEnd);
+    if (sheetClosing?.finish === finish) sheetClosing = null;
+    if (sheetOpen === close) sheetOpen = null;
     back.remove();
+  };
+  const onEnd = (event) => { if (event.target === back || event.target === shell) finish(); };
+  const close = (instant = false) => {
+    if (sheetOpen !== close) return;
+    if (closing) { if (instant === true) finish(); return; }
     document.removeEventListener('keydown', onKey);
     for (const el of behind) el.inert = false;
-    if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
     onClose?.();
+    if (!spring || instant === true) {
+      if (sheetOpen === close) sheetOpen = null;
+      back.remove();
+      return;
+    }
+    closing = true;
+    back.setAttribute('data-closing', '');
+    sheetClosing = {
+      reuse,
+      finish,
+      reopen() {
+        closing = false;
+        clearTimeout(timer);
+        back.removeEventListener?.('transitionend', onEnd);
+        sheetClosing = null;
+        for (const el of behind) el.inert = true;
+        document.addEventListener?.('keydown', onKey);
+        back.removeAttribute?.('data-closing');
+        heading.focus();
+        return { ...handle, reused: true };
+      },
+    };
+    back.addEventListener?.('transitionend', onEnd);
+    timer = setTimeout(finish, motionReduced() ? 180 : 300);
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -616,7 +670,8 @@ export function openSheet(title, content, { full = false, footer = null, closeLa
   const hold = () => {
     if (!back.contains(document.activeElement)) heading.focus();
   };
-  return { close, body, turn, hold, back, shell, header };
+  handle = { close, body, turn, hold, back, shell, header };
+  return handle;
 }
 
 function confirmSessionClose(machine, name, confirm, closeLabel) {
@@ -4958,6 +5013,7 @@ export function conversation(machineId, sessionId) {
     e.target.value = '';
   } });
   let attachPopup = null;
+  let attachExit = null;
   const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'),
     'aria-haspopup': 'menu', 'aria-expanded': 'false',
     onclick: (event) => { event?.preventDefault?.(); openAttachMenu(); } }, icon('clip'));
@@ -4982,7 +5038,7 @@ export function conversation(machineId, sessionId) {
     s('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' },
       s('circle', { class: 'tr', cx: '12', cy: '12', r: String(ringR) }), ringArc), ringNum);
   const barRow = h('div', { class: 'bar-row' }, modelPill, gauge);
-  const tuneDot = h('span', { class: 'dot', 'aria-hidden': 'true', hidden: true });
+  const tuneDot = h('span', { class: 'dot', 'aria-hidden': 'true' });
   const tuneButton = h('button', { class: 'iconbtn tune-btn', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
     onclick: (event) => {
       event?.preventDefault?.();
@@ -5142,9 +5198,13 @@ export function conversation(machineId, sessionId) {
     slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, anchor - 68))}px`;
   }
 
+  let slashExit = null;
   function openSlash() {
     placeSlash();
-    if (slashPop.hidden) {
+    if (slashPop.hidden || slashPop.classList.contains('closing')) {
+      slashExit?.cancel();
+      slashExit = null;
+      slashPop.classList.toggle('closing', false);
       slashPop.hidden = false;
       input.setAttribute('aria-expanded', 'true');
       drawKeybar();
@@ -5152,13 +5212,26 @@ export function conversation(machineId, sessionId) {
     drawSlashList(false);
   }
 
-  function closeSlash() {
+  function closeSlash(instant = false) {
     slashQuery = null;
-    if (slashPop.hidden) return;
+    if (slashPop.hidden) {
+      if (instant) {
+        slashExit?.cancel();
+        slashExit = null;
+        slashPop.classList.toggle('closing', false);
+      }
+      return;
+    }
     slashPop.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
     drawKeybar();
+    slashExit?.cancel();
+    slashExit = null;
+    slashPop.classList.toggle('closing', false);
+    if (instant) return;
+    slashPop.classList.toggle('closing', true);
+    slashExit = exitSpring(slashPop, () => { slashPop.classList.toggle('closing', false); slashExit = null; }, motionReduced() ? 160 : 240);
   }
 
   function updateSlash() {
@@ -5409,6 +5482,15 @@ export function conversation(machineId, sessionId) {
     popup.style.left = `${Math.round(left)}px`;
     if (flip) popup.style.bottom = `${Math.round(winH - (rect.top || 0) + 6)}px`;
     else popup.style.top = `${Math.round((rect.bottom || 0) + 6)}px`;
+    const center = (rect.left || 0) + (rect.width || 0) / 2 - left;
+    const x = `${Math.round(Math.min(width - 12, Math.max(12, center)))}px`;
+    const setVar = (name, value) => {
+      if (popup.style.setProperty) popup.style.setProperty(name, value);
+      else popup.style[name] = value;
+    };
+    setVar('--attach-origin-x', x);
+    setVar('--attach-origin-y', flip ? '100%' : '0');
+    setVar('--attach-shift', flip ? '4px' : '-4px');
   }
   function attachMenuOutside(event) {
     if (!attachPopup) return;
@@ -5420,20 +5502,53 @@ export function conversation(machineId, sessionId) {
     event.preventDefault?.();
     closeAttachMenu(true);
   }
-  function closeAttachMenu(restore = false) {
+  function closeAttachMenu(restore = false, instant = false) {
     if (!attachPopup) return;
     const popup = attachPopup;
-    attachPopup = null;
-    popup.remove();
+    if (!popup.classList.contains('open')) {
+      if (instant) {
+        attachExit?.cancel();
+        attachExit = null;
+        popup.remove();
+        attachPopup = null;
+      }
+      return;
+    }
+    popup.classList.toggle('open', false);
     attachButton.setAttribute('aria-expanded', 'false');
     attachButton.removeAttribute?.('aria-controls');
     document.removeEventListener('pointerdown', attachMenuOutside);
     document.removeEventListener('keydown', attachMenuKeys, true);
     if (restore) attachButton.focus?.();
+    attachExit?.cancel();
+    if (instant) {
+      attachExit = null;
+      popup.remove();
+      attachPopup = null;
+      return;
+    }
+    attachExit = exitSpring(popup, () => {
+      if (attachPopup === popup) attachPopup = null;
+      attachExit = null;
+      popup.remove();
+    }, motionReduced() ? 160 : 200);
   }
   function openAttachMenu() {
-    if (attachPopup) return closeAttachMenu();
+    if (attachPopup?.classList.contains('open')) return closeAttachMenu();
     if (attachButton.disabled) return;
+    if (attachPopup) {
+      const popup = attachPopup;
+      attachExit?.cancel();
+      attachExit = null;
+      placeAttachMenu(popup);
+      popup.classList.toggle('open', true);
+      document.addEventListener('pointerdown', attachMenuOutside);
+      document.addEventListener('keydown', attachMenuKeys, true);
+      attachButton.setAttribute('aria-expanded', 'true');
+      attachButton.setAttribute('aria-controls', 'attach-menu');
+      popup.querySelector?.('button')?.focus?.();
+      return;
+    }
     const say = (why) => { sendError.textContent = why; };
     const choices = [
       { text: ui('attach_choose'), glyph: 'clip', run: () => picker.click() },
@@ -5443,7 +5558,7 @@ export function conversation(machineId, sessionId) {
     const rows = choices.map(({ text, glyph, run }) => h('button', {
       type: 'button', role: 'menuitem', tabindex: '-1', class: 'workspace-picker-item',
       onclick: () => {
-        if (!popup.isConnected) return;
+        if (!popup.isConnected || !popup.classList.contains('open')) return;
         closeAttachMenu(false);
         return run();
       },
@@ -5464,6 +5579,7 @@ export function conversation(machineId, sessionId) {
     attachPopup = popup;
     form.append(popup);
     placeAttachMenu(popup);
+    popup.classList.toggle('open', true);
     document.addEventListener('pointerdown', attachMenuOutside);
     document.addEventListener('keydown', attachMenuKeys, true);
     attachButton.setAttribute('aria-expanded', 'true');
@@ -6548,16 +6664,16 @@ export function conversation(machineId, sessionId) {
     gauge.classList.toggle('warn', typeof bar.percent === 'number' && bar.percent >= 80);
     const changed = optionChanged();
     tuneButton.setAttribute('aria-label', changed ? ui('bar_changed', { n: changed }) : ui('bar_label'));
-    tuneDot.hidden = changed === 0;
+    tuneDot.classList.toggle('on', changed !== 0);
   }
 
 
   let optPopOpen = false;
   let optPopLevel = 1;
   let optPopRefs = null;
+  let optPopExit = null;
 
   const desktopOptions = () => globalThis.matchMedia?.('(min-width: 56rem) and (hover: hover) and (pointer: fine)')?.matches === true;
-  const motionReduced = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
 
   function optionRowNode({ iconName, label, value = '', valueNode = null, key, tone = '', aria = null, onclick }) {
     return h('button', {
@@ -6639,6 +6755,8 @@ export function conversation(machineId, sessionId) {
     const sheet = openSheet(ui('bar_label'), content, {
       closeLabel: ui('workspace_dismiss'),
       returnFocus: tuneButton,
+      spring: true,
+      reuse: 'options',
       onClose: () => {
         tuneButton.setAttribute('aria-expanded', 'false');
         tuneButton.removeAttribute?.('aria-controls');
@@ -6649,6 +6767,11 @@ export function conversation(machineId, sessionId) {
     sheet.shell.id = 'opts-sheet';
     tuneButton.setAttribute('aria-expanded', 'true');
     tuneButton.setAttribute('aria-controls', 'opts-sheet');
+    if (sheet.reused) {
+      sheet.body.replaceChildren(content);
+      append(content, optionsRowsTouch(sheet));
+      return;
+    }
     append(content, optionsRowsTouch(sheet));
     const header = sheet.header;
     header.classList.toggle('opts-grabzone', true);
@@ -6657,12 +6780,17 @@ export function conversation(machineId, sessionId) {
     let dy = 0;
     let dragging = false;
     let clearTimer = 0;
+    let lastY = 0;
+    let lastT = 0;
+    let vy = 0;
     const clearSnap = () => {
       clearTimeout(clearTimer);
       clearTimer = 0;
       if (!sheet.back.isConnected) return;
       sheet.shell.style.transform = '';
       sheet.back.style.opacity = '';
+      sheet.shell.style.transitionDuration = '';
+      sheet.back.style.transitionDuration = '';
     };
     header.addEventListener('pointerdown', (event) => {
       if (dragging) return;
@@ -6670,14 +6798,26 @@ export function conversation(machineId, sessionId) {
       dragging = true;
       startY = event.clientY ?? 0;
       startT = Date.now();
+      lastY = startY;
+      lastT = startT;
+      vy = 0;
       dy = 0;
       clearTimeout(clearTimer);
+      sheet.shell.style.transitionDuration = '';
+      sheet.back.style.transitionDuration = '';
       sheet.shell.classList.toggle('opts-drag', true);
       try { header.setPointerCapture?.(event.pointerId); } catch { /* no pointer capture */ }
     });
     header.addEventListener('pointermove', (event) => {
       if (!dragging) return;
-      const raw = (event.clientY ?? 0) - startY;
+      const y = event.clientY ?? 0;
+      const now = Date.now();
+      if (now > lastT) {
+        vy = (y - lastY) / (now - lastT);
+        lastY = y;
+        lastT = now;
+      }
+      const raw = y - startY;
       dy = raw < 0 ? raw * 0.2 : raw;
       sheet.shell.style.transform = `translateY(${Math.max(0, dy)}px)`;
       sheet.back.style.opacity = String(Math.max(0.2, 1 - Math.max(0, dy) / (sheet.shell.offsetHeight || 1)));
@@ -6686,34 +6826,25 @@ export function conversation(machineId, sessionId) {
       if (!dragging) return;
       dragging = false;
       sheet.shell.classList.toggle('opts-drag', false);
-      const velocity = Math.abs(dy) / Math.max(1, Date.now() - startT);
-      if (dy > (sheet.shell.offsetHeight || 0) * 0.33 || velocity > 0.11) {
-        clearTimeout(clearTimer);
-        sheet.shell.style.transform = '';
-        sheet.back.style.opacity = '';
-        if (motionReduced()) {
-          sheet.close();
-          return;
-        }
-        sheet.back.setAttribute('data-closing', '');
-        let closed = false;
-        const done = () => {
-          if (closed) return;
-          closed = true;
-          sheet.close();
-        };
-        sheet.back.addEventListener('transitionend', done, { once: true });
-        clearTimer = setTimeout(done, 280);
-        return;
-      }
-      if (motionReduced()) {
+      const away = Math.max(0, dy);
+      const velocity = Date.now() - lastT > 80 ? 0 : Math.max(0, vy);
+      if (away > (sheet.shell.offsetHeight || 0) * 0.33 || velocity > 0.11) {
+        const ms = Math.round(Math.max(160, 220 - Math.min(70, velocity * 130)));
         clearSnap();
+        sheet.shell.style.transitionDuration = `${ms}ms`;
+        sheet.back.style.transitionDuration = `${ms}ms`;
+        sheet.close();
         return;
       }
+      const ms = Math.round(Math.max(180, 280 - Math.min(80, velocity * 150)));
       sheet.shell.style.transform = 'translateY(0)';
       sheet.back.style.opacity = '1';
+      sheet.shell.style.transitionDuration = `${ms}ms`;
+      sheet.back.style.transitionDuration = `${ms}ms`;
       clearTimeout(clearTimer);
-      clearTimer = setTimeout(clearSnap, 240);
+      const settle = () => clearSnap();
+      sheet.shell.addEventListener('transitionend', settle, { once: true });
+      clearTimer = setTimeout(() => { sheet.shell.removeEventListener?.('transitionend', settle); clearSnap(); }, ms + 20);
     };
     header.addEventListener('pointerup', up);
     header.addEventListener('pointercancel', up);
@@ -6740,11 +6871,18 @@ export function conversation(machineId, sessionId) {
     setVar('--opts-caret-x', `${caret}px`);
   }
 
-  function closeOptionsPopover(focusBack = true) {
-    if (!optPopOpen) return;
+  function closeOptionsPopover(focusBack = true, instant = false) {
+    if (!optPopOpen) {
+      if (instant) {
+        optPopExit?.cancel();
+        optPopExit = null;
+        optPopRefs?.pop?.remove();
+        optPopRefs = null;
+      }
+      return;
+    }
     optPopOpen = false;
     const refs = optPopRefs;
-    optPopRefs = null;
     optPopLevel = 1;
     tuneButton.setAttribute('aria-expanded', 'false');
     tuneButton.removeAttribute?.('aria-controls');
@@ -6753,14 +6891,18 @@ export function conversation(machineId, sessionId) {
     if (refs?.pop) {
       const pop = refs.pop;
       pop.classList.toggle('open', false);
-      let gone = false;
-      const remove = () => {
-        if (gone) return;
-        gone = true;
+      optPopExit?.cancel();
+      if (instant) {
+        optPopExit = null;
+        if (optPopRefs === refs) optPopRefs = null;
         pop.remove();
-      };
-      pop.addEventListener('transitionend', (event) => { if (event.target === pop) remove(); });
-      setTimeout(remove, 180);
+      } else {
+        optPopExit = exitSpring(pop, () => {
+          if (optPopRefs === refs) optPopRefs = null;
+          optPopExit = null;
+          pop.remove();
+        }, motionReduced() ? 160 : 200);
+      }
     }
     if (focusBack) tuneButton.focus();
   }
@@ -6944,6 +7086,25 @@ export function conversation(machineId, sessionId) {
 
   function openOptionsPopover(viaKeyboard = false) {
     const host = document.querySelector('.app') || document.body;
+    if (optPopRefs && !optPopOpen && optPopExit) {
+      const refs = optPopRefs;
+      optPopExit.cancel();
+      optPopExit = null;
+      optPopOpen = true;
+      optPopLevel = 1;
+      refs.goLevel(1);
+      placeOptionsPopover(refs.pop);
+      refs.pop.classList.toggle('open', true);
+      tuneButton.setAttribute('aria-controls', refs.pop.id);
+      tuneButton.setAttribute('aria-expanded', 'true');
+      document.addEventListener('keydown', refs.onKey, true);
+      document.addEventListener('pointerdown', refs.onOutside, true);
+      if (viaKeyboard) refs.modelRow.focus();
+      else refs.pop.focus();
+      return;
+    }
+    optPopExit?.cancel();
+    optPopExit = null;
     for (let old = host.querySelector?.('.opts-pop'); old; old = host.querySelector?.('.opts-pop')) old.remove();
     const refs = buildOptionsPopover();
     optPopOpen = true;
@@ -7552,11 +7713,11 @@ export function conversation(machineId, sessionId) {
     drawBar,
     leave() {
       left = true;
-      closeSlash();
+      closeSlash(true);
       document.documentElement?.classList.toggle('typing', false);
       stopKeyRepeats();
       closeOptionsPopover(false);
-      closeAttachMenu(false);
+      closeAttachMenu(false, true);
       closeMachineBubble();
       machineBubble.remove();
       document.removeEventListener('pointerdown', machineOutside);
@@ -7570,7 +7731,7 @@ export function conversation(machineId, sessionId) {
       live.close();
       stopTick();
       stopPoll();
-      sheetOpen?.();
+      sheetOpen?.(true);
       resized.disconnect();
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);
