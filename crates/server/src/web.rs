@@ -72,10 +72,12 @@
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
 //! - `GET /api/enroll?deviceId=<id>`: whether that device is enrolled,
-//!   `{"enrolled":…,"codeRequired":…}`; behind the owner's own proxy one
-//!   that isn't is told a code is required, behind `tailscale serve` none
-//!   is: the owner's Tailscale identity is what lets a phone in there, and
-//!   the Desktop has no code to give.
+//!   `{"enrolled":…,"codeRequired":…}`; one that isn't is told a code is
+//!   required whenever an identity header is set, behind the owner's own
+//!   proxy or a `tailscale serve` setup that sets one (a
+//!   `Tailscale-User-Login` header); only the default setup, without a
+//!   header, never asks: there the owner's Tailscale identity is what lets
+//!   a phone in, and the Desktop has no code to give.
 //! - `POST /api/enroll` `{deviceId,code,name?}`: enroll that device with a
 //!   one-time code the owner made on this machine ([`Enroll`]); a wrong,
 //!   used or expired code enrolls nothing and says so.
@@ -1598,10 +1600,12 @@ fn approve(hub: &Hub, request: &Request) -> Answer {
 }
 
 /// `GET /api/enroll?deviceId=<id>`: whether that device is enrolled; one
-/// that isn't is told a code is required behind the owner's own proxy
-/// ([`Enroll`]). Behind `tailscale serve` no code is required: the owner's
-/// Tailscale identity is what lets a phone in there, and the Desktop has
-/// no code to give, so a phone is not asked for one it could never enter.
+/// that isn't is told a code is required ([`Enroll`]) whenever an identity
+/// header is set, behind the owner's own proxy or a `tailscale serve`
+/// setup that sets one (a `Tailscale-User-Login` header); only the default
+/// setup, without a header, never asks: there the owner's Tailscale
+/// identity is what lets a phone in, and the Desktop has no code to give,
+/// so a phone is not asked for one it could never enter.
 fn enrollment(enroll: &Enroll, proxy: &WebProxy, request: &Request) -> Answer {
     let device = device_id(
         request
@@ -2737,10 +2741,11 @@ mod tests {
             };
             enrollment(&enroll, proxy, &request)
         };
-        // Behind tailscale serve there is no identity header: the owner's
-        // Tailscale identity is what lets a phone in, and the Desktop has
-        // no code to give there, so no code is required of the phone,
-        // enrolled or not.
+        // A default WebProxy, no identity header: the default setup, as
+        // a plain `tailscale serve` run leaves it. The owner's Tailscale
+        // identity is what lets a phone in, and the Desktop has no code
+        // to give there, so no code is required of the phone, enrolled
+        // or not.
         let behind_serve = WebProxy::default();
         assert_eq!(
             ask(&behind_serve),
