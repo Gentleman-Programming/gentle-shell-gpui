@@ -353,6 +353,7 @@ impl SessionView {
             self.set_model_default(default, cx);
         }
         self.sync_reads(cx);
+        self.sync_models_reload(cx);
     }
 
     /// Send what an output read decided. Its failures show where the output
@@ -1093,6 +1094,10 @@ impl SessionView {
             // Read before the result is consumed: a failed listing leaves the
             // channel closed, and `report` puts that error in the conversation.
             let registered = discovers_desktop(&result);
+            // With its connection or its process gone, the next one lists them.
+            if this.refusal(&result).is_some() {
+                this.desktop.not_listed();
+            }
             if let Some(data) = this.report(result) {
                 this.commands = parse_commands(&data);
                 // Where each skill lives: `SKILL.md`, or its folder.
@@ -1142,16 +1147,17 @@ impl SessionView {
         self.request(
             json!({"type": "get_available_models"}),
             cx,
-            |this, result, _| {
+            |this, result, cx| {
                 this.models.loaded = true;
                 this.models.rev += 1;
                 if let Some(data) = this.report(result) {
-                    this.models.available = data["models"]
+                    let available = data["models"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
+                    this.offer_models(available, cx);
                 }
             },
         );
@@ -1460,6 +1466,7 @@ impl SessionView {
         } else {
             self.transcript.running = false;
         }
+        self.interrupted = snapshot["interrupted"] == true;
         if let Some((prompt, said)) = in_flight {
             let items = &self.transcript.items;
             let (times, last) = prompt.said_last(items);
@@ -2005,9 +2012,11 @@ impl SessionView {
 
     /// RPC `switch_session` to a saved conversation.
     pub fn open_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let same = self.session_file().as_ref() == Some(&path);
+        let shown = self.backend.pending_session.as_ref();
+        let same = shown.or(self.session_file.as_ref()) == Some(&path);
         let command = json!({"type": "switch_session", "sessionPath": path});
-        self.switch(command, same, cx, move |this, switched, cx| {
+        let target = path.clone();
+        let asked = self.switch(command, same, cx, move |this, switched, cx| {
             let resumes = this.backend.pending_session.as_ref() == Some(&path);
             if resumes {
                 this.backend.pending_session = None;
@@ -2019,26 +2028,32 @@ impl SessionView {
                 this.give_back_moved(cx);
             }
         });
+        if let Some(asked) = asked {
+            self.opening = Some((asked, target));
+        }
     }
 
     /// Ask the backend for another conversation (`same`: for the one shown)
     /// with `command`; `then` learns whether it happened. The conversation and
     /// the channel start over on the one it reports. Without a backend nothing
-    /// is sent, so there is no switch to wait for either.
+    /// is sent, so there is no switch to wait for either. The number it has
+    /// while it waits for its answer ([`identity::Identity::ask`]).
     fn switch(
         &mut self,
         command: Value,
         same: bool,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
-    ) {
+    ) -> Option<u64> {
         if self.fork_pending {
             self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
+            return None;
         }
-        if self.link().is_none() {
-            return;
-        }
+        // What is asked now counts, not the conversation picked before it: one
+        // its Shell was already asked for comes first, and is left.
+        self.awaited = None;
+        self.desktop.drop_switches();
+        self.link()?;
         let asked = self.identity.ask(same);
         self.request(command, cx, move |this, result, cx| {
             let switched = this
@@ -2062,6 +2077,7 @@ impl SessionView {
                 this.send_pending_name(cx);
             }
         });
+        Some(asked)
     }
 
     /// Send a model or thinking-level command for a window-level screen;

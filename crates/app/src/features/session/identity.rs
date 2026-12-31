@@ -51,6 +51,11 @@ impl Identity {
         !self.pending.is_empty()
     }
 
+    /// Whether the switch `asked` still waits for its answer.
+    pub fn awaits(&self, asked: u64) -> bool {
+        self.pending.iter().any(|(id, _)| *id == asked)
+    }
+
     /// The answer to the switch `asked`: whether it happened. One that is no
     /// longer pending ([`Self::identified`] came first) changes nothing.
     /// Returns whether `asked` was still pending.
