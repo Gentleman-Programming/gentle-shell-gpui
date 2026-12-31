@@ -10,6 +10,7 @@ use pi_rpc::remote::relay::Agent;
 use serde_json::{Value, json};
 
 use super::super::{SettingsView, navigation::SettingsPage};
+use super::ClaudeAuth;
 use crate::features::onboarding::Probe;
 use crate::features::session::SessionView;
 use crate::features::setup::{Check, CheckId, Fix, Need, Status, Words, run_checks};
@@ -276,4 +277,25 @@ fn claudes_tab_has_its_sign_in_with_the_agents_elsewhere(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     assert_eq!(sign_ins(&settings, &cx), CLAUDE);
+}
+
+/// `claude` saying that nobody is signed in is newer than Setup's last look.
+#[gpui::test]
+fn claude_saying_no_wins_over_setup(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::sign_ins::subscription_tests::claude_saying_no_wins_over_setup",
+    ) {
+        return;
+    }
+    let (settings, mut cx) = open(true, Backend::Local, json!({"models": []}), cx);
+    claudes_own_tab(&settings, &mut cx);
+    for (said, says) in [
+        (ClaudeAuth::NoAnswer, CLAUDE),
+        (ClaudeAuth::NotSignedIn, "none"),
+    ] {
+        settings.update(&mut cx, |s, _| {
+            s.snapshot.as_mut().unwrap().claude_code = Some(said);
+        });
+        assert_eq!(sign_ins(&settings, &cx), says);
+    }
 }

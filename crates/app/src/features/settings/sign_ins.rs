@@ -95,8 +95,8 @@ impl SettingsView {
     }
 
     /// The subscriptions signed in on this computer, by name, when the tab's
-    /// agents run on it: what its server says, else what Setup found or, for
-    /// Claude, what it says itself.
+    /// agents run on it: what its server says, else what `claude` says
+    /// itself, else what Setup found.
     fn subscriptions(&self, s: &Snapshot, cx: &App) -> Vec<String> {
         let session = self.session.as_ref().map(|session| session.read(cx));
         let here = session.map_or_else(
@@ -107,10 +107,10 @@ impl SettingsView {
         let signed_in = |agent: Agent| {
             let id = agent.provider();
             let said = session.and_then(|session| session.signed_in_here(agent));
-            let known = || {
-                found.iter().any(|known| known == id)
-                    || agent == Agent::Claude
-                        && matches!(s.claude_code, Some(ClaudeAuth::SignedIn(_)))
+            let known = || match &s.claude_code {
+                Some(ClaudeAuth::SignedIn(_)) if agent == Agent::Claude => true,
+                Some(ClaudeAuth::NotSignedIn) if agent == Agent::Claude => false,
+                _ => found.iter().any(|known| known == id),
             };
             (said.unwrap_or_else(known)).then(|| language::provider_name(cx, id))
         };
