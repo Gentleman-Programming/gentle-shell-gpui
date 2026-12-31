@@ -10804,6 +10804,38 @@ test('without a feed to-do the conversation keeps the transcript’s plan and re
   assert.equal(reads, 0);
 });
 
+test('a session without a phase leaves the Plan pill and the working strip without phase text', async (t) => {
+  const cases = {
+    missing: {},
+    'null phase': { phase: null },
+    'null label': { phaseLabel: null },
+    'both null': { phase: null, phaseLabel: null },
+    'the word null as the label': { phase: 'mystery', phaseLabel: 'null' },
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    await t.test(name, async (t) => {
+      const env = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x',
+        since: Date.now() - 5000, ...extra });
+      env.stream.fire('snapshot', { messages: [
+        { role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+        { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: [
+          { title: 'Build it', status: 'in_progress' }, { title: 'Map it', status: 'done' }] } } },
+      ], state: { isStreaming: true }, questions: [] });
+      await settled();
+      const pill = classed(env.root, 'todo-pill')[0];
+      assert.equal(pill.hidden, false);
+      assert.equal(textOf(pill), '1/2Build it');
+      assert.equal(classed(pill, 'ph').length, 0);
+      const strip = classed(env.root, 'strip')[0];
+      assert.equal(strip.hidden, false);
+      assert.doesNotMatch(textOf(strip), /null/);
+      const stripPhase = classed(strip, 'ph')[0];
+      assert.equal(stripPhase.hidden, true);
+      assert.equal(stripPhase.textContent, '');
+    });
+  }
+});
+
 // Last: the folder chosen here is kept until the page closes, for any test after.
 test('Command center: a session starts in the folder chosen, and with no place for it the text waits', async (t) => {
   const near = boxed([], { id: 'near', name: 'near' });

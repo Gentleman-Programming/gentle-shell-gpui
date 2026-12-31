@@ -40,7 +40,8 @@ export function phaseText(phase, label) {
   const key = PHASES.has(phase) ? `phase_${phase}` : '';
   const text = key ? ui(key) : '';
   if (key && text !== key) return text;
-  return typeof label === 'string' ? label.trim() : '';
+  const said = typeof label === 'string' ? label.trim() : '';
+  return said === 'null' ? '' : said;
 }
 
 // ---------------------------------------------------------------------------
@@ -5739,7 +5740,7 @@ export function conversation(machineId, sessionId) {
     }
     const { done, total, current } = todoProgress(tasks);
     todoBar.hidden = false;
-    todoBar.replaceChildren(icon('list'), phase ? h('span', { class: 'ph' }, phase) : null,
+    todoBar.replaceChildren(icon('list'), ...(phase ? [h('span', { class: 'ph' }, phase)] : []),
       h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : 'All done'), icon('chev', 'go'));
     todoBar.setAttribute('aria-label', `Plan: ${done} of ${total} done${current ? `, now: ${current.title}` : ''}. Show the plan`);
   }
