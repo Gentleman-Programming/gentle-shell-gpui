@@ -398,6 +398,32 @@ fn another_model_keeps_the_effort_the_user_chose() {
     }
 }
 
+/// The effort chosen while the model changes is the last word: the one from
+/// before doesn't come back over it.
+#[test]
+fn an_effort_chosen_while_the_model_changes_stays() {
+    let folder = with_agy();
+    let mut pi = folder.start();
+    let set = |id: &str| json!({"type": "set_model", "provider": "antigravity", "modelId": id});
+    pi.get(json!({"type": "set_thinking_level", "level": "xhigh"}));
+    pi.get(set("claude-small"));
+    let mut big = set("gemini-big");
+    big["id"] = json!("model");
+    pi.send(big);
+    pi.send(json!({"type": "set_thinking_level", "id": "effort", "level": "low"}));
+    let mut left = vec!["model", "effort"];
+    while !left.is_empty() {
+        let answer = pi.until(json!({"type": "response", "success": true}));
+        left.retain(|id| answer["id"] != *id);
+    }
+    assert_eq!(pi.get(json!({"type": "get_state"}))["thinkingLevel"], "low");
+    let last = folder.sent("session/set_config_option").pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"sessionId": SESSION, "configId": "thought_level", "value": "low"})
+    );
+}
+
 #[test]
 fn an_effort_for_a_model_without_them_is_said() {
     let folder = with_agy();

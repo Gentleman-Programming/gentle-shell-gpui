@@ -366,7 +366,13 @@ impl Agy {
                 Ok(result) => {
                     self.configured(&result["configOptions"], pi);
                     // agy goes back to the one each model begins with.
-                    let level = pi.log.chosen_effort.as_deref();
+                    let asked = self.asked.iter().filter_map(|(id, asked)| match asked {
+                        Asked::Effort { level, .. } => Some((id, level.as_str())),
+                        _ => None,
+                    });
+                    // One chosen since is still to be answered.
+                    let newer = asked.max().map(|(_, level)| level);
+                    let level = newer.or(pi.log.chosen_effort.as_deref());
                     let level = level.and_then(|level| pi.nearest_effort(level));
                     match level.filter(|level| self.current("thought_level") != Some(level)) {
                         Some(level) => {
