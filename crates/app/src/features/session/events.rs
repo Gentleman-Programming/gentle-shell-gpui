@@ -197,9 +197,8 @@ impl SessionView {
             Some(pi_rpc::remote::AGENT_REPLACED) => {
                 // Its server lists the agent before it says this.
                 self.sync_agent(cx);
-                self.reset_desktop_channel();
-                let dropped = self.permission.reset(self.desktop.session());
-                self.apply_permission(dropped, cx);
+                self.reset_desktop_channel(cx);
+                self.permission.reset(self.desktop.session());
                 self.refresh_commands(cx);
             }
             Some(pi_rpc::remote::RESOLVED) => {

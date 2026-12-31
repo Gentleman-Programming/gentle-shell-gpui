@@ -793,8 +793,10 @@ impl SessionView {
     /// refreshed by the same re-probe. The subscription and design slices are
     /// reset with the channel; the design canvas re-seeds once behind the new
     /// probe.
-    pub(super) fn reset_desktop_channel(&mut self) {
+    pub(super) fn reset_desktop_channel(&mut self, cx: &mut Context<Self>) {
         self.desktop.reset();
+        let dropped = self.permission.drop_waiting();
+        self.apply_permission(dropped, cx);
         self.voice_detach();
         // Its answer may have gone with what the tab missed.
         if let ModelsReload::Asked { .. } = self.models.reload {
@@ -1447,9 +1449,8 @@ impl SessionView {
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the
         // channel starts over, and the commands read below probe it (#1173).
-        self.reset_desktop_channel();
-        let dropped = self.permission.reset(self.desktop.session());
-        self.apply_permission(dropped, cx);
+        self.reset_desktop_channel(cx);
+        self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -2063,7 +2064,7 @@ impl SessionView {
                 let left = this.hold_unseen_queue();
                 this.give_back_ids(&left, cx);
                 this.reset_conversation();
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
             }
         });

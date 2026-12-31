@@ -2426,8 +2426,7 @@ pub(in crate::features::session) mod desktop {
 
             /// The backend was replaced or exited: nothing it said or numbered
             /// applies. Request ids keep advancing, so a late answer can never
-            /// match a new request. A mode that waited is reported: it was
-            /// never sent.
+            /// match a new request.
             pub(in crate::features::session) fn reset(
                 &mut self,
                 session: &mut DesktopSession,
@@ -2438,6 +2437,13 @@ pub(in crate::features::session) mod desktop {
                 self.requested = None;
                 self.generation += 1;
                 self.seeded = false;
+                self.drop_waiting()
+            }
+
+            /// Another agent or conversation took the place of the one the
+            /// mode that waits was chosen in: it is reported, as it was never
+            /// sent.
+            pub(in crate::features::session) fn drop_waiting(&mut self) -> Applied {
                 Applied {
                     report: self.waiting.take().map(|_| Report::NotReady),
                     ..Applied::default()
