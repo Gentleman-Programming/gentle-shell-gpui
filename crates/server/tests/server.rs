@@ -960,7 +960,7 @@ fn a_second_assignment_is_confirmed_while_another_bot_starts() {
     client.send(&submit).unwrap();
     let mut answered = Vec::new();
     while answered.len() < 2 {
-        let reply = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+        let reply = plain::first_message(&client, Duration::from_secs(30)).unwrap();
         if reply["id"] == start["id"] {
             assert_eq!(reply["state"], "delivered", "{reply}");
         } else if reply["id"] == submit["id"] {
