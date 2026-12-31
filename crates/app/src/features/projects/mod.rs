@@ -678,6 +678,10 @@ impl ProjectsView {
                 ((on.depth > 0).then_some(target), on.children)
             }
             DropPlace::Before | DropPlace::After => {
+                // It lands at the target's depth; its subtree hangs below.
+                if on.depth + from.height > projects::MAX_DEPTH {
+                    return Err(Refusal::TooDeep);
+                }
                 // The index counts the dragged node as already removed.
                 let mut index = on.index + usize::from(place == DropPlace::After);
                 if from.parent == on.parent && from.index < on.index {
@@ -2619,6 +2623,45 @@ mod tests {
             assert_eq!(tree(&view, cx), before, "{dragged} on {target}");
         }
         assert_eq!(view.read_with(cx, |view, _| view.drag_over), None);
+    }
+
+    #[gpui::test]
+    fn a_subtree_dropped_beside_a_deep_row_shows_no_hint_and_changes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let store = Store::in_memory().unwrap();
+        let project = store.add_project("Project", None).unwrap();
+        let a = store.add_node(project, "a").unwrap();
+        let a1 = store.add_node(a, "a1").unwrap();
+        let _a2 = store.add_node(a1, "a2").unwrap();
+        let b = store.add_node(project, "b").unwrap();
+        let b1 = store.add_node(b, "b1").unwrap();
+        let b2 = store.add_node(b1, "b2").unwrap();
+        let (view, cx) = rooted(store, cx);
+        for id in [project, a, a1, b, b1] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(id, cx)));
+        }
+        cx.run_until_parked();
+        let shown = rows(&view, cx);
+        assert_eq!(shown, ["Project", "a", "a1", "a2", "b", "b1", "b2"]);
+        assert_eq!(depths(&view, cx), [0, 1, 2, 3, 1, 2, 3]);
+        let before = tree(&view, cx);
+        let mut toasts = cx.update(|window, cx| window.notifications(cx).len());
+        // Beside `b2` the subtree `a` would put its `a2` at the fifth level.
+        for place in [DropPlace::Before, DropPlace::After] {
+            cx.update(|_, cx| view.update(cx, |view, _| view.drag_over = Some((a, b2, place))));
+            assert_eq!(view.read_with(cx, |view, _| view.drop_hint(b2)), None);
+            drop_on(&view, cx, a, b2, place);
+            assert_eq!(rows(&view, cx), shown, "{place:?}");
+            assert_eq!(depths(&view, cx), [0, 1, 2, 3, 1, 2, 3], "{place:?}");
+            assert_eq!(tree(&view, cx), before, "{place:?}");
+            // Like a refused `Into`, the drop says why once.
+            toasts += 1;
+            assert_eq!(
+                cx.update(|window, cx| window.notifications(cx).len()),
+                toasts
+            );
+        }
     }
 
     #[gpui::test]
