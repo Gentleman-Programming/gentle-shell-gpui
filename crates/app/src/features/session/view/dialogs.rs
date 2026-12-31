@@ -15,6 +15,20 @@ use crate::features::session::SessionView;
 use crate::shared::language;
 use crate::shared::ui::{self, ScrollArea as _};
 
+/// The width a chip with `text` takes whole (`ui::chip`): its text at the
+/// chip's size, its padding and its 1 px borders.
+fn chip_width(text: &str, window: &Window) -> f32 {
+    let size = rems(10.5 / 16.).to_pixels(window.rem_size());
+    let run = window.text_style().to_run(text.len());
+    let width = window
+        .text_system()
+        .shape_text(text.to_owned().into(), size, &[run], None, None)
+        .ok()
+        .and_then(|lines| lines.first().map(|line| line.unwrapped_layout.width))
+        .unwrap_or_default();
+    f32::from(width) + 14.
+}
+
 impl SessionView {
     /// The option the front select's cursor is on.
     #[cfg(test)]
@@ -101,7 +115,11 @@ impl SessionView {
         }
     }
 
-    pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_dialog(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let dialog = self.extension.dialogs.front()?;
         let cursor = self.dialog_cursor();
         let request = language::text(cx, "session.dialogs.extension_request");
@@ -134,7 +152,7 @@ impl SessionView {
                 _ => None,
             };
             let waiting = self.extension.dialogs.len() - 1;
-            return Some(self.render_question_strip(icon, &title, step, waiting, cx));
+            return Some(self.render_question_strip(icon, &title, step, waiting, window, cx));
         }
         let progress = match &dialog.method {
             UiMethod::Select { title, .. } => self.questionnaire_progress(cx, title),
@@ -481,6 +499,7 @@ impl SessionView {
         title: &str,
         step: Option<Step>,
         waiting: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let answer_when_ready = language::text(cx, "session.dialogs.answer_when_ready");
@@ -494,6 +513,49 @@ impl SessionView {
             Some(crate::features::session::CONTEXT),
             cx,
         );
+        // The line yields in order (docs/design-system.md#responsive-layout):
+        // the title truncates, then the hint chip, then the questionnaire
+        // step, then the waiting count; the icon and the chevron never leave.
+        // A chip only stays when it fits whole beside a title worth reading.
+        // The room is the composer column's: the pane's width less its
+        // gutters, as the conversation width caps it.
+        let rem = window.rem_size();
+        let column = f32::from(super::composer_width(
+            self.pane_width.get(),
+            rem,
+            crate::features::session::chat_width::cap(super::COMPOSER_MAX, cx),
+        ));
+        // The line's px_3 padding and its 1 px borders, its small icon and
+        // its xsmall chevron, and one gap_2 between every pair of children.
+        let pad = 26.;
+        let ends = f32::from(rems(26. / 16.).to_pixels(rem));
+        let gap = 8.;
+        let title_floor = f32::from(rems(96. / 16.).to_pixels(rem));
+        let fits = |kept: f32, count: usize, chip: f32| {
+            column - pad - ends - kept - chip - gap * (count as f32 + 2.) >= title_floor
+        };
+        let hint = chip_width(&answer_when_ready, window);
+        let step_chip = step.as_ref().map(|Step { index, total }| {
+            chip_width(
+                &format!("{question_label} {} {of_label} {total}", index + 1),
+                window,
+            )
+        });
+        let waiting_chip =
+            (waiting > 0).then(|| chip_width(&format!("{waiting} {more_waiting}"), window));
+        let mut kept = 0.;
+        let mut count = 0usize;
+        let show_hint = fits(kept, count, hint);
+        if show_hint {
+            kept += hint;
+            count += 1;
+        }
+        let show_step = step_chip.is_some() && fits(kept, count, step_chip.unwrap());
+        if show_step {
+            kept += step_chip.unwrap();
+            count += 1;
+        }
+        let show_waiting = waiting_chip.is_some() && fits(kept, count, waiting_chip.unwrap());
         h_flex()
             .id("dialog-strip")
             .debug_selector(|| "dialog-strip".into())
@@ -533,22 +595,27 @@ impl SessionView {
                     .text_color(ui::fg())
                     .child(title.to_string()),
             )
-            .child(
-                ui::chip(answer_when_ready, ui::muted())
-                    .flex_shrink_0()
-                    .whitespace_nowrap(),
-            )
-            .when_some(step, |this, Step { index, total }| {
+            .when(show_hint, |this| {
                 this.child(
-                    ui::chip(
-                        format!("{question_label} {} {of_label} {total}", index + 1),
-                        ui::muted(),
-                    )
-                    .flex_shrink_0()
-                    .whitespace_nowrap(),
+                    ui::chip(answer_when_ready, ui::muted())
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
                 )
             })
-            .when(waiting > 0, |this| {
+            .when_some(
+                show_step.then_some(step).flatten(),
+                |this, Step { index, total }| {
+                    this.child(
+                        ui::chip(
+                            format!("{question_label} {} {of_label} {total}", index + 1),
+                            ui::muted(),
+                        )
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
+                    )
+                },
+            )
+            .when(show_waiting, |this| {
                 this.child(
                     ui::chip(format!("{waiting} {more_waiting}"), ui::warning())
                         .flex_shrink_0()
@@ -556,10 +623,14 @@ impl SessionView {
                 )
             })
             .child(
-                Icon::new(IconName::ChevronUp)
-                    .xsmall()
+                div()
+                    .debug_selector(|| "dialog-strip-chevron".into())
                     .flex_shrink_0()
-                    .text_color(ui::faint()),
+                    .child(
+                        Icon::new(IconName::ChevronUp)
+                            .xsmall()
+                            .text_color(ui::faint()),
+                    ),
             )
             .test_support()
             .into_any_element()

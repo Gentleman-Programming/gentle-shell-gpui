@@ -10159,6 +10159,61 @@ fn removing_the_last_question_releases_a_pending_restart(cx: &mut TestAppContext
     assert!(!view.read_with(cx, |view, _| view.needs_you()));
 }
 
+/// The folded question's one line fits a 320 px pane in both languages and
+/// at every interface size (docs/design-system.md#responsive-layout): the
+/// chevron never leaves the strip, and what yields goes — the title
+/// truncates, then the hint chip.
+#[gpui::test]
+fn the_folded_question_line_fits_a_narrow_pane(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    // Two questions: the line shows the hint chip and the waiting count.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            ["review", "review-2"]
+                .map(|id| {
+                    pi_rpc::Incoming::Ui(UiRequest {
+                        id: id.into(),
+                        timeout: None,
+                        method: UiMethod::Select {
+                            title: "A question whose title is long enough to need the room".into(),
+                            options: vec!["First".into(), "Second".into()],
+                        },
+                    })
+                })
+                .to_vec(),
+            window,
+            cx,
+        );
+    });
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+
+    let right =
+        |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(bounds.origin.x + bounds.size.width);
+    let left = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(bounds.origin.x);
+    for language in ["en", "es"] {
+        cx.update(|_, cx| crate::shared::language::use_for_test(language, cx));
+        for (percent, rem) in [(80, 12.8), (100, 16.), (150, 24.)] {
+            cx.update(|window, _| window.set_rem_size(px(rem)));
+            cx.simulate_resize(gpui_kit::size(px(320.), px(600.)));
+            cx.run_until_parked();
+            assert!(
+                drawn(cx, "dialog-strip"),
+                "the strip draws at {percent}% in {language}"
+            );
+            let strip = cx.debug_bounds("dialog-strip").expect("the strip");
+            let chevron = cx
+                .debug_bounds("dialog-strip-chevron")
+                .expect("the chevron");
+            assert!(
+                right(chevron) <= right(strip) && left(chevron) >= left(strip),
+                "the chevron leaves the 320 px pane ({percent}%, {language}): \
+                 strip {strip:?}, chevron {chevron:?}"
+            );
+        }
+    }
+}
+
 /// The double Esc that stops only a `!command` (no turn runs) leaves a
 /// folded question waiting: it belongs to no turn the stop ends.
 #[gpui::test]
