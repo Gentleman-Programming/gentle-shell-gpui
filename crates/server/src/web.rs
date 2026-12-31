@@ -109,6 +109,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use base64::Engine as _;
 use pi_rpc::remote::proxy::{Identity, WebProxy};
 use serde_json::{Value, json};
 
@@ -1053,6 +1054,18 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
         ("POST", "/api/restart") => restart(hub, &request),
+        ("GET", "/api/terminal-access") => {
+            terminal_access(&mut stream, hub, &request);
+            return;
+        }
+        ("POST", "/api/terminal-access") => terminal_pair(hub, &request),
+        ("GET", "/api/terminals") => terminals(hub, &request),
+        ("GET", "/api/terminal") => {
+            terminal_stream(stream, hub, &request, stop);
+            return;
+        }
+        ("POST", "/api/terminal/input") => terminal_input(hub, &request),
+        ("POST", "/api/terminal/close") => terminal_close(hub, &request),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -1072,9 +1085,15 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/session-details")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
-        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
-            Err((405, "that method is not served there".into()))
-        }
+        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create")
+        | (
+            _,
+            "/api/terminal-access"
+            | "/api/terminals"
+            | "/api/terminal"
+            | "/api/terminal/input"
+            | "/api/terminal/close",
+        ) => Err((405, "that method is not served there".into())),
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
         ("GET", path) => {
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
@@ -1574,6 +1593,204 @@ fn open(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+fn terminal_token(request: &Request) -> Option<&str> {
+    request
+        .header_values("cookie")
+        .into_iter()
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().strip_prefix("gs_terminal="))
+        .next()
+}
+
+fn terminal_grant(hub: &Hub, request: &Request) -> Result<String, (u16, String)> {
+    terminal_token(request)
+        .and_then(|token| hub.grants().authorize(token))
+        .ok_or((401, "terminal access is not granted on this host".into()))
+}
+
+fn terminal_access(stream: &mut TcpStream, hub: &Hub, request: &Request) {
+    if let Some(grant) = terminal_token(request).and_then(|token| hub.grants().authorize(token)) {
+        let _ = reply(stream, 200, &json!({"authorized":true, "id":grant}));
+        return;
+    }
+    if let Some(pending) = request.query("id")
+        && let Some((token, grant)) = hub.grants().claim(pending)
+    {
+        let body = json!({"authorized":true, "id":grant}).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Cache-Control: no-store\r\nSet-Cookie: gs_terminal={token}; HttpOnly; Secure; \
+             SameSite=Strict; Path=/\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.flush());
+        return;
+    }
+    let _ = reply(stream, 200, &json!({"authorized":false}));
+}
+
+fn terminal_pair(hub: &Hub, request: &Request) -> Answer {
+    let _ = body(request)?;
+    hub.grants().request().map_err(|why| (503, why))
+}
+
+fn terminals(hub: &Hub, request: &Request) -> Answer {
+    let _grant = terminal_grant(hub, request)?;
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is missing".to_string()))?;
+    hub.terminal_list(machine).or_else(failed)
+}
+
+fn terminal_input(hub: &Hub, request: &Request) -> Answer {
+    let grant = terminal_grant(hub, request)?;
+    let body = body(request)?;
+    let (machine, terminal, data) = (
+        text(&body, "machine")?,
+        text(&body, "terminal")?,
+        text(&body, "data")?,
+    );
+    let decoded = base64::engine::general_purpose::STANDARD.decode(data);
+    if !matches!(decoded, Ok(bytes) if bytes.len() <= 16 * 1024) {
+        return Err((400, "data must be base64 of at most 16384 bytes".into()));
+    }
+    match hub.terminal_input(machine, terminal, &grant, data) {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(Failure::Refused(why)) => Err((403, why)),
+        Err(failure) => failed(failure),
+    }
+}
+
+fn terminal_close(hub: &Hub, request: &Request) -> Answer {
+    let grant = terminal_grant(hub, request)?;
+    let body = body(request)?;
+    match hub.terminal_close(text(&body, "machine")?, text(&body, "terminal")?, &grant) {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(Failure::Refused(why)) => Err((403, why)),
+        Err(failure) => failed(failure),
+    }
+}
+
+fn terminal_stream(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBool) {
+    let grant = match terminal_grant(hub, request) {
+        Ok(grant) => grant,
+        Err((status, why)) => {
+            let _ = reply(&mut stream, status, &json!({"error":why}));
+            return;
+        }
+    };
+    let Some(machine) = request.query("machine") else {
+        let _ = reply(&mut stream, 400, &json!({"error":"machine is missing"}));
+        return;
+    };
+    let dimension = |name: &str, default: u16| {
+        request
+            .query(name)
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
+    };
+    if open_stream(&mut stream).is_err() {
+        return;
+    }
+    let (terminal, connection, stopping) = match hub.terminal_open(
+        machine,
+        &grant,
+        request.query("terminal"),
+        dimension("rows", 24),
+        dimension("cols", 80),
+    ) {
+        Ok(opened) => opened,
+        Err(failure) => {
+            let reason = match failure {
+                Failure::Unknown(why)
+                | Failure::Unreachable(why)
+                | Failure::Refused(why)
+                | Failure::Unsupported(why) => why,
+            };
+            let _ = event(&mut stream, "ended", &json!({"reason": reason}));
+            return;
+        }
+    };
+    if event(
+        &mut stream,
+        "opened",
+        &json!({"machine": machine, "terminal": terminal}),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let (records, hearing) = mpsc::sync_channel(256);
+    let incoming = connection.incoming();
+    let stopping_reader = stopping.clone();
+    std::thread::spawn(move || {
+        while !stopping_reader.load(Ordering::SeqCst) {
+            let Ok(message) = incoming.recv_blocking() else {
+                break;
+            };
+            if records.try_send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let mut alive = Instant::now();
+    loop {
+        if stopping.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match hearing.recv_timeout(Duration::from_millis(100)) {
+            Ok(message) if message["terminal"] == terminal.as_str() => {
+                match message["type"].as_str() {
+                    Some("terminal_output") => {
+                        if event(&mut stream, "output", &json!({"data": message["data"]})).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some("terminal_exit" | "terminal_closed") => {
+                        let _ = event(&mut stream, "exit", &json!({}));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(message) if message["type"] == "error" => {
+                let _ = event(
+                    &mut stream,
+                    "ended",
+                    &json!({"reason": message["message"].as_str().unwrap_or("refused")}),
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+                let mut probe = [0u8; 1];
+                match stream.peek(&mut probe) {
+                    Ok(0) => return,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return,
+                    Ok(_) => {}
+                }
+                if alive.elapsed() >= Duration::from_secs(15) {
+                    if keep_alive(&mut stream).is_err() {
+                        return;
+                    }
+                    alive = Instant::now();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 /// `GET /api/events`: the machines now, then again on every change, and each
 /// message told from now on, once, after the machines it is of.
 fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
@@ -1749,6 +1966,7 @@ fn send(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",

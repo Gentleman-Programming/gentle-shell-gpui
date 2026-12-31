@@ -640,6 +640,13 @@ pub fn parse_agents(message: &Value) -> Option<Vec<Agent>> {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneTerminalAction {
+    Allow { code: String },
+    List,
+    Revoke { grant: String },
+}
+
 /// A message from a device, validated.
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
@@ -769,6 +776,13 @@ pub enum DeviceMessage {
     /// The agents the machine has besides Gentle Shell.
     Agents {
         id: String,
+    },
+    Battery {
+        id: String,
+    },
+    PhoneTerminals {
+        id: String,
+        action: PhoneTerminalAction,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
     Close {
@@ -2370,6 +2384,26 @@ impl DeviceMessage {
             "agents" => Self::Agents {
                 id: id(message, "id")?,
             },
+            "battery" => Self::Battery {
+                id: id(message, "id")?,
+            },
+            "phone_terminals" => Self::PhoneTerminals {
+                id: id(message, "id")?,
+                action: match message["action"].as_str() {
+                    Some("allow") => PhoneTerminalAction::Allow {
+                        code: message["code"]
+                            .as_str()
+                            .filter(|code| !code.is_empty() && code.len() <= 32)
+                            .ok_or("code must be text of 1 to 32 bytes")?
+                            .to_string(),
+                    },
+                    Some("list") => PhoneTerminalAction::List,
+                    Some("revoke") => PhoneTerminalAction::Revoke {
+                        grant: id(message, "grant")?,
+                    },
+                    _ => return Err("action must be allow, list or revoke".into()),
+                },
+            },
             "close" => Self::Close {
                 session: id(message, "session")?,
                 undo: match message.get("undo").filter(|undo| !undo.is_null()) {
@@ -3450,6 +3484,14 @@ pub const THEME_SKY_LIMIT: usize = 16;
 /// "unknown message type".
 pub fn supports_theme(hello: &Value) -> bool {
     hello["theme"] == true
+}
+
+pub fn supports_battery(hello: &Value) -> bool {
+    hello["battery"] == true
+}
+
+pub fn battery(id: &str) -> Value {
+    json!({"type": "battery", "id": id})
 }
 
 /// `theme`, to a server: what its machine's desktop app wears, answered
@@ -5445,6 +5487,43 @@ mod tests {
             json!({"type": "error", "id": "t1", "message": "no", "theme": nord}),
         ] {
             assert_eq!(parse_theme(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn battery_and_phone_terminal_messages_parse() {
+        assert!(supports_battery(&json!({"battery": true})));
+        assert!(!supports_battery(&json!({"battery": "yes"})));
+        assert!(matches!(
+            DeviceMessage::parse(&battery("b1")),
+            Ok(DeviceMessage::Battery { id }) if id == "b1"
+        ));
+        let ask = |action: &str, field: &str, value: &str| {
+            let mut message = json!({"type":"phone_terminals", "id":"p", "action":action});
+            message[field] = json!(value);
+            DeviceMessage::parse(&message)
+        };
+        assert!(matches!(
+            ask("allow", "code", "ABCD-EFGH"),
+            Ok(DeviceMessage::PhoneTerminals { action: PhoneTerminalAction::Allow { code }, .. }) if code == "ABCD-EFGH"
+        ));
+        assert!(matches!(
+            ask("revoke", "grant", "g1"),
+            Ok(DeviceMessage::PhoneTerminals { action: PhoneTerminalAction::Revoke { grant }, .. }) if grant == "g1"
+        ));
+        assert!(matches!(
+            ask("list", "code", ""),
+            Ok(DeviceMessage::PhoneTerminals {
+                action: PhoneTerminalAction::List,
+                ..
+            })
+        ));
+        for bad in [
+            ask("other", "code", ""),
+            ask("allow", "code", ""),
+            ask("revoke", "code", "g1"),
+        ] {
+            assert!(bad.is_err());
         }
     }
 

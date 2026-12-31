@@ -11200,3 +11200,128 @@ test('Stats goes on to the next session when one fails, and tells why only when 
   // One that has it and can't say it isn't one without it.
   assert.match(await shown('e', 'broken', 'none'), /broken has none/);
 });
+
+test('Machines shows the selected computer battery only when the host reports one', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-battery', async (path) => {
+    if (path.startsWith('api/browse')) return answer({ path: '/work', entries: [] });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([], { battery: { level: 84, charging: false } })]);
+  go('#/machines');
+  await settled();
+  assert.match(textOf(root), /84% · On battery/);
+  sources[0].fire('machines', [studio([], { battery: { level: 85, charging: true } })]);
+  await settled();
+  assert.match(textOf(root), /85% · Charging/);
+  sources[0].fire('machines', [studio([])]);
+  await settled();
+  assert.doesNotMatch(textOf(root), /% · /);
+  assert.equal(app.batteryText(studio([], { battery: { level: 99, charging: true } })), '99% · Charging');
+  assert.equal(app.batteryText(studio([], { battery: null })), '');
+});
+
+test('the machine chip shows the selected machine battery and hides it when absent', async (t) => {
+  const session = { id: 'bat', title: 'Power', cwd: '/work/stat' };
+  const env = conversationOf(t, session, studio([session], { battery: { level: 67, charging: true } }));
+  await settled();
+  const chip = ofClass(env.root, 'mac')[0];
+  assert.equal(textOf(chip), 'studio · 67% · Charging');
+  app.state.machines = [studio([session])];
+  env.view.machines();
+  assert.equal(textOf(chip), 'studio');
+  app.state.machines = [studio([session], { name: 'vps', host: false, battery: { level: 22, charging: false } })];
+  env.view.machines();
+  assert.equal(textOf(chip), 'vps · 22% · On battery');
+});
+
+test('terminal screen opens on the selected machine, sends input, keys and closes the terminal', async (t) => {
+  const calls = [];
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-terminal', async (path, options) => {
+    calls.push([path, options?.body ? JSON.parse(options.body) : null]);
+    if (path === 'api/browse' || path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
+    if (path === 'api/terminal-access') return answer({ authorized: true, id: 'g1' });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    if (path === 'api/terminal/input' || path === 'api/terminal/close') return answer({ ok: true });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([])]);
+  go('#/machines');
+  await settled();
+  await buttonNamed(root, 'Open a terminal on studio').click();
+  assert.equal(location.hash, '#/terminal/m');
+  go(location.hash);
+  await settled();
+  assert.equal(location.hash, '#/terminal/m');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Terminal · studio');
+  const stream = sources.find((source) => source.url.startsWith('api/terminal?'));
+  assert.ok(stream, 'the terminal stream opened');
+  assert.match(stream.url, /machine=m&rows=24&cols=80/);
+  stream.fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  stream.fire('output', { data: btoa('hello\n') });
+  const output = ofClass(root, 'term-out')[0];
+  assert.equal(output.hidden, false);
+  assert.match(output.textContent, /hello/);
+  const field = ofClass(root, 'term-in')[0];
+  assert.equal(field.disabled, false);
+  field.value = 'ls';
+  await field.fire('input');
+  field.value = 'ls';
+  assert.deepEqual(calls.find(([path]) => path === 'api/terminal/input')[1], { machine: 'm', terminal: 't1', data: btoa('ls') });
+  const keys = byTag(root, 'BUTTON').filter((b) => b.getAttribute('aria-label') === 'Tab key');
+  await keys[0].click();
+  await settled();
+  const inputs = calls.filter(([path]) => path === 'api/terminal/input').map(([, body]) => atob(body.data));
+  assert.deepEqual(inputs, ['ls', '\t']);
+  const ctrl = byTag(root, 'BUTTON').find((b) => b.getAttribute('aria-label') === 'Ctrl');
+  await ctrl.click();
+  assert.equal(ctrl.getAttribute('aria-pressed'), 'true');
+  field.value = 'lsc';
+  await field.fire('input');
+  await settled();
+  assert.equal(atob(calls.filter(([path]) => path === 'api/terminal/input').at(-1)[1].data), '\x03');
+  field.fire('keydown', { key: 'Enter', preventDefault() {} });
+  await settled();
+  assert.equal(atob(calls.filter(([path]) => path === 'api/terminal/input').at(-1)[1].data), '\r');
+  await buttonNamed(root, 'Close terminal…').click();
+  assert.match(textOf(appEl), /Close the terminal on studio\?/);
+  await buttonNamed(appEl, 'Close terminal').click();
+  await settled();
+  assert.deepEqual(calls.find(([path]) => path === 'api/terminal/close')[1], { machine: 'm', terminal: 't1' });
+  assert.equal(field.disabled, true);
+  assert.match(textOf(root), /No terminals on studio yet/);
+});
+
+test('terminal screen asks for the code and says when a machine is unsupported or offline', async (t) => {
+  const calls = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-terminal-deny', async (path, options) => {
+    calls.push([path, options?.body ? JSON.parse(options.body) : null]);
+    if (path === 'api/terminal-access' && options?.method === 'POST') return answer({ id: 'p1', code: 'ABCD-EFGH' });
+    if (path === 'api/terminal-access') return answer({ authorized: false });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([])]);
+  go('#/terminal/m');
+  await settled();
+  assert.match(textOf(root), /Terminal access/);
+  await buttonNamed(root, 'Ask for access').click();
+  await settled();
+  assert.match(textOf(root), /ABCD-EFGH/);
+  const denied = calls.filter(([path, body]) => path === 'api/terminal-access' && body !== null);
+  assert.equal(denied.length, 1);
+
+  const env2 = await phoneViews(t, 'en-x-terminal-offline', async (path) => {
+    if (path === 'api/terminal-access') return answer({ authorized: true, id: 'g1' });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    return answer({ ok: true });
+  });
+  env2.sources[0].fire('machines', [{ ...studio([]), id: 'vps', name: 'vps', host: false, status: 'connected' }]);
+  env2.go('#/terminal/vps');
+  await settled();
+  const terminal = env2.sources.find((source) => source.url.startsWith('api/terminal?'));
+  terminal.fire('ended', { reason: 'terminal sessions are unavailable' });
+  await settled();
+  assert.match(textOf(env2.root), /terminal sessions are unavailable/);
+  assert.equal(ofClass(env2.root, 'term-in')[0].disabled, true);
+});

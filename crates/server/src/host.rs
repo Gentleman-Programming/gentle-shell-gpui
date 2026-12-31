@@ -622,6 +622,7 @@ pub fn hello(terminals: bool) -> Value {
     hello["intercom"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
+    hello["battery"] = json!(true);
     // It takes `hold` from a tab left on a sleeping session
     // (wire::supports_hold).
     hello["holdsAsleep"] = json!(true);
@@ -3290,6 +3291,21 @@ impl Server {
                         .map_err(Refusal::from);
                 }
                 Err("terminal sessions are unavailable".into())
+            }
+            DeviceMessage::Battery { id } => Ok(Some(
+                json!({"type":"battery", "id":id, "battery":crate::battery::value()}),
+            )),
+            DeviceMessage::PhoneTerminals { id, action } => {
+                only_here("manage phone terminals")?;
+                let hub = self
+                    .hub
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("phone access is not serving")?;
+                hub.phone_terminals(&id, &action)
+                    .map(Some)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::Host { setting } => {
                 only_here("change how devices pair")?;
