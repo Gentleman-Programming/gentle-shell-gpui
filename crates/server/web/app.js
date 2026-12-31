@@ -694,7 +694,7 @@ const count = (n) => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleSt
 // unsaved edits. The rules are profiles.js; Gentle Shell there reads, saves and
 // applies them.
 
-const isEdited = (edit) => rules.changeCount(edit.base, edit.draft) > 0;
+const isEdited = (edit) => edit.base == null || rules.changeCount(edit.base, edit.draft) > 0;
 const unsavedProfiles = (machineId) => [...state.profileEdits.values()].filter((edit) => edit.machine === machineId && isEdited(edit));
 const sentence = (text) => (/[.!?…]$/.test(text) ? text : `${text}.`);
 const told = (text, tone = '') => ({ lines: [{ text, tone }] });
@@ -719,7 +719,15 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
   const title = ui('profiles_on', place);
   const loading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('profiles_loading', place));
   const sheet = openSheet(title, null, { full: true, closeLabel: ui('workspace_dismiss'), lang: botLang, onClose: () => {
+    let dropped = false;
+    for (const [at, edit] of state.profileEdits) {
+      if (edit.machine === machine.id && edit.base == null) {
+        state.profileEdits.delete(at);
+        dropped = true;
+      }
+    }
     library = null;
+    if (dropped) edited();
     closed();
   } });
   // `store` is null until it is read; `using` is the session's profile.
@@ -816,7 +824,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
     const total = view.store.profiles.length;
     const drawn = [];
     // A profile deleted there takes no edits: say so instead of losing them.
-    for (const edit of unsavedProfiles(machine.id).filter(({ profile }) => !view.store.saved(profile))) {
+    for (const edit of unsavedProfiles(machine.id).filter((edit) => edit.base != null && !view.store.saved(edit.profile))) {
       drawn.push(h('div', { class: 'notice bad' }, h('span', {}, ui('profiles_gone', { ...place, profile: edit.profile })),
         h('button', { class: 'btn sec small', type: 'button', onclick: () => {
           state.profileEdits.delete(key(machine.id, edit.profile));
@@ -863,13 +871,57 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
     redraw = null;
     remodel = null;
     drawList();
-    sheet.turn(title, [view.store.profiles.length ? [h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear), chips, count] : null, rows]);
+    const foot = h('div', { class: 'foot' }, h('div', { class: 'acts' },
+      h('button', { class: 'btn primary', type: 'button', 'data-key': 'new profile', onclick: () => newProfile() }, ui('profiles_new'))));
+    sheet.turn(title, [view.store.profiles.length ? [h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear), chips, count] : null, rows], { footer: foot });
     if (!from) return;
     sheet.body.scrollTop = scrolled;
     focusOn(`profile ${from}`);
   }
   // Where the reader came from, once they go back to it.
   const focusOn = (name) => [...sheet.body.querySelectorAll('[data-key]')].find((el) => el.dataset.key === name)?.focus({ preventScroll: true });
+
+  function newProfile(name = '') {
+    const field = h('input', { type: 'text', autocomplete: 'off', 'aria-label': ui('profiles_new_name'), placeholder: ui('profiles_new_name') });
+    field.value = name;
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const form = h('form', { class: 'gform', onsubmit: (event) => {
+      event.preventDefault();
+      const problem = rules.profileNameProblem(field.value, names());
+      if (!problem) return pickSource(field.value);
+      failure.textContent = ui(problem === 'empty' ? 'profiles_new_name_missing'
+        : problem === 'exists' ? 'profiles_new_name_exists' : 'profiles_new_name_invalid', { profile: field.value, ...place });
+    } }, h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('profiles_new_name')), field),
+      failure, h('button', { class: 'btn primary', type: 'submit' }, ui('profiles_new_continue')));
+    redraw = null;
+    sheet.turn(ui('profiles_new_title', place), form, { back: { label: ui('profiles_back_list'), go: () => showList() } });
+    field.focus();
+  }
+
+  function pickSource(name) {
+    const options = view.store.profiles.map(([known, config]) => {
+      const { entry } = rules.jobRoute(config, [rules.ORCHESTRATOR]);
+      return h('li', {}, h('button', { class: 'opt compact', type: 'button', 'data-key': `source ${known}`, onclick: () => startNew(name, known) },
+        h('span', { class: 'ol' }, h('b', {}, known),
+          h('span', { class: 'd mono' }, entry.model ? [rules.shortModel(entry.model), entry.thinking].filter(Boolean).join(' · ') : ui('profiles_untouched'))),
+        icon('chev', 'go')));
+    });
+    options.push(h('li', {}, h('button', { class: 'opt compact', type: 'button', 'data-key': 'source empty', onclick: () => startNew(name) },
+      h('span', { class: 'ol' }, h('b', {}, ui('profiles_new_empty'))), icon('chev', 'go'))));
+    const page = h('div', { class: 'part' }, h('p', { class: 'hint' }, ui('profiles_new_copy')),
+      h('h3', { class: 'eyebrow' }, ui('profiles_new_from')), h('ul', { class: 'opts' }, options));
+    redraw = null;
+    sheet.turn(ui('profiles_new_title', place), page, { back: { label: ui('profiles_new_back_name'), go: () => newProfile(name) } });
+  }
+
+  function startNew(name, source) {
+    const copy = source == null
+      ? { config: {}, orchestratorMode: 'organic', controlledEngineering: false }
+      : view.store.saved(source);
+    if (!copy) return pickSource(name);
+    const draft = { config: JSON.parse(JSON.stringify(copy.config)), orchestratorMode: copy.orchestratorMode, controlledEngineering: copy.controlledEngineering };
+    openProfile(name, draft);
+  }
 
   // -- one profile
 
@@ -878,7 +930,12 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
 
   // The edits of a profile, on top of what is saved now; or none yet. Those a
   // request is still about are kept, and so is an outcome nobody read.
-  function editOf(name) {
+  function editOf(name, creating) {
+    if (creating) {
+      const edit = { machine: machine.id, profile: name, base: null, draft: creating, note: null, saving: false, reading: false, applying: new Set() };
+      state.profileEdits.set(key(machine.id, name), edit);
+      return edit;
+    }
     const saved = view.store.saved(name);
     const left = state.profileEdits.get(key(machine.id, name));
     if (left?.saving) return left; // its answer says what is saved
@@ -904,18 +961,23 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
     edited();
     if (!view.store) return;
     if (!shown) drawList();
-    else if (!view.store.saved(shown.profile)) showList();
+    else if (shown.base != null && !view.store.saved(shown.profile)) showList();
     else redraw?.(outcome === shown);
     sheet.hold();
   }
 
-  async function openProfile(name) {
+  async function openProfile(name, creating = null) {
     scrolled = sheet.body.scrollTop;
-    const edit = editOf(name);
+    const edit = editOf(name, creating);
     shown = edit;
     redraw = null;
     remodel = null;
-    const back = { label: ui('profiles_back_list'), go: () => showList(name) };
+    const leaveCreate = () => {
+      state.profileEdits.delete(key(machine.id, name));
+      edited();
+      showList();
+    };
+    const back = { label: ui('profiles_back_list'), go: () => (edit.base == null ? leaveCreate() : showList(name)) };
     sheet.turn(name, loading(), { back });
     let models;
     let reported;
@@ -933,7 +995,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
       else redraw?.();
       sheet.hold();
     };
-    const agents = rules.agentJobs(rules.assignmentNames(reported ?? Object.keys(edit.base.config).filter((agent) => agent !== rules.ORCHESTRATOR)));
+    const agents = rules.agentJobs(rules.assignmentNames(reported ?? Object.keys((edit.base ?? edit.draft).config).filter((agent) => agent !== rules.ORCHESTRATOR)));
     const everyone = agents.flatMap(([, keys]) => keys);
     const levels = (model) => rules.supportedLevels(models || [], model);
     const offers = (model) => rules.offersFast(models || [], model);
@@ -1146,18 +1208,22 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
           draw();
         }) : h('p', { class: 'line' }, ui(controlled ? 'profiles_controlled_on' : 'profiles_controlled_off')),
       ]);
+      const creating = edit.base == null;
       const changes = rules.changeCount(edit.base, edit.draft);
       const applying = edit.applying.has(session);
       const waits = edit.saving || edit.reading; // what is saved is about to be known
       const button = (id, kind, text, disabled, onclick) => h('button', { class: `btn ${kind}`, type: 'button', 'data-key': `do ${id}`, disabled, onclick }, text);
-      refill(foot, h('div', { class: 'acts' }, changes || edit.saving ? [
+      const actions = creating || changes || edit.saving ? [
         button('discard', 'sec', ui('profiles_discard'), waits, () => {
+          if (creating) return leaveCreate();
           change(edit.base);
           draw();
           sheet.hold();
         }),
-        button('save', 'primary', ui(edit.saving ? 'profiles_saving' : changes === 1 ? 'profiles_save_one' : 'profiles_save', { n: changes }), waits, () => save(edit)),
-      ] : button('apply', name === view.using ? 'sec' : 'primary', ui(applying ? 'profiles_applying' : name === view.using ? 'profiles_use_again' : 'profiles_use'), applying || waits, () => apply(edit))));
+        button('save', 'primary', ui(edit.saving ? 'profiles_saving' : creating ? 'profiles_new_save' : changes === 1 ? 'profiles_save_one' : 'profiles_save', { n: changes }), waits, () => save(edit)),
+      ] : null;
+      refill(foot, h('div', { class: 'acts' }, actions
+        ?? button('apply', name === view.using ? 'sec' : 'primary', ui(applying ? 'profiles_applying' : name === view.using ? 'profiles_use_again' : 'profiles_use'), applying || waits, () => apply(edit))));
     }
 
     showProfile();
@@ -1187,11 +1253,14 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
       // Refreshing the global routing asks for an approval only the computer gives.
       edit.note = result.confirmation ? told(ui('profiles_saved_default', { ...place, profile }), 'warn') : told([ui('profiles_saved', { profile }), more].filter(Boolean).join(' '));
     } else if (result?.status === 'stale') {
-      await readAgain(edit, { left: 'profiles_stale', unread: 'profiles_stale_unread' });
+      if (edit.base == null) edit.note = told(ui('profiles_new_conflict', { ...place, profile }), 'bad');
+      else await readAgain(edit, { left: 'profiles_stale', unread: 'profiles_stale_unread' });
     } else if (result?.status === 'not_saved') {
       edit.note = told(ui('profiles_not_saved', { profile, why: sentence(notes || ui('profiles_no_reason')) }), 'bad');
     } else if (error?.code === 'profile_apply_busy') {
       edit.note = told(ui('profiles_busy_save'), 'bad');
+    } else if (edit.base == null && error?.code === 'unsupported_method') {
+      edit.note = told(ui('profiles_new_unsupported', place), 'bad');
     } else if (error && wasAnswered(error)) {
       edit.note = told(ui('profiles_not_saved', { profile, why: sentence(error.message) }), 'bad');
     } else {
@@ -1211,6 +1280,12 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
       const open = showing();
       if (open?.store) open.store = store;
       const saved = store.saved(profile);
+      if (edit.base == null) {
+        edit.note = saved
+          ? told(ui('profiles_new_conflict', { ...place, profile }), 'bad')
+          : { ...told(ui('profiles_lost_save', { profile }), 'bad'), again: true };
+        return;
+      }
       if (!saved) return; // the list says so
       edit.draft = rules.rebase(edit.base, edit.draft, saved);
       edit.base = saved;
