@@ -335,6 +335,35 @@ fn phone_outcome(
     )
 }
 
+/// A phone URL as a QR the phone scans, drawn like the other Phone
+/// access QRs; `selector` names the one, for tests and debugging.
+fn phone_url_qr(url: &str, selector: &'static str) -> Option<Stateful<Div>> {
+    qr::Qr::new(url).map(|code| {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .child(qr::view(std::rc::Rc::new(code), rems(184. / 16.)))
+    })
+}
+
+/// The public phone URL behind the owner's own proxy: the address the
+/// phone opens, its copy action, and — as tailscale serve mode shows its
+/// QR beside the link — the QR the phone scans beside the address.
+fn proxy_public_block(public: &str, cx: &App) -> Div {
+    h_flex()
+        .pt_2()
+        .gap_4()
+        .flex_wrap()
+        .children(phone_url_qr(public, "remote-phone-qr-proxy"))
+        .child(v_flex().flex_1().min_w_0().child(copyable(
+            "remote-web-public",
+            language::text(cx, "settings.remote.web.proxy.public"),
+            public.to_owned(),
+            language::text(cx, "settings.remote.web.proxy.copy"),
+            cx,
+        )))
+}
+
 fn phone_target(cx: &App) -> Option<String> {
     let state = remote::get(cx)?;
     if state.host() != Some(THIS_MACHINE) {
@@ -1354,13 +1383,7 @@ impl SettingsView {
                 cx,
             ));
             if let Some(public) = remote::web_public_url(&serving) {
-                rows = rows.child(copyable(
-                    "remote-web-public",
-                    language::text(cx, "settings.remote.web.proxy.public"),
-                    public,
-                    language::text(cx, "settings.remote.web.proxy.copy"),
-                    cx,
-                ));
+                rows = rows.child(proxy_public_block(&public, cx));
             }
             if let Some(block) = enroll_block(enroll.as_ref(), enroll_error.as_deref(), cx) {
                 rows = rows.child(block);
@@ -2465,6 +2488,7 @@ fn copyable(
                 .child(
                     div()
                         .id(id)
+                        .debug_selector(move || id.to_string())
                         .p_2()
                         .rounded_md()
                         .bg(ui::well())
