@@ -6901,7 +6901,8 @@ test('tune button marks non-default options and opens the inset-grouped sheet on
   await header.fire('pointerdown', { clientY: 0, pointerId: 1 });
   await header.fire('pointermove', { clientY: 300, pointerId: 1 });
   await header.fire('pointerup', { clientY: 300, pointerId: 1 });
-  await settle();
+  assert.equal(sheet.getAttribute('data-closing'), '', 'leaves after its 200 ms exit');
+  await new Promise((resolve) => setTimeout(resolve, 320));
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
 });
 
@@ -7015,7 +7016,9 @@ test('desktop options: Effort segmented sends the thinking command and the Model
   await settle();
   await settle();
   assert.deepEqual(env.sent.filter((c) => c.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }]);
-  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'picking a model closes the popover');
+  assert.equal(pop.classList.contains('open'), false, 'picking a model starts closing the popover');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover leaves after its exit');
   assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · medium');
   await tune.click();
   await settled();
@@ -7036,7 +7039,8 @@ test('desktop options: Effort segmented sends the thinking command and the Model
   assert.equal(pop2.getAttribute('data-level'), '1', 'Esc in the submenu goes back one level');
   assert.equal(document.activeElement, optionRowOf(pop2, 'model'));
   await document.fire('keydown', { key: 'Escape' });
-  await settle();
+  assert.equal(pop2.classList.contains('open'), false);
+  await new Promise((resolve) => setTimeout(resolve, 220));
   assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
   assert.equal(document.activeElement, tune, 'Esc in level 1 restores focus to tune');
 });
@@ -7112,11 +7116,13 @@ test('leaving the conversation closes the desktop options popover and drops ever
   assert.ok(live.length > 2, 'the popover and the composer listen on the document');
   env.leaves.length = 0;
   view.leave();
-  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover closes');
+  assert.equal(ofClass(env.appEl, 'opts-pop')[0].classList.contains('open'), false, 'the popover closes');
   assert.equal(mach.getAttribute('aria-expanded'), 'false', 'the bubble closes');
   assert.equal(ofClass(env.root, 'spop')[0].hidden, true, 'the slash list closes');
   assert.deepEqual(ofClass(env.root, 'attach-menu').length, 0, 'the attach menu leaves');
   assert.deepEqual(live.map(([name]) => name), [], 'no document listener outlives the screen');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover leaves after its exit');
   assert.equal(ofClass(env.appEl, 'mach-bubble').length, 0, 'the bubble leaves');
 });
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
@@ -12211,4 +12217,123 @@ test('attach opens a compact Choose files / Paste image menu and keeps paste rea
   assert.equal(ofClass(root, 'attach-menu').length, 0);
   await submit('look');
   assert.deepEqual(sent, [{ type: 'prompt', message: 'look', images: [pic('image/png', btoa(''))] }]);
+});
+
+test('T4 slash panel anchors above the contextual keybar when the virtual keyboard is up', async (t) => {
+  globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
+  t.after(() => { delete globalThis.window; });
+  const env = t3Conversation(t, { id: 't4-anchor' });
+  await settled();
+  const { root } = env;
+  const form = classed(root, 'composer')[0];
+  const box = classed(root, 'box')[0];
+  const keybar = keybarOf(root);
+  const pop = ofClass(root, 'spop')[0];
+  form.bounds = { top: 400, bottom: 508, left: 0, right: 390, width: 390, height: 108 };
+  box.bounds = { top: 406, bottom: 500, left: 8, right: 382, width: 374, height: 94 };
+  keybar.bounds = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+  const field = composerField(root);
+  const open = () => {
+    field.focus();
+    field.value = '/';
+    field.selectionStart = field.selectionEnd = 1;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  open();
+  await settled();
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.left, '8px');
+  assert.equal(pop.style.width, '374px');
+  assert.equal(pop.style.bottom, '452px', '8 px above the composer with no keyboard');
+  assert.equal(pop.style.maxHeight, '332px');
+  await document.fire('keydown', { key: 'Escape' });
+  keybar.bounds = { top: 355, bottom: 400, left: 0, right: 390, width: 390, height: 45 };
+  open();
+  await settled();
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.bottom, '497px');
+  assert.equal(pop.style.maxHeight, '287px');
+});
+
+test('T4 dragging the options sheet down dismisses it after its 200 ms exit, and reduced motion closes at once', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.click();
+  await settled();
+  const back = optionsSheetOf(env);
+  const header = byTag(back, 'HEADER')[0];
+  const drag = async (dy) => {
+    await header.fire('pointerdown', { clientY: 0, pointerId: 1 });
+    await header.fire('pointermove', { clientY: dy, pointerId: 1 });
+    await header.fire('pointerup', { clientY: dy, pointerId: 1 });
+  };
+  await drag(300);
+  assert.equal(back.getAttribute('data-closing'), '', 'marked as leaving');
+  assert.ok(optionsSheetOf(env), 'kept in the page while its 200 ms exit plays');
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  assert.equal(document.activeElement, tune, 'focus returns to the tune button');
+  globalThis.matchMedia = (query) => ({ matches: query === '(prefers-reduced-motion: reduce)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  await tune.click();
+  await settled();
+  const again = optionsSheetOf(env);
+  const header2 = byTag(again, 'HEADER')[0];
+  await header2.fire('pointerdown', { clientY: 0, pointerId: 1 });
+  await header2.fire('pointermove', { clientY: 300, pointerId: 1 });
+  await header2.fire('pointerup', { clientY: 300, pointerId: 1 });
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('T4 the desktop options popover keeps its closing transition, removes itself after it, and never stacks two', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.ok(pop);
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(pop.classList.contains('open'), false);
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1);
+  assert.equal(document.activeElement, tune);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  await document.fire('keydown', { key: 'Escape' });
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1);
+  await document.fire('keydown', { key: 'Escape' });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+});
+
+test('T4 motion: press feedback, the sheet exit, the 2 px sheet rhythm and reduced-motion opacity', () => {
+  assert.match(rule('.opts-sheet-body'), /gap: var\(--gap\)/);
+  assert.match(rule('.attach'), /transition: transform 100ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.attach:active:not\(:disabled\)'), /transform: scale\(\.94\)/);
+  assert.match(rule('.model-pill'), /transition: transform 100ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.model-pill:active'), /transform: scale\(\.97\)/);
+  assert.match(rule('.gauge-btn'), /transition: transform 100ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.gauge-btn:active'), /transform: scale\(\.94\)/);
+  assert.match(rule('.tune-btn'), /transition: transform 100ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.tune-btn:active'), /transform: scale\(\.94\)/);
+  assert.match(rule('.act'), /transition: transform 100ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.opts-sheet'), /transition: transform 220ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.match(rule('.opts-sheet-back[data-closing]'), /opacity: 0/);
+  assert.match(rule('.opts-sheet-back[data-closing] .opts-sheet'), /transform: translateY\(100%\)/);
+  assert.match(rule('.opts-sheet-back[data-closing] .opts-sheet'), /transition: transform 200ms cubic-bezier\(\.2, \.8, \.2, 1\)/);
+  assert.doesNotMatch(rule('.spop'), /animation:|transition:/);
+  const blocks = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
+  const motion = blocks.at(-1) || '';
+  assert.match(motion, /\.keybar, \.keybar-key > span, \.spop, \.spop-segind, \.tune-btn \.dot, \.gauge-btn \.bar \{ transition: none !important; animation: none !important \}/);
+  assert.match(motion, /\.opts-pop, \.opts-pop\.open \{ transition: opacity 100ms linear !important; transform: none !important \}/);
+  assert.match(motion, /\.opts-move \{ transition: none !important \}/);
+  assert.match(motion, /\.opts-sheet, \.opts-sheet-back \{ transition: none !important \}/);
 });

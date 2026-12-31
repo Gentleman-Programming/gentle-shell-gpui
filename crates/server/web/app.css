@@ -171,7 +171,6 @@ code, pre, .mono { font-family: var(--mono) }
 
 /* Bars */
 .iconbtn { width: 44px; height: 44px; display: grid; place-items: center; border-radius: var(--row-radius); color: var(--muted); flex: none; position: relative }
-.iconbtn:hover, .back:hover { background: var(--hover) }
 .iconbtn svg { width: 1.25rem; height: 1.25rem }
 .back { display: inline-grid; place-items: center; width: 44px; min-height: 44px; color: var(--muted); border-radius: var(--row-radius); flex: none }
 .back:hover { color: var(--fg) }
@@ -761,7 +760,7 @@ html.tight .keybar { display: none }
   .keybar-key:hover > span { background: var(--hover); color: var(--fg) }
   .mach-btn:hover .mach-face { background: var(--raised) }
 }
-.act { width: 44px; height: 44px; border-radius: 999px; display: grid; place-items: center; flex: none; position: relative; background: none; color: var(--bg) }
+.act { width: 44px; height: 44px; border-radius: 999px; display: grid; place-items: center; flex: none; position: relative; background: none; color: var(--bg); transition: transform 100ms cubic-bezier(.2, .8, .2, 1) }
 .act::before { content: ''; position: absolute; inset: 4px; border-radius: 999px; background: var(--petal); transition: background-color 140ms cubic-bezier(.2, .8, .2, 1) }
 .act:disabled, .act.idle { color: var(--muted) }
 .act:disabled::before, .act.idle::before { background: var(--hover) }
@@ -946,8 +945,8 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .plan li.blocked .ck { border-color: var(--warning); color: var(--warning) }
 
 /* The composer's images and bar of options */
-.attach { width: 44px; height: 44px; display: grid; place-items: center; flex: none; color: var(--muted); border-radius: var(--row-radius) }
-.attach:hover:not(:disabled) { color: var(--fg); background: var(--hover) }
+.attach { width: 44px; height: 44px; display: grid; place-items: center; flex: none; color: var(--muted); border-radius: var(--row-radius); transition: transform 100ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease-out, color 120ms ease-out }
+.attach:active:not(:disabled) { transform: scale(.94) }
 .thumbs { display: flex; gap: var(--gap); overflow-x: auto; padding: 0 0 var(--gap) }
 .thumbs li { position: relative; flex: none; padding: 6px 6px 0 0 }
 .thumbs img { width: 64px; height: 64px; object-fit: cover; border-radius: var(--row-radius); display: block; border: 1px solid var(--edge) }
@@ -959,21 +958,23 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .thumbs .x { position: absolute; top: -4px; right: -4px; width: 44px; height: 44px; display: grid; place-items: center }
 .thumbs .x svg { width: 1.375rem; height: 1.375rem; padding: 4px; border-radius: 999px; background: var(--raised); border: 1px solid var(--edge); stroke-width: 2.5 }
 .bar-row { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 2px; padding-left: 4px }
-.model-pill { flex: 0 1 auto; min-width: 0; padding: 0 }
+.model-pill { flex: 0 1 auto; min-width: 0; padding: 0; transition: transform 100ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease-out, color 120ms ease-out }
+.model-pill:active { transform: scale(.97) }
 .model-pill > span.pill { padding: 0 11px; height: 30px }
 .model-pill .model-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .model-eff { display: none }
 @media (min-width: 22rem) {
   .model-eff { display: inline }
 }
-.gauge-btn { flex: none; width: 44px; height: 44px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border-radius: var(--row-radius); color: var(--muted) }
+.gauge-btn { flex: none; width: 44px; height: 44px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border-radius: var(--row-radius); color: var(--muted); transition: transform 100ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease-out, color 120ms ease-out }
 .gauge-btn svg { width: 20px; height: 20px; display: block; transform: rotate(-90deg) }
 .gauge-btn circle { fill: none; stroke-width: 2.4; stroke-linecap: butt }
 .gauge-btn .tr { stroke: color-mix(in srgb, var(--fg) 42%, transparent) }
 .gauge-btn .bar { stroke: var(--petal); transition: stroke-dasharray 240ms cubic-bezier(.2, .8, .2, 1) }
 .gauge-btn.warn .bar { stroke: var(--warning) }
 .gauge-btn .num { font: var(--meta-size)/1.2 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums }
-.tune-btn { flex: none; position: relative; width: 44px; height: 44px; display: grid; place-items: center; border-radius: var(--row-radius); color: var(--muted) }
+.tune-btn { flex: none; position: relative; width: 44px; height: 44px; display: grid; place-items: center; border-radius: var(--row-radius); color: var(--muted); transition: transform 100ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease-out, color 120ms ease-out }
+.gauge-btn:active, .tune-btn:active { transform: scale(.94); background: var(--hover); color: var(--fg) }
 .tune-btn svg.i { width: 1rem; height: 1rem }
 .tune-btn .dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 999px; background: var(--petal); transition: opacity 140ms cubic-bezier(.2, .8, .2, 1), transform 140ms cubic-bezier(.2, .8, .2, 1) }
 @starting-style {
@@ -986,7 +987,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
   .bar-row { justify-content: flex-start; gap: 8px }
 }
 
-.opts-sheet-body { display: grid; gap: var(--gutter) }
+.opts-sheet-body { display: grid; gap: var(--gap) }
 .opts-sec { display: grid; gap: 6px }
 .opts-seclabel { padding: 0 4px; font-size: var(--group-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--muted) }
 .opts-group { border: 1px solid var(--edge); border-radius: var(--panel-radius); background: var(--surface); overflow: hidden }
@@ -1005,8 +1006,11 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .opts-track { display: inline-block; width: 44px; height: 3px; margin-right: 8px; border-radius: 2px; background: var(--hover); overflow: hidden; vertical-align: middle }
 .opts-fill { display: block; height: 100%; border-radius: 2px; background: var(--petal) }
 .opts-grabzone { cursor: grab; touch-action: none }
+.opts-sheet { transition: transform 220ms cubic-bezier(.2, .8, .2, 1) }
 .opts-sheet.opts-drag { transition: none !important; will-change: transform }
 .opts-sheet-back { transition: opacity 200ms cubic-bezier(.2, .8, .2, 1) }
+.opts-sheet-back[data-closing] { opacity: 0 }
+.opts-sheet-back[data-closing] .opts-sheet { transform: translateY(100%); transition: transform 200ms cubic-bezier(.2, .8, .2, 1) }
 @media (hover: hover) and (pointer: fine) { .opts-row:hover { background: var(--hover) } }
 
 .opts-pop {
@@ -1075,10 +1079,14 @@ button.opts-row2:focus-visible { outline: 2px solid var(--petal); outline-offset
 .chip-btn > span.pill { display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 10px; border-radius: 999px; background: var(--hover); border: 1px solid var(--edge); font-size: var(--tab-size); white-space: nowrap; max-width: 100%; color: var(--fg) }
 /* Two models: the one it goes on with is what matters, and comes last. */
 .chip-btn.next { max-width: 22rem }
-.chip-btn:hover > span.pill { background: var(--raised) }
 .chip-btn span.pill > span { overflow: hidden; text-overflow: ellipsis }
 .chip-btn svg { width: .875rem; height: .875rem; color: var(--muted) }
 .chip-btn.warn > span.pill, .chip-btn.warn svg { color: var(--warning) }
+@media (hover: hover) and (pointer: fine) {
+  .iconbtn:hover, .back:hover { background: var(--hover) }
+  .attach:hover:not(:disabled) { color: var(--fg); background: var(--hover) }
+  .chip-btn:hover > span.pill { background: var(--raised) }
+}
 .chip-btn.live > span.pill, .chip-btn.live svg { color: var(--petal) }
 /* The bot's weekday toggles reuse the pills. */
 .bot-days .chip-btn { padding: 0 }
@@ -1249,6 +1257,10 @@ button.opts-row2:focus-visible { outline: 2px solid var(--petal); outline-offset
   .card.working::after, .card.need::after { opacity: .6 }
 }
 @media (prefers-reduced-motion: reduce) {
-  .keybar, .keybar-key > span { transition: none !important }
+  .keybar, .keybar-key > span, .spop, .spop-segind, .tune-btn .dot, .gauge-btn .bar { transition: none !important; animation: none !important }
   .mach-bubble, .mach-bubble.open { transition: opacity 100ms linear !important; transform: none !important }
+  .opts-pop, .opts-pop.open { transition: opacity 100ms linear !important; transform: none !important }
+  .opts-move { transition: none !important }
+  .opts-sheet, .opts-sheet-back { transition: none !important }
+  .opts-sheet-back[data-closing] .opts-sheet { transform: none !important }
 }

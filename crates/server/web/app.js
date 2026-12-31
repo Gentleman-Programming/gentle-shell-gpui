@@ -5100,7 +5100,9 @@ export function conversation(machineId, sessionId) {
   }
 
   function placeSlash() {
-    const anchor = form.getBoundingClientRect().top;
+    const top = form.getBoundingClientRect().top;
+    const bar = keybar.getBoundingClientRect();
+    const anchor = Math.min(top, bar.height ? bar.top : top);
     const field = box.getBoundingClientRect();
     const height = globalThis.window?.innerHeight || globalThis.innerHeight || 0;
     slashPop.style.left = `${Math.max(8, field.left)}px`;
@@ -6510,6 +6512,7 @@ export function conversation(machineId, sessionId) {
   let optPopRefs = null;
 
   const desktopOptions = () => globalThis.matchMedia?.('(min-width: 56rem) and (hover: hover) and (pointer: fine)')?.matches === true;
+  const motionReduced = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
 
   function optionRowNode({ iconName, label, value = '', valueNode = null, key, tone = '', aria = null, onclick }) {
     return h('button', {
@@ -6596,6 +6599,14 @@ export function conversation(machineId, sessionId) {
     let startT = 0;
     let dy = 0;
     let dragging = false;
+    let clearTimer = 0;
+    const clearSnap = () => {
+      clearTimeout(clearTimer);
+      clearTimer = 0;
+      if (!sheet.back.isConnected) return;
+      sheet.shell.style.transform = '';
+      sheet.back.style.opacity = '';
+    };
     header.addEventListener('pointerdown', (event) => {
       if (dragging) return;
       if (event.target?.tagName === 'BUTTON' || event.target?.closest?.('button')) return;
@@ -6603,6 +6614,7 @@ export function conversation(machineId, sessionId) {
       startY = event.clientY ?? 0;
       startT = Date.now();
       dy = 0;
+      clearTimeout(clearTimer);
       sheet.shell.classList.toggle('opts-drag', true);
       try { header.setPointerCapture?.(event.pointerId); } catch { /* no pointer capture */ }
     });
@@ -6619,11 +6631,32 @@ export function conversation(machineId, sessionId) {
       sheet.shell.classList.toggle('opts-drag', false);
       const velocity = Math.abs(dy) / Math.max(1, Date.now() - startT);
       if (dy > (sheet.shell.offsetHeight || 0) * 0.33 || velocity > 0.11) {
-        sheet.close();
+        clearTimeout(clearTimer);
+        sheet.shell.style.transform = '';
+        sheet.back.style.opacity = '';
+        if (motionReduced()) {
+          sheet.close();
+          return;
+        }
+        sheet.back.setAttribute('data-closing', '');
+        let closed = false;
+        const done = () => {
+          if (closed) return;
+          closed = true;
+          sheet.close();
+        };
+        sheet.back.addEventListener('transitionend', done, { once: true });
+        clearTimer = setTimeout(done, 280);
+        return;
+      }
+      if (motionReduced()) {
+        clearSnap();
         return;
       }
       sheet.shell.style.transform = 'translateY(0)';
       sheet.back.style.opacity = '1';
+      clearTimeout(clearTimer);
+      clearTimer = setTimeout(clearSnap, 240);
     };
     header.addEventListener('pointerup', up);
     header.addEventListener('pointercancel', up);
@@ -6656,12 +6689,22 @@ export function conversation(machineId, sessionId) {
     const refs = optPopRefs;
     optPopRefs = null;
     optPopLevel = 1;
-    refs?.pop.classList.toggle('open', false);
-    refs?.pop.remove();
     tuneButton.setAttribute('aria-expanded', 'false');
     tuneButton.removeAttribute?.('aria-controls');
     if (refs?.onKey) document.removeEventListener('keydown', refs.onKey, true);
     if (refs?.onOutside) document.removeEventListener('pointerdown', refs.onOutside, true);
+    if (refs?.pop) {
+      const pop = refs.pop;
+      pop.classList.toggle('open', false);
+      let gone = false;
+      const remove = () => {
+        if (gone) return;
+        gone = true;
+        pop.remove();
+      };
+      pop.addEventListener('transitionend', (event) => { if (event.target === pop) remove(); });
+      setTimeout(remove, 180);
+    }
     if (focusBack) tuneButton.focus();
   }
 
@@ -6843,11 +6886,12 @@ export function conversation(machineId, sessionId) {
   }
 
   function openOptionsPopover(viaKeyboard = false) {
+    const host = document.querySelector('.app') || document.body;
+    for (let old = host.querySelector?.('.opts-pop'); old; old = host.querySelector?.('.opts-pop')) old.remove();
     const refs = buildOptionsPopover();
     optPopOpen = true;
     optPopLevel = 1;
     optPopRefs = refs;
-    const host = document.querySelector('.app') || document.body;
     host.append(refs.pop);
     refs.goLevel(1);
     refs.fit();
