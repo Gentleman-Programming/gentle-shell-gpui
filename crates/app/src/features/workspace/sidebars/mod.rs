@@ -337,7 +337,7 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                root: space.root.display().to_string().into(),
+                root: gentle_core::paths::show_path(&space.root).into(),
                 current: self.workspace_selected(index),
                 activity: self.space_activity(space, cx),
                 tabs: space

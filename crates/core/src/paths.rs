@@ -5,6 +5,7 @@
 //! apart (ASCII letters only).
 
 use std::borrow::Cow;
+use std::path::Path;
 
 /// The shell that reads a path typed at its prompt. It is the shell, not
 /// the system: a WSL pane's bash on Windows is `Posix`.
@@ -177,6 +178,18 @@ pub fn folder_name(folder: &str) -> &str {
         .unwrap_or(folder)
 }
 
+/// Show the path as written, escaping each invalid UTF-8 byte in hexadecimal.
+pub fn show_path(path: &Path) -> String {
+    let mut shown = String::new();
+    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+        shown.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02X}"));
+        }
+    }
+    shown
+}
+
 /// Forward slashes, no `\\?\` prefix, no trailing slash (`/` becomes empty).
 pub(crate) fn normalize(path: &str) -> String {
     // A backslash separates folders only in a Windows path (a drive letter or
@@ -241,9 +254,27 @@ pub(crate) fn read_ansi_c(word: &str) -> String {
 mod tests {
     use super::{
         ShellKind, absolute_folder, encode_control_characters, folder_name, read_ansi_c,
-        shell_path, within,
+        shell_path, show_path, within,
     };
     use ShellKind::{Cmd, Posix, PowerShell};
+    use std::path::Path;
+
+    #[test]
+    fn a_folder_that_is_not_utf8_shows_its_bytes() {
+        assert_eq!(show_path(Path::new("/tmp/plain")), "/tmp/plain");
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::path::PathBuf;
+
+            let odd = PathBuf::from(OsStr::from_bytes(b"/tmp/caf\xE9/\xFF"));
+            assert_eq!(show_path(&odd), r"/tmp/caf\xE9/\xFF");
+            // A character cut off at the end: its bytes, one by one.
+            let cut = PathBuf::from(OsStr::from_bytes(b"/tmp/\xE2\x82"));
+            assert_eq!(show_path(&cut), r"/tmp/\xE2\x82");
+        }
+    }
 
     /// A path a shell reads as one word is typed as it is, by either shell.
     #[test]
