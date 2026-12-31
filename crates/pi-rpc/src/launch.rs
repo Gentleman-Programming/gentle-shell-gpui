@@ -268,6 +268,18 @@ impl LaunchOptions {
                 let bin = dir.join(exe);
                 dunce::canonicalize(&bin).ok().map(|real| (bin, real))
             });
+        // PATHEXT can include scripts (e.g. .js) that Command cannot launch.
+        let launchable = |candidate: &PathBuf| {
+            !cfg!(windows)
+                || candidate
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["exe", "cmd", "bat"]
+                            .iter()
+                            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                    })
+        };
         let user = find_on_path_in(base_path, |path| {
             // An empty or relative entry would let the working directory pick Engram.
             let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
@@ -279,6 +291,7 @@ impl LaunchOptions {
             // executable itself can be a link back to the toolchain.
             which::which_in_all("engram", Some(path), std::env::temp_dir())
                 .ok()?
+                .filter(launchable)
                 .find(|candidate| {
                     dunce::canonicalize(candidate)
                         .is_ok_and(|real| managed.as_ref().is_none_or(|(_, bin)| *bin != real))
@@ -292,7 +305,9 @@ impl LaunchOptions {
         if path.is_empty() {
             return None;
         }
-        let fallback = which::which_in("engram", Some(path), std::env::temp_dir()).ok()?;
+        let fallback = which::which_in_all("engram", Some(path), std::env::temp_dir())
+            .ok()?
+            .find(launchable)?;
         Some((fallback, None))
     }
 
@@ -325,7 +340,10 @@ fn engram_version(bin: &Path) -> Option<[u64; 3]> {
     };
     let mut lines = output.lines();
     let word = lines.next()?.strip_prefix("engram ")?;
-    if lines.next().is_some() {
+    // Older releases append an update notice. A second version is ambiguous.
+    if let Some(notice) = lines.next()
+        && (!notice.starts_with("Update available: ") || lines.next().is_some())
+    {
         return None;
     }
     let mut parts = word.strip_prefix('v').unwrap_or(word).split('.');
@@ -340,8 +358,12 @@ fn engram_version(bin: &Path) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-/// [`resolve_backend`] with `options` instead of this process's.
-pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
+/// Resolve the shell for non-agent commands without running Engram version probes.
+pub fn resolve_launcher(cwd: &Path) -> Result<PathBuf> {
+    Ok(shell_spec(cwd, &LaunchOptions::current())?.launcher)
+}
+
+fn shell_spec(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
     let path = || search_path_with(&options.extra_path);
     let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
         find_on_path_in(path, |path| {
@@ -354,13 +376,18 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
              Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
         )
     })?;
-    let mut spec = launch_spec(
+    Ok(launch_spec(
         launcher,
         cwd,
         path(),
         options.system_prompt.as_deref(),
         &options.extensions,
-    );
+    ))
+}
+
+/// [`resolve_backend`] with `options` instead of this process's.
+pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
+    let mut spec = shell_spec(cwd, options)?;
     // Bundled launchers own their memory policy. For PATH-based agents only,
     // select Engram without changing the priority of any other tool.
     if spec.bundled.is_none()
@@ -3334,6 +3361,14 @@ mod managed_tests {
             };
             assert_eq!(options.user_engram().as_ref(), Some(&user));
             assert!(!user.with_extension("probed").exists());
+            if expected == root.join("gentle-shell.cmd").as_os_str() {
+                set_extra_path(options.extra_path);
+                let launcher = resolve_launcher(&root).unwrap();
+                assert_eq!(launcher.as_os_str(), expected);
+                assert!(!user.with_extension("probed").exists());
+                assert!(!root.join("toolchain/bin/engram.probed").exists());
+                return;
+            }
             let spec = resolve_backend_with(&root, &options).unwrap();
             if expected.is_empty() {
                 assert_eq!(env_of(&spec, "ENGRAM_BIN"), None);
@@ -3410,6 +3445,11 @@ mod managed_tests {
 
         for (outside, installed, expected) in [
             ("engram 3.9.0", "engram v3.10.0", &managed),
+            (
+                "engram 3.8.0\r\nUpdate available: 3.8.0 -> 3.9.0",
+                "engram 3.9.0",
+                &managed,
+            ),
             ("engram 3.10.0", "engram 3.9.0", &user),
             ("engram 3.10.0", "engram v3.10.0", &user),
             ("engram dev", "engram 3.10.0", &user),
@@ -3428,6 +3468,55 @@ mod managed_tests {
             for exe in [&user, &managed] {
                 let _ = std::fs::remove_file(exe.with_extension("probed"));
             }
+        }
+        // Music needs only the launcher, even when both Engrams are available.
+        check(&launcher, "", &launcher);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn engram_skips_non_launchable_pathext_entries_on_path_and_fallback() {
+        const CHILD: &str = "PI_RPC_ENGRAM_PATHEXT_TEST";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            let options = LaunchOptions {
+                extra_path: vec![std::env::current_dir().unwrap().join("fallback")],
+                ..Default::default()
+            };
+            assert_eq!(options.user_engram(), Some(PathBuf::from(expected)));
+            return;
+        }
+
+        let layout = layout("engram-pathext");
+        let root = &layout.dir;
+        for dir in ["user", "fallback"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("engram.js"), "").unwrap();
+        }
+        for (dir, ext) in [("fallback", "exe"), ("user", "bat"), ("user", "cmd")] {
+            let expected = root.join(dir).join(format!("engram.{ext}"));
+            std::fs::write(&expected, "").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launch::managed_tests::engram_skips_non_launchable_pathext_entries_on_path_and_fallback",
+                    "--nocapture",
+                ])
+                .current_dir(root)
+                .env_clear()
+                .env(CHILD, &expected)
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env("SystemRoot", root)
+                .env("PATHEXT", ".JS;.CMD;.BAT;.EXE")
+                .env("PATH", root.join("user"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 

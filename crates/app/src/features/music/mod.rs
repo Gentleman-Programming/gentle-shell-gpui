@@ -485,12 +485,12 @@ impl Music {
         let shell = if crate::features::backend::saved() != Backend::Local {
             PathBuf::from("gentle-shell")
         } else {
-            let Ok(spec) = pi_rpc::resolve_backend(&std::env::temp_dir()) else {
+            let Ok(launcher) = pi_rpc::resolve_launcher(&std::env::temp_dir()) else {
                 self.note = Some((language::text(cx, "music.install_first"), false));
                 cx.notify();
                 return;
             };
-            spec.launcher
+            launcher
         };
         let mut requests = Vec::new();
         // A mood applied to nothing starts the player first: `ctl mood` only
