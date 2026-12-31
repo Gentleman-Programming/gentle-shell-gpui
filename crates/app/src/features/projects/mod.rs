@@ -331,6 +331,9 @@ impl ProjectsView {
         };
         self.root = root;
         self.picked = picked;
+        // The list shown is the new store's or nothing: a row of the old one
+        // must not stay to be acted on in the new database.
+        self.reset_list();
         self.picked = picked;
         self.expanded.clear();
         self.selected = None;
@@ -400,7 +403,8 @@ impl ProjectsView {
             }
         }
         if self.unread {
-            self.rebuild_rows();
+            // The rows stay as drawn: rebuilding them would ask the store
+            // once per row and wait out the lock each time.
             cx.notify();
             return;
         }
@@ -1022,10 +1026,17 @@ impl ProjectsView {
         }
         self.store = Some(store);
         self.picked = true;
-        self.expanded.clear();
-        self.selected = None;
+        self.reset_list();
         self.reload(cx);
         true
+    }
+
+    /// Drop the list shown, for a store change: tree, rows and the unread
+    /// mark of the old store (the expansion and selection go with them).
+    fn reset_list(&mut self) {
+        self.tree.clear();
+        self.rows.clear();
+        self.unread = false;
     }
 
     /// Say why an Open project tasks db choice didn't open.
@@ -2915,6 +2926,64 @@ mod tests {
         drop(lock);
         cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
         assert_eq!(rows(&view, cx), ["Local"], "still there");
+        clean();
+    }
+
+    /// A store change drops the old list at once: when the new database's
+    /// first read fails (here a name that isn't UTF-8, written by another
+    /// tool), no row of the previous one stays to act on.
+    #[gpui::test]
+    fn a_new_store_whose_first_read_fails_shows_no_old_row(cx: &mut TestAppContext) {
+        let (store, _) = seeded();
+        let (view, cx) = host(cx, Some(store));
+        assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
+        let (root, clean) = scratch("reroot-unread");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Other");
+        rusqlite::Connection::open(&local)
+            .unwrap()
+            .execute_batch("UPDATE projects SET name = X'FF'")
+            .unwrap();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(root.clone()), cx)));
+        assert!(rows(&view, cx).is_empty(), "no row of the old store stays");
+        clean();
+    }
+
+    /// A failed reread keeps the rows as they were drawn, their status and
+    /// note markers included: nothing is rebuilt against a locked database.
+    #[gpui::test]
+    fn a_failed_reread_keeps_the_rows_as_drawn(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("reread-locked");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Local");
+        let store = Store::open(local.clone()).unwrap();
+        let project = store.add_project("Second", None).unwrap();
+        let task = store.add_node(project, "Task").unwrap();
+        store.set_status(task, Status::Finished).unwrap();
+        store.save_note(task, "kept", &[], &[]).unwrap();
+        let (view, cx) = workspace_pane(&root, cx);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle(project, cx)));
+        assert_eq!(rows(&view, cx), ["Local", "Second", "Task"]);
+        let drawn = |view: &Entity<ProjectsView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.rows
+                    .iter()
+                    .map(|row| (row.status, row.has_note))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = drawn(&view, cx);
+        assert_eq!(before[2], (Some(Status::Finished), true));
+        let lock = rusqlite::Connection::open(&local).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reload(cx)));
+        assert_eq!(rows(&view, cx), ["Local", "Second", "Task"]);
+        assert_eq!(drawn(&view, cx), before, "drawn as before the failure");
+        drop(lock);
         clean();
     }
 
