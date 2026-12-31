@@ -4578,6 +4578,14 @@ mod tests {
     use gentle_core::transcript::{Block, Item, ToolStatus};
     use gpui_kit::AppContext as _;
 
+    /// An instant past what Windows converts takes the offset of now.
+    #[cfg(windows)]
+    #[test]
+    fn a_message_windows_cant_place_takes_the_offset_now() {
+        let now = crate::features::usage::local_offset_secs();
+        assert_eq!(super::offset_at(i64::MAX), now);
+    }
+
     /// S13: a tile names a file's kind in short caps, and shows only the glyph
     /// for a file whose name has no extension to name.
     #[test]

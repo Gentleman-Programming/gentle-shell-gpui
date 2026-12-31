@@ -12,11 +12,26 @@
 /// can't convert that instant.
 #[cfg(windows)]
 pub fn utc_offset_secs(secs: i64) -> Option<i64> {
+    use windows::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, TIME_ZONE_ID_INVALID,
+    };
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: `zone` is a local, alive for the call.
+    let known = unsafe { GetDynamicTimeZoneInformation(&mut zone) } != TIME_ZONE_ID_INVALID;
+    offset_in(known.then_some(&zone), secs)
+}
+
+/// Seconds east of UTC at `secs` in `zone`, or in the machine's active zone
+/// without one.
+#[cfg(windows)]
+fn offset_in(
+    zone: Option<&windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>,
+    secs: i64,
+) -> Option<i64> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{
-        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
-        SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx,
-        TIME_ZONE_ID_INVALID,
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        SystemTimeToTzSpecificLocalTimeEx,
     };
     /// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
     /// epoch.
@@ -34,14 +49,15 @@ pub fn utc_offset_secs(secs: i64) -> Option<i64> {
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     let mut local_file = FILETIME::default();
-    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
-    // SAFETY: every pointer is to a local above, alive for the whole call.
+    // SAFETY: every pointer is to a local above or to `zone`, alive for the
+    // whole call.
     // The Ex call applies the zone's dynamic DST rules for the instant; the
     // plain call, with the machine's active zone, is the fallback.
     unsafe {
         FileTimeToSystemTime(&utc_file, &mut utc).ok()?;
-        let converted = GetDynamicTimeZoneInformation(&mut zone) != TIME_ZONE_ID_INVALID
-            && SystemTimeToTzSpecificLocalTimeEx(Some(&zone), &utc, &mut local).is_ok();
+        let converted = zone.is_some_and(|zone| {
+            SystemTimeToTzSpecificLocalTimeEx(Some(zone), &utc, &mut local).is_ok()
+        });
         if !converted {
             SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
         }
@@ -101,13 +117,54 @@ mod tests {
         assert!(offset.abs() <= 14 * 3600, "{offset}");
         assert_eq!(offset % 60, 0, "{offset}");
     }
+
+    /// Instants in Central European time and their offset: winter and summer,
+    /// and each side of both of 2026's switches (01:00 UTC).
+    pub(super) const CENTRAL_EUROPE: [(i64, i64); 6] = [
+        (1_768_435_200, 3_600), // 2026-01-15 00:00 UTC
+        (1_774_745_999, 3_600), // 2026-03-29 00:59:59
+        (1_774_746_000, 7_200), // 2026-03-29 01:00:00
+        (1_784_073_600, 7_200), // 2026-07-15 00:00
+        (1_792_889_999, 7_200), // 2026-10-25 00:59:59
+        (1_792_890_000, 3_600), // 2026-10-25 01:00:00
+    ];
+
+    /// Each instant takes the daylight-saving rule in force at it, whatever
+    /// the season now. The C library reads `TZ` once for the whole process,
+    /// so a child of this test's own has it.
+    #[cfg(unix)]
+    #[test]
+    fn an_instant_takes_the_offset_of_its_own_season() {
+        const CHILD: &str = "GENTLE_LOCAL_TIME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for (secs, offset) in CENTRAL_EUROPE {
+                assert_eq!(offset_secs_at(secs * 1000), Some(offset), "{secs}");
+            }
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::an_instant_takes_the_offset_of_its_own_season");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            // The rule itself, so it needs no zone files.
+            .envs([(CHILD, "1"), ("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")])
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{told}");
+        assert!(told.contains("1 passed"), "the child ran the test: {told}");
+    }
 }
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{offset_secs_at, utc_offset_secs};
+    use super::tests::CENTRAL_EUROPE;
+    use super::{offset_in, offset_secs_at, utc_offset_secs};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    use windows::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, GetTimeZoneInformation,
+        TIME_ZONE_INFORMATION,
+    };
 
     // `TIME_ZONE_ID_STANDARD` and `TIME_ZONE_ID_DAYLIGHT` (winnt.h).
     const STANDARD: u32 = 1;
@@ -118,6 +175,42 @@ mod windows_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64
+    }
+
+    /// The zone Windows keeps under `key`, whatever the machine's own is.
+    fn zone(key: &str) -> DYNAMIC_TIME_ZONE_INFORMATION {
+        for index in 0.. {
+            let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            // SAFETY: `zone` is a local, alive for the call.
+            let status = unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) };
+            assert_eq!(status, 0, "Windows has no zone {key}");
+            let name = String::from_utf16_lossy(&zone.TimeZoneKeyName);
+            // What follows the first NUL is not the name.
+            if name.split('\0').next() == Some(key) {
+                return zone;
+            }
+        }
+        unreachable!()
+    }
+
+    /// Each instant takes the daylight-saving rule in force at it, whatever
+    /// the season now.
+    #[test]
+    fn an_instant_takes_the_offset_of_its_own_season() {
+        let madrid = zone("Romance Standard Time");
+        for (secs, offset) in CENTRAL_EUROPE {
+            assert_eq!(offset_in(Some(&madrid), secs), Some(offset), "{secs}");
+        }
+    }
+
+    /// The United States moved its switch to March in 2007: the same date
+    /// has another offset the year before.
+    #[test]
+    fn an_instant_takes_the_rule_of_its_own_year() {
+        let new_york = zone("Eastern Standard Time");
+        // March 20, 12:00 UTC, of 2006 and 2007.
+        assert_eq!(offset_in(Some(&new_york), 1_142_856_000), Some(-5 * 3600));
+        assert_eq!(offset_in(Some(&new_york), 1_174_392_000), Some(-4 * 3600));
     }
 
     #[test]
