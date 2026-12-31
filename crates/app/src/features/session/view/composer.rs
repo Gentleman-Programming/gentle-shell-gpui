@@ -127,6 +127,8 @@ impl SessionView {
     ) -> gpui_kit::component::popover::Popover {
         let compacting = self.usage.compacting;
         let auto = self.usage.auto_compaction;
+        // Another agent compacts by its own rules: there is no switch.
+        let switches_auto = self.agent.is_none();
         let ready = if card.is_some() {
             self.can_manage_context(cx)
         } else {
@@ -317,7 +319,7 @@ impl SessionView {
                     )
                     .into_any_element(),
             );
-            rows.extend(vec![
+            rows.push(
                 h_flex()
                     .id("context-compact-control")
                     .debug_selector(|| "context-compact-control".into())
@@ -339,6 +341,8 @@ impl SessionView {
                             }),
                     )
                     .into_any_element(),
+            );
+            rows.extend(switches_auto.then(|| {
                 h_flex()
                     .id("context-auto-compaction")
                     .debug_selector(|| "context-auto-compaction".into())
@@ -367,8 +371,8 @@ impl SessionView {
                     })
                     .test_support()
                     .a11y_disabled(auto.is_none() || !ready)
-                    .into_any_element(),
-            ]);
+                    .into_any_element()
+            }));
             let toggle_details = act.clone();
             let card = card.clone();
             rows.push(
@@ -663,6 +667,13 @@ impl SessionView {
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
         // The mic toggle beside send, only on a Shell with the voice domain.
         let voice = self.render_voice_button(cx);
+        let plan = self.render_plan_limits_chip(legacy_chips_shown, narrow, cx);
+        // Claude reports its windows with a response, not at process startup:
+        // a turn that ended without them leaves nothing to wait for.
+        let waiting = plan.is_none()
+            && !legacy_chips_shown
+            && !self.desktop.turn_ended()
+            && self.agent == Some(pi_rpc::remote::relay::Agent::Claude);
         // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
@@ -698,10 +709,23 @@ impl SessionView {
             // The plan-limits chip keeps its width; the model picker before
             // it is the one that shrinks in a narrow pane, where the chip
             // drops its "+N more providers".
-            .when_some(
-                self.render_plan_limits_chip(legacy_chips_shown, narrow, cx),
-                |this, chip| this.child(div().flex_shrink_0().child(chip)),
-            );
+            .when_some(plan, |this, chip| {
+                this.child(div().flex_shrink_0().child(chip))
+            })
+            .when(waiting, |this| {
+                let label = language::text(cx, "session.plan.waiting");
+                this.child(
+                    div()
+                        .id("plan-limits-waiting")
+                        .debug_selector(|| "plan-limits-waiting".into())
+                        .aria_label(label.clone())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .when(narrow, |el| el.child(Icon::new(IconName::Gauge).xsmall()))
+                        .when(!narrow, |el| el.min_w_0().truncate().child(label.clone()))
+                        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                )
+            });
 
         // What the session spent, quiet beside the send; a narrow pane
         // leaves it out.

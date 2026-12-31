@@ -10,8 +10,10 @@ mod closing;
 mod context;
 mod glance;
 mod keyboard;
+mod load_all;
 mod loading;
 mod map;
+mod minimal;
 mod motion;
 mod new_session;
 mod notices;
@@ -29,6 +31,7 @@ mod traffic;
 mod truth;
 mod unopened;
 mod voice;
+mod welcome;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -832,8 +835,8 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.ask(TWO, "t", select(&["Up", "Down"]));
     // Past the field: who it goes to, Attach, Send, a new session, the search, the
-    // map, the list.
-    home.keys("tab tab tab tab tab tab tab enter");
+    // minimal view, the map, the list.
+    home.keys("tab tab tab tab tab tab tab tab enter");
     home.says("1 of 2 for you");
     // From the panel: the way back to the list, then the first option.
     home.keys("tab tab enter");
@@ -1338,7 +1341,7 @@ fn a_closed_screen_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 1), [json!(["w", "Rosa"])]);
     // The map had it: a digit still chooses.
     home.ask(TWO, "t", confirm());
-    home.keys("tab tab tab tab tab tab");
+    home.keys("tab tab tab tab tab tab tab");
     over(&mut home);
     home.keys("1");
     home.says("It goes to main");
