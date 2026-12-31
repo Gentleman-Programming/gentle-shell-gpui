@@ -769,7 +769,10 @@ impl Workspace {
     /// One of this machine's detached sessions as a row.
     pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> impl IntoElement {
         self.remote_session_row(
-            format!("here-{}-{}", d.at.machine, d.at.session),
+            match d.at.machine.strip_prefix(machines::WSL_SCHEME) {
+                Some(distro) => format!("here-{distro}-{}", d.at.session),
+                None => format!("here-{}", d.at.session),
+            },
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
@@ -3858,6 +3861,17 @@ mod tests {
         }
     }
 
+    /// The same for one in the WSL distro `Ubuntu`'s server.
+    fn wsl_tab(id: usize, served: &str, root: &std::path::Path) -> Tab {
+        let mut tab = served_tab(id, served, root);
+        if let TabState::Unbuilt(saved) = &mut tab.state
+            && let PaneTree::Leaf(pane) = &mut saved.layout
+        {
+            pane.machine = Some("wsl://ubuntu".into());
+        }
+        tab
+    }
+
     /// Issue #586 (review): each pane of a split tab answers for itself. One
     /// listed as failed before its tab was built shows no success for a run
     /// of it that arrives late; the other, which finished well, still does.
@@ -4710,7 +4724,7 @@ mod tests {
             listed("loose", std::path::Path::new("/home/ana/api/src")),
             listed("stray", std::path::Path::new("/srv/other")),
         ];
-        let tabs = vec![served_tab(1, "held", &root)];
+        let tabs = vec![wsl_tab(1, "held", &root)];
         let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, tabs, sessions);
         workspace.update(&mut cx, |ws, cx| {
             assert!(ws.machines_section(cx).is_none());
@@ -4818,7 +4832,7 @@ mod tests {
             ..listed(id, std::path::Path::new("/home/ana/api"))
         };
         let root = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\api");
-        let tabs = vec![served_tab(1, "kept", &root)];
+        let tabs = vec![wsl_tab(1, "kept", &root)];
         let sessions = vec![asleep("kept"), asleep("open")];
         let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, tabs, sessions);
         cx.update(|window, cx| {

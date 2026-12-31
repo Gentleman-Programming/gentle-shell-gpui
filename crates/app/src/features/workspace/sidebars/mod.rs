@@ -535,14 +535,16 @@ impl Workspace {
 
     /// The other machine (its key) whose session a tab follows: such a tab
     /// lists under that machine, not under its workspace. One following this
-    /// computer by another of its addresses stays under its workspace.
+    /// computer by another of its addresses, or one of its WSL distros, stays
+    /// under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
         };
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
         let at = session.remote_session()?;
-        (!crate::features::remote::is_this_computer(&at.machine, cx)).then(|| at.machine.clone())
+        let machine = super::all_sessions::lists(&at.machine, cx);
+        (!machine.is_some_and(super::all_sessions::lists_here)).then(|| at.machine.clone())
     }
 
     /// Whether open pane `id` shows a run finished unseen.
