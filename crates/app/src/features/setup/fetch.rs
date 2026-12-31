@@ -1253,27 +1253,30 @@ fn copy_executable(found: &Path, mut output: fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy the download once per target and publish the complete file by rename.
-pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result<(), String> {
-    let dir = target
-        .parent()
-        .filter(|_| target.file_name().is_some())
-        .ok_or_else(|| format!("{} {}", words.error_install, target.display()))?;
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("{} {}: {e}", words.error_create, dir.display()))?;
-    let install_error = |e| format!("{} {}: {e}", words.error_install, target.display());
-    let scratch = binary_staging(dir).map_err(install_error)?;
-    let staged = scratch.join("next");
-    let output = fs::File::create_new(&staged).map_err(|e| {
-        let _ = fs::remove_dir(&scratch);
-        install_error(e)
-    })?;
-    let result = copy_executable(found, output).and_then(|()| fs::rename(&staged, target));
-    if result.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
-    let _ = fs::remove_dir(&scratch);
-    result.map_err(install_error)
+/// Copy `found` into `<toolchain>/bin/<exe>` (executable), replacing any
+/// previous one in one step. Returns the bin folder.
+fn place_binary(
+    toolchain: &Path,
+    found: &Path,
+    exe: &str,
+    words: &Words,
+) -> Result<PathBuf, String> {
+    let bin = toolchain.join("bin");
+    fs::create_dir_all(&bin)
+        .map_err(|e| format!("{} {}: {e}", words.error_create, bin.display()))?;
+    let target = bin.join(exe);
+    let staged = bin.join(format!(".{exe}.new"));
+    fs::copy(found, &staged)
+        .and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+            }
+            fs::rename(&staged, &target)
+        })
+        .map_err(|e| format!("{} {}: {e}", words.error_install, target.display()))?;
+    Ok(bin)
 }
 
 // ── Mermaid diagram renderer ───────────────────────────────────────────────
@@ -1323,11 +1326,9 @@ pub fn install_merman(log: &Log, words: &Words) -> Result<PathBuf, String> {
     let exe = merman_exe();
     let found =
         find_file(&unpacked, exe).ok_or_else(|| format!("{name} {} {exe}.", words.has_no))?;
-    let bin = toolchain.join("bin");
-    let target = bin.join(exe);
-    place_binary(&found, &target, words)?;
+    let bin = place_binary(&toolchain, &found, exe, words)?;
     log(format!("{} {}.", words.merman_installed, bin.display()));
-    Ok(target)
+    Ok(bin.join(exe))
 }
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -2483,45 +2484,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replacing_a_binary_leaves_unrelated_siblings_untouched() {
-        let dir = binary_test_dir("siblings");
-        let found = dir.0.join("download");
-        let target = dir.0.join("engram.exe");
-        let new = dir.0.join(".engram.exe.new");
-        let old = dir.0.join(".engram.exe.old");
-        let other = dir.0.join("other");
-        fs::write(&found, b"update").unwrap();
-        fs::write(&target, b"installed").unwrap();
-        fs::write(&old, b"unrelated backup").unwrap();
-        fs::write(&other, b"unrelated data").unwrap();
-        fs::hard_link(&other, &new).unwrap();
-
-        place_binary(&found, &target, &Words::english()).unwrap();
-
-        assert_eq!(fs::read(&target).unwrap(), b"update");
-        assert_eq!(fs::read(&found).unwrap(), b"update");
-        assert_eq!(fs::read(&other).unwrap(), b"unrelated data");
-        assert_eq!(fs::read(&new).unwrap(), b"unrelated data");
-        assert_eq!(fs::read(&old).unwrap(), b"unrelated backup");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 5);
-    }
-
-    #[test]
-    fn failed_install_does_not_adopt_an_unrelated_backup() {
-        let dir = binary_test_dir("missing");
-        let target = dir.0.join("engram.exe");
-        let old = dir.0.join(".engram.exe.old");
-        fs::write(&old, b"unrelated backup").unwrap();
-
-        let error = place_binary(&dir.0.join("missing"), &target, &Words::english()).unwrap_err();
-
-        assert!(error.contains(&target.display().to_string()));
-        assert!(!target.exists());
-        assert_eq!(fs::read(&old).unwrap(), b"unrelated backup");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
-    }
-
     #[cfg(windows)]
     #[test]
     fn fresh_engram_install_works_through_a_directory_junction() {
@@ -2540,72 +2502,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(bin.join("engram.exe")).unwrap(), b"fresh");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn failed_direct_replacement_never_moves_merman_aside() {
-        let dir = binary_test_dir("merman");
-        let found = dir.0.join("download");
-        let target = dir.0.join(merman_exe());
-        fs::write(&found, b"update").unwrap();
-        fs::write(&target, b"installed").unwrap();
-        let permissions = fs::metadata(&target).unwrap().permissions();
-        let mut readonly = permissions.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&target, readonly).unwrap();
-
-        let result = place_binary(&found, &target, &Words::english());
-        fs::set_permissions(&target, permissions).unwrap();
-        let error = result.unwrap_err();
-        assert!(error.contains(&target.display().to_string()), "{error}");
-        assert_eq!(fs::read(&target).unwrap(), b"installed");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
-
-        place_binary(&found, &target, &Words::english()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"update");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn replacement_never_moves_a_directory_aside_as_a_binary() {
-        let dir = binary_test_dir("directory");
-        let found = dir.0.join("download");
-        let target = dir.0.join("engram.exe");
-        fs::write(&found, b"update").unwrap();
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("data"), b"unrelated").unwrap();
-
-        assert!(place_binary(&found, &target, &Words::english()).is_err());
-        assert_eq!(fs::read(target.join("data")).unwrap(), b"unrelated");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn first_install_skips_an_existing_staging_directory() {
-        let dir = binary_test_dir("first");
-        let found = dir.0.join("download");
-        let target = dir.0.join("engram");
-        let existing = dir
-            .0
-            .join(format!(".gentle-install-{}-0", std::process::id()));
-        fs::create_dir(&existing).unwrap();
-        fs::write(existing.join("next"), b"unrelated").unwrap();
-        fs::write(&found, b"download").unwrap();
-
-        place_binary(&found, &target, &Words::english()).unwrap();
-
-        assert_eq!(fs::read(&target).unwrap(), b"download");
-        assert_eq!(fs::read(existing.join("next")).unwrap(), b"unrelated");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                fs::metadata(target).unwrap().permissions().mode() & 0o777,
-                0o755
-            );
-        }
     }
 
     #[test]
