@@ -384,16 +384,9 @@ impl NotesDialog {
         let mut offset = event.event.position - press;
         // The panel stays inside the window: none of its edges leaves it.
         if let Some(bounds) = self.panel_bounds.get() {
-            let viewport = window.viewport_size();
-            let margin = px(MARGIN);
             let moved = bounds.origin + (offset - self.offset);
-            let x = kept_within(moved.x, margin, viewport.width - margin - bounds.size.width);
-            let y = kept_within(
-                moved.y,
-                margin,
-                viewport.height - margin - bounds.size.height,
-            );
-            offset += point(x - moved.x, y - moved.y);
+            let kept = kept_inside(moved, bounds.size, window.viewport_size());
+            offset += kept - moved;
         }
         self.offset = offset;
         cx.notify();
@@ -884,7 +877,30 @@ impl Render for NotesDialog {
             px(f32::max(0., f32::from(viewport.height) - 2. * MARGIN)),
         );
         self.room = Some(room);
+        // The panel is laid out centred over the window, then shifted by
+        // `offset`. The window may have shrunk since the panel was last
+        // drawn, so its place is bounded again on every draw, as a drag
+        // bounds it, against the size it will have: last drawn's, kept to
+        // a size asked for and to the room.
+        let fitted = |wanted: Pixels, room: Pixels| px(f32::min(wanted.into(), room.into()));
         let width = WIDTH.min(f32::from(room.width));
+        if let Some(drawn) = self.panel_bounds.get() {
+            let panel = size(
+                fitted(
+                    self.size.map_or(drawn.size.width, |size| size.width),
+                    room.width,
+                ),
+                fitted(
+                    self.size.map_or(drawn.size.height, |size| size.height),
+                    room.height,
+                ),
+            );
+            let centred = point(
+                (viewport.width - panel.width) / 2.,
+                (viewport.height - panel.height) / 2.,
+            );
+            self.offset = kept_inside(centred + self.offset, panel, viewport) - centred;
+        }
         // The workspace paints the scrim of its modals once, under them.
         let (backdrop, panel) = ui::workspace_screen(Some(width));
         let panel = panel
@@ -894,8 +910,6 @@ impl Render for NotesDialog {
             // Nor taller than the room the window leaves it.
             .max_h(room.height)
             .when_some(self.size, |d, size| {
-                let fitted =
-                    |wanted: Pixels, room: Pixels| px(f32::min(wanted.into(), room.into()));
                 d.w(fitted(size.width, room.width))
                     .h(fitted(size.height, room.height))
             })
@@ -1078,6 +1092,21 @@ fn kept_within(value: Pixels, low: Pixels, high: Pixels) -> Pixels {
     }
 }
 
+/// The panel's top-left corner, kept inside the window with the margin
+/// around it: a panel the window holds has that room on every side, one it
+/// doesn't sits at the margin (the window bounds it no further).
+fn kept_inside(
+    origin: Point<Pixels>,
+    panel: Size<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let margin = px(MARGIN);
+    point(
+        kept_within(origin.x, margin, viewport.width - margin - panel.width),
+        kept_within(origin.y, margin, viewport.height - margin - panel.height),
+    )
+}
+
 /// The title bar's drag: nothing rides the pointer.
 #[derive(Clone, Copy)]
 struct TitleDrag;
@@ -1168,8 +1197,10 @@ fn copied_images(item: &ClipboardItem) -> Vec<Vec<u8>> {
 fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
+    // Already PNG: kept as is once it decodes; a corrupt one is skipped,
+    // or it would fail the whole note's save later.
     if attachments::sniff(bytes) == Some(ImageFormat::Png) {
-        return Some(bytes.to_vec());
+        return image::load_from_memory(bytes).ok().map(|_| bytes.to_vec());
     }
     let decoded = image::load_from_memory(bytes).ok()?;
     let mut png = Vec::new();
@@ -1182,22 +1213,27 @@ fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::{
         MIN_HEIGHT, MIN_WIDTH, NotesDialog, NotesDialogEvent, copied_images, file_label, text_files,
     };
     use gpui_kit::{
-        Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point,
-        px, size,
+        Bounds, ClipboardEntry, ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton,
+        Pixels, TestAppContext, VisualTestContext, point, px, size,
     };
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    /// The header of a PNG and a byte that differs per image; nothing decodes
-    /// it in these tests, which look at what the dialog hands over.
+    /// A real 4×3 PNG whose pixels are `fill`: each image differs, and it
+    /// decodes, as the dialog requires of what it shows. Not square: a
+    /// square one zooms as tall as its row at the opening size already.
+    /// decodes, as the dialog requires of what it shows.
     fn png(fill: u8) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        bytes.extend(std::iter::repeat_n(fill, 16));
-        bytes
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([fill; 4]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("a small PNG encodes");
+        bytes.into_inner()
     }
 
     /// A text file to attach, as an import hands it over.
@@ -1793,6 +1829,74 @@ mod tests {
             "{panel:?}"
         );
         assert!(panel.left() >= px(0.) && panel.top() >= px(0.), "{panel:?}");
+    }
+
+    #[gpui::test]
+    fn a_shrunken_window_keeps_the_moved_dialog_and_its_footer_inside_it(cx: &mut TestAppContext) {
+        let (view, _events, cx) = open("text", vec![], vec![], cx);
+        // Dragged to the window's bottom-right corner, where it fits then.
+        let press = bounds(cx, "projects-notes-title").unwrap().center();
+        let moved = press + point(px(2000.), px(2000.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(6.), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let before = bounds(cx, "projects-notes-panel").unwrap();
+        let wide = bounds(cx, "projects-notes").unwrap();
+        assert!(
+            before.right() > wide.right() - px(600.),
+            "the drag brought it near the right edge: {before:?} in {wide:?}"
+        );
+        // The window shrinks on both sides: the panel and its footer stay inside.
+        narrow(&view, cx, 320.);
+        let window = bounds(cx, "projects-notes").unwrap();
+        let panel = bounds(cx, "projects-notes-panel").unwrap();
+        let save = bounds(cx, "projects-notes-save").unwrap();
+        assert!(
+            panel.left() >= px(0.)
+                && panel.right() <= window.right()
+                && panel.top() >= px(0.)
+                && panel.bottom() <= window.bottom(),
+            "the panel {panel:?} stays inside the shrunken window {window:?}"
+        );
+        assert!(
+            save.right() <= window.right() && save.bottom() <= window.bottom(),
+            "the footer {save:?} stays inside the shrunken window {window:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_corrupt_png_is_skipped_and_a_valid_one_in_the_same_paste_is_added(
+        cx: &mut TestAppContext,
+    ) {
+        let (_view, _events, cx) = open("", vec![], vec![], cx);
+        let mut corrupt = b"\x89PNG\r\n\x1a\n".to_vec();
+        corrupt.extend([0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]);
+        // Two images on the clipboard: the corrupt one first.
+        let valid = Image::from_bytes(ImageFormat::Png, png(21));
+        let broken = Image::from_bytes(ImageFormat::Png, corrupt);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(broken), ClipboardEntry::Image(valid)],
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "projects-notes-paste-image");
+        assert!(
+            bounds(cx, "projects-notes-image-1").is_none(),
+            "the corrupt PNG adds no thumbnail"
+        );
+        assert!(
+            bounds(cx, "projects-notes-image-0").is_some(),
+            "the valid PNG in the same paste is added"
+        );
     }
 
     #[gpui::test]
