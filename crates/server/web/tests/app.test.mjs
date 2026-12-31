@@ -84,6 +84,22 @@ test('a message update before its start leaves a pending block for the gap', () 
   assert.deepEqual(c.items[0].blocks, [{ type: 'pending', text: '' }, { type: 'text', text: 'hi' }]);
 });
 
+test('an answer whose start came before the snapshot is shown once', () => {
+  const answer = (timestamp) => ({ role: 'assistant', timestamp, stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] });
+  const end = (timestamp) => ({ type: 'message_end', message: answer(timestamp) });
+  const said = (messages, records) => {
+    const { c, loadSnapshot, applyRecord } = transcriptModel();
+    loadSnapshot({ messages: [{ role: 'user', content: 'go' }, ...messages], state: { isStreaming: true } });
+    records.forEach(applyRecord);
+    return c.items.map((i) => (i.kind === 'assistant' ? [i.blocks[0].text, i.streaming] : i.kind));
+  };
+  const done = ['Done', false];
+  // Taken after its last update, and once Pi listed it but before its end.
+  assert.deepEqual(said([], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(9)]), ['user', done, done]);
+});
+
 const turn = [
   { role: 'user', content: 'go' },
   {
@@ -4684,6 +4700,30 @@ test('a reader scroll while restoration is clamped sets a new position', async (
   resize();
   assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
   t.mock.timers.tick(500);
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
+});
+
+test('a touch and then a resize in the same millisecond: the scroll that follows is not the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  size.box = 950;
+  resize();
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the restoration did not replace the saved position');
+});
+
+test('a resize and then a wheel in the same millisecond: the scroll that follows is the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
   await tx.fire('wheel');
   tx.scrollTop = 5;
   await tx.fire('scroll');
