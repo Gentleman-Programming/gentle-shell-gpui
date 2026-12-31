@@ -1690,6 +1690,22 @@ pub(super) mod tests {
         let cards = nodes("command-center-card", &mut cx).len();
         assert_eq!((cards, started.get()), (listed + 3, 3));
 
+        // Only a folder: its workspace is there, with no session.
+        let folder = env!("CARGO_MANIFEST_DIR").to_owned() + "/src";
+        let folder = dunce::canonicalize(folder).unwrap();
+        let request = OpenRequest {
+            folder: Some(folder.clone()),
+            by_agent: true,
+            ..Default::default()
+        };
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.open_request(request, window, cx)
+        });
+        assert!(at_home(&workspace, &mut cx));
+        let (current, tabs) = workspace.read_with(&cx, spaces);
+        assert_eq!((current, started.get()), (shown, 3));
+        assert_eq!(tabs.last(), Some(&(folder, 0)));
+
         // Away from it, what an agent opens shows its tab, as before.
         act(&workspace, &mut cx, |ws, window, cx| {
             ws.activate(0, window, cx)
