@@ -165,6 +165,7 @@ fn unbuilt(id: usize) -> Tab {
         state: TabState::Unbuilt(SavedTab {
             stamps: Default::default(),
             layout: PaneTree::Leaf(SavedPane {
+                agent: None,
                 kind: PaneKind::Terminal,
                 cwd: std::env::temp_dir(),
                 path: None,

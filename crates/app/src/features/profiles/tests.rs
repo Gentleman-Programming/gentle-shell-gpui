@@ -5,10 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use gentle_core::profiles::{
-    AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
+    AccountsProblem, AgentSource, Drops, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
     assignment_names, assignment_names_of, bootstrap_profiles, create_profile, delete_profile,
-    evaluate_pin, serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
-    update_frontmatter_routing, update_profile,
+    evaluate_pin, is_review_role, parse_claude_accounts, parse_profiles, serialize_profiles,
+    set_controlled_engineering, set_orchestrator_mode, update_frontmatter_routing, update_profile,
 };
 use pi_rpc::desktop_rpc::{
     AgentDefinitions, ApplyProfileOutcome, ApplyProfileResult, ConfigErrorCode, ConfigLayer,
@@ -30,13 +30,14 @@ use super::env::{
 };
 use super::files::{
     DiskWriteError, ProfileEdit, RpcLoad, StoreRead, fallbacks_write, files_job_start,
-    follow_fallbacks, followed_fallbacks, orchestrator_route, profiles_write, read_claude_accounts,
-    read_store, reported_names, rpc_load, seed_profiles, unique_token, update_profiles_on_disk,
-    write_atomic,
+    follow_fallbacks, followed_fallbacks, load_screen, orchestrator_route, profiles_write,
+    read_claude_accounts, read_store, reported_names, rpc_load, seed_profiles, unique_token,
+    update_profiles_on_disk, write_atomic,
 };
 use super::pins::{
     local_pin_write, pin_status_at, renamed_pin_write, repo_pin_write, rpc_pin_status, write_pin,
 };
+use super::row::{AccountMark, AccountTone, row_marks};
 
 struct Scratch(PathBuf);
 
@@ -77,6 +78,71 @@ fn entry(model: Option<&str>, thinking: Option<&str>, tier: Option<&str>) -> Rou
         thinking: thinking.map(str::to_string),
         tier: tier.map(str::to_string),
     }
+}
+
+#[test]
+fn declared_but_not_winning_shows_the_declared_mark() {
+    let marks = row_marks(true, false, false, false, None, "team");
+    assert!(marks.declared, "the declared marker stays visible");
+    assert!(!marks.pinned, "it is never presented as the winning pin");
+}
+
+#[test]
+fn unconfigured_bound_account_yields_the_warning_state() {
+    let accounts = parse_claude_accounts(
+        r#"{"version":1,"accounts":{"work":"t"},"bindings":{"missing-profile":"gone"}}"#,
+    )
+    .unwrap();
+    let marks = row_marks(
+        false,
+        false,
+        false,
+        false,
+        Some(&accounts),
+        "missing-profile",
+    );
+    assert_eq!(
+        marks.account,
+        Some(AccountMark {
+            name: "gone".into(),
+            tone: AccountTone::Warning,
+        })
+    );
+    let mark = marks.account.unwrap();
+    assert_eq!(
+        mark.description("Claude: {}", "not configured"),
+        "Claude: gone (not configured)"
+    );
+}
+
+#[test]
+fn configured_bound_account_yields_the_muted_state() {
+    let accounts = parse_claude_accounts(
+        r#"{"version":1,"accounts":{"work":"t"},"bindings":{"work-profile":"work"}}"#,
+    )
+    .unwrap();
+    let marks = row_marks(false, false, false, false, Some(&accounts), "work-profile");
+    assert_eq!(
+        marks.account,
+        Some(AccountMark {
+            name: "work".into(),
+            tone: AccountTone::Muted,
+        })
+    );
+    assert_eq!(
+        marks
+            .account
+            .unwrap()
+            .description("Claude: {}", "not configured"),
+        "Claude: work"
+    );
+}
+
+#[test]
+fn a_winning_pin_does_not_gain_a_declared_mark() {
+    let marks = row_marks(true, true, false, false, None, "team");
+    assert!(marks.pinned);
+    assert!(!marks.declared, "only the winner is marked");
 }
 
 #[test]
@@ -315,6 +381,68 @@ fn make_default_writes_store_routing_agents_and_settings() {
         settings,
         json!({"theme": "x", "defaultProvider": "openai", "defaultModel": "gpt-6-sol", "defaultThinkingLevel": "high"})
     );
+}
+
+/// Every agent the screen lists, set, saved and made the default, is in each
+/// store that routes it: a row never shows a route no store keeps.
+#[test]
+fn every_agent_offered_keeps_its_route_through_save_and_make_default() {
+    let scratch = Scratch::new("offered");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    for (file, name) in [
+        ("exploring", "exploring"),
+        ("packaged", "odd:closing"),
+        ("spaced", "ODD authorizing"),
+        ("commented", "planning # ODD phase"),
+        ("accented", "revisión"),
+    ] {
+        scratch.write(
+            &format!("agent/agents/{file}.md"),
+            &format!("---\nname: {name}\n---\nbody\n"),
+        );
+    }
+    let loaded = load_screen(&env).unwrap();
+    assert!(loaded.names.iter().any(|name| name == "exploring"));
+    assert!(loaded.names.iter().any(|name| name == "odd:closing"));
+
+    let route = entry(Some("anthropic/opus"), Some("high"), None);
+    let config = Routing(
+        loaded
+            .names
+            .iter()
+            .map(|name| (name.clone(), route.clone()))
+            .collect(),
+    );
+    let edit = ProfileEdit::Save {
+        name: "current".into(),
+        config: config.clone(),
+        mode: OrchestratorMode::Organic,
+        controlled: false,
+    };
+    update_profiles_on_disk(&env.profiles_path(), &loaded.file, &edit).unwrap();
+    let StoreRead::Valid(saved, _) = read_store(&env.profiles_path()) else {
+        panic!()
+    };
+    assert_eq!(saved.get("current"), Some(&config), "profiles.json");
+
+    let plan = plan_make_default(&env, &saved, "current", &config);
+    let MakeDefaultOutcome::Applied(_) = make_default(&env, &saved, &plan).unwrap() else {
+        panic!("expected Applied outcome");
+    };
+    let read = |path: PathBuf| -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let models = read(env.models_path());
+    let subagents = read(env.subagents_path(AgentSource::User));
+    for name in &loaded.names {
+        assert_eq!(models[name]["model"], "anthropic/opus", "{name}");
+        if !is_review_role(name) {
+            let materialized = &subagents["model_profiles"][name];
+            assert_eq!(materialized["model"], "anthropic/opus", "{name}");
+            assert_eq!(materialized["effort"], "high", "{name}");
+        }
+    }
 }
 
 #[test]
@@ -1837,6 +1965,35 @@ fn agents_that_say_where_they_came_from_are_the_whole_list() {
             "{odd:?}"
         );
     }
+}
+
+/// `list_agent_definitions` lists agents whose names `set_config` refuses to
+/// route (`invalid_data` for the whole store). None is offered, so setting
+/// every agent stays a write Gentle Shell takes.
+#[test]
+fn reported_agents_gentle_shell_cannot_route_are_not_offered() {
+    let agent = |name: &str| json!({ "name": name, "description": null, "scope": "global", "source": "user", "model": null, "thinking": null, "mode": null, "tools": [], "toolsTruncated": false });
+    let definitions: AgentDefinitions = serde_json::from_value(json!({
+        "agents": [agent("exploring"), agent("ODD authorizing"), agent("revisión")],
+        "truncated": false,
+        "problems": { "invalid": 0, "notices": 0 },
+        "subagentDefaults": { "model": null, "thinking": null, "mode": "task" },
+        "defaultOrchestrator": { "status": "unset" }
+    }))
+    .unwrap();
+    let names = reported_names(&definitions, None);
+    assert!(names.iter().any(|name| name == "exploring"));
+
+    let route = entry(Some("anthropic/opus"), Some("high"), None);
+    let every = Routing(
+        names
+            .into_iter()
+            .map(|name| (name, route.clone()))
+            .collect(),
+    );
+    let file = create_profile(&bootstrap_profiles(&Routing::default()), "deep", every).unwrap();
+    let (_, drops) = parse_profiles(&serialize_profiles(&file)).unwrap();
+    assert_eq!(drops, Drops::default());
 }
 
 #[test]

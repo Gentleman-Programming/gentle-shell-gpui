@@ -106,7 +106,12 @@ pub fn hidden(name: &str) -> bool {
     let name = name.split_whitespace().next().unwrap_or_default();
     matches!(
         name,
-        "gentle:desktop" | "gentle-ui:event" | "gentle:guide" | "gentle:panel"
+        "gentle:desktop"
+            | "gentle-ui:event"
+            | "gentle-run-agents:stop"
+            | "gentle-run-agents:reload-models"
+            | "gentle:guide"
+            | "gentle:panel"
     )
 }
 
@@ -237,6 +242,77 @@ pub fn menu(
     rows
 }
 
+/// Whether the app's own command `name` also works in a session that runs
+/// another agent than Gentle Shell. The rest act on what only Gentle Shell has:
+/// its sign-ins, its forks, its exports and everything under `gentle:`.
+pub fn works_with_any_agent(name: &str) -> bool {
+    matches!(
+        name,
+        "model"
+            | "thinking"
+            | "settings"
+            | "resume"
+            | "session"
+            | "hotkeys"
+            | "bug"
+            | "history"
+            | "compact"
+            | "name"
+            | "copy"
+            | "web"
+            | "exit"
+            | "quit"
+    )
+}
+
+/// [`menu`] for a session that runs another agent: the app's commands that
+/// work with any, then the ones that agent has.
+pub fn agent_menu(app: &[(&str, &str)], agent: &[(String, String)]) -> Vec<SlashCommand> {
+    let row = |(name, description): (&str, &str)| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        terminal: false,
+        pending: false,
+        source: None,
+    };
+    let app = app
+        .iter()
+        .copied()
+        .filter(|(name, _)| works_with_any_agent(name));
+    let mut rows: Vec<SlashCommand> = app.map(row).collect();
+    for (name, description) in agent {
+        if !hidden(name) && rows.iter().all(|row| row.name != *name) {
+            rows.push(row((name, description)));
+        }
+    }
+    rows
+}
+
+/// The commands the `/` menu offers while `query` (the text after `/`) is
+/// typed: every name containing it, the one named exactly `query` first,
+/// then names starting with it, then the rest; each group keeps
+/// `commands`' order, so an empty query lists them all as they are.
+pub fn slash_matches(commands: Vec<SlashCommand>, query: &str) -> Vec<SlashCommand> {
+    if query.is_empty() {
+        return commands;
+    }
+    let mut matches: Vec<SlashCommand> = commands
+        .into_iter()
+        .filter(|command| command.name.contains(query))
+        .collect();
+    // Stable: ties keep the menu's order.
+    matches.sort_by_key(|command| {
+        if command.name == query {
+            0
+        } else if command.name.starts_with(query) {
+            1
+        } else {
+            2
+        }
+    });
+    matches
+}
+
 /// What submitting a Pi built-in the feed lists does in the app, once the
 /// app's own built-ins had their turn. Pi runs none of them over RPC: a
 /// `prompt` would hand the text to the model.
@@ -270,6 +346,43 @@ mod tests {
             pending: false,
             source: None,
         }
+    }
+
+    /// The `/` menu ranks the command named exactly what was typed first,
+    /// then names that start with it, then the rest that contain it, each
+    /// group in the menu's own order; names without it are left out.
+    #[test]
+    fn the_slash_menu_ranks_the_exact_match_first() {
+        let names = |rows: Vec<SlashCommand>| -> Vec<String> {
+            rows.into_iter().map(|command| command.name).collect()
+        };
+        let commands = vec![
+            pi("nan-mcp", false),
+            pi("mcp-tools", false),
+            pi("model", false),
+            pi("mcp", false),
+            pi("old-mcp", false),
+        ];
+        assert_eq!(
+            names(slash_matches(commands.clone(), "mcp")),
+            ["mcp", "mcp-tools", "nan-mcp", "old-mcp"]
+        );
+        // A prefix that isn't a full name keeps prefixes first, in order.
+        assert_eq!(
+            names(slash_matches(commands.clone(), "m")),
+            ["mcp-tools", "model", "mcp", "nan-mcp", "old-mcp"]
+        );
+        // An empty query (just `/`) lists every command in the menu's order.
+        assert_eq!(
+            names(slash_matches(commands.clone(), "")),
+            ["nan-mcp", "mcp-tools", "model", "mcp", "old-mcp"]
+        );
+        assert!(slash_matches(commands, "zzz").is_empty());
+        // Even a nameless command, which that query names exactly, stays put.
+        assert_eq!(
+            names(slash_matches(vec![pi("mcp", false), pi("", false)], "")),
+            ["mcp", ""]
+        );
     }
 
     #[test]
@@ -308,6 +421,43 @@ mod tests {
         assert_eq!(names.first().map(String::as_str), Some("copy"));
         assert_eq!(names.last().map(String::as_str), Some("skill:x"));
         assert_eq!(names.iter().filter(|name| soon(name)).count(), SOON.len());
+    }
+
+    /// Another agent's menu has what works there and its own commands, none
+    /// of Gentle Shell's and none marked as coming.
+    #[test]
+    fn another_agents_menu_leaves_out_what_only_gentle_shell_does() {
+        let app = [
+            ("model", "m"),
+            ("fork", "f"),
+            ("login", "l"),
+            ("gentle:persona", "p"),
+            ("export", "e"),
+            ("compact", "c"),
+        ];
+        let agent = [
+            ("gentle:desktop".to_string(), String::new()),
+            ("review".to_string(), "Its own review".to_string()),
+            ("export".to_string(), "Its own export".to_string()),
+            ("compact".to_string(), "Its own compact".to_string()),
+        ];
+        let rows = agent_menu(&app, &agent);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.description.as_str(), row.pending))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("model", "m", false),
+                ("compact", "c", false),
+                ("review", "Its own review", false),
+                ("export", "Its own export", false),
+            ]
+        );
+        for name in ["gentle:jobs", "gentle:profiles", "clone", "reload-x"] {
+            assert!(!works_with_any_agent(name), "{name}");
+        }
     }
 
     #[test]
@@ -563,6 +713,8 @@ mod tests {
             "gentle:panel",
             "gentle-ui:event",
             "/gentle-ui:event {\"id\":\"ui-1\"}",
+            "gentle-run-agents:stop",
+            "gentle-run-agents:reload-models",
         ] {
             assert!(hidden(name), "{name}");
         }

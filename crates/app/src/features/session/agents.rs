@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, JobExitCode};
+use pi_rpc::extensions::STOP_RUN_AGENT;
 
 use super::SessionView;
 use super::state::desktop;
@@ -29,9 +30,10 @@ use gentle_core::activity::{
     AgentTally, AgentTask, Progress, ProjectedProgress, Thread, ThreadItem, format_cost,
     helper_progress, is_active_status, known_cost,
 };
+use gentle_core::command_center::AgentNumbers;
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
 use gentle_core::header_layout::label_width;
-use gentle_core::transcript::format_tokens;
+use gentle_core::transcript::{NoticeLevel, format_tokens};
 
 /// How often the job output on screen is read again while the job runs.
 const JOB_OUTPUT_POLL: Duration = Duration::from_secs(1);
@@ -177,15 +179,38 @@ impl<'a> Helper<'a> {
     }
 
     /// The widget's entry for this helper, whichever source leads.
-    fn live(&self) -> Option<&'a AgentTask> {
+    pub(super) fn live(&self) -> Option<&'a AgentTask> {
         match *self {
             Self::Structured(_, live) => live,
             Self::Legacy(task) => Some(task),
         }
     }
 
+    pub(super) fn launched_at(&self) -> Option<u64> {
+        self.live()?.summary.created_at
+    }
+
+    /// Why it failed, when that is known.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.live()?.summary.error.as_deref()
+    }
+
+    /// The start of what it was asked to do: a long one is cut.
+    pub(super) fn prompt(&self) -> Option<&str> {
+        self.live()?.summary.prompt.as_deref()
+    }
+
     pub(super) fn label(&self) -> Option<&str> {
         self.live()?.summary.label.as_deref()
+    }
+
+    /// What to call it: its label, with its kind of agent apart, or that one.
+    fn name(&self) -> (String, Option<String>) {
+        let agent = self.agent().to_string();
+        match self.label() {
+            Some(label) if !label.is_empty() => (label.to_string(), Some(agent)),
+            _ => (agent, None),
+        }
     }
 
     /// What it spent, where the structured channel carries it and the
@@ -325,11 +350,17 @@ pub struct AgentsPanel {
     pub tab: AgentsTab,
     pub filter: AgentsFilter,
     pub selected: Option<String>,
+    /// The helper read from outside its tab ([`SessionView::read_subagent`]).
+    pub(super) read_outside: Option<String>,
+    /// What tells apart the helpers of the conversation it is of.
+    pub(super) numbers: RefCell<(u64, AgentNumbers)>,
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
     /// The thread's auto-follow scroll (drawn from `&self`).
     pub(crate) follow: Follow,
+    /// The detail pane's scroll.
+    pub(crate) detail_scroll: ScrollHandle,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -760,7 +791,7 @@ pub(super) fn job_row(
     // The running marker is an icon, not a text glyph: `⧗` is missing from
     // the fonts of minimal Linux installs (WSLg) and drew as an empty box.
     let marker = match row.outcome {
-        JobOutcome::Running => ui::spinner(Size::XSmall, ui::accent()).into_any_element(),
+        JobOutcome::Running => ui::spinner(Size::XSmall, ui::accent_icon()).into_any_element(),
         JobOutcome::Succeeded => div()
             .text_color(ui::success())
             .child("✓")
@@ -926,7 +957,7 @@ pub(super) fn empty_state(icon: IconName, text: impl Into<SharedString>) -> AnyE
 }
 
 /// Wall-clock milliseconds, the unit of the activity document's timestamps.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -934,15 +965,29 @@ pub(super) fn now_ms() -> u64 {
 }
 
 impl SessionView {
-    pub(super) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+    /// Open the Agents window, on the subagent `select` if any.
+    pub(crate) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
         self.agents_panel.open = true;
         if select.is_some() {
             self.agents_panel.selected = select;
+            // Its jobs show no subagent.
+            if self.agents_panel.tab == AgentsTab::Jobs {
+                self.agents_panel.tab = AgentsTab::Agents;
+            }
         }
         self.run_agents_ticker(cx);
         self.sync_subagent_thread(cx);
         cx.emit(super::SessionEvent::AgentsPanelChanged);
         cx.notify();
+    }
+
+    /// The subagent the Agents window is on, while it shows.
+    #[cfg(all(test, unix))]
+    pub(crate) fn agents_window_shows(&self) -> Option<String> {
+        let on_jobs = self.agents_panel.tab == AgentsTab::Jobs;
+        let shows = self.agents_panel.open && !on_jobs;
+        let helper = self.selected_helper().filter(|_| shows)?;
+        Some(helper.id().to_string())
     }
 
     /// Whether the Agents window or the docked panel shows this session.
@@ -996,8 +1041,17 @@ impl SessionView {
     }
 
     /// The helpers to show: structured first once the channel seeded them, the
-    /// legacy `gentle-agents` widget otherwise.
+    /// legacy `gentle-agents` widget otherwise; then the ones of `run_agent`,
+    /// which neither has.
     pub(super) fn helpers(&self) -> Vec<Helper<'_>> {
+        let run = &self.activity.run_agents;
+        let mut helpers = self.own_helpers();
+        let ours = run.agents.iter();
+        helpers.extend(ours.map(|agent| Helper::Structured(agent, run.live(&agent.id))));
+        helpers
+    }
+
+    fn own_helpers(&self) -> Vec<Helper<'_>> {
         if self.desktop.subagents_ready() {
             let live = |id: &str| {
                 self.activity
@@ -1063,10 +1117,12 @@ impl SessionView {
         self.helpers().into_iter().find(|helper| helper.id() == id)
     }
 
-    /// The helper whose activity is on screen: the Agents window's on its
-    /// Activity tab, else the docked panel's.
+    /// The helper whose activity is on screen: the one read from outside, the
+    /// Agents window's on its Activity tab, else the docked panel's.
     fn shown_thread_helper(&self) -> Option<Helper<'_>> {
-        if self.agents_window_on_activity() {
+        if let Some(id) = &self.agents_panel.read_outside {
+            self.helpers().into_iter().find(|helper| helper.id() == id)
+        } else if self.agents_window_on_activity() {
             self.selected_helper()
         } else if self.agents_dock.open {
             self.dock_helper()
@@ -1121,6 +1177,17 @@ impl SessionView {
     /// Stop one helper over `cancel_subagent`; the legacy prompt stays only for
     /// a peer that genuinely does not offer the method.
     pub(super) fn stop_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.activity.run_agents.has(id) {
+            // Its widget says when it stopped.
+            let command = format!("{STOP_RUN_AGENT} {id}");
+            self.run_extension_command(command, cx, |result, this, cx| {
+                if let Err(error) = result {
+                    this.transcript.notice(NoticeLevel::Warning, error);
+                    cx.notify();
+                }
+            });
+            return;
+        }
         let applied = self.desktop.cancel_subagent(id.to_string());
         match applied.report.as_ref() {
             Some(desktop::supervision::Report::Unsupported) => self.ask_to_stop_agent(id, cx),
@@ -1406,6 +1473,7 @@ impl SessionView {
 
         let right = v_flex()
             .id("agents-detail")
+            .debug_selector(|| "agents-detail".into())
             .w(relative(0.36))
             .min_w(rems(240. / 16.))
             .max_w(rems(420. / 16.))
@@ -1415,7 +1483,12 @@ impl SessionView {
             .gap_3()
             .border_l_1()
             .border_color(ui::border())
-            .scroll_y()
+            // The pane scrolls itself: `scroll_y` would wrap it in an area
+            // whose content shrinks to its own width, leaving the cards in a
+            // strip of the pane (issue #1485).
+            .overflow_y_scroll()
+            .track_scroll(&self.agents_panel.detail_scroll)
+            .vertical_scrollbar(&self.agents_panel.detail_scroll)
             .children(selected.map(|helper| self.render_agent_detail(&helper, now, cx)));
 
         let stop_text = language::text(cx, "session.agents.stop");
@@ -1441,10 +1514,11 @@ impl SessionView {
                     .filter(|h| !on_jobs && h.is_active())
                     .map(|h| h.id().to_string()),
                 |d, id| {
-                    let rpc = selected.is_some_and(|h| {
-                        matches!(h, Helper::Structured(..))
-                            && self.desktop.cancel_subagent_supported()
-                    });
+                    let rpc = self.activity.run_agents.has(&id)
+                        || selected.is_some_and(|h| {
+                            matches!(h, Helper::Structured(..))
+                                && self.desktop.cancel_subagent_supported()
+                        });
                     if rpc {
                         d.child(
                             ActionButton::new("agents-stop")
@@ -1527,7 +1601,10 @@ impl SessionView {
                     panel
                         .child(header)
                         .child(
+                            // The row takes the panel's width: the pane sizes
+                            // itself as a share of it (issue #1485).
                             h_flex()
+                                .w_full()
                                 .flex_1()
                                 .min_h_0()
                                 .child(left)
@@ -1641,12 +1718,7 @@ impl SessionView {
             let id = helper.id().to_string();
             let is_selected = selected == Some(helper.id());
             let color = status_color(helper.status());
-            let (name, kind) = match helper.label() {
-                Some(label) if !label.is_empty() => {
-                    (label.to_string(), Some(helper.agent().to_string()))
-                }
-                _ => (helper.agent().to_string(), None),
-            };
+            let (name, kind) = helper.name();
             let running = helper.status() == "running";
             let row = h_flex()
                 .id(SharedString::from(format!("agent-row-{}", helper.id())))
@@ -1835,32 +1907,47 @@ impl SessionView {
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
+                let (name, kind) = helper.name();
+                let selector = format!("agent-detail-name-{name}");
                 v_flex()
                     .debug_selector(|| "agent-detail-card".into())
+                    .w_full()
                     .gap_4()
                     .child(
-                        v_flex().gap_1().child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ui::fg())
-                                        .child(agent.agent.clone()),
-                                )
-                                .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
-                        ),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || selector)
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::fg())
+                                            .child(name),
+                                    )
+                                    .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
+                            )
+                            .children(kind.map(|kind| {
+                                let selector = format!("agent-detail-kind-{kind}");
+                                div()
+                                    .debug_selector(move || selector)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .child(kind)
+                            })),
                     )
                     .child(model_line(
                         language::text(cx, "session.agents.detail.model"),
-                        agent
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| language::text(cx, "session.agents.unavailable")),
+                        agent.model.clone().unwrap_or_else(|| {
+                            language::text(cx, "session.agents.detail.model_unreported")
+                        }),
                     ))
                     .child(stats().child(stat(
                         language::text(cx, "session.agents.detail.cost"),
@@ -1918,6 +2005,7 @@ impl SessionView {
                 let s = &task.summary;
                 let color = status_color(&s.status);
                 v_flex()
+                    .w_full()
                     .gap_4()
                     .child(
                         v_flex()
@@ -2113,7 +2201,7 @@ impl SessionView {
                     let key = (id.clone(), ix);
                     let open = self.agents_panel.expanded_tools.contains(&key);
                     let status: AnyElement = if *running {
-                        ui::spinner(Size::XSmall, ui::accent()).into_any_element()
+                        ui::spinner(Size::XSmall, ui::accent_icon()).into_any_element()
                     } else if *is_error {
                         Icon::new(IconName::X)
                             .xsmall()
@@ -2268,7 +2356,7 @@ mod tests {
             Some("anthropic/claude-sonnet-4"),
             DesktopAgentUsage {
                 total: 15234,
-                cost: 0.0421,
+                cost: Some(0.0421),
                 input: Some(12000),
                 output: Some(3234),
                 cache: Some(5000),
@@ -2292,7 +2380,7 @@ mod tests {
             None,
             DesktopAgentUsage {
                 total: 0,
-                cost: 0.0,
+                cost: Some(0.0),
                 input: None,
                 output: None,
                 cache: None,
@@ -2319,7 +2407,7 @@ mod tests {
             reasoning: None,
         };
 
-        let mut in_flight = agent(None, usage(0.0));
+        let mut in_flight = agent(None, usage(Some(0.0)));
         let helper = Helper::Structured(&in_flight, None);
         assert_eq!(helper.cost(), None);
         assert_eq!(helper.figures(0), "188k");
@@ -2330,9 +2418,19 @@ mod tests {
         assert_eq!(settled.cost(), Some(0.0));
         assert_eq!(settled.figures(0), "188k · $0.0000");
 
+        // One that says it doesn't know it isn't free, though it ended.
+        let told_none = agent(None, usage(None));
+        let told_none = DesktopAgent {
+            status: "completed".into(),
+            ..told_none
+        };
+        let unknown = Helper::Structured(&told_none, None);
+        assert_eq!(unknown.cost(), None);
+        assert_eq!(unknown.figures(0), "188k");
+
         // A cost already reported while it runs is shown.
         in_flight.status = "running".into();
-        in_flight.usage.cost = 0.0421;
+        in_flight.usage.cost = Some(0.0421);
         let priced = Helper::Structured(&in_flight, None);
         assert_eq!(priced.cost(), Some(0.0421));
         assert_eq!(priced.figures(0), "188k · $0.0421");

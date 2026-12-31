@@ -298,7 +298,7 @@ impl ProfilesView {
         let Some(name) = self.selected.clone() else {
             return;
         };
-        if self.shell_applies(cx) {
+        if self.session_applies(cx) {
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
                     this.say(
@@ -503,7 +503,17 @@ impl ProfilesView {
     /// store write waits until it answers.
     pub(super) fn shell_apply(&mut self, request: ProfileApply, cx: &mut Context<Self>) {
         let name = request.profile.clone();
-        let sent = self.with_remote(cx, |remote, port| remote.apply(port, request));
+        let sent = match (&self.backend, self.session.clone()) {
+            (Backend::Rpc(_), _) | (_, None) => {
+                self.with_remote(cx, |remote, port| remote.apply(port, request).map(drop))
+            }
+            (_, Some(session)) => {
+                let asked = request.clone();
+                let ticket =
+                    session.update(cx, |session, cx| session.config_apply_profile(asked, cx));
+                Some(ticket.map(|ticket| self.asked = Some((ticket, request))))
+            }
+        };
         match sent {
             Some(Ok(_)) => self.say(
                 format!(
@@ -622,7 +632,7 @@ impl ProfilesView {
         let session = self.session.as_ref()?.read(cx);
         let (on, on_id, current) = session.current_model()?;
         let choices = session.model_choices();
-        let providers: Vec<&str> = choices.iter().map(|(p, ..)| p.as_str()).collect();
+        let providers: Vec<&str> = choices.iter().map(|m| m.provider.as_str()).collect();
         let missing = missing_sign_in(
             (&provider, &id),
             Some((&on, &on_id)),
@@ -648,7 +658,7 @@ impl ProfilesView {
     fn cannot_switch(&self, (provider, id): &(String, String), cx: &App) -> Option<String> {
         let session = self.session.as_ref()?.read(cx);
         let choices = session.model_choices();
-        let providers: Vec<&str> = choices.iter().map(|(p, ..)| p.as_str()).collect();
+        let providers: Vec<&str> = choices.iter().map(|m| m.provider.as_str()).collect();
         let missing = missing_sign_in(
             (provider, id),
             None,
@@ -665,7 +675,7 @@ impl ProfilesView {
     }
 
     /// The tab's machine by name, or this computer.
-    fn machine_label(&self, cx: &App) -> String {
+    pub(super) fn machine_label(&self, cx: &App) -> String {
         match &self.machine {
             Some(machine) => machine.clone(),
             None => language::text(cx, "profiles.say.this_computer"),
@@ -904,15 +914,11 @@ impl ProfilesView {
         self.confirm = None;
         match leave {
             Leave::Switch(name) => {
-                self.select(Some(name.clone()), false);
-                self.say(
-                    format!(
-                        "{}{name}{}",
-                        language::text(cx, "profiles.say.showing_prefix"),
-                        language::text(cx, "profiles.say.named_suffix")
-                    ),
-                    Tone::Info,
-                );
+                self.library.editing = true;
+                self.select(Some(name), false);
+                // The last message was about the profile before.
+                self.status = None;
+                self.sign_in = false;
             }
             Leave::Close => cx.emit(ProfilesEvent::Close),
             Leave::New => self.open_name(NameMode::New, window, cx),
@@ -986,6 +992,7 @@ impl ProfilesView {
                     NameMode::Rename => {
                         let keep = this.change_count() > 0;
                         this.select(Some(name.clone()), keep);
+                        this.reveal_selected();
                         this.say(
                             format!(
                                 "{}{from}{}{name}{}",
@@ -1044,7 +1051,9 @@ impl ProfilesView {
                         }
                     }
                     NameMode::New | NameMode::Duplicate => {
+                        this.library.editing = true;
                         this.select(Some(name.clone()), false);
+                        this.reveal_selected();
                         let message = if mode == NameMode::New {
                             format!(
                                 "{}{name}{}",
@@ -1304,7 +1313,9 @@ impl ProfilesView {
                 Tone::Bad,
             ),
             Ok(next) => self.write_store(edit, next, cx, move |this, cx| {
+                this.library.editing = true;
                 this.select(Some(name.clone()), false);
+                this.reveal_selected();
                 let mut message = format!(
                     "{}{name}{}{routes} {}).",
                     language::text(cx, "profiles.import.imported_prefix"),
@@ -1381,6 +1392,7 @@ impl ProfilesView {
     pub(super) fn proceed_without_window(&mut self, leave: Leave, cx: &mut Context<Self>) {
         match leave {
             Leave::Switch(name) => {
+                self.library.editing = true;
                 self.select(Some(name.clone()), false);
                 self.say(
                     format!(
