@@ -2007,6 +2007,32 @@ test('the Bots tab reads a bot again once a start sent from this page ends', asy
   assert.equal(overviewRows(root)[0][1][1], 'Idle');
 });
 
+test('the Bots tab reads a bot again when its start ended before the list said it was queued', async (t) => {
+  let run = { state: 'queued', sessionId: null, sessionAvailable: false };
+  let started, listed;
+  const bot = openBot(t, {
+    list: ({ machine, botId }) => {
+      const reply = answer({ machine, botId, assignments: [work(2)], runs: { [work(2).id]: run } });
+      return listed === null ? new Promise((resolve) => { listed = () => resolve(reply); }) : reply;
+    },
+    other: () => new Promise((resolve) => { started = resolve; }),
+  });
+  await settle();
+  buttonNamed(bot.root, 'Start').click();
+  bot.view.leave();
+  listed = null; // the overview's first list is answered only when told
+  const root = new FakeElement('div');
+  app.botsOverview(root, botCatalog).machines(machinesForBots.filter((m) => m.id === two));
+  await settle();
+  run = { state: 'delivered', sessionId: session(2), sessionAvailable: true, activity: 'idle' };
+  started(await answer({ machine: two, botId: thisBot, assignmentId: work(2).id, ...run }));
+  await settle();
+  listed();
+  await settle();
+  await settle();
+  assert.equal(overviewRows(root)[0][1][1], 'Idle');
+});
+
 test('a Bots tab right after Spaces lists every connected machine’s bots as session cards with their latest state, only reading', async (t) => {
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });

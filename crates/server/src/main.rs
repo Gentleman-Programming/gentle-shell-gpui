@@ -130,7 +130,8 @@ Shell Desktop survives a restart; start passes them to the server it starts,
 which saves them, and changes nothing when a server already runs.
 
 Environment (of the server):
-  GENTLE_SHELL_SERVER_BOT_START_TIMEOUT  Seconds a bot's agent may take to start
+  GENTLE_SHELL_SERVER_BOT_START_TIMEOUT  Seconds a bot's agent may take to start,
+                                         and again to accept its work
                                          (60 by default)
 
 The server listens on its own machine only (a socket in its state folder, or

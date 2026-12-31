@@ -58,11 +58,11 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a machine has to answer `bot_assignment_start`: its new agent's
-/// start, then the prompt's receipt (`host.rs`), and a little more for the
-/// rest of the start (#987). The start's part is this server's own setting:
-/// a machine doesn't say its.
+/// start, then the prompt's receipt, which has as long (`host.rs`), and a
+/// little more for the rest of the start (#987). Both are this server's own
+/// setting: a machine doesn't say its.
 fn bot_start_answer_deadline() -> Duration {
-    crate::host::bot_start_deadline() + crate::host::FILE_DEADLINE + Duration::from_secs(5)
+    2 * crate::host::bot_start_deadline() + Duration::from_secs(5)
 }
 
 /// How long a machine has to answer `message`.
@@ -1698,7 +1698,7 @@ mod tests {
     #[test]
     fn only_a_bot_start_waits_for_its_agent_to_start_and_take_the_prompt() {
         let start = json!({"type": "bot_assignment_start", "id": "bot-run-1"});
-        let budget = crate::host::bot_start_deadline() + crate::host::FILE_DEADLINE;
+        let budget = 2 * crate::host::bot_start_deadline();
         assert!(
             answer_deadline(&start) > budget,
             "{:?} does not cover {budget:?}",

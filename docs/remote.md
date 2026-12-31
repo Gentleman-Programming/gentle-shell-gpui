@@ -716,7 +716,7 @@ Then in the app: Configuration → Remote access → Machines → **Add a machin
 
 ### Slow bot starts
 
-A bot's agent has 60 seconds to start; past that, its assignment ends as not delivered and the server's log says `gentle-shell did not answer within 60s`. On a machine that needs longer, set `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT` (whole seconds) in the server's environment and restart the server:
+A bot's agent has 60 seconds to start; past that, its assignment ends as not delivered and the server's log says `gentle-shell did not answer within 60s`. It then has as long again to accept the work, with its session already listed, so you can open it and answer what it asks; past that, the assignment reads as unconfirmed, though the agent may still do it. On a machine that needs longer, set `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT` (whole seconds) in the server's environment and restart the server:
 
 - **Linux, WSL included (systemd):** `systemctl --user edit gentle-shell-server`, add the two lines below, then `systemctl --user restart gentle-shell-server`.
 

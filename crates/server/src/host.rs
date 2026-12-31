@@ -230,13 +230,14 @@ const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
 
 /// How long an agent has to say which conversation file it writes.
-pub(crate) const FILE_DEADLINE: Duration = Duration::from_secs(5);
+const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a bot's new agent has to start and say which conversation file
 /// it writes: a cold start loads every Pi package and can take far longer
 /// than [`FILE_DEADLINE`] (#987). One whose output ends (it exits and
 /// nothing it started keeps its stdout open) fails at once.
-/// [`BOT_START_TIMEOUT`] changes it.
+/// Its first prompt's receipt has as long again: a cold agent is slow there
+/// too. [`BOT_START_TIMEOUT`] changes both.
 const DEFAULT_BOT_START: Duration = Duration::from_secs(60);
 
 /// The variable that sets [`bot_start_deadline`], in whole seconds.
@@ -570,8 +571,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 drop(stop);
                 let _ = task.join();
             }
-            // The activations thread isn't waited for: an agent it is starting
-            // may take a minute, and is refused as the server is stopping.
+            // The activations thread isn't waited for: `stop` ends the agent
+            // it is starting.
             server.stop();
             break;
         }
@@ -864,6 +865,9 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+    /// Bots' agents that may still be starting, no session's yet: a stop ends
+    /// them too.
+    starting: Vec<Weak<PiProcess>>,
     /// The saved sessions are being brought back: nothing is saved until all
     /// were, or a server killed meanwhile would lose the ones to come.
     restoring: bool,
@@ -2667,31 +2671,38 @@ impl Server {
                 eprintln!("could not save the sessions: {error:#}");
             }
         };
-        let saved = {
+        let (saved, starting) = {
             let mut state = self.state.lock().unwrap();
             state.ending = true;
+            let starting: Vec<_> = state.starting.iter().filter_map(Weak::upgrade).collect();
+            for process in &starting {
+                process.shutdown(STOP_GRACE);
+            }
             for session in &state.sessions {
                 if let Some(process) = &session.process {
                     process.shutdown(STOP_GRACE);
                 }
             }
-            state.saved()
+            (state.saved(), starting)
         };
         write(&saved);
         // Wait for them, so a service manager stopping the server next finds
         // nothing left to kill, and then for all they said to be heard. Each
         // is killed once its grace ends, which on a busy machine starts late.
-        let wait = |most: Duration, done: fn(&Session) -> bool| {
+        let wait = |most: Duration, done: &dyn Fn(&State) -> bool| {
             let until = Instant::now() + most;
-            while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(done) {
+            while Instant::now() < until && !done(&self.state.lock().unwrap()) {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        wait(STOP_GRACE * 3, |session| {
-            session.process.as_ref().is_none_or(|it| it.exited())
+        wait(STOP_GRACE * 3, &|state| {
+            let mut agents = state.sessions.iter().filter_map(|it| it.process.as_ref());
+            agents.all(|it| it.exited()) && starting.iter().all(|it| it.exited())
         });
-        wait(STOP_GRACE, |session| {
-            session.process.is_none() || session.closing || session.ended.is_some()
+        wait(STOP_GRACE, &|state| {
+            state.sessions.iter().all(|session| {
+                session.process.is_none() || session.closing || session.ended.is_some()
+            })
         });
         let mut state = self.state.lock().unwrap();
         let last = state.saved();
@@ -4536,7 +4547,8 @@ impl Server {
             );
             (assignment, run, cwd, spec)
         };
-        // Until it is a session or has failed, rotation keeps it.
+        // Until its launch ends, its prompt's receipt included, rotation
+        // keeps it.
         let result = self.launch_assignment(bot, &history, assignment, &mut run, cwd, spec);
         self.assignment_writes.lock().unwrap().remove(assignment_id);
         result.map(|()| Some(run))
@@ -4595,32 +4607,32 @@ impl Server {
         let mut work = Work::track(&process);
         let (sink, receipts) = async_channel::unbounded();
         process.tap(sink);
-        let delivered: Result<bool, String> = work
-            .relay(&process, json!({"type":"prompt", "message":message}))
-            .map_or(Ok(false), |id| {
-                // The assignment API has its own deadline, but letting it
-                // expire must not consume the session's eventual reply.
-                let (send, wait) = mpsc::channel();
-                let records = receipts.clone();
-                let task = std::thread::Builder::new()
-                    .name("assignment-receipt".into())
-                    .spawn(move || {
-                        while let Ok(record) = records.recv_blocking() {
-                            if record["type"] == "response" && record["id"] == id {
-                                let _ = send.send(record["success"] == true);
-                                break;
-                            }
-                        }
-                    })
-                    .map_err(|error| format!("could not start the assignment receipt: {error}"))?;
-                let delivered = wait.recv_timeout(FILE_DEADLINE) == Ok(true);
-                receipts.close();
-                let _ = task.join();
-                Ok(delivered)
-            });
-        // A receipt failure doesn't undo the send: list the session before
-        // returning that error, and leave the delivery unconfirmed.
+        let sent = work.relay(&process, json!({"type":"prompt", "message":message}));
+        // Listed before the receipt, which may take a minute: its owner can
+        // open it and answer what its agent asks first. A receipt that never
+        // comes doesn't undo the send, and leaves the delivery unconfirmed.
         self.register(start, process, incoming, work)?;
+        let delivered: Result<bool, String> = sent.map_or(Ok(false), |id| {
+            // The assignment API has its own deadline, but letting it
+            // expire must not consume the session's eventual reply.
+            let (send, wait) = mpsc::channel();
+            let records = receipts.clone();
+            let task = std::thread::Builder::new()
+                .name("assignment-receipt".into())
+                .spawn(move || {
+                    while let Ok(record) = records.recv_blocking() {
+                        if record["type"] == "response" && record["id"] == id {
+                            let _ = send.send(record["success"] == true);
+                            break;
+                        }
+                    }
+                })
+                .map_err(|error| format!("could not start the assignment receipt: {error}"))?;
+            let delivered = wait.recv_timeout(bot_start_deadline()) == Ok(true);
+            receipts.close();
+            let _ = task.join();
+            Ok(delivered)
+        });
         if delivered? {
             save_outcome(run, Outcome::Delivered)?;
         }
@@ -4682,6 +4694,14 @@ impl Server {
             spec.args.extend(["--session".into(), file.to_owned()]);
         }
         let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stopping {
+                return Err("the server is stopping".into());
+            }
+            state.starting.retain(|agent| agent.strong_count() > 0);
+            state.starting.push(Arc::downgrade(&process));
+        }
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process

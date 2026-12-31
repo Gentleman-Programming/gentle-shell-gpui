@@ -243,7 +243,9 @@ while IFS= read -r line; do
       touch "$file"
       [ ! -f lost-ack ] || exit 3
       if [ -f slow-assignment ]; then
+        [ ! -f ask-first ] || printf '{"type":"extension_ui_request","id":"consent","method":"confirm","title":"Approve?","message":"Continue?"}\n'
         ( sleep 8
+          while [ -f ask-first ] && [ ! -f bot-answers ]; do sleep .05; done
           printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
           printf '{"type":"agent_start"}\n'
         ) &
@@ -801,6 +803,54 @@ fn bot_run_waits_for_an_agent_that_starts_slowly() {
             .count(),
         1
     );
+}
+
+/// S5.1: a cold agent may also take longer than 5 s to answer its first
+/// prompt: that is still a delivery. Its session is there meanwhile, to open
+/// and to answer what the agent asks before it takes the prompt.
+#[test]
+fn bot_run_waits_for_a_slow_answer_to_its_prompt() {
+    let scratch = Scratch::new("br-ack");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let project = scratch.0.join("project");
+    std::fs::write(project.join("slow-assignment"), "").unwrap();
+    std::fs::write(project.join("ask-first"), "").unwrap();
+    let other = scratch.client();
+    client
+        .send(&bot_run("bot_assignment_start", &bot, &assignment))
+        .unwrap();
+    let status = bot_run("bot_assignment_status", &bot, &assignment);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let waiting = loop {
+        let run = run_request(&other, &status);
+        if run["state"] == "unconfirmed" {
+            break run;
+        }
+        assert!(std::time::Instant::now() < deadline, "{run}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let session = waiting["sessionId"].as_str().unwrap();
+    other.send(&json!({"type": "list"})).unwrap();
+    entry_where(&other, session, |entry| entry["state"] == "waiting");
+    let waiting = run_request(&other, &status);
+    assert_eq!(waiting["state"], "unconfirmed", "{waiting}");
+    assert_eq!(waiting["sessionAvailable"], true, "{waiting}");
+    other.send(&relay::attach(session)).unwrap();
+    let snapshot = next(&other, "snapshot");
+    assert_eq!(snapshot["questions"][0]["id"], "consent", "{snapshot}");
+    let answer = relay::answer_to(session, "consent", &pi_rpc::UiAnswer::Confirmed(true));
+    other.send(&answer).unwrap();
+
+    let run = next(&client, "bot_assignment_run");
+    assert_eq!(run["state"], "delivered", "{run}");
+    assert_eq!(run["sessionAvailable"], true, "{run}");
+    assert_eq!(run["sessionId"], session, "{run}");
+    let lines = |file: &str| {
+        let text = std::fs::read_to_string(project.join(file)).unwrap();
+        text.lines().count()
+    };
+    let agents = (lines("bot-launches"), lines("bot-prompts"));
+    assert_eq!((agents, lines("bot-answers")), ((1, 1), 1));
 }
 
 #[test]
@@ -1680,6 +1730,9 @@ fn a_slow_activation_at_startup_holds_back_neither_clients_nor_a_stop() {
     stop_server(&scratch, client);
     let waited = begun.elapsed();
     assert!(waited < Duration::from_secs(5), "stopped after {waited:?}");
+    // S5.2: nor does its agent outlive the server.
+    let pids = std::fs::read_to_string(project.join("bot-pids")).unwrap();
+    assert!(!running(pids.trim()), "agent {pids} is still running");
 
     let client = scratch.client();
     std::thread::sleep(Duration::from_millis(500));
@@ -15892,7 +15945,14 @@ fn idle_sweep_keeps_a_bot_assignment_after_its_ack_deadline() {
     let scratch = Scratch::new("islatebot");
     bot_launcher(&scratch);
     let project = scratch.0.join("project");
+    // Its agent answers the prompt after 8 s, past the 3 s allowed here.
     std::fs::write(project.join("slow-assignment"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "3")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
     let client = scratch.client();
     assert_idle_timeout(&client, Some(1), 1);
     let bot = assignment_bot(&scratch, &client);
