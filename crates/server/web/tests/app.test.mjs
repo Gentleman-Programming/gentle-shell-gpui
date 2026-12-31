@@ -1695,7 +1695,7 @@ const answer = (data, status = 200) => ({ ok: status === 200, status, json: asyn
 // What Gentle Shell announces of what the phone asks it (gentle-pi,
 // docs/desktop-rpc.md).
 const gentleShellSays = () => answer({ ok: true, data: { methods: ['capabilities', 'get_subscription_usage', 'refresh_subscription_usage', 'get_usage_stats',
-  'list_subagents', 'cancel_subagent', 'list_jobs', 'get_job_output', 'cancel_job', 'get_changes', 'get_change_diff', 'get_config', 'list_agent_definitions',
+  'list_subagents', 'get_subagent_thread', 'cancel_subagent', 'list_jobs', 'get_job_output', 'cancel_job', 'get_changes', 'get_change_diff', 'get_config', 'list_agent_definitions',
   'get_profile_binding', 'save_profile', 'apply_profile', 'get_status', 'list_sessions', 'switch_session'], events: [] } });
 
 // The bot screen: one bot of one machine, its assignments as session cards.
@@ -10338,6 +10338,145 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
   await settled();
   assert.deepEqual(classed(sheetBodyOf(env), 'run-task').map(textOf), ['Write the tests']);
   assert.equal(buttonNamed(sheetBodyOf(env), 'Cancel'), stop, 'the list isn’t drawn again');
+});
+
+const runningSubagent = { id: 'a0', agent: 'gentle-ai-worker', status: 'running', lastStep: { label: 'Reading' }, turns: 2, toolCalls: 3, usage: { cost: 0.25 } };
+const subagentAbout = { state: 'running', needs: 'nothing', asked: 'Write the tests.', steps: [{ text: 'Read a.rs', state: 'running' }], said: '**Halfway** there',
+  model: 'anthropic/opus', tokens: 1200, cost: 0.25, elapsed: 9000, turns: 2, toolCalls: 3 };
+const subagentThread = { id: 'a0', version: 7, dropped: 2, truncated: false, items: [
+  { kind: 'text', text: 'Hello **there**' },
+  { kind: 'thinking', text: 'Let me think' },
+  { kind: 'note', text: 'retrying (2/3)' },
+  { kind: 'tool', name: 'read', args: '{"path":"a.rs"}', running: false, isError: false, output: 'line one' },
+] };
+const subagentSheetOf = (env) => ofClass(env.appEl, 'sheet')[0];
+const openSubagents = async (env) => {
+  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  await settled();
+};
+const openSubagent = async (env) => {
+  const card = byTag(sheetBodyOf(env), 'LI')[0];
+  assert.ok(card, 'a subagent is listed');
+  await byTag(card, 'BUTTON').find((b) => /gentle-ai-worker/.test(b.textContent)).click();
+  await settled();
+};
+const subagentRoutes = (calls, extra = {}) => async (path, options) => {
+  if (path.startsWith('api/session-details?')) {
+    const subagent = new URL(path, 'https://phone.invalid/').searchParams.get('subagent');
+    return subagent ? extra.summary?.() ?? answer({ subagent: subagentAbout }) : answer({ subagents: [] });
+  }
+  const body = JSON.parse(options.body);
+  calls.push([body.method, body.params]);
+  if (body.method === 'capabilities') return extra.capabilities?.() ?? gentleShellSays();
+  if (body.method === 'list_subagents') return answer({ ok: true, success: true, data: { agents: extra.agents?.() ?? [runningSubagent] } });
+  if (body.method === 'get_subagent_thread') return extra.thread?.(body.params) ?? answer({ ok: true, success: true, data: subagentThread });
+  return answer({ ok: true, success: true, data: {} });
+};
+
+test('a conversation’s subagent opens its detail with its summary and thread, and back returns to the list', async (t) => {
+  const calls = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes(calls));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  assert.equal(textOf(byTag(subagentSheetOf(env), 'H2')[0]), 'gentle-ai-worker');
+  assert.ok(buttonNamed(subagentSheetOf(env), 'Back to Subagents'));
+  const said = textOf(sheetBodyOf(env));
+  assert.match(said, /What it needs/);
+  assert.match(said, /Nothing\. It is working\./);
+  assert.match(said, /What “Work” asked it to do/);
+  assert.match(said, /Write the tests\./);
+  assert.match(said, /What it did lately/);
+  assert.match(said, /Read a\.rs.*running/);
+  assert.match(said, /What it last said/);
+  assert.match(said, /Halfway there/);
+  assert.match(said, /anthropic\/opus/);
+  assert.match(said, /1[.,]200/);
+  assert.match(said, /\$0\.250/);
+  assert.match(said, /9s/);
+  assert.deepEqual(calls.filter(([method]) => method === 'get_subagent_thread'), [['get_subagent_thread', { id: 'a0' }]]);
+  assert.match(said, /2 earlier items not shown/);
+  const thread = ofClass(sheetBodyOf(env), 'thread')[0];
+  assert.ok(thread, 'the thread is drawn');
+  assert.match(textOf(thread), /Hello there/);
+  assert.match(textOf(ofClass(thread, 'thought')[0]), /Let me think/);
+  assert.deepEqual(ofClass(thread, 'line').map(textOf), ['retrying (2/3)']);
+  const [tool] = ofClass(thread, 'tool');
+  assert.match(textOf(tool), /Read.*a\.rs.*Read 1 line/);
+  await buttonNamed(subagentSheetOf(env), 'Back to Subagents').click();
+  await settled();
+  assert.equal(textOf(byTag(subagentSheetOf(env), 'H2')[0]), 'Subagents');
+  assert.deepEqual(byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]), ['2 turns · 3 tools · $0.250']);
+  await buttonNamed(subagentSheetOf(env), 'Cancel').click();
+  await settled();
+  assert.ok(calls.some(([method, params]) => method === 'cancel_subagent' && params?.id === 'a0'));
+});
+
+test('an open subagent is read again on the refresh path and its thread asks only for what changed', async (t) => {
+  let version = 7;
+  let items = subagentThread.items;
+  const threads = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], {
+    summary: () => answer({ subagent: { ...subagentAbout, state: version === 7 ? 'running' : 'finished' } }),
+    agents: () => [{ ...runningSubagent, status: version === 7 ? 'running' : 'completed' }],
+    thread: (params) => {
+      threads.push(params);
+      return answer({ ok: true, success: true, data: { ...subagentThread, version, items: params.sinceVersion === version ? [] : items } });
+    },
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  assert.deepEqual(threads, [{ id: 'a0' }]);
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.deepEqual(threads, [{ id: 'a0' }, { id: 'a0', sinceVersion: 7 }], 'an unchanged version answers no items and the thread stays');
+  assert.match(textOf(ofClass(sheetBodyOf(env), 'thread')[0]), /Hello there/);
+  version = 8;
+  items = [...items, { kind: 'text', text: 'All **done**' }];
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.deepEqual(threads.at(-1), { id: 'a0', sinceVersion: 7 });
+  assert.match(textOf(ofClass(sheetBodyOf(env), 'thread')[0]), /All done/);
+  assert.match(textOf(sheetBodyOf(env)), /Nothing\. It finished\./);
+});
+
+test('a subagent detail on a backend without get_subagent_thread asks for no thread and keeps the summary', async (t) => {
+  const calls = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes(calls, {
+    capabilities: () => answer({ ok: true, data: { methods: ['capabilities', 'list_subagents', 'cancel_subagent'], events: [] } }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  assert.equal(calls.some(([method]) => method === 'get_subagent_thread'), false);
+  const said = textOf(sheetBodyOf(env));
+  assert.match(said, /Write the tests\./);
+  assert.match(said, /Gentle Shell can’t read helper activity right now\./);
+  assert.equal(ofClass(sheetBodyOf(env), 'thread').length, 0);
+});
+
+test('a subagent detail says when its thread can’t be read and still shows the summary', async (t) => {
+  const calls = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes(calls, {
+    thread: () => answer({ error: 'agents_unavailable' }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  assert.ok(calls.some(([method]) => method === 'get_subagent_thread'));
+  const said = textOf(sheetBodyOf(env));
+  assert.match(said, /Write the tests\./);
+  assert.match(said, /Gentle Shell can’t read helper activity right now\./);
+  assert.equal(ofClass(sheetBodyOf(env), 'thread').length, 0);
 });
 
 // `pi_rpc::extensions`: the widget of the agents of `run_agent`.

@@ -144,12 +144,13 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 /// resume a conversation of its project). It reads the permission mode and
 /// never chooses it. Settings, telemetry, other
 /// projects' conversations and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 20] = [
+const DESKTOP_METHODS: [&str; 21] = [
     "capabilities",
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
     "list_subagents",
+    "get_subagent_thread",
     "cancel_subagent",
     "list_jobs",
     "get_job_output",
@@ -1484,6 +1485,7 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         | "get_permission_mode" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
+        "get_subagent_thread" => &["id", "sinceVersion"],
         _ => return Ok(()),
     };
     if matches!(method, "list_sessions" | "switch_session") && params["scope"] != "project" {
@@ -1502,8 +1504,13 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
     if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
         return Err((400, "draft and base must be JSON objects".into()));
     }
-    if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
+    if matches!(method, "switch_session" | "get_subagent_thread")
+        && params["id"].as_str().is_none_or(str::is_empty)
+    {
         return Err((400, "id must be text".into()));
+    }
+    if method == "get_subagent_thread" && params.get("sinceVersion").is_some_and(|v| !v.is_u64()) {
+        return Err((400, "sinceVersion must be a non-negative integer".into()));
     }
     Ok(())
 }
@@ -2626,6 +2633,38 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_reads_a_subagent_thread_with_only_its_keys() {
+        for params in [
+            json!({"id": "a0"}),
+            json!({"id": "a0", "sinceVersion": 0}),
+            json!({"id": "a0", "sinceVersion": 41}),
+        ] {
+            assert_eq!(
+                desktop_allowed("get_subagent_thread", &params),
+                Ok(()),
+                "{params}"
+            );
+        }
+        for params in [
+            json!({}),
+            Value::Null,
+            json!({"id": ""}),
+            json!({"id": 7}),
+            json!({"id": "a0", "sinceVersion": -1}),
+            json!({"id": "a0", "sinceVersion": 1.5}),
+            json!({"id": "a0", "sinceVersion": "4"}),
+            json!({"id": "a0", "sinceVersion": null}),
+            json!({"id": "a0", "session": "other"}),
+        ] {
+            assert_eq!(
+                desktop_allowed("get_subagent_thread", &params).map_err(|(status, _)| status),
+                Err(400),
+                "{params}"
+            );
+        }
     }
 
     #[test]

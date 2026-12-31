@@ -2545,6 +2545,31 @@ function centerAir(row, says) {
 }
 const rem = () => Number.parseFloat(globalThis.getComputedStyle?.(document.documentElement).fontSize) || 16;
 
+const part = (title, ...body) => h('div', { class: 'subagent-part' }, h('h3', {}, title), body);
+const softLine = (text) => h('p', { class: 'center-line' }, text);
+const stepList = (steps) => h('ul', { class: 'subagent-steps' }, steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
+  state !== 'done' && h('span', {}, ui(`center_step_${state}`)))));
+function figures(rows) {
+  const said = rows.filter(([, value]) => value != null && value !== '');
+  return said.length > 0 && h('div', { class: 'kvs' }, said.map(([name, value]) => h('div', { class: 'kv' }, h('span', {}, ui(`details_${name}`)), h('b', {}, value))));
+}
+function subagentSummary(about, name, long) {
+  const nothing = { running: 'works', waiting: 'works', finished: 'ended', failed: 'broke', stopped: 'cancelled' }[about.state];
+  const needs = { answer: about.question ? 'asks' : 'waits', turn: 'queued', nothing }[about.needs];
+  const asked = (text) => long('asked', text, h('p', { class: 'center-line said' }, text));
+  const said = (text) => long('said', text, h('div', { class: 'md' }, markdown(text)));
+  return [
+    part(ui('center_subagent_needs'), softLine(ui(`center_subagent_${needs}`, { name })), about.question && h('blockquote', {}, about.question)),
+    part(ui('center_subagent_asked', { name }), about.asked ? asked(about.asked) : softLine(ui('center_subagent_asked_unknown'))),
+    part(ui('center_subagent_did'), !about.steps ? softLine(ui('center_subagent_did_unknown')) : !about.steps.length ? softLine(ui('center_subagent_did_nothing'))
+      : [about.cut && softLine(ui('center_subagent_latest')), stepList(about.steps)]),
+    about.failure && part(ui('center_subagent_failure'), h('p', { class: 'center-why' }, about.failure)),
+    about.said && part(ui(about.state === 'finished' ? 'center_subagent_result' : 'center_subagent_said'), said(about.said)),
+    figures([['model', about.model], ['tokens', number(about.tokens)], ['cost', money(about.cost)], ['time', about.elapsed != null && elapsed(about.elapsed)],
+      ['turns', number(about.turns)], ['tools', number(about.toolCalls)]].map(([k, v]) => [k, v || null])),
+  ];
+}
+
 export function center(was) {
   let chosen = null; // {machine, session, agent?}, whom the input writes to, `agent` a subagent's id; null for a new session
   let person = null; // the chosen subagent, as last told
@@ -3208,10 +3233,6 @@ export function center(was) {
       wholeCrew && listed.slice(CREW_MOST));
   }
 
-  // A part of a card under its title.
-  const part = (title, ...body) => h('div', { class: 'subagent-part' }, h('h3', {}, title), body);
-  const words = (text) => h('p', { class: 'center-line' }, text);
-
   // A text of any length, `name`d in its card: its first lines, or all of it.
   function longText(name, text, node) {
     if (text.length <= LONG_LETTERS && text.split('\n').length <= LONG_LINES) return node;
@@ -3224,14 +3245,6 @@ export function center(was) {
   }
   const askedText = (text) => longText('asked', text, h('p', { class: 'center-line said' }, text));
   const saidText = (text) => longText('said', text, h('div', { class: 'md' }, markdown(text)));
-  const stepList = (steps) => h('ul', { class: 'subagent-steps' }, steps.map(({ text, state }) => h('li', { class: state }, h('span', {}, text.split(' ').map((word, n) => [n > 0 && ' ', h('span', { class: 'word' }, word)])),
-    state !== 'done' && h('span', {}, ui(`center_step_${state}`)))));
-
-  // What it runs on and spent: only what is known of it.
-  function figures(rows) {
-    const said = rows.filter(([, value]) => value != null && value !== '');
-    return said.length > 0 && h('div', { class: 'kvs' }, said.map(([name, value]) => h('div', { class: 'kv' }, h('span', {}, ui(`details_${name}`)), h('b', {}, value))));
-  }
   function contextText({ tokens, window }) {
     return window ? `${number(tokens)} / ${number(window)} · ${percentText((100 * tokens) / window)}` : number(tokens);
   }
@@ -3248,20 +3261,9 @@ export function center(was) {
     const name = sessionTitle(session);
     let body;
     if (about) {
-      const nothing = { running: 'works', waiting: 'works', finished: 'ended', failed: 'broke', stopped: 'cancelled' }[about.state];
-      const needs = { answer: about.question ? 'asks' : 'waits', turn: 'queued', nothing }[about.needs];
-      body = [
-        part(ui('center_subagent_needs'), words(ui(`center_subagent_${needs}`, { name })), about.question && h('blockquote', {}, about.question)),
-        part(ui('center_subagent_asked', { name }), about.asked ? askedText(about.asked) : words(ui('center_subagent_asked_unknown'))),
-        part(ui('center_subagent_did'), !about.steps ? words(ui('center_subagent_did_unknown')) : !about.steps.length ? words(ui('center_subagent_did_nothing'))
-          : [about.cut && words(ui('center_subagent_latest')), stepList(about.steps)]),
-        about.failure && part(ui('center_subagent_failure'), h('p', { class: 'center-why' }, about.failure)),
-        about.said && part(ui(about.state === 'finished' ? 'center_subagent_result' : 'center_subagent_said'), saidText(about.said)),
-        figures([['model', about.model], ['tokens', number(about.tokens)], ['cost', money(about.cost)], ['time', about.elapsed != null && elapsed(about.elapsed)],
-          ['turns', number(about.turns)], ['tools', number(about.toolCalls)]].map(([k, v]) => [k, v || null])),
-      ];
+      body = subagentSummary(about, name, longText);
     } else if (details) {
-      body = words(ui(details.failed ? 'center_subagent_unread' : details.data ? 'center_subagent_unlisted' : 'center_subagent_reading', { name }));
+      body = softLine(ui(details.failed ? 'center_subagent_unread' : details.data ? 'center_subagent_unlisted' : 'center_subagent_reading', { name }));
     }
     return [
       cardBack(cards.length > 1 && name),
@@ -3269,8 +3271,8 @@ export function center(was) {
       person.task && h('p', { class: 'subagent-task' }, person.task),
       h('p', { class: 'center-facts' }, one ? [agentState(one.state), ' · '] : '', ui('center_subagent_of', { name })),
       body,
-      words(ui('center_subagent_goes', { name })),
-      stateOf(session) === 'needs_you' && words(ui('center_subagent_not_answer', { name })),
+      softLine(ui('center_subagent_goes', { name })),
+      stateOf(session) === 'needs_you' && softLine(ui('center_subagent_not_answer', { name })),
       h('button', { class: 'btn sec', type: 'button', 'data-key': 'see', onclick: () => choose({ machine: chosen.machine, session: chosen.session }) }, ui('center_subagent_see', { name })),
     ];
   }
@@ -3356,7 +3358,7 @@ export function center(was) {
       card?.asked && part(ui('center_asked'), askedText(card.asked)),
       card?.steps && part(ui('center_subagent_did'), stepList(card.steps)),
       card?.said && part(ui('center_subagent_said'), saidText(card.said)),
-      nothing && words(details.failed ? ui('center_subagent_unread') : card.card ? ui('center_subagent_did_unknown') : ui('center_card_old', { machine: machineName(machine) })),
+      nothing && softLine(details.failed ? ui('center_subagent_unread') : card.card ? ui('center_subagent_did_unknown') : ui('center_card_old', { machine: machineName(machine) })),
       details && !details.over && !details.data && !q && h('p', { class: 'center-line', role: 'status' }, ui('center_subagent_reading')),
       (todo || tasks?.length > 0) && todoPanel(todo || countOf(tasks), tasks),
       (crew || ended?.length > 0) && h('div', { class: 'center-plan' }, h('h3', {}, ui('center_subagents')),
@@ -5814,7 +5816,10 @@ export function conversation(machineId, sessionId) {
     desktopBusy = true;
     const read = (method, params) => ask(method, params).catch(() => undefined);
     const agents = await read('list_subagents');
-    if (agents !== undefined) bar.agents = Array.isArray(agents?.agents) ? agents.agents : [];
+    if (agents !== undefined) {
+      bar.agents = Array.isArray(agents?.agents) ? agents.agents : [];
+      agentsChanged?.();
+    }
     const jobs = await read('list_jobs');
     if (jobs !== undefined) bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
     const changes = await read('get_changes');
@@ -6010,6 +6015,77 @@ export function conversation(machineId, sessionId) {
 
   async function showAgents() {
     const sheet = openSheet('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+    const openExpanded = new Set();
+    let open = null;
+    const who = () => sessionTitle(meta().session || {});
+
+    const threadItem = (item, ix, first) => {
+      if (item.kind === 'text') return h('div', { class: 'md' }, markdown(item.text || ''));
+      if (item.kind === 'thinking') return thoughtRow(String(item.text || '').trim(), `agent-${first + ix}`, false, openExpanded);
+      if (item.kind === 'note') return h('p', { class: 'line' }, item.text || '');
+      if (item.kind !== 'tool') return null;
+      let args = {};
+      try { args = JSON.parse(item.args) || {}; } catch { args = {}; }
+      return toolRow({
+        id: `subagent-${first + ix}`, kind: 'tool', name: item.name, args: typeof args === 'object' ? args : {},
+        output: item.output || '', status: item.running ? 'running' : item.isError ? 'failed' : 'done',
+      }, openExpanded);
+    };
+
+    const detail = ({ about, loaded, lost, thread, threadLost }) => {
+      if (!loaded) return [h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…')];
+      const name = who();
+      const summary = about ? subagentSummary(about, name, (_, text, node) => node) : [softLine(ui(lost ? 'center_subagent_unread' : 'center_subagent_unlisted', { name }))];
+      const body = thread
+        ? [
+          thread.dropped > 0 && h('p', { class: 'line' }, ui(thread.dropped === 1 ? 'subagent_earlier_one' : 'subagent_earlier', { n: thread.dropped })),
+          thread.items.length
+            ? h('div', { class: 'thread' }, thread.items.map((item, ix) => threadItem(item, ix, thread.dropped)))
+            : softLine(ui('center_subagent_did_nothing')),
+        ]
+        : !offers('get_subagent_thread') || threadLost
+          ? [softLine(ui('subagent_activity_unavailable'))]
+          : [h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…')];
+      return [...summary, part(ui('subagent_activity'), body)];
+    };
+
+    const read = async (state) => {
+      const id = state.agent.id;
+      const seq = ++state.seq;
+      const [summary, thread] = await Promise.all([
+        request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&subagent=${encodeURIComponent(id)}`).catch(() => null),
+        offers('get_subagent_thread')
+          ? ask('get_subagent_thread', state.thread ? { id, sinceVersion: state.thread.version } : { id }).catch(() => null)
+          : null,
+      ]);
+      if (open !== state || state.seq !== seq || !sheet.body.isConnected) return;
+      state.loaded = true;
+      if (summary) {
+        state.about = summary.subagent || null;
+        state.lost = false;
+      } else state.lost = true;
+      if (thread) {
+        state.threadLost = false;
+        if (!state.thread || thread.version !== state.thread.version) state.thread = thread;
+      } else if (offers('get_subagent_thread')) state.threadLost = true;
+      const says = JSON.stringify([state.about, state.lost, state.thread, state.threadLost]);
+      if (says === state.says) return;
+      state.says = says;
+      refill(sheet.body, detail(state));
+    };
+
+    const show = (agent) => {
+      const state = (open = { agent, about: null, loaded: false, lost: false, thread: null, threadLost: false, says: '', seq: 0 });
+      sheet.turn(agent.agent || agent.id, h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'), {
+        back: { label: ui('subagent_back'), go: () => {
+          open = null;
+          sheet.turn('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+          draw();
+        } },
+      });
+      read(state);
+    };
+
     const draw = async () => {
       try {
         // Their tasks come from its server, as in the Command center; an older
@@ -6021,13 +6097,14 @@ export function conversation(machineId, sessionId) {
         const does = new Map(); // by id, the line under each one's task
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
           const live = isLiveAgent(a);
-          does.set(a.id, h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
+          does.set(a.id, h('span', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
           return h('li', { class: live ? 'live' : '' },
-            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
-            does.get(a.id),
-            h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
-              // 0 while it works is one not known yet, as in the app.
-              live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · ')),
+            h('button', { class: 'run-open', type: 'button', onclick: () => show(a) },
+              h('span', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+              does.get(a.id),
+              h('span', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
+                // 0 while it works is one not known yet, as in the app.
+                live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · '))),
             live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
@@ -6043,12 +6120,12 @@ export function conversation(machineId, sessionId) {
               draw();
             } }, 'Cancel') : null);
         })) : h('p', { class: 'hint' }, 'No subagents in this session.'));
-        for (const { id, task } of (await details)?.subagents || []) if (task) does.get(id)?.before(h('p', { class: 'run-task' }, task));
+        for (const { id, task } of (await details)?.subagents || []) if (task) does.get(id)?.before(h('span', { class: 'run-task' }, task));
       } catch (error) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
     };
-    agentsChanged = () => (sheet.body.isConnected ? draw() : null);
+    agentsChanged = () => (sheet.body.isConnected ? (open ? read(open) : draw()) : null);
     draw();
   }
 
