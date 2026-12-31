@@ -1878,7 +1878,7 @@ mod projects_dock_tests {
     use gpui_kit::{Entity, Pixels, VisualTestContext, px};
 
     use super::super::{
-        Invisible, LayoutTool, Overlay, Workspace, render::tests::drawn_workspaces,
+        Invisible, LayoutTool, Overlay, Space, Workspace, render::tests::drawn_workspaces,
         tab_panel::tests::space_with,
     };
     use crate::features::projects::notes_dialog::NotesDialog;
@@ -2354,6 +2354,34 @@ mod projects_dock_tests {
         assert_eq!(again, first, "as it first opened, not as it was left");
     }
 
+    /// Switching workspaces closes the Notes dialog: its Save holds a node of
+    /// the list it was opened on, which the next workspace doesn't have.
+    #[gpui_kit::test]
+    fn switching_workspaces_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        let dir = scratch("switch");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+        cx.update(|_, cx| {
+            fixture.workspace.update(cx, |ws, _| {
+                ws.spaces.push(Space::new(
+                    "two".into(),
+                    std::env::temp_dir().join("gentle-notes-switch-two"),
+                ))
+            })
+        });
+        cx.update(|window, cx| {
+            fixture
+                .workspace
+                .update(cx, |ws, cx| ws.switch_workspace(1, window, cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive its workspace"
+        );
+    }
+
     /// Pressing a row's notes chip draws the dialog over the whole window,
     /// centred in it, as the workspace's modal (S4).
     #[gpui_kit::test]
@@ -2519,7 +2547,14 @@ mod projects_dock_tests {
     /// pane, as the pane's own event does.
     #[gpui_kit::test]
     fn an_image_asked_by_the_dialog_reaches_the_workspace(cx: &mut TestAppContext) {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        // A real PNG: the dialog decodes what it pastes, so a bare header
+        // would be skipped.
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([7; 4]))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("a small PNG encodes");
+        let encoded = cursor.into_inner();
+        let png: &[u8] = &encoded;
         let dir = scratch("image");
         let (fixture, mut cx) = notes_workspace(cx, &dir);
         cx.update(|_, cx| {
@@ -2539,7 +2574,7 @@ mod projects_dock_tests {
         open_notes(fixture.backend, &mut cx);
         let (dialog, _) = open_dialog(&fixture, &mut cx);
         // A pasted image, asked for as a double-click does.
-        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec());
+        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png.to_vec());
         cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image)));
         click(&mut cx, "projects-notes-paste-image");
         assert!(
@@ -2556,7 +2591,7 @@ mod projects_dock_tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(shown.len(), 1, "one file pane shows the image");
-        assert_eq!(std::fs::read(&shown[0]).unwrap(), PNG);
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), png);
         std::fs::remove_file(&shown[0]).ok();
         std::fs::remove_dir_all(&dir).ok();
     }

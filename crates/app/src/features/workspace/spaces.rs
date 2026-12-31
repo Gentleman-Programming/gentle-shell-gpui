@@ -160,6 +160,11 @@ impl Workspace {
             return;
         }
         self.close_popups(window, cx);
+        // The Notes dialog saves into the list it was opened on, which the
+        // next workspace doesn't have: it doesn't survive the switch.
+        if matches!(self.overlay, Some((Overlay::ProjectNotes(_), _))) {
+            self.close_overlay(window, cx);
+        }
         // Selection belongs to the shown workspace; it does not survive a switch.
         self.clear_tab_selection(cx);
         // A rename left by switching keeps its name, like a blur.
