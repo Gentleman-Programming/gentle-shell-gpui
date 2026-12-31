@@ -398,12 +398,17 @@ impl NotesDialog {
     }
 
     /// The frame the panel is drawn in, as last drawn: the area the
-    /// workspace gives the overlay (between its rails), else the window.
+    /// workspace gives the overlay (between its rails), else the window. The
+    /// window may have shrunk since (the frame is known once drawn): the last
+    /// frame is kept to the window as it is now.
     fn frame(&self, window: &Window) -> Bounds<Pixels> {
-        self.frame_bounds.get().unwrap_or_else(|| Bounds {
+        let window = Bounds {
             origin: point(px(0.), px(0.)),
             size: window.viewport_size(),
-        })
+        };
+        self.frame_bounds
+            .get()
+            .map_or(window, |frame| frame.intersect(&window))
     }
 
     /// The room the panel has, within its frame.
@@ -444,44 +449,8 @@ impl NotesDialog {
         let Some(start) = self.resize_from else {
             return;
         };
-        let delta = event.event.position - start.press;
-        // The frame's far edges, in window coordinates as `start.bounds`.
         let frame = self.frame(window);
-        let viewport = size(frame.right(), frame.bottom());
-        let room = px(MARGIN);
-        let mut bounds = start.bounds;
-        if start.edges & EDGE_LEFT != 0 {
-            let x = kept_within(
-                start.bounds.left() + delta.x,
-                room,
-                start.bounds.right() - px(MIN_WIDTH),
-            );
-            bounds.origin.x = x;
-            bounds.size.width = start.bounds.right() - x;
-        }
-        if start.edges & EDGE_RIGHT != 0 {
-            bounds.size.width = kept_within(
-                start.bounds.right() + delta.x,
-                start.bounds.left() + px(MIN_WIDTH),
-                viewport.width - room,
-            ) - start.bounds.left();
-        }
-        if start.edges & EDGE_TOP != 0 {
-            let y = kept_within(
-                start.bounds.top() + delta.y,
-                room,
-                start.bounds.bottom() - px(MIN_HEIGHT),
-            );
-            bounds.origin.y = y;
-            bounds.size.height = start.bounds.bottom() - y;
-        }
-        if start.edges & EDGE_BOTTOM != 0 {
-            bounds.size.height = kept_within(
-                start.bounds.bottom() + delta.y,
-                start.bounds.top() + px(MIN_HEIGHT),
-                viewport.height - room,
-            ) - start.bounds.top();
-        }
+        let bounds = resized(&start, event.event.position - start.press, frame);
         // The panel is laid out centred, then shifted by `offset`: to land
         // on `bounds`, the shift moves by how far the top-left corner went
         // plus half the growth (the centre moves by half of it).
@@ -1191,6 +1160,49 @@ struct ResizeStart {
     offset: Point<Pixels>,
 }
 
+/// The panel's bounds with the `edges` of `start` dragged by `delta`:
+/// the opposite edges stay put, and none leaves the frame's margin or
+/// crosses the minimum size. The limits are the frame's, wherever it sits
+/// in the window.
+fn resized(start: &ResizeStart, delta: Point<Pixels>, frame: Bounds<Pixels>) -> Bounds<Pixels> {
+    // The far edges' limits, in window coordinates as the panel's bounds.
+    let (room, viewport) = (px(MARGIN), size(frame.right(), frame.bottom()));
+    let mut bounds = start.bounds;
+    if start.edges & EDGE_LEFT != 0 {
+        let x = kept_within(
+            start.bounds.left() + delta.x,
+            frame.left() + room,
+            start.bounds.right() - px(MIN_WIDTH),
+        );
+        bounds.origin.x = x;
+        bounds.size.width = start.bounds.right() - x;
+    }
+    if start.edges & EDGE_RIGHT != 0 {
+        bounds.size.width = kept_within(
+            start.bounds.right() + delta.x,
+            start.bounds.left() + px(MIN_WIDTH),
+            viewport.width - room,
+        ) - start.bounds.left();
+    }
+    if start.edges & EDGE_TOP != 0 {
+        let y = kept_within(
+            start.bounds.top() + delta.y,
+            frame.top() + room,
+            start.bounds.bottom() - px(MIN_HEIGHT),
+        );
+        bounds.origin.y = y;
+        bounds.size.height = start.bounds.bottom() - y;
+    }
+    if start.edges & EDGE_BOTTOM != 0 {
+        bounds.size.height = kept_within(
+            start.bounds.bottom() + delta.y,
+            start.bounds.top() + px(MIN_HEIGHT),
+            viewport.height - room,
+        ) - start.bounds.top();
+    }
+    bounds
+}
+
 /// What the pointer carries during a drag: nothing.
 struct DragGhost;
 
@@ -1248,7 +1260,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        MIN_HEIGHT, MIN_WIDTH, NotesDialog, NotesDialogEvent, copied_images, file_label, text_files,
+        EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, MARGIN, MIN_HEIGHT, MIN_WIDTH, NotesDialog,
+        NotesDialogEvent, ResizeStart, copied_images, file_label, resized, text_files,
     };
     use gpui_kit::{
         Bounds, ClipboardEntry, ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton,
@@ -1903,6 +1916,73 @@ mod tests {
         );
     }
 
+    /// The left and top limits are the frame's own margin, not the
+    /// window's: the frame offset from the origin, dragging the left and
+    /// top handles far out leaves them at the frame's margin and keeps the
+    /// right and bottom edges where they were.
+    #[test]
+    fn resizing_out_keeps_the_frame_margin_on_every_side() {
+        let frame = Bounds {
+            origin: point(px(48.), px(40.)),
+            size: size(px(800.), px(600.)),
+        };
+        let start = ResizeStart {
+            press: point(px(0.), px(0.)),
+            bounds: Bounds {
+                origin: point(px(400.), px(100.)),
+                size: size(px(560.), px(300.)),
+            },
+            edges: EDGE_LEFT | EDGE_TOP,
+            offset: point(px(0.), px(0.)),
+        };
+        let out = resized(&start, point(px(-500.), px(-500.)), frame);
+        assert_eq!(out.left(), frame.left() + px(MARGIN), "{out:?}");
+        assert_eq!(out.top(), frame.top() + px(MARGIN), "{out:?}");
+        assert_eq!(
+            (out.right(), out.bottom()),
+            (start.bounds.right(), start.bounds.bottom()),
+            "{out:?}"
+        );
+        let start = ResizeStart {
+            edges: EDGE_RIGHT | EDGE_BOTTOM,
+            ..start
+        };
+        let out = resized(&start, point(px(500.), px(500.)), frame);
+        assert_eq!(out.right(), frame.right() - px(MARGIN), "{out:?}");
+        assert_eq!(out.bottom(), frame.bottom() - px(MARGIN), "{out:?}");
+        assert_eq!(
+            (out.left(), out.top()),
+            (start.bounds.left(), start.bounds.top()),
+            "{out:?}"
+        );
+    }
+
+    /// A window shrunk under the dialog gets it redrawn at once: the panel
+    /// and its Save and Cancel stay inside, with nothing else changed.
+    #[gpui::test]
+    fn a_shrunken_window_keeps_the_dialog_and_its_footer_inside_unasked(cx: &mut TestAppContext) {
+        let (_view, _events, cx) = open("text", vec![png(1)], vec![], cx);
+        let before = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(
+            before.size.height > px(240.),
+            "taller than the window to come: {before:?}"
+        );
+        cx.simulate_resize(size(px(1024.), px(260.)));
+        cx.run_until_parked();
+        let window = bounds(cx, "projects-notes").unwrap();
+        let panel = bounds(cx, "projects-notes-panel").unwrap();
+        assert!(
+            panel.top() >= px(0.) && panel.bottom() <= window.bottom(),
+            "the panel {panel:?} stays inside the shrunken window {window:?}"
+        );
+        for selector in ["projects-notes-save", "projects-notes-cancel"] {
+            let button = bounds(cx, selector).unwrap();
+            assert!(
+                button.bottom() <= window.bottom(),
+                "{selector} {button:?} stays inside the shrunken window {window:?}"
+            );
+        }
+    }
     #[gpui::test]
     fn a_corrupt_png_is_skipped_and_a_valid_one_in_the_same_paste_is_added(
         cx: &mut TestAppContext,
