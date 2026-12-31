@@ -1730,6 +1730,9 @@ impl Render for ProjectsView {
         if self.store.is_none() {
             return v_flex()
                 .debug_selector(|| "projects-unavailable".into())
+                // A drawn element with the pane's focus, so the keyboard
+                // lands on it and not on nothing.
+                .track_focus(&self.focus)
                 .size_full()
                 .min_h_0()
                 .p_4()

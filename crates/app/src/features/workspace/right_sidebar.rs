@@ -1939,7 +1939,7 @@ mod projects_dock_tests {
     use gpui_kit::{Entity, Pixels, VisualTestContext, px};
 
     use super::super::{
-        FocusProjects, Invisible, LayoutTool, Overlay, Space, Workspace,
+        FocusFiles, FocusProjects, Invisible, LayoutTool, Overlay, Space, Workspace,
         render::tests::drawn_workspaces, tab_panel::tests::space_with,
     };
     use crate::features::projects::notes_dialog::NotesDialog;
@@ -2437,6 +2437,45 @@ mod projects_dock_tests {
         assert_eq!(root, None);
     }
 
+    /// The Projects shortcut with no workspace puts the keyboard on the
+    /// unavailable pane, a drawn element: the shortcut after it still runs.
+    #[gpui_kit::test]
+    fn the_projects_shortcut_without_a_workspace_keeps_the_shortcuts_running(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = drawn_workspaces(cx, Vec::new(), 0, 1280., 1.);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-shift-j", FocusProjects, None),
+                gpui::KeyBinding::new("cmd-shift-b", FocusFiles, None),
+            ]);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                ws.ensure_sidebar_projects(window, cx);
+                ws.focus_active(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let tool =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, cx| ws.active_right_tool(cx));
+        cx.simulate_keystrokes("cmd-shift-j");
+        cx.run_until_parked();
+        assert_eq!(
+            tool(&mut cx),
+            LayoutTool::Projects,
+            "the Projects shortcut ran"
+        );
+        cx.simulate_keystrokes("cmd-shift-b");
+        cx.run_until_parked();
+        assert_eq!(
+            tool(&mut cx),
+            LayoutTool::Files,
+            "the Files shortcut ran after it"
+        );
+    }
+
     /// The Files tree is hidden whenever the dock's tool is Projects, also
     /// before the Projects pane is built (a restored dock at startup), so it
     /// doesn't keep polling behind it.
@@ -2479,8 +2518,8 @@ mod projects_dock_tests {
         let tool = workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx));
         assert_eq!(tool, LayoutTool::Projects);
         cx.update(|window, cx| {
-            let pane = workspace
-                .read_with(cx, |ws, _| ws.sidebar_projects.as_ref().unwrap().0.clone());
+            let pane =
+                workspace.read_with(cx, |ws, _| ws.sidebar_projects.as_ref().unwrap().0.clone());
             assert!(
                 pane.read(cx).focus_handle().is_focused(window),
                 "the tree has the keyboard"
