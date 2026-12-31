@@ -11,6 +11,7 @@ use pi_rpc::remote::RemoteSession;
 use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
+use super::message::Message;
 use super::view;
 use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
@@ -126,12 +127,17 @@ pub(super) struct Backend {
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
     /// Sent once the backend is up (`--prompt`).
-    pub(super) pending_prompt: Option<String>,
+    pub(super) pending_prompt: Option<Message>,
+    /// The conversation it is for ([`super::SessionView::conversation`]).
+    pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// This computer's server was asked to run its agent, and hasn't said in
+    /// which session yet ([`super::SessionView::opening_here`]).
+    pub(super) opening: bool,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -179,9 +185,11 @@ impl Backend {
             after_setup: false,
             version: None,
             stderr: VecDeque::new(),
-            pending_prompt: prompt,
+            pending_prompt: prompt.map(Message::from),
+            prompt_for: 0,
             pending_session: None,
             launching_session: None,
+            opening: false,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,
@@ -209,6 +217,12 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// Whether both are the same model, whatever else a catalog read again
+    /// says of it.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.id == other.id
+    }
+
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?;
         if id == "unknown" {
@@ -267,6 +281,22 @@ impl Provisional {
     }
 }
 
+/// The agent reading its `models.json` again for the model picker: it
+/// answers `get_available_models` from what it last read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ModelsReload {
+    #[default]
+    Idle,
+    /// The picker opened; asked once the agent can take it.
+    Wanted,
+    /// `again`: the picker opened once more since, maybe after the agent had
+    /// read the file.
+    Asked {
+        ticket: desktop::reads::ReadTicket,
+        again: bool,
+    },
+}
+
 /// The session's model, the ones it can switch to, and its thinking level.
 pub(super) struct Models {
     pub(super) current: Option<ModelInfo>,
@@ -277,6 +307,7 @@ pub(super) struct Models {
     pub(super) available: Vec<ModelInfo>,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
+    pub(super) reload: ModelsReload,
     /// Bumped whenever `available` is replaced or the default changes.
     pub(super) rev: u64,
     pub(super) thinking: String,
@@ -293,6 +324,7 @@ impl Default for Models {
             default: None,
             available: Vec::new(),
             loaded: false,
+            reload: ModelsReload::Idle,
             rev: 0,
             thinking: "off".into(),
             thinking_levels: DEFAULT_THINKING_LEVELS
@@ -723,6 +755,8 @@ pub(in crate::features::session) mod desktop {
         /// rewritten from one.
         covered: Option<u64>,
         step: Step,
+        /// The last probe ended with no answer: nothing asks again by itself.
+        gave_up: bool,
         /// Bumped per request, so an old timer cannot abandon a newer one.
         generation: u64,
         /// A gap arrived while a permission request was in flight: one
@@ -768,6 +802,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot: None,
                 covered: None,
                 step: Step::Idle,
+                gave_up: false,
                 generation: 0,
                 pending_resync: false,
                 supervision: supervision::Agents::default(),
@@ -795,6 +830,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot = None;
             self.covered = None;
             self.step = Step::Idle;
+            self.gave_up = false;
             self.generation += 1;
             self.pending_resync = false;
             self.supervision.reset();
@@ -822,6 +858,7 @@ pub(in crate::features::session) mod desktop {
                 // Already probing, ready, or known unusable on this backend.
                 return Applied::default();
             }
+            self.gave_up = false;
             if !registered {
                 self.step = Step::Unavailable;
                 self.missing_extension = true;
@@ -834,6 +871,17 @@ pub(in crate::features::session) mod desktop {
                 sends: self.issue(DesktopMethod::Capabilities, Step::Capabilities),
                 report: None,
             }
+        }
+
+        /// Pi refused to list its commands: whether the extension is there won't
+        /// be known, so it isn't asked.
+        pub(in crate::features::session) fn not_listed(&mut self) {
+            self.gave_up = self.step == Step::Idle;
+        }
+
+        /// Whether what this backend offers is unknown and stays so.
+        pub(in crate::features::session) fn gave_up(&self) -> bool {
+            self.gave_up && self.step == Step::Idle && self.capabilities.is_none()
         }
 
         /// Pi answered the outer `prompt`. Only `handled` means the request was
@@ -963,14 +1011,18 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::VoiceInstall)
                     | Some(DesktopMethod::VoiceStart)
                     | Some(DesktopMethod::VoiceStop)
-                    | Some(DesktopMethod::VoiceCancel) => Applied::default(),
+                    | Some(DesktopMethod::VoiceCancel)
+                    | Some(DesktopMethod::VoiceSettings)
+                    | Some(DesktopMethod::VoiceSetSettings)
+                    | Some(DesktopMethod::VoiceTestStart)
+                    | Some(DesktopMethod::VoiceTestStop) => Applied::default(),
                     None => Applied::default(),
                 },
                 Ok(Some(DesktopRecord::Event(event))) => {
                     self.covered = Some(event.seq);
                     self.sections.apply_event(&event);
-                    // `telemetry_changed` belongs to the reads slice, which
-                    // stores the policy its screen re-renders from.
+                    // `telemetry_changed` and `voice_microphone` belong to the
+                    // reads slice, which keeps what their screens re-render from.
                     self.reads.apply_event(&event);
                     Applied::default()
                 }
@@ -1433,6 +1485,14 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        /// Whether a read queued now goes out at once.
+        pub(in crate::features::session) fn reads_free(&self) -> bool {
+            self.step == Step::Ready
+                && !self.pending_resync
+                && self.session.pending().is_none()
+                && self.reads.is_idle()
+        }
+
         /// Queue a read; [`Self::reads_pump`] sends it.
         pub(in crate::features::session) fn reads_enqueue(
             &mut self,
@@ -1451,6 +1511,16 @@ pub(in crate::features::session) mod desktop {
                 return reads::Applied::default();
             }
             self.reads.pump(&mut self.session)
+        }
+
+        /// The session a switch asked for and not answered yet goes to.
+        pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+            self.reads.switching()
+        }
+
+        /// Withdraw the switches not sent yet.
+        pub(in crate::features::session) fn drop_switches(&mut self) {
+            self.reads.drop_switches();
         }
 
         /// The delay after a `session_switching` answer is over.
@@ -1546,6 +1616,13 @@ pub(in crate::features::session) mod desktop {
             &mut self,
         ) -> Option<pi_rpc::desktop_rpc::Telemetry> {
             self.reads.take_telemetry_event()
+        }
+
+        /// The last pushed `voice_microphone` state, once, if one arrived.
+        pub(in crate::features::session) fn take_voice_microphone_event(
+            &mut self,
+        ) -> Option<pi_rpc::desktop_rpc::VoiceMicrophoneUpdate> {
+            self.reads.take_voice_microphone_event()
         }
 
         /// Gentle Shell's session sections, as the last reads and events left
@@ -1828,6 +1905,7 @@ pub(in crate::features::session) mod desktop {
         fn abandon(&mut self) {
             self.session.abandon();
             self.step = Step::Idle;
+            self.gave_up = true;
             self.generation += 1;
             // Nothing pumps the config or read queues until the channel is
             // probed again, so their waiting tickets are answered now.

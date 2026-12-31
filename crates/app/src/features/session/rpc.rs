@@ -6,13 +6,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gentle_core::message_queue::QueuedMessage;
 use gentle_core::skill_source::SkillSource;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
-use pi_rpc::desktop_rpc::{ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry};
+use pi_rpc::desktop_rpc::{
+    ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry, VoiceMicrophoneUpdate,
+};
+use pi_rpc::remote::RequestTooLarge;
 use serde_json::{Value, json};
 
+use super::command_center::Refused;
+use super::held::unanswered;
+use super::message::Message;
 use super::state::desktop::config::Applied as ConfigApplied;
 use super::state::desktop::design::Applied as DesignApplied;
 use super::state::desktop::output::Applied as OutputApplied;
@@ -29,7 +36,7 @@ use crate::features::profiles::{
 };
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
-use gentle_core::voice::VoicePhase;
+use gentle_core::voice::{VoiceError, VoicePhase};
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -102,6 +109,21 @@ fn queued_text(data: &Value) -> String {
         .map(|message| message.text)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// How often Pi is asked whether it is still in a turn the tab has not seen.
+pub(super) const UNSEEN_TURN_CHECK: Duration = Duration::from_secs(2);
+
+/// What a prompt does about the turn the agent may be in.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    /// One runs: it steers it.
+    Running,
+    /// None seems to run. Pi may be in one it has not told of yet (it
+    /// compacts first, or an extension prepares it): then it steers that one.
+    NoneSeen,
+    /// It starts one, or Pi refuses it.
+    New,
 }
 
 impl SessionView {
@@ -188,6 +210,22 @@ impl SessionView {
         let unknown =
             self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
         (!unknown).then(|| format!("{error:#}"))
+    }
+
+    /// [`Self::refusal`] of one from outside, for who sent it. One too large
+    /// never went to the agent.
+    pub(super) fn refused(&self, result: &Result<Value>, cx: &App) -> Option<Refused> {
+        if result.as_ref().is_err_and(|e| e.is::<RequestTooLarge>()) {
+            let why = language::text(cx, "command_center.refused.too_large");
+            return Some(Refused::Unfit(why));
+        }
+        self.refusal(result).map(Refused::Agent)
+    }
+
+    /// The last `voice_microphone` state the backend pushed, once, if one
+    /// arrived: the Dictation page follows it.
+    pub(crate) fn take_voice_microphone_event(&mut self) -> Option<VoiceMicrophoneUpdate> {
+        self.desktop.take_voice_microphone_event()
     }
 
     /// The response data, or `None` with the error shown in the conversation.
@@ -314,6 +352,7 @@ impl SessionView {
             self.set_model_default(default, cx);
         }
         self.sync_reads(cx);
+        self.sync_models_reload(cx);
     }
 
     /// Send what an output read decided. Its failures show where the output
@@ -433,29 +472,57 @@ impl SessionView {
     /// live partial into the draft's provisional region, and commit the
     /// one-shot transcript over that region. A send the user asked for while
     /// recording submits once the commit lands; an empty or failed outcome
-    /// removes the provisional, keeps the draft and never submits.
+    /// never submits. No speech removes the provisional; any other failure
+    /// keeps the text already recognized.
     pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
-        if let Some(report) = applied.report {
+        let report = applied.report.map(|report| {
             let words = desktop::voice::Words::read(cx);
-            self.transcript
-                .notice(NoticeLevel::Warning, report.message(&words));
+            report.message(&words)
+        });
+        if let Some(report) = report.clone().filter(|_| !self.voice_lent) {
+            self.transcript.notice(NoticeLevel::Warning, report);
         }
+        let asks = !applied.sends.is_empty();
         self.send_desktop(applied.sends, cx);
         // A gap seen while the voice request was in flight is due now that
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        if self.voice_lent && asks {
+            // What only goes out tells nothing yet.
+            cx.notify();
+            return;
+        }
+        if self.voice_lent {
+            let error = applied.error.map(super::voice::error_key);
+            cx.emit(SessionEvent::Dictated(super::voice::Dictated {
+                report,
+                keeps: applied
+                    .error
+                    .is_some_and(|error| error != VoiceError::NoSpeech),
+                error: error.map(|error| language::text(cx, error)),
+                partial: applied.partial,
+                transcript: applied.transcript,
+                over: self.desktop.voice().machine().phase() == VoicePhase::Idle,
+            }));
+            cx.notify();
+            return;
+        }
         if let Some(code) = applied.error {
             let message = language::text(cx, super::voice::error_key(code));
             self.toast(Notification::warning(message), cx);
-            // A failed outcome never submits: the provisional leaves and the
-            // user's draft stays as it was.
-            if self.voice_send_pending || self.voice_provisional.is_some() {
-                self.voice_send_pending = false;
-                self.in_window(cx, |this, window, cx| {
+            // A failed outcome never submits.
+            self.voice_send_pending = false;
+            let idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
+            self.in_window(cx, move |this, window, cx| {
+                if code == VoiceError::NoSpeech {
                     this.voice_remove_provisional(window, cx);
-                });
-            }
+                } else if idle {
+                    // The recording is over: what was recognized is all
+                    // there will be, and it is the user's now.
+                    this.voice_detach();
+                }
+            });
         }
         if let Some(partial) = applied.partial {
             self.in_window(cx, move |this, window, cx| {
@@ -478,7 +545,7 @@ impl SessionView {
                 }
             });
         } else if self.desktop.voice().machine().phase() == VoicePhase::Idle
-            && self.voice_provisional.is_some()
+            && !self.voice_provisional.is_none()
         {
             // Recording ended without a delivery (a cancel, a failure, a
             // reset): the provisional leaves with it.
@@ -898,7 +965,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
@@ -988,7 +1059,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
             }
@@ -1018,6 +1093,10 @@ impl SessionView {
             // Read before the result is consumed: a failed listing leaves the
             // channel closed, and `report` puts that error in the conversation.
             let registered = discovers_desktop(&result);
+            // With its connection or its process gone, the next one lists them.
+            if this.refusal(&result).is_some() {
+                this.desktop.not_listed();
+            }
             if let Some(data) = this.report(result) {
                 this.commands = parse_commands(&data);
                 // Where each skill lives: `SKILL.md`, or its folder.
@@ -1067,16 +1146,17 @@ impl SessionView {
         self.request(
             json!({"type": "get_available_models"}),
             cx,
-            |this, result, _| {
+            |this, result, cx| {
                 this.models.loaded = true;
                 this.models.rev += 1;
                 if let Some(data) = this.report(result) {
-                    this.models.available = data["models"]
+                    let available = data["models"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
+                    this.offer_models(available, cx);
                 }
             },
         );
@@ -1100,15 +1180,20 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
+            let up = result.is_ok() || this.refusal(&result).is_some();
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+            }
+            // One with images waited for its model.
+            if up && !this.awaiting_workspace_snapshot && !this.reconnecting {
+                this.run_pending_prompt(cx);
             }
         });
         self.refresh_models(cx);
@@ -1196,6 +1281,7 @@ impl SessionView {
         {
             return;
         }
+        self.shown_attachment = snapshot["attachment"].as_u64();
         self.reconnecting = false;
         self.waking = None;
         // Image fetches sent before it may have been lost on the way.
@@ -1214,14 +1300,14 @@ impl SessionView {
         let preloaded = !starting
             && matches!(&self.backend.preload,
                 Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
-        let continues = preloaded
-            || !self.transcript.items.is_empty()
-                && all
-                    .zip(self.remote_shown)
-                    .is_some_and(|(messages, (count, key))| {
-                        messages.len() >= count
-                            && conversation_key(session, omitted, &messages[..count]) == key
-                    });
+        // It starts where the previous snapshot did, with its messages.
+        let same_start = all
+            .zip(self.remote_shown)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let continues = preloaded || !self.transcript.items.is_empty() && same_start;
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
             (
@@ -1229,7 +1315,33 @@ impl SessionView {
                 conversation_key(session, omitted, &messages[..count]),
             )
         });
-        let mut in_flight = None;
+        // Another session than the one shown tells nothing of what waited there
+        // for a turn not seen yet, and has a queue of its own.
+        let was = self.identity.session_id();
+        if was
+            .zip(session.as_str())
+            .is_some_and(|(was, now)| was != now)
+        {
+            let left = self.hold_unseen_queue();
+            self.give_back_ids(&left, cx);
+        }
+        // What waited for a turn not seen yet, and how many times the
+        // conversation said each: the snapshot may have it. Not known unless
+        // the tab showed its live end, read, from where the snapshot starts:
+        // an equal message from before would pass for it.
+        let known = same_start && self.conversation_read && !self.history.is_detached();
+        let unseen = self.live.unseen.is_some().then(|| {
+            let queue = std::mem::take(&mut self.activity.queue);
+            let count = |row: QueuedMessage| (known.then(|| self.times_shown(&row.text)), row);
+            queue.into_iter().map(count).collect::<Vec<_>>()
+        });
+        // A prompt still in flight, and how many times in a row the user had
+        // said it already: the snapshot may have it, and its reply.
+        let in_flight = self.live.pending.take().map(|prompt| {
+            let items = &self.transcript.items;
+            let said = prompt.said_last(&items[..prompt.base().min(items.len())]).0;
+            (prompt, said)
+        });
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
@@ -1238,10 +1350,8 @@ impl SessionView {
                 self.unseed_history(file);
             }
             // A command still in flight is answered after the snapshot (the
-            // agent that woke for it): its output still goes to its card. So
-            // is a prompt, whose turn is still to start.
+            // agent that woke for it): its output still goes to its card.
             let capture = self.capture.take();
-            in_flight = self.live.pending.take();
             self.reset_conversation();
             self.capture = capture;
         }
@@ -1290,8 +1400,19 @@ impl SessionView {
         } else {
             self.transcript.running = false;
         }
-        if let Some(prompt) = in_flight {
-            self.live.await_again(prompt, self.transcript.items.len());
+        self.interrupted = snapshot["interrupted"] == true;
+        if let Some((prompt, said)) = in_flight {
+            let items = &self.transcript.items;
+            let (times, last) = prompt.said_last(items);
+            let has = last.filter(|_| times > said);
+            // In the same conversation Pi may have it in other words (a prompt
+            // template): it is still past what there was.
+            let base = match starting || continues {
+                true => prompt.base().min(items.len()),
+                false => items.len(),
+            };
+            self.live
+                .await_again(prompt, has.unwrap_or(base), has.is_some());
         }
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the
@@ -1302,11 +1423,42 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.refresh_stats(cx);
+        self.conversation_read = true;
+        // Before a message that waits goes, or its turn would take them.
+        if let Some(waited) = unseen {
+            self.unseen_after_snapshot(waited, cx);
+        }
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
         } else {
             self.run_pending_prompt(cx);
+        }
+        self.settle_held(cx);
+    }
+
+    /// A snapshot came in a turn not seen yet. The messages that `waited` for
+    /// it, each with the times the conversation said it before if known, are
+    /// those it does not surely show now.
+    fn unseen_after_snapshot(
+        &mut self,
+        waited: Vec<(Option<usize>, QueuedMessage)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut left: Vec<QueuedMessage> = Vec::new();
+        let mut arrived: Vec<String> = Vec::new();
+        for (before, row) in waited {
+            let counted = arrived.iter().filter(|text| **text == row.text).count();
+            if before.is_some_and(|before| self.times_shown(&row.text) > before + counted) {
+                arrived.push(row.text);
+            } else {
+                left.push(row);
+            }
+        }
+        if self.transcript.running {
+            self.activity.queue = left;
+        } else {
+            self.unseen_turn_over(left, true, cx);
         }
     }
 
@@ -1351,6 +1503,7 @@ impl SessionView {
     /// frame). Another one, or none, replaces it, and the prompt history and
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
+        self.conversation_read = true;
         match shown {
             Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {
@@ -1549,9 +1702,10 @@ impl SessionView {
 
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
     /// response then settles the card), the turn with `abort` (the activity
-    /// line reads "stopping…" until it ends). Messages queued for the turn
-    /// come out of the queue and wait in the composer, unsent, ahead of the
-    /// draft, as Pi's own Esc puts them back.
+    /// line reads "stopping…" until it ends or the stop fails, and a message
+    /// from outside waits for it). Messages queued for the turn come out of
+    /// the queue and wait in the composer, unsent, ahead of the draft, as Pi's
+    /// own Esc puts them back.
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
         self.stop_then(false, cx);
     }
@@ -1572,24 +1726,54 @@ impl SessionView {
             self.live.stopping = self.turn_since();
             cx.notify();
             // Pi's Esc: take the queued messages out first so abort does not
-            // resume them. A failed clear leaves them queued: abort resumes
-            // them then, so nothing is lost.
+            // resume them. A refused clear leaves them queued: abort resumes
+            // them then, so nothing is lost. One whose answer got lost may
+            // have taken them out: the rows shown are the only copy.
+            let shown = self.activity.queue.clone();
+            let rows = self.hold_queue(&shown);
             self.request(
                 json!({"type": "clear_queue"}),
                 cx,
                 move |this, result, cx| {
+                    if result.as_ref().is_err_and(unanswered) {
+                        this.lose(&rows, cx);
+                    } else {
+                        this.release(&rows);
+                    }
                     let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
+                    // Out of the queue, they are nowhere else until `abort`
+                    // answers.
+                    let held = (!queued.is_empty())
+                        .then(|| this.hold(&queued, Message::only_words(&queued)));
                     this.request(json!({"type": "abort"}), cx, move |this, result, cx| {
+                        // Without a connection a message waits for the next one.
+                        let up = result.is_ok() || this.refusal(&result).is_some();
                         let stopped = this.report(result).is_some();
-                        if queued.is_empty() {
-                            return;
-                        }
-                        if stopped && send_queued {
+                        let turn = this.live.stopping.take();
+                        if stopped && turn.is_some() && turn == this.turn_since() {
                             // Pi answers `abort` once its turn has ended, maybe
-                            // before this tab has seen that turn end: a new
-                            // prompt, never a steer.
-                            this.send_prompt_as(queued, Vec::new(), false, cx);
-                        } else {
+                            // before this tab has seen that turn end: what goes
+                            // now is a new prompt, never a steer.
+                            this.live_transcript().running = false;
+                            this.transcript.running = false;
+                            if this.live.unseen.is_some() {
+                                // The stop took the queue out already.
+                                this.unseen_turn_over(Vec::new(), false, cx);
+                            }
+                            this.live.reply_failed();
+                            this.sync_view(cx);
+                        }
+                        if let Some(held) = held {
+                            this.release(&[held]);
+                        }
+                        // A restart that waited for the turn would end the
+                        // one these start: they wait in the composer, and one
+                        // from outside for the new agent.
+                        let restarts = this.restart_due();
+                        if stopped && send_queued && !restarts && !queued.is_empty() {
+                            let draft = Message::only_words(&queued);
+                            this.send_prompt_as(queued, draft, Turn::New, cx);
+                        } else if !queued.is_empty() {
                             // Not asked to send them, or the turn may still run
                             // and a send could steer it: the messages wait in
                             // the composer, unsent, ahead of the draft.
@@ -1597,27 +1781,24 @@ impl SessionView {
                                 this.put_ahead_of_draft(&queued, window, cx);
                             });
                         }
+                        if up
+                            && !restarts
+                            && !this.awaiting_workspace_snapshot
+                            && !this.reconnecting
+                        {
+                            this.run_pending_prompt(cx);
+                        }
                     });
                 },
             );
         }
     }
 
-    /// Put `text` in the composer ahead of the draft, a blank line apart,
-    /// with the cursor at the end. Pi hands queued text back without its
-    /// images: an `[Image #N]` in it shows as `🖼 #N`, so it is not taken
-    /// for the draft's own image.
+    /// Put `text` in the composer ahead of the draft. Pi hands queued text
+    /// back without its images: an `[Image #N]` in it shows as `🖼 #N`, so it
+    /// is not taken for the draft's own image.
     fn put_ahead_of_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = attachments::chip_text(text);
-        let draft = self.composer.read(cx).value().to_string();
-        let text = [text.as_str(), draft.as_str()]
-            .into_iter()
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let end = text.len();
-        self.set_composer_text(text, end, window, cx);
-        cx.notify();
+        self.put_ahead(Message::only_words(text), window, cx);
     }
 
     /// Edit the queued message `target` (as its row showed it) without
@@ -1626,15 +1807,16 @@ impl SessionView {
     /// ahead of the draft, and the others are queued again in their order
     /// and queue. One delivered meanwhile is not invented; once the turn has
     /// ended, every returned text waits in the composer instead. Pi returns
-    /// texts only: images queued with them are lost. A failed clear leaves
-    /// the queue as it was. Enter sends nothing until the answer, so nothing
-    /// lands ahead of the messages queued again.
+    /// texts only: images queued with them are lost. A refused clear leaves
+    /// the queue as it was; one whose answer got lost gives the rows' texts
+    /// back once the conversation is. Enter sends nothing until the answer,
+    /// so nothing lands ahead of the messages queued again; a message from
+    /// outside that waited meanwhile goes behind them.
     pub(super) fn edit_queued(
         &mut self,
         target: gentle_core::message_queue::EditTarget,
         cx: &mut Context<Self>,
     ) {
-        use gentle_core::message_queue::{parse, split_for_edit};
         let Some(link) = self.link() else {
             return;
         };
@@ -1645,41 +1827,65 @@ impl SessionView {
         // The rows go at once, so a second click can't clear the queue
         // again before the first answer; they come back if the clear fails.
         let shown = std::mem::take(&mut self.activity.queue);
+        let rows = self.hold_queue(&shown);
         cx.notify();
         self.request(
             json!({"type": "clear_queue"}),
             cx,
             move |this, result, cx| {
                 this.activity.editing = None;
-                let Some(data) = this.report(result) else {
-                    // Not after the turn ended: those rows would be stale.
-                    if this.activity.queue.is_empty() && this.transcript.running {
-                        this.activity.queue = shown;
-                        cx.notify();
-                    }
-                    return;
-                };
-                // A stop on its way ends the turn: re-sent messages would
-                // outlive it, so they wait in the composer like a stop's.
-                let running = this.transcript.running && this.live.stopping.is_none();
-                let edit = split_for_edit(&parse(&data), &target, running);
-                for message in edit.requeue {
-                    this.requeue(message, cx);
-                }
-                if !edit.found {
-                    let gone = language::text(cx, "session.activity.queued_gone");
-                    this.toast(Notification::info(gone), cx);
-                }
-                if edit.composer.is_empty() {
+                if result.as_ref().is_err_and(unanswered) {
+                    // One from outside goes on waiting, for the next connection.
+                    this.lose(&rows, cx);
+                    this.report(result);
                     return;
                 }
-                let text = edit.composer.join("\n\n");
-                this.in_window(cx, move |this, window, cx| {
-                    this.put_ahead_of_draft(&text, window, cx);
-                    this.focus_composer(window, cx);
-                });
+                this.release(&rows);
+                this.queue_cleared(result, target, shown, cx);
+                if !this.awaiting_workspace_snapshot && !this.reconnecting {
+                    this.run_pending_prompt(cx);
+                }
             },
         );
+    }
+
+    /// The answer to [`Self::edit_queued`]'s `clear_queue`; `shown` are the
+    /// rows it took away.
+    fn queue_cleared(
+        &mut self,
+        result: Result<Value>,
+        target: gentle_core::message_queue::EditTarget,
+        shown: Vec<gentle_core::message_queue::QueuedMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::message_queue::{parse, split_for_edit};
+        let Some(data) = self.report(result) else {
+            // Not after the turn ended: those rows would be stale.
+            if self.activity.queue.is_empty() && self.in_turn() {
+                self.activity.queue = shown;
+                cx.notify();
+            }
+            return;
+        };
+        // A stop on its way ends the turn: re-sent messages would
+        // outlive it, so they wait in the composer like a stop's.
+        let running = self.in_turn() && self.live.stopping.is_none();
+        let edit = split_for_edit(&parse(&data), &target, running);
+        for message in edit.requeue {
+            self.requeue(message, cx);
+        }
+        if !edit.found {
+            let gone = language::text(cx, "session.activity.queued_gone");
+            self.toast(Notification::info(gone), cx);
+        }
+        if edit.composer.is_empty() {
+            return;
+        }
+        let text = edit.composer.join("\n\n");
+        self.in_window(cx, move |this, window, cx| {
+            this.put_ahead_of_draft(&text, window, cx);
+            this.focus_composer(window, cx);
+        });
     }
 
     /// Whether an edit of a queued message waits for this backend's
@@ -1695,7 +1901,7 @@ impl SessionView {
     /// Queue `message` again behind the running turn: steering as the
     /// steering with `steer`, a follow-up with `follow_up`. Neither starts a
     /// turn; one refused (the turn ended meanwhile) waits in the composer
-    /// instead of being lost.
+    /// instead of being lost, and one lost on its way goes by `held.rs`.
     fn requeue(
         &mut self,
         message: gentle_core::message_queue::QueuedMessage,
@@ -1707,13 +1913,10 @@ impl SessionView {
             QueueKind::FollowUp => "follow_up",
         };
         let text = message.text;
+        let held = self.hold(&text, Message::only_words(&text));
         let command = json!({"type": kind, "message": text});
         self.request(command, cx, move |this, result, cx| {
-            if this.report(result).is_none() {
-                this.in_window(cx, move |this, window, cx| {
-                    this.put_ahead_of_draft(&text, window, cx);
-                });
-            }
+            this.held_answered(held, result, cx);
         });
     }
 
@@ -1735,36 +1938,48 @@ impl SessionView {
 
     /// RPC `switch_session` to a saved conversation.
     pub fn open_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let same = self.session_file().as_ref() == Some(&path);
+        let shown = self.backend.pending_session.as_ref();
+        let same = shown.or(self.session_file.as_ref()) == Some(&path);
         let command = json!({"type": "switch_session", "sessionPath": path});
-        self.switch(command, same, cx, move |this, switched, _| {
-            if this.backend.pending_session.as_ref() == Some(&path) {
+        let target = path.clone();
+        let asked = self.switch(command, same, cx, move |this, switched, cx| {
+            let resumes = this.backend.pending_session.as_ref() == Some(&path);
+            if resumes {
                 this.backend.pending_session = None;
             }
             if switched {
                 this.session_file = Some(path);
+            } else if resumes {
+                // It waited for the session that isn't resumed.
+                this.give_back_moved(cx);
             }
         });
+        if let Some(asked) = asked {
+            self.opening = Some((asked, target));
+        }
     }
 
     /// Ask the backend for another conversation (`same`: for the one shown)
     /// with `command`; `then` learns whether it happened. The conversation and
     /// the channel start over on the one it reports. Without a backend nothing
-    /// is sent, so there is no switch to wait for either.
+    /// is sent, so there is no switch to wait for either. The number it has
+    /// while it waits for its answer ([`identity::Identity::ask`]).
     fn switch(
         &mut self,
         command: Value,
         same: bool,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
-    ) {
+    ) -> Option<u64> {
         if self.fork_pending {
             self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
+            return None;
         }
-        if self.link().is_none() {
-            return;
-        }
+        // What is asked now counts, not the conversation picked before it: one
+        // its Shell was already asked for comes first, and is left.
+        self.awaited = None;
+        self.desktop.drop_switches();
+        self.link()?;
         let asked = self.identity.ask(same);
         self.request(command, cx, move |this, result, cx| {
             let switched = this
@@ -1773,11 +1988,14 @@ impl SessionView {
             this.identity.answered(asked, switched);
             then(this, switched, cx);
             if switched {
+                let left = this.hold_unseen_queue();
+                this.give_back_ids(&left, cx);
                 this.reset_conversation();
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
             }
         });
+        Some(asked)
     }
 
     /// Send a model or thinking-level command for a window-level screen;
@@ -1792,17 +2010,35 @@ impl SessionView {
 
     /// RPC `set_session_name`; the tab title follows.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        self.rename_answered(name, cx);
+    }
+
+    /// [`Self::rename`], and what the agent answers: named, or why not. The
+    /// channel closes without an answer when nothing was asked, or the agent
+    /// or the tab went before it answered. An answer is sent while this tab
+    /// is being updated: whoever waits for it reads it in a task of its own.
+    pub(crate) fn rename_answered(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Result<(), String>> {
+        let (answer, answered) = async_channel::bounded(1);
         let name = name.trim().to_string();
         if name.is_empty() {
-            return;
+            return answered;
         }
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            let refusal = this.refusal(&result);
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
+                let _ = answer.try_send(Ok(()));
+            } else if let Some(why) = refusal {
+                let _ = answer.try_send(Err(why));
             }
         });
+        answered
     }
 
     /// The first prompt of a conversation without a name: ask the tab's
@@ -1941,29 +2177,34 @@ impl SessionView {
     }
 
     pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_prompt_with(text, Vec::new(), cx);
+        let draft = Message::only_words(&text);
+        self.send_prompt_with(text, draft, cx);
     }
 
-    /// RPC `prompt`, or `steer` mid-turn, with `images`.
+    /// RPC `prompt`, which steers mid-turn, with the images of `draft`, which
+    /// `text` was written from: it comes back if the agent does not take it.
     pub(super) fn send_prompt_with(
         &mut self,
         text: String,
-        images: Vec<attachments::Attachment>,
+        draft: Message,
         cx: &mut Context<Self>,
     ) {
-        let steer = self.transcript.running;
-        self.send_prompt_as(text, images, steer, cx);
+        // Pi refuses a second prompt while it takes one: a message from outside
+        // that comes right behind another steers its turn.
+        let running = self.transcript.running || (self.from_outside.is_some() && self.busy());
+        let turn = if running {
+            Turn::Running
+        } else {
+            Turn::NoneSeen
+        };
+        self.send_prompt_as(text, draft, turn, cx);
     }
 
-    /// RPC `prompt` with `images`, steering the running turn when `steer`.
-    fn send_prompt_as(
-        &mut self,
-        text: String,
-        images: Vec<attachments::Attachment>,
-        steer: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let command = attachments::prompt_command(&text, &images, steer);
+    /// [`Self::send_prompt_with`], by the `turn` the agent is in.
+    fn send_prompt_as(&mut self, text: String, draft: Message, turn: Turn, cx: &mut Context<Self>) {
+        let images = draft.attached.images.clone();
+        let held = self.hold(&text, draft);
+        let command = attachments::prompt_command(&text, &images, turn != Turn::New);
         for image in &images {
             self.image_cache.insert(image);
         }
@@ -1971,7 +2212,7 @@ impl SessionView {
         // in flight (`busy`) only decides if its echo may be confirmed as a
         // skill invocation: with another prompt pending, its position is not
         // known.
-        if !steer {
+        if turn != Turn::Running {
             self.ask_title(&text, cx);
             let shown = images.iter().map(|a| a.image.clone()).collect();
             let idle = !self.busy();
@@ -1988,13 +2229,18 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
-        let outside = std::mem::take(&mut self.from_outside).then_some(text);
+        let outside = self.from_outside.take();
         self.request(command, cx, move |this, result, cx| {
-            if let Some(text) = outside {
-                let refused = this.refusal(&result);
-                cx.emit(SessionEvent::Settled { text, refused });
+            let lost = result.as_ref().is_err_and(unanswered);
+            if let Some(message) = outside {
+                let refused = this.refused(&result, cx);
+                if refused.is_some() {
+                    // It goes back to where it was written.
+                    this.release(&[held]);
+                }
+                cx.emit(SessionEvent::Settled { message, refused });
             }
-            let reply = this.report(result);
+            let reply = this.held_answered(held, result, cx);
             // A command that answered on its own started no conversation.
             if reply
                 .as_ref()
@@ -2002,15 +2248,54 @@ impl SessionView {
             {
                 cx.emit(SessionEvent::Activity);
             }
-            if reply.is_some() {
+            if reply
+                .as_ref()
+                .is_some_and(|data| data["disposition"] == "queued")
+            {
+                // Its row in the queue shows it.
+                let sent = this.live.pending.as_ref().map(|pending| pending.since);
+                this.drop_pending(&text);
+                if !this.in_turn() {
+                    let since = sent.unwrap_or_else(Instant::now);
+                    this.live.unseen = Some(since);
+                    this.check_unseen_turn(since, cx);
+                }
+            } else if reply.is_some() {
                 this.live.reply_acknowledged();
-            } else {
+            } else if !lost {
                 this.live.reply_failed();
             }
             if let Some(id) = capture {
                 let handled = reply.is_some_and(|data| data["disposition"] == "handled");
                 this.command_replied(id, handled, cx);
             }
+        });
+    }
+
+    /// Ask Pi whether it is still in the turn not seen `since` then, until the
+    /// tab sees it or it is over: one that fails before it begins says
+    /// nothing, and the end of one can come before the answer that told of it.
+    /// A failed answer tells neither: it asks again. Without a connection the
+    /// next snapshot tells; without an agent, its exit.
+    fn check_unseen_turn(&mut self, since: Instant, cx: &mut Context<Self>) {
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
+            if this.live.unseen != Some(since) {
+                return;
+            }
+            if result.is_ok_and(|state| state["isStreaming"] != true) {
+                let left = std::mem::take(&mut this.activity.queue);
+                this.unseen_turn_over(left, false, cx);
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNSEEN_TURN_CHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.live.unseen == Some(since) {
+                        this.check_unseen_turn(since, cx);
+                    }
+                });
+            })
+            .detach();
         });
     }
 

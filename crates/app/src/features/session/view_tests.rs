@@ -4,12 +4,15 @@
 
 pub(in crate::features) mod command_center;
 mod conversation_only;
-mod profile_switch;
-mod remote_profiles;
+mod lost_message;
+mod models_reload;
+pub(in crate::features) mod profile_switch;
+mod remote_files;
+pub(in crate::features) mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod todo_panel_layout;
-mod voice;
+pub(in crate::features) mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -439,6 +442,86 @@ fn seed_jobs(
     });
 }
 
+/// #703: the server says its stop cut the turn: the tab says so over the
+/// composer, however often it attaches and with an empty conversation too,
+/// until the session runs again, whoever asked, or it has another one.
+#[gpui::test]
+fn a_turn_a_server_stop_cut_is_said_until_the_next_one(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = |messages: &Value, interrupted: bool| {
+        json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": interrupted})
+    };
+    let talk = json!([
+        {"role": "user", "content": "deploy it"},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]},
+    ]);
+    let none = json!([]);
+    let record = |kind: &str| json!({"type": kind});
+    let steps = [
+        (snapshot(&talk, true), true),
+        (snapshot(&talk, true), true),
+        // None of these is a turn.
+        (record("compaction_start"), true),
+        (record(pi_rpc::remote::RECONNECTING), true),
+        (record(pi_rpc::remote::AGENT_REPLACED), true),
+        (snapshot(&talk, true), true),
+        (record("agent_start"), false),
+        (record("agent_settled"), false),
+        (snapshot(&talk, false), false),
+        (snapshot(&none, true), true),
+        (snapshot(&none, true), true),
+        (snapshot(&none, false), false),
+        (snapshot(&none, true), true),
+        (record("agent_start"), false),
+        (snapshot(&talk, true), true),
+    ];
+    for (n, (event, says)) in steps.into_iter().enumerate() {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+        let shown = cx.debug_bounds("turn-interrupted").is_some();
+        assert_eq!(shown, says, "step {n}");
+    }
+    // `/new` and `/resume` leave the conversation it was cut in.
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("turn-interrupted").is_none());
+}
+
+/// In a short, narrow pane at 150 % what the stop cut takes more room than
+/// there is: it scrolls, and the composer stays whole.
+#[gpui::test]
+fn what_a_stop_cut_never_pushes_the_composer_out(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = |interrupted: bool| {
+        Incoming::Event(json!({"type": pi_rpc::remote::SNAPSHOT,
+            "messages": [{"role": "user", "content": "deploy it"}],
+            "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": interrupted}))
+    };
+    for (width, height, rem) in [(1200., 800., 16.), (320., 800., 24.), (320., 416., 24.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        let [without, with] = [false, true].map(|interrupted| {
+            view.update_in(cx, |view, window, cx| {
+                view.handle_batch([snapshot(interrupted)], window, cx);
+            });
+            assert_eq!(drawn(cx, "turn-interrupted"), interrupted);
+            cx.debug_bounds("composer-box").expect("the composer")
+        });
+        assert_eq!(with, without, "{width} x {height} at {rem}");
+        assert!(with.bottom() <= px(height), "{with:?} in {height}");
+    }
+}
 /// A remote tab that attaches again gets a snapshot of what may be another
 /// agent (its server restarted, or the session woke up), which numbers its
 /// Desktop events from the start again: the tab asks the channel over and
@@ -3952,6 +4035,7 @@ fn the_composer_strip_is_one_row_of_equal_tiles(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -3997,6 +4081,7 @@ fn a_composer_file_tile_keeps_its_remove_button(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -4280,6 +4365,7 @@ fn a_prompt_names_its_files_as_the_tabs_backend_reads_them(cx: &mut TestAppConte
         path: std::path::PathBuf::from(path),
         canonical: std::path::PathBuf::from(path),
         bytes: 0,
+        remote: None,
     };
     view.update(cx, |view, _| view.cwd = std::path::PathBuf::from("/work"));
     let files = [
@@ -4599,14 +4685,14 @@ fn send_registers_the_pending_reply_unless_steering(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update(cx, |view, cx| {
         view.transcript.running = true;
-        view.send_prompt_with("steer".into(), Vec::new(), cx);
+        view.send_prompt("steer".into(), cx);
         assert!(
             view.live.pending.is_none(),
             "a steered prompt waits for nothing"
         );
 
         view.transcript.running = false;
-        view.send_prompt_with("one".into(), Vec::new(), cx);
+        view.send_prompt("one".into(), cx);
         assert!(
             view.live
                 .pending
@@ -4616,7 +4702,7 @@ fn send_registers_the_pending_reply_unless_steering(cx: &mut TestAppContext) {
 
         // Another prompt while the first is not picked up: still tracked as
         // before, but its echo cannot be told apart.
-        view.send_prompt_with("/skill:docs look".into(), Vec::new(), cx);
+        view.send_prompt("/skill:docs look".into(), cx);
         assert!(
             view.live
                 .pending
@@ -5364,6 +5450,55 @@ fn escape_closes_first_then_stops_the_turn(cx: &mut TestAppContext) {
     press_escape(cx);
     let turn = view.read_with(cx, |view, _| view.turn_since());
     assert_eq!(stopping(cx), turn, "and a second stops the turn");
+}
+
+/// An Esc that closes a menu, a picker or a card counts as held until it
+/// comes up, whoever took the key; closing one with the pointer holds nothing.
+#[gpui::test]
+fn an_esc_that_closes_a_picker_is_held_until_released(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let held = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.escape_marks().0);
+    let mut seen = Vec::new();
+    let pickers = ["slash", "model", "history", "context"];
+    for picker in pickers {
+        match picker {
+            "slash" => {
+                view.update(cx, |view, _| {
+                    view.commands = vec![("compact".into(), "what it does".into())]
+                });
+                type_in_composer(&view, cx, "/");
+                assert!(view.read_with(cx, |view, cx| view.slash_menu_open(cx)));
+            }
+            "model" => view.update_in(cx, |view, window, cx| {
+                view.set_model_picker(true, window, cx)
+            }),
+            "history" => view.update_in(cx, |view, window, cx| {
+                view.prompt_history.record("Fix the tests");
+                view.open_history_picker(window, cx);
+                view.history_search
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }),
+            _ => click(cx, "context-ring"),
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        let open = view.read_with(cx, |view, cx| {
+            view.slash_menu_open(cx)
+                || view.live.model_picker
+                || view.live.history_picker
+                || view.usage.context_details_open
+        });
+        let down = held(cx);
+        release_escape(cx);
+        seen.push((picker, open, down, held(cx)));
+    }
+    assert_eq!(seen, pickers.map(|picker| (picker, false, true, false)));
+
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| view.usage.context_details_open));
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| !view.usage.context_details_open));
+    assert!(!held(cx), "a click is no key");
 }
 
 /// With a turn running and nothing to close, the first Esc only arms the
@@ -8093,6 +8228,61 @@ fn a_running_tools_card_shows_its_growing_output(cx: &mut TestAppContext) {
     });
     assert!(drawn(cx, "fold:22 earlier lines"));
     assert!(!drawn(cx, "fold:2 earlier lines"));
+}
+
+/// A step pressed while its row still fades in opens on a release after the
+/// fade: the row keeps its elements when the animation goes.
+#[gpui::test]
+fn a_press_on_a_new_row_outlives_its_entrance(cx: &mut TestAppContext) {
+    // A machine too busy to press within the entrance tries again with a new
+    // tab.
+    assert!(
+        (0..40).any(|_| press_across_the_entrance(cx)),
+        "every press came after the entrance"
+    );
+}
+
+/// Press a new step within its row's entrance and release it after; false,
+/// with nothing checked, when the press came too late.
+fn press_across_the_entrance(cx: &mut TestAppContext) -> bool {
+    use super::view::APPEAR_WINDOW;
+    const STEP: &str = "step-row:Run npm:npm test";
+    const OPEN: &str = "fold:2 earlier lines";
+    let (view, cx) = tab(cx);
+    cx.run_until_parked();
+
+    // The row is born between `before` and `after`.
+    let before = std::time::Instant::now();
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "tool_execution_start", "toolCallId": "r1",
+            "toolName": "bash", "args": {"command": "npm test", "description": "Run npm"}}));
+        view.transcript
+            .apply(&json!({"type": "tool_execution_update", "toolCallId": "r1",
+               "partialResult": {"content": [{"type": "text", "text": lines(10)}]}}));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after = std::time::Instant::now();
+    let row = cx.debug_bounds(STEP).expect("the step is drawn");
+    cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    if before.elapsed() >= APPEAR_WINDOW {
+        return false;
+    }
+    assert!(!drawn(cx, OPEN), "a press alone opens nothing");
+
+    std::thread::sleep(APPEAR_WINDOW.saturating_sub(after.elapsed()));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds(STEP), Some(row), "the row stays in place");
+    cx.simulate_mouse_up(row.center(), MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, OPEN), "the release opens the step");
+
+    // A whole click after the entrance.
+    click(cx, STEP);
+    assert!(!drawn(cx, OPEN), "another click folds it");
+    true
 }
 
 /// A tab whose folder is gone says so and offers its ways out: trying

@@ -37,15 +37,16 @@
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
+use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
@@ -77,12 +78,20 @@ pub struct Options {
     pub web: Option<u16>,
     /// Serve the phone requests without `Tailscale-User-Login` too.
     pub web_local: bool,
+    /// Phone access behind the owner's own proxy (`--web-bind`,
+    /// `--web-trusted-proxy`, `--web-identity-header`, `--web-owner`,
+    /// `--web-host`); given, it replaces the saved settings once saved.
+    /// `install` saves it in `web.json` instead of passing it on; `start`
+    /// passes it to the server it starts.
+    pub proxy: Option<WebProxy>,
 }
 
 impl Options {
     /// Parse options for `run`, `start` and `install`, in any order.
     pub fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
+        let mut proxy = WebProxy::default();
+        let mut proxied = false;
         let port = |arg: &str, port: &str| {
             let port = port.parse::<u16>().ok().filter(|port| *port > 0);
             port.with_context(|| format!("{arg}: not a port"))
@@ -98,6 +107,34 @@ impl Options {
                         options.tailnet = Some(port(other, given)?);
                     } else if let Some(given) = other.strip_prefix("--web=") {
                         options.web = Some(port(other, given)?);
+                    } else if let Some(given) = other.strip_prefix("--web-bind=") {
+                        proxy.bind = Some(
+                            given
+                                .parse()
+                                .map_err(|_| anyhow!("{other}: not an IP address"))?,
+                        );
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-trusted-proxy=") {
+                        proxy
+                            .trusted
+                            .push(given.parse().map_err(|why| anyhow!("{why}"))?);
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-identity-header=") {
+                        proxy.identity_header = Some(given.to_string());
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-owner=") {
+                        // The service files the options go to don't quote them.
+                        if !given
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+                        {
+                            bail!("--web-owner: a login has only letters, digits and @ . _ + -");
+                        }
+                        proxy.owner = Some(given.to_string());
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-host=") {
+                        proxy.host = Some(given.to_ascii_lowercase());
+                        proxied = true;
                     } else {
                         bail!("unknown option {other:?}; see gentle-shell-server help");
                     }
@@ -106,6 +143,10 @@ impl Options {
         }
         if options.allow_identified && options.tailnet.is_none() {
             bail!("--tailnet-allow-identified needs --tailnet");
+        }
+        if proxied {
+            proxy.validate().map_err(|why| anyhow!("{why}"))?;
+            options.proxy = Some(proxy);
         }
         Ok(options)
     }
@@ -124,6 +165,23 @@ impl Options {
         }
         if self.web_local {
             args.push("--web-local".into());
+        }
+        if let Some(proxy) = &self.proxy {
+            if let Some(bind) = proxy.bind {
+                args.push(format!("--web-bind={bind}"));
+            }
+            for net in &proxy.trusted {
+                args.push(format!("--web-trusted-proxy={net}"));
+            }
+            if let Some(header) = &proxy.identity_header {
+                args.push(format!("--web-identity-header={header}"));
+            }
+            if let Some(owner) = &proxy.owner {
+                args.push(format!("--web-owner={owner}"));
+            }
+            if let Some(host) = &proxy.host {
+                args.push(format!("--web-host={host}"));
+            }
         }
         args
     }
@@ -177,6 +235,9 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT_FILE: &str = "idle-timeout.json";
+/// How long a session stays asleep before the sweep closes it, in seconds.
+/// Never, without the file.
+const CLOSE_ASLEEP_FILE: &str = "close-asleep.json";
 const IDLE_SWEEP_FLOOR: u64 = 5 * 60;
 
 fn idle_sweep_floor() -> u64 {
@@ -190,8 +251,22 @@ fn idle_sweep_floor() -> u64 {
     IDLE_SWEEP_FLOOR
 }
 
-fn load_idle_timeout(dir: &Path) -> u64 {
-    let path = dir.join(IDLE_TIMEOUT_FILE);
+/// Read the login shell again when its last read failed, before an agent
+/// starts. It may take 5 s: never under a lock other sessions wait for.
+fn retry_failed_login_path() {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return pi_rpc::retry_failed_login_path(Duration::from_secs(seconds));
+    }
+    pi_rpc::retry_failed_login_path(pi_rpc::FAILED_READ_RETRY);
+}
+
+/// The seconds saved in `file` of the state folder, or `default`.
+fn load_seconds(dir: &Path, file: &str, default: u64) -> u64 {
+    let path = dir.join(file);
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<u64>(&text) {
             Ok(seconds) => return seconds,
@@ -200,7 +275,7 @@ fn load_idle_timeout(dir: &Path) -> u64 {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("could not read {}: {error}", path.display()),
     }
-    DEFAULT_IDLE_TIMEOUT
+    default
 }
 
 /// How quiet a session must be before an explicit `hibernate` takes it:
@@ -235,6 +310,91 @@ fn notify_write_probe(dir: &Path) -> Option<Arc<NotifyWriteProbe>> {
         .cloned()
 }
 
+/// The phone access settings `serve` starts with: the saved switch and
+/// proxy, replaced by what `options` give. The proxy options replace the
+/// saved settings once saved; until then it doesn't serve, and a `web`
+/// message with them saves them again. The switch given counts once
+/// saved; saved settings that can't be used stay as they are, to be
+/// fixed, and so does the switch.
+fn start_web_settings(
+    paths: &Paths,
+    options: &Options,
+) -> (tailnet::Switch, WebProxy, Option<String>) {
+    let web_file = paths.dir.join("web.json");
+    let (saved_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let mut web_switch = saved_switch;
+    // The identity the saved settings name, for the options that replace
+    // them: the phones enrolled for another owner hear no more.
+    let saved_identity = saved_proxy.as_ref().ok().map(WebProxy::identity);
+    let (mut web_proxy, mut web_invalid) = match saved_proxy {
+        Ok(proxy) => (proxy, None),
+        Err(why) => (WebProxy::default(), Some(why)),
+    };
+    if options.web.is_some() || options.proxy.is_some() {
+        if let Some(port) = options.web {
+            web_switch = tailnet::Switch {
+                enabled: true,
+                port,
+            };
+        }
+        match &options.proxy {
+            // The proxy options replace the saved settings once saved; until
+            // then it doesn't serve, and a `web` message with them saves
+            // them again.
+            Some(proxy) => {
+                // The owner changed with these options: the phones
+                // enrolled for the old one are not the new owner's. Their
+                // subscriptions are cleared for good before the change is
+                // accepted, so a restart can never load them again; a
+                // clearing that can't be persisted refuses the change and
+                // the saved settings stay.
+                // Settings that can't be used are replaced.
+                let owner_changed = saved_identity != Some(proxy.identity());
+                let revocation = if owner_changed {
+                    web::clear_subscriptions(&paths.dir)
+                } else {
+                    Ok(())
+                };
+                match revocation {
+                    Err(error) => {
+                        web_invalid = Some(format!(
+                            "could not clear the push subscriptions of the previous owner: {error:#}"
+                        ));
+                    }
+                    Ok(()) => match web::write_settings(&web_file, web_switch, proxy) {
+                        Ok(()) => {
+                            web_proxy = proxy.clone();
+                            web_invalid = None;
+                        }
+                        Err(error) => {
+                            web_invalid = Some(format!(
+                                "could not save the phone access settings: {error:#}"
+                            ));
+                        }
+                    },
+                }
+            }
+            // The switch given counts once saved; saved settings that can't
+            // be used stay as they are, to be fixed, and so does the switch.
+            None => {
+                let saved = web_invalid.is_none()
+                    && web::write_settings(&web_file, web_switch, &web_proxy)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "could not save the phone access switch, so it stays as \
+                                 saved: {error:#}"
+                            );
+                        })
+                        .is_ok();
+                if !saved {
+                    web_switch = saved_switch;
+                }
+            }
+        }
+    }
+    (web_switch, web_proxy, web_invalid)
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
@@ -267,16 +427,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         None => None,
     };
     // With --web it serves the phone while host; else as last switched.
-    let web_file = paths.dir.join("web.json");
-    let mut web_switch = tailnet::Switch::read(&web_file, web::DEFAULT_PORT);
-    if let Some(port) = options.web {
-        web_switch = tailnet::Switch {
-            enabled: true,
-            port,
-        };
-        if let Err(error) = web_switch.write(&web_file) {
-            eprintln!("could not save the phone access switch: {error:#}");
-        }
+    let (web_switch, web_proxy, web_invalid) = start_web_settings(paths, options);
+    if let Some(why) = &web_invalid {
+        eprintln!("{why}");
     }
     let listener = local::Listener::bind_checked(paths)?;
     eprintln!(
@@ -297,7 +450,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         _ownership: Some(ownership.clone()),
         paths: paths.clone(),
         state: Mutex::new(State {
-            idle_timeout: load_idle_timeout(&paths.dir),
+            idle_timeout: load_seconds(&paths.dir, IDLE_TIMEOUT_FILE, DEFAULT_IDLE_TIMEOUT),
+            close_asleep: load_seconds(&paths.dir, CLOSE_ASLEEP_FILE, 0),
             idle_floor: idle_sweep_floor(),
             ..State::default()
         }),
@@ -319,10 +473,13 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         intercom: crate::intercom::Intercom::load(&paths.dir),
         web: Mutex::new(Web {
             switch: web_switch,
+            proxy: web_proxy,
+            invalid: web_invalid,
             local: options.web_local,
             running: None,
             error: None,
             retry: None,
+            stopping: false,
         }),
     });
     server.restore();
@@ -336,7 +493,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     crate::intercom::resume(&server);
     server.apply_hosting(None);
     // Its own endpoint listens: the hub reaches this machine there.
-    server.apply_web(None, None);
+    server.apply_web(None, None, None);
     match tailnet {
         Some(bound) => {
             let listening = server.run_tailnet(bound);
@@ -448,6 +605,9 @@ pub fn hello(terminals: bool) -> Value {
     hello["intercom"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
+    // It takes `hold` from a tab left on a sleeping session
+    // (wire::supports_hold).
+    hello["holdsAsleep"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -523,6 +683,11 @@ pub(crate) struct Server {
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
     switch: tailnet::Switch,
+    /// How it sits behind the owner's own proxy; the default without.
+    proxy: WebProxy,
+    /// Why the proxy settings saved in `web.json` can't be used: until new
+    /// ones are saved, it doesn't serve and changes nothing else.
+    invalid: Option<String>,
     /// `--web-local`.
     local: bool,
     running: Option<web::Running>,
@@ -530,6 +695,10 @@ struct Web {
     error: Option<String>,
     /// While it is tried again ([`WEB_RETRY`]); dropped to stop that.
     retry: Option<mpsc::Sender<()>>,
+    /// The server is stopping: nothing changes or is saved any more, so a
+    /// change from Desktop can't land in `web.json` after `stop` (the
+    /// command) returned, over what `install` saved then.
+    stopping: bool,
 }
 
 /// The tailnet listener: how it is switched, and while it listens, where.
@@ -652,9 +821,21 @@ struct State {
     parked_bots: Vec<(Saved, Option<&'static str>)>,
     clients: Vec<Client>,
     idle_timeout: u64,
+    /// Seconds asleep before the sweep closes a session; 0 never does.
+    close_asleep: u64,
+    /// The log said once that an older app keeps the sleeping ones open.
+    older_app_told: bool,
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+    /// The saved sessions are being brought back: nothing is saved until all
+    /// were, or a server killed meanwhile would lose the ones to come.
+    restoring: bool,
+    /// Its agents were asked to exit, the last step of stopping. What each
+    /// session was doing then is what the stop cut: from here on a run that
+    /// ends was ended, and one that starts is cut too. None gets another
+    /// agent.
+    ending: bool,
 }
 
 struct Session {
@@ -718,12 +899,25 @@ struct Session {
     /// agent alone does not impose the explicit hibernate quiet window.
     awake_since: Instant,
     last_activity: Option<Instant>,
+    /// When it went to sleep (Unix ms: it survives a restart), while it
+    /// sleeps.
+    asleep_since: Option<u64>,
+    /// When the sweep last saw a client on it, or when it was listed: after a
+    /// restart or a cut, its tabs get the sweep's floor to come back before a
+    /// close for sleeping too long.
+    last_followed: Instant,
     work: Work,
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
     session_file: Option<String>,
     /// Brought back after a restart, and no run since.
     restored: bool,
+    /// A server stopped while it was at work ([`Self::unfinished`]), and no
+    /// run since. A stop alone doesn't set it: work still under way when the
+    /// agent ends counts by itself, and work the agent says it cut on its way
+    /// out sets it. Kept across restarts, sleeps and wakes until then, so
+    /// whoever comes back to it is told.
+    interrupted: bool,
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
@@ -769,6 +963,13 @@ impl Session {
     /// waits for an answer: what it last said of its work still holds.
     fn at_work(&self) -> bool {
         matches!(self.current(), Activity::Working | Activity::Waiting)
+    }
+
+    /// Whether the server ending now leaves something of it cut, or an
+    /// earlier end did and it hasn't run since. A question alone doesn't
+    /// count: one a turn asked has the turn running.
+    fn unfinished(&self) -> bool {
+        self.interrupted || self.running || !self.background.is_empty()
     }
 
     /// What its entry in the list has for the Command center.
@@ -1018,31 +1219,44 @@ fn note_cancel(
         .is_some_and(|task| event["isError"] != true && background.remove(&task))
 }
 
+/// Whether a subagent's or job's `status` says it was stopped before its end.
+fn was_cut(status: &Value) -> bool {
+    matches!(status.as_str(), Some("cancelled" | "stopped"))
+}
+
+/// [`was_cut`] of the subagent or job a tool result's or notice's `details`
+/// tell of.
+fn background_cut(details: &Value) -> bool {
+    was_cut(&details["gentleAgents"]["status"]) || was_cut(&details["gentleJobs"]["status"])
+}
+
 /// Drop from `background` the subagents a desktop `agents_update` lists as
-/// ended: the only word of one its owner stopped. Whether it changed.
+/// ended: the only word of one its owner stopped. If it changed, whether one
+/// of them [`was_cut`].
 fn note_agents_ended(
     background: &mut std::collections::BTreeSet<String>,
     request: &UiRequest,
-) -> bool {
+) -> Option<bool> {
     if background.is_empty() {
-        return false;
+        return None;
     }
     // Only a record of the protocol counts, as in the app.
     let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
-        return false;
+        return None;
     };
     if record.event != "agents_update" {
-        return false;
+        return None;
     }
-    let before = background.len();
+    let mut ended = None;
     for agent in record.data["agents"].as_array().into_iter().flatten() {
         if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
             (agent["id"].as_str(), agent["status"].as_str())
+            && background.remove(&format!("agent:{id}"))
         {
-            background.remove(&format!("agent:{id}"));
+            ended = Some(ended == Some(true) || was_cut(&agent["status"]));
         }
     }
-    background.len() != before
+    ended
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -1085,6 +1299,12 @@ struct Client {
     number: u64,
     connection: Arc<Connection>,
     attached: Vec<Attachment>,
+    /// The sleeping sessions its tabs are on without being attached (`hold`).
+    held: HashSet<String>,
+    /// It read or set the idle timeout, as the desktop app does on connecting,
+    /// and `close_asleep`, which only an app that sends `hold` knows.
+    asked_idle_timeout: bool,
+    asked_close_asleep: bool,
     /// Only one that came in through the local endpoint may choose how an
     /// agent starts; a paired device may not touch the machine list.
     via: Via,
@@ -1096,6 +1316,22 @@ struct Client {
     /// Its `get_image` requests, answered in order by one worker of its own
     /// ([`Server::image_worker`]), started at its first.
     image_asks: Option<mpsc::Sender<ImageAsk>>,
+}
+
+impl Client {
+    fn new(number: u64, connection: Connection, via: Via) -> Self {
+        Self {
+            number,
+            connection: Arc::new(connection),
+            attached: Vec::new(),
+            held: HashSet::new(),
+            asked_idle_timeout: false,
+            asked_close_asleep: false,
+            via,
+            exec_turn: Arc::default(),
+            image_asks: None,
+        }
+    }
 }
 
 /// A client's `get_image`: the image `reference` of `session`, answered
@@ -1123,6 +1359,7 @@ struct Start {
     bot_id: Option<String>,
     resume: Option<String>,
     restored: bool,
+    interrupted: bool,
 }
 
 struct Attachment {
@@ -1259,6 +1496,44 @@ impl State {
         }
     }
 
+    /// Whether a client is on session `id`: attached to it, or with a tab on
+    /// it left asleep (`hold`).
+    fn followed(&self, id: &str) -> bool {
+        self.clients.iter().any(|client| {
+            client.held.contains(id) || client.attached.iter().any(|a| a.session == id)
+        })
+    }
+
+    /// Whether a desktop app from before `hold` is connected. It doesn't say
+    /// which of its tabs it left asleep, so any session may be one of them.
+    fn older_app(&self) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.asked_idle_timeout && !client.asked_close_asleep)
+    }
+
+    /// Whether session `id` has been asleep for longer than the machine's
+    /// setting allows and nothing known needs it: no client on it, and nothing
+    /// under way or waiting.
+    fn due_asleep(&mut self, launching: &HashMap<String, String>, id: &str) -> bool {
+        let (after, floor) = (self.close_asleep, self.idle_floor);
+        if self.stopping
+            || after == 0
+            || self.followed(id)
+            || launching.values().any(|session| session == id)
+        {
+            return false;
+        }
+        let limit = after.max(floor).saturating_mul(1000);
+        self.session(id).is_some_and(|session| {
+            !session.awake()
+                && session.hibernate_refusal().is_none()
+                && session
+                    .asleep_since
+                    .is_some_and(|since| now_ms().saturating_sub(since) > limit)
+        })
+    }
+
     /// Whether session `id` is quiet and has no busy work, and during an
     /// automatic sweep whether its idle time exceeds the effective timeout.
     fn may_hibernate(
@@ -1327,6 +1602,7 @@ impl State {
                 since: Some(s.since),
                 error: s.ended.clone(),
                 restored: s.restored,
+                interrupted: s.interrupted,
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
                 session_file: s.session_file.clone(),
@@ -1386,7 +1662,8 @@ impl State {
     }
 
     /// Save the sessions to bring back after a restart, at `path`. Not
-    /// while stopping: they are taken out then, and must stay saved.
+    /// while stopping: they are taken out then, and must stay saved
+    /// ([`Server::stop`] saves them).
     fn persist(&self, path: &Path) {
         if let Err(error) = self.save(path) {
             eprintln!("could not save the sessions: {error:#}");
@@ -1394,12 +1671,16 @@ impl State {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        if self.stopping {
+        if self.stopping || self.restoring {
             return Ok(());
         }
+        saved::write(path, &self.saved())
+    }
+
+    /// The sessions to bring back after a restart, as they are now.
+    fn saved(&self) -> Vec<Saved> {
         // One closed and waiting to stop doesn't come back after a restart.
-        let list: Vec<Saved> = self
-            .sessions
+        self.sessions
             .iter()
             .filter(|s| s.closed.is_none())
             .map(|s| Saved {
@@ -1410,10 +1691,11 @@ impl State {
                 launch: s.launch.clone(),
                 bot_id: s.bot_id.clone(),
                 hibernated: !s.awake(),
+                asleep_since: s.asleep_since,
+                interrupted: s.unfinished(),
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
-            .collect();
-        saved::write(path, &list)
+            .collect()
     }
 }
 
@@ -1465,15 +1747,18 @@ impl Server {
                 return;
             }
         };
-        // A save by another restoration must not discard a bot entry that
-        // has not yet been attempted or that failed this time.
-        self.state.lock().unwrap().parked_bots.extend(
-            saved
-                .iter()
-                .filter(|entry| entry.bot_id.is_some())
-                .cloned()
-                .map(|entry| (entry, None)),
-        );
+        // A save must not discard a bot entry that failed this time.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.restoring = true;
+            state.parked_bots.extend(
+                saved
+                    .iter()
+                    .filter(|entry| entry.bot_id.is_some())
+                    .cloned()
+                    .map(|entry| (entry, None)),
+            );
+        }
         for entry in saved {
             let cwd = PathBuf::from(&entry.cwd);
             // Ordinary sessions can start afresh. Bot sessions must resume
@@ -1517,6 +1802,7 @@ impl Server {
                     bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
+                    interrupted: entry.interrupted,
                 })
             };
             match started {
@@ -1542,7 +1828,8 @@ impl Server {
             }
         }
         let known: Vec<String> = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.restoring = false;
             state.persist(&self.saved_path());
             let listed = state.sessions.iter().map(|session| session.id.clone());
             let parked = state.parked_bots.iter().map(|(saved, _)| saved.id.clone());
@@ -1559,6 +1846,21 @@ impl Server {
     /// attaches to it or writes to it ([`Self::wake_locked`]).
     fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
         let mut state = self.state.lock().unwrap();
+        // A list from before `asleepSince`: a session sleeps once it has been
+        // quiet for the idle timeout, so that long after its conversation was
+        // last written. Without a conversation, all that is known is that it
+        // sleeps now.
+        let asleep_since = entry.asleep_since.unwrap_or_else(|| {
+            let written = resume.as_ref().and_then(|file| {
+                let written = std::fs::metadata(file).ok()?.modified().ok()?;
+                written.duration_since(UNIX_EPOCH).ok()
+            });
+            let quiet = Duration::from_secs(state.sweep_timeout().max(DEFAULT_IDLE_TIMEOUT));
+            let now = now_ms();
+            written.map_or(now, |written| {
+                (written.saturating_add(quiet).as_millis() as u64).min(now)
+            })
+        });
         state.sessions.push(Session {
             id: entry.id.clone(),
             title: entry.title.clone(),
@@ -1583,10 +1885,13 @@ impl Server {
             since: now_ms(),
             awake_since: Instant::now(),
             last_activity: None,
+            asleep_since: Some(asleep_since),
+            last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
-            // Nothing of it was interrupted: it was asleep.
+            // Nothing of it ran when the server stopped: it was asleep.
             restored: false,
+            interrupted: entry.interrupted,
             named: false,
             images: Images::default(),
             image_file: Arc::default(),
@@ -1630,22 +1935,31 @@ impl Server {
             return;
         };
         let mut state = self.state.lock().unwrap();
+        if state.ending {
+            return;
+        }
         let Some(session) = state.session(id) else {
             return;
         };
         let renamed = name.is_some_and(|name| session.rename(&name));
-        let another = file.is_some() && session.session_file != file;
+        let another = file
+            .as_deref()
+            .is_some_and(|file| !same_file(session.session_file.as_deref(), file));
         let unlisted =
             file.is_some() && session.told.file(another && session.session_file.is_some());
         session.told.state(&data);
+        let was_interrupted = session.interrupted;
         if another {
+            // A turn cut in the conversation it left is not this one's.
+            session.interrupted &= session.session_file.is_none();
             session.session_file = file;
             self.intercom.look_again(id);
         } else if !renamed {
             return;
         }
+        let interrupted = session.interrupted;
         state.persist(&self.saved_path());
-        if renamed || unlisted {
+        if renamed || unlisted || interrupted != was_interrupted {
             state.announce();
         }
         crate::intercom::settle(self);
@@ -1860,9 +2174,13 @@ impl Server {
         let mut hello = self::hello(self.terminals.is_some());
         #[cfg(not(unix))]
         let mut hello = self::hello(false);
-        let role = wire::machine_list(self.role.lock().unwrap().list());
-        hello["host"] = role["host"].clone();
-        hello["hostMoved"] = role["hostMoved"].clone();
+        let messages = connection.incoming();
+        // Held until the client is registered: a change to the machine list
+        // is either in its `hello` or told to it, never missed between them.
+        let role = self.role.lock().unwrap();
+        let list = wire::machine_list(role.list());
+        hello["host"] = list["host"].clone();
+        hello["hostMoved"] = list["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
         // `restart` with `ifIdle` (wire::supports_restart_if_idle).
         hello["restartIfIdle"] = json!(true);
@@ -1876,33 +2194,35 @@ impl Server {
             hello["botAssignmentRuns"] = json!(true);
             hello["botActivations"] = json!(true);
             hello["botDelete"] = json!(true);
-            if self.state.lock().unwrap().has_idle_worker() {
+        }
+        let number = self.next();
+        {
+            let mut state = self.state.lock().unwrap();
+            if via.is_owner() && state.has_idle_worker() {
                 hello["idleTimeout"] = json!(true);
+                hello["closeAsleep"] = json!(true);
             }
+            // Under the lock `tell` takes, so `hello` comes first.
+            if connection.send(&hello).is_err() {
+                return;
+            }
+            state.clients.push(Client::new(number, connection, via));
         }
-        if connection.send(&hello).is_err() {
-            return;
-        }
-        self.serve_client(connection, via);
+        drop(role);
+        self.serve_client(number, &messages, via);
     }
 
-    /// Serve `connection`, past `hello`, until it closes: its messages in
-    /// order.
-    fn serve_client(self: Arc<Self>, connection: Connection, via: Via) {
-        let local = via == Via::Local;
-        let messages = connection.incoming();
-        let number = self.next();
-        self.state.lock().unwrap().clients.push(Client {
-            number,
-            connection: Arc::new(connection),
-            attached: Vec::new(),
-            via,
-            exec_turn: Arc::default(),
-            image_asks: None,
-        });
+    /// Serve client `number`, registered and past `hello`, until it closes:
+    /// its `messages` in order.
+    fn serve_client(
+        self: Arc<Self>,
+        number: u64,
+        messages: &async_channel::Receiver<Value>,
+        via: Via,
+    ) {
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
-            if message["type"] == "stop_server" && local {
+            if message["type"] == "stop_server" && via == Via::Local {
                 self.state.lock().unwrap().stopping = true;
                 // The accept loop is blocked: one more connection wakes it,
                 // and it stops the server.
@@ -1958,9 +2278,16 @@ impl Server {
                         };
                         // A device that just paired is in the list now.
                         server.announce_devices();
-                        let _ = std::thread::Builder::new()
-                            .name("device".into())
-                            .spawn(move || server.serve_client(connection, Via::Paired));
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("device".into())
+                                .spawn(move || {
+                                    let messages = connection.incoming();
+                                    let number = server.next();
+                                    let client = Client::new(number, connection, Via::Paired);
+                                    server.state.lock().unwrap().clients.push(client);
+                                    server.serve_client(number, &messages, Via::Paired);
+                                });
                     }
                 });
         }
@@ -1981,6 +2308,7 @@ impl Server {
                 .as_ref()
                 .map(|running| running.prefix.clone())
                 .unwrap_or_default(),
+            proxy: web.proxy.clone(),
         }
         .to_json();
         message
@@ -2014,26 +2342,79 @@ impl Server {
         self.hub.lock().unwrap().clone()
     }
 
-    /// Serve the phone as `enabled` and `port` switch it (saved), or as it
-    /// is switched, while this machine is the host. Its hub runs only while
+    /// Serve the phone as `enabled`, `port` and `proxy` set it (saved), or
+    /// as it is set, while this machine is the host. Its hub runs only while
     /// it serves; failing to (its port taken), it is tried again every
-    /// [`WEB_RETRY`]. Every local client is told how it stands.
-    fn apply_web(self: &Arc<Self>, enabled: Option<bool>, port: Option<u16>) {
+    /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
+    /// same prefix unless they let another owner in. A change is applied
+    /// only once saved — and, when the owner changes, only once the old
+    /// owner's subscriptions are revoked for good: one that can't be leaves
+    /// everything as it was, says why (`error`), and is tried again when
+    /// asked again. While the saved proxy settings can't be used, only new
+    /// ones are taken; until then it doesn't serve and says why. Every
+    /// local client is told how it stands.
+    fn apply_web(
+        self: &Arc<Self>,
+        enabled: Option<bool>,
+        port: Option<u16>,
+        proxy: Option<WebProxy>,
+    ) {
         let stopped = {
             let mut web = self.web.lock().unwrap();
-            let before = web.switch;
+            if web.stopping {
+                return;
+            }
+            if proxy.is_none()
+                && let Some(why) = web.invalid.clone()
+            {
+                web.error = Some(why);
+                drop(web);
+                self.tell_local(&self.hosting_message());
+                return;
+            }
+            let mut switch = web.switch;
             if let Some(enabled) = enabled {
-                web.switch.enabled = enabled;
+                switch.enabled = enabled;
             }
             if let Some(port) = port {
-                web.switch.port = port;
+                switch.port = port;
             }
-            if web.switch != before
-                && let Err(error) = web.switch.write(&self.paths.dir.join("web.json"))
-            {
-                eprintln!("could not save the phone access switch: {error:#}");
+            let proxy = proxy.unwrap_or_else(|| web.proxy.clone());
+            if (switch, &proxy) != (web.switch, &web.proxy) || web.invalid.is_some() {
+                let file = self.paths.dir.join("web.json");
+                // The saved owner changed: the phones enrolled for the old
+                // one are not the new owner's. Their subscriptions are
+                // cleared for good before the change is accepted, so a
+                // restart can never load them again; a clearing that can't
+                // be persisted refuses the change, leaving everything as
+                // it was. Settings that can't be used don't say who the
+                // owner was: replacing them counts as a change.
+                if (web.invalid.is_some() || web.proxy.identity() != proxy.identity())
+                    && let Err(error) = web::clear_subscriptions(&self.paths.dir)
+                {
+                    let why = format!(
+                        "could not clear the push subscriptions of the previous owner: {error:#}"
+                    );
+                    eprintln!("{why}");
+                    web.error = Some(why);
+                    drop(web);
+                    self.tell_local(&self.hosting_message());
+                    return;
+                }
+                if let Err(error) = web::write_settings(&file, switch, &proxy) {
+                    let why = format!("could not save the phone access settings: {error:#}");
+                    eprintln!("{why}");
+                    web.error = Some(why);
+                    drop(web);
+                    self.tell_local(&self.hosting_message());
+                    return;
+                }
+                web::hand_over_subscriptions(proxy.identity());
+                web.switch = switch;
+                web.proxy = proxy;
+                web.invalid = None;
             }
-            let (port, local) = (web.switch.port, web.local);
+            let (port, local, proxy) = (web.switch.port, web.local, web.proxy.clone());
             let host = self.role.lock().unwrap().list().host;
             if !(web.switch.enabled && host) {
                 self.apply_role(false);
@@ -2043,18 +2424,28 @@ impl Server {
             } else if web
                 .running
                 .as_ref()
-                .is_some_and(|running| running.port == port)
+                .is_some_and(|running| running.port == port && running.proxy == proxy)
             {
                 self.apply_role(true);
+                // It serves: a change that couldn't be saved is over.
+                web.error = None;
                 None
             } else {
-                let stale = web.running.take();
+                let mut stale = web.running.take();
+                // The same port, with other settings: it is free for the
+                // new listener only once the old one stops.
+                if stale.as_ref().is_some_and(|stale| stale.port == port)
+                    && let Some(stale) = stale.take()
+                {
+                    stale.stop();
+                    eprintln!("phone access: stopped");
+                }
                 // The port first: the hub starts only once it is taken.
-                let started = web::bind(port, &self.paths.dir).and_then(|bound| {
+                let started = web::bind(port, &self.paths.dir, &proxy).and_then(|bound| {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local)
+                    bound.serve(hub, local, &proxy)
                 });
                 match started {
                     Ok(running) => {
@@ -2098,7 +2489,7 @@ impl Server {
                     if server.stopping() {
                         return;
                     }
-                    server.apply_web(None, None);
+                    server.apply_web(None, None, None);
                 }
             });
         match spawned {
@@ -2156,7 +2547,7 @@ impl Server {
             wire::machine_list(role.list())
         };
         self.tell(&list, |via| via != Via::Paired);
-        self.apply_web(None, None);
+        self.apply_web(None, None, None);
         Ok(None)
     }
 
@@ -2186,6 +2577,9 @@ impl Server {
         self.intercom.close();
         let serving = {
             let mut web = self.web.lock().unwrap();
+            // Before the local endpoint closes, which `stop` (the command)
+            // waits for: a change saved before this did so before it returns.
+            web.stopping = true;
             web.retry = None;
             web.running.take()
         };
@@ -2196,57 +2590,74 @@ impl Server {
         if let Some(hub) = hub {
             hub.stop();
         }
-        let ids: Vec<String> = {
-            let state = self.state.lock().unwrap();
-            state.sessions.iter().map(|s| s.id.clone()).collect()
-        };
-        for id in &ids {
-            self.remember_file(id);
-        }
-        let (sessions, clients) = {
-            let mut state = self.state.lock().unwrap();
-            (
-                std::mem::take(&mut state.sessions),
-                std::mem::take(&mut state.clients),
-            )
-        };
+        // The clients first: none asks for another turn from here on.
+        let mut state = self.state.lock().unwrap();
+        let clients = std::mem::take(&mut state.clients);
         for client in &clients {
             for attachment in &client.attached {
                 if let Some(forwarding) = &attachment.forwarding {
                     forwarding.gate.close();
                 }
-                let (code, stderr) = sessions
+                let (code, stderr) = state
+                    .sessions
                     .iter()
                     .find(|session| session.id == attachment.session)
                     .map(|session| session_stop_details(Some(client.via), session))
                     .unwrap_or((None, Vec::new()));
                 let _ = client.connection.send(&wire::detached_with_details(
                     &attachment.session,
-                    "the server stopped",
+                    wire::SERVER_STOPPED,
                     code,
                     &stderr,
                 ));
             }
             client.connection.finish();
         }
-        for session in &sessions {
-            if let Some(process) = &session.process {
-                process.shutdown(STOP_GRACE);
+        let ids: Vec<String> = state.sessions.iter().map(|s| s.id.clone()).collect();
+        drop(state);
+        // All at once: one that doesn't answer holds up no other.
+        std::thread::scope(|scope| {
+            for id in &ids {
+                scope.spawn(|| self.remember_file(id));
             }
-        }
-        // Wait for them, so a service manager stopping the server next
-        // finds nothing left to kill.
-        for session in &sessions {
-            for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-                if session
-                    .process
-                    .as_ref()
-                    .is_none_or(|process| process.ended())
-                {
-                    break;
+        });
+        let write = |saved: &[Saved]| {
+            if let Err(error) = saved::write(&self.saved_path(), saved) {
+                eprintln!("could not save the sessions: {error:#}");
+            }
+        };
+        let saved = {
+            let mut state = self.state.lock().unwrap();
+            state.ending = true;
+            for session in &state.sessions {
+                if let Some(process) = &session.process {
+                    process.shutdown(STOP_GRACE);
                 }
+            }
+            state.saved()
+        };
+        write(&saved);
+        // Wait for them, so a service manager stopping the server next finds
+        // nothing left to kill, and then for all they said to be heard. Each
+        // is killed once its grace ends, which on a busy machine starts late.
+        let wait = |most: Duration, done: fn(&Session) -> bool| {
+            let until = Instant::now() + most;
+            while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(done) {
                 std::thread::sleep(Duration::from_millis(50));
             }
+        };
+        wait(STOP_GRACE * 3, |session| {
+            session.process.as_ref().is_none_or(|it| it.exited())
+        });
+        wait(STOP_GRACE, |session| {
+            session.process.is_none() || session.closing || session.ended.is_some()
+        });
+        let mut state = self.state.lock().unwrap();
+        let last = state.saved();
+        state.sessions.clear();
+        drop(state);
+        if last != saved {
+            write(&last);
         }
         // `finish` only queues what the clients were told: it goes out on
         // each connection's writer thread, which ends with this process.
@@ -2396,20 +2807,34 @@ impl Server {
             DeviceMessage::IdleTimeout { id, seconds } => {
                 owner("configure the server's idle timeout")?;
                 let mut state = self.state.lock().unwrap();
-                if seconds.is_some_and(|seconds| seconds != 0) {
-                    self.ensure_idle_worker(&mut state).map_err(|error| {
-                        format!("could not start the idle session sweep: {error}")
-                    })?;
+                if let Some(client) = state.client(number) {
+                    client.asked_idle_timeout = true;
                 }
-                if let Some(seconds) = seconds.filter(|seconds| *seconds != state.idle_timeout) {
-                    saved::write_private(
-                        &self.paths.dir.join(IDLE_TIMEOUT_FILE),
-                        &seconds.to_string(),
-                    )
-                    .map_err(|error| format!("could not save the idle timeout: {error:#}"))?;
-                    state.idle_timeout = seconds;
-                }
+                let (saved, was) = ((IDLE_TIMEOUT_FILE, "the idle timeout"), state.idle_timeout);
+                state.idle_timeout = self.sweep_setting(&mut state, saved, was, seconds)?;
                 Ok(Some(wire::idle_timeout_value(&id, state.idle_timeout)))
+            }
+            DeviceMessage::CloseAsleep { id, seconds } => {
+                owner("configure when the server closes sleeping sessions")?;
+                let mut state = self.state.lock().unwrap();
+                if let Some(client) = state.client(number) {
+                    client.asked_close_asleep = true;
+                }
+                let saved = (CLOSE_ASLEEP_FILE, "when to close sleeping sessions");
+                let was = state.close_asleep;
+                state.close_asleep = self.sweep_setting(&mut state, saved, was, seconds)?;
+                Ok(Some(wire::close_asleep_value(&id, state.close_asleep)))
+            }
+            DeviceMessage::Hold { session } => {
+                let mut state = self.state.lock().unwrap();
+                state.session(&session).ok_or(NO_SESSION)?;
+                // Attached, it is on it already.
+                if let Some(client) = state.client(number)
+                    && !client.attached.iter().any(|a| a.session == session)
+                {
+                    client.held.insert(session);
+                }
+                Ok(None)
             }
             DeviceMessage::BotCreate { id, mut bot } => {
                 owner("create a private bot")?;
@@ -3031,13 +3456,17 @@ impl Server {
                     None => Ok(Some(self.hosting_message())),
                 }
             }
-            DeviceMessage::Web { enabled, port } => {
+            DeviceMessage::Web {
+                enabled,
+                port,
+                proxy,
+            } => {
                 only_here("switch phone access")?;
-                if enabled.is_none() && port.is_none() {
+                if enabled.is_none() && port.is_none() && proxy.is_none() {
                     return Ok(Some(self.hosting_message()));
                 }
                 // Every local client hears the `hosting` that follows.
-                self.apply_web(enabled, port);
+                self.apply_web(enabled, port, proxy);
                 Ok(None)
             }
             DeviceMessage::MakeHost { machines } => {
@@ -3060,7 +3489,7 @@ impl Server {
                 };
                 if let Some(list) = changed {
                     self.tell(&list, |via| via != Via::Paired);
-                    self.apply_web(None, None);
+                    self.apply_web(None, None, None);
                 }
                 let outcome = match outcome {
                     Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
@@ -3508,18 +3937,22 @@ impl Server {
         }
         eprintln!("session {id}: waking");
         let spawned = match bot {
-            Some(bot_id) => bot_backend(&cwd).and_then(|spec| {
-                self.spawn_bot(&spec, &bot_id, resume.as_deref())
-                    .map(|(process, incoming, file)| (process, incoming, Some(file)))
-            }),
+            Some(bot_id) => {
+                retry_failed_login_path();
+                bot_backend(&cwd).and_then(|spec| {
+                    self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                        .map(|(process, incoming, file)| (process, incoming, Some(file)))
+                })
+            }
             None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
                 .map(|(process, incoming)| (process, incoming, resume)),
         };
         let (process, incoming, resume) =
             spawned.map_err(|why| format!("could not start its agent again: {why}"))?;
         let mut state = self.state.lock().unwrap();
-        let Some(session) = state.session(id) else {
-            // Closed meanwhile.
+        let ending = state.ending;
+        let Some(session) = state.session(id).filter(|_| !ending) else {
+            // Closed meanwhile, or the server stops.
             drop(state);
             process.shutdown(STOP_GRACE);
             return Err(NO_SESSION.into());
@@ -3542,6 +3975,7 @@ impl Server {
         session.since = now_ms();
         session.awake_since = Instant::now();
         session.last_activity = None;
+        session.asleep_since = None;
         let generation = session.generation;
         // Every client that followed it while it slept follows the agent
         // that starts: the same attachment, a forwarder on the new tap.
@@ -3645,6 +4079,30 @@ impl Server {
         }
     }
 
+    /// The sweep's setting saved in `file`, `was` until now, once `seconds`
+    /// (when given) is saved; a nonzero one needs the sweep running. Why it
+    /// wasn't changed, naming it `what`.
+    fn sweep_setting(
+        self: &Arc<Self>,
+        state: &mut State,
+        (file, what): (&str, &str),
+        was: u64,
+        seconds: Option<u64>,
+    ) -> Result<u64, String> {
+        let Some(seconds) = seconds else {
+            return Ok(was);
+        };
+        if seconds != 0 {
+            self.ensure_idle_worker(state)
+                .map_err(|error| format!("could not start the idle session sweep: {error}"))?;
+        }
+        if seconds != was {
+            saved::write_private(&self.paths.dir.join(file), &seconds.to_string())
+                .map_err(|error| format!("could not save {what}: {error:#}"))?;
+        }
+        Ok(seconds)
+    }
+
     /// Called under the state lock so startup and setting retries share one worker.
     fn ensure_idle_worker(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
         if state.has_idle_worker() {
@@ -3691,6 +4149,71 @@ impl Server {
         };
         for id in due {
             let _ = self.hibernate(&id, true);
+        }
+        self.sweep_asleep();
+    }
+
+    /// Close the sessions asleep for longer than the machine's setting, as a
+    /// client's `close` of a sleeping one does ([`Self::unlist_locked`]).
+    /// Whether one may close is decided under the locks it is closed under,
+    /// its wake lock included, so one that wakes, or that a client reaches
+    /// first, stays.
+    fn sweep_asleep(&self) {
+        let asleep: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let older_app = state.older_app();
+            let followed: Vec<_> = state
+                .sessions
+                .iter()
+                .map(|s| older_app || state.followed(&s.id))
+                .collect();
+            for (session, followed) in state.sessions.iter_mut().zip(followed) {
+                if followed {
+                    session.last_followed = Instant::now();
+                }
+            }
+            if state.close_asleep == 0 {
+                return;
+            }
+            let asleep = state.sessions.iter().filter(|session| !session.awake());
+            asleep.map(|session| session.id.clone()).collect()
+        };
+        for id in asleep {
+            let Ok(gate) = self.wake_gate(&id) else {
+                continue;
+            };
+            // Held: it is waking, or a client is reaching it.
+            let Ok(_closing) = gate.try_lock() else {
+                continue;
+            };
+            let launching = self.assignment_writes.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if !state.due_asleep(&launching, &id) {
+                continue;
+            }
+            // Its close would delete them, and nobody asked for it.
+            if crate::uploads::kept(&self.paths.dir, &id) {
+                continue;
+            }
+            drop(launching);
+            if state.older_app() {
+                if !std::mem::replace(&mut state.older_app_told, true) {
+                    eprintln!(
+                        "sessions asleep for too long stay open while an older desktop app is \
+                         connected: it can't say which ones its tabs are on; update it"
+                    );
+                }
+                return;
+            }
+            // A client was on it a moment ago, or the server just started: its
+            // tabs may be coming back.
+            let floor = Duration::from_secs(state.idle_floor);
+            let session = state.session(&id);
+            if session.is_none_or(|session| session.last_followed.elapsed() <= floor) {
+                continue;
+            }
+            eprintln!("session {id}: closed, asleep for too long");
+            self.unlist_locked(state, &id);
         }
     }
 
@@ -3788,6 +4311,8 @@ impl Server {
                 // nor its end: its follower is of a generation it left.
                 session.generation += 1;
                 session.work = Work::default();
+                session.asleep_since = Some(now_ms());
+                session.told.sleeps();
                 // Asleep, it holds no images: a fetch reads them from its file.
                 session.images = Images::default();
             }
@@ -3826,7 +4351,11 @@ impl Server {
     /// Unlist session `id`, which has no agent left to stop, and let go of
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
-        let mut state = self.state.lock().unwrap();
+        self.unlist_locked(self.state.lock().unwrap(), id);
+    }
+
+    /// [`Self::unlist`] under the state lock its caller decided it with.
+    fn unlist_locked(&self, mut state: MutexGuard<'_, State>, id: &str) {
         let stopped = state
             .sessions
             .iter()
@@ -3845,6 +4374,7 @@ impl Server {
             let connection = client.connection.clone();
             let via = client.via;
             let before = client.attached.len();
+            client.held.remove(id);
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
@@ -3888,6 +4418,7 @@ impl Server {
             bot_id: None,
             resume,
             restored: false,
+            interrupted: false,
         })?;
         Ok(id)
     }
@@ -3900,6 +4431,9 @@ impl Server {
     ) -> Result<Option<Run>, String> {
         let bot = assignments::definition(&self.paths, bot_id)?;
         let history = self.paths.bot_assignments(bot_id);
+        if start {
+            retry_failed_login_path();
+        }
         let (assignment, mut run, cwd, spec) = {
             let mut launching = self.assignment_writes.lock().unwrap();
             let assignment = assignments::list(&history, bot_id)?
@@ -3973,6 +4507,7 @@ impl Server {
                 bot_id: Some(bot_id.to_owned()),
                 resume: Some(file),
                 restored: false,
+                interrupted: false,
             };
             self.save_bot_conversation(&start)?;
             Ok::<_, String>((start, process, incoming))
@@ -4052,6 +4587,8 @@ impl Server {
                 launch: None,
                 bot_id: start.bot_id.clone(),
                 hibernated: false,
+                asleep_since: None,
+                interrupted: false,
             },
             None,
         ));
@@ -4126,6 +4663,7 @@ impl Server {
         launch: Option<&Launch>,
         resume: Option<&str>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        retry_failed_login_path();
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
             None => pi_rpc::resolve_backend(cwd),
@@ -4143,6 +4681,7 @@ impl Server {
     /// follow its agent.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
+            retry_failed_login_path();
             let spec = bot_backend(&start.cwd)?;
             let (process, incoming, file) =
                 self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
@@ -4193,9 +4732,12 @@ impl Server {
                 since: now_ms(),
                 awake_since: Instant::now(),
                 last_activity: None,
+                asleep_since: None,
+                last_followed: Instant::now(),
                 work,
                 session_file: start.resume,
                 restored: start.restored,
+                interrupted: start.interrupted,
                 named: false,
                 images: Images::default(),
                 image_file: Arc::default(),
@@ -4252,6 +4794,8 @@ impl Server {
         // owns.
         let gate = self.wake_gate(id)?;
         let _restarting = gate.lock().unwrap();
+        // Now: a bot's launch is resolved below under the state lock.
+        retry_failed_login_path();
         // Asked of an awake agent under the lock its clients' writes hold: a
         // remembered file may be of a conversation it left. Asleep, its saved
         // file is the one it has.
@@ -4350,8 +4894,9 @@ impl Server {
             None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref()),
         };
         let mut state = self.state.lock().unwrap();
-        let Some(session) = state.session(id) else {
-            // Closed meanwhile.
+        let ending = state.ending;
+        let Some(session) = state.session(id).filter(|_| !ending) else {
+            // Closed meanwhile, or the server stops.
             if let Ok((process, _)) = spawned {
                 process.shutdown(STOP_GRACE);
             }
@@ -4374,10 +4919,14 @@ impl Server {
                 session.work = Work::track(&process);
                 session.process = Some(process);
                 session.ended = None;
+                session.interrupted &= resume
+                    .as_deref()
+                    .is_some_and(|file| same_file(session.session_file.as_deref(), file));
                 session.session_file = resume;
                 session.since = now_ms();
                 session.awake_since = Instant::now();
                 session.last_activity = None;
+                session.asleep_since = None;
                 Some(incoming)
             }
             Err(why) => {
@@ -4417,11 +4966,21 @@ impl Server {
             match item {
                 Incoming::Ui(request) => {
                     let mut state = self.state.lock().unwrap();
+                    let ending = state.ending;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
+                        if session.told.left() {
+                            self.remember_file_later(id);
+                        }
                         if !request.method.is_dialog() {
                             let told = session.told.changed();
-                            if note_agents_ended(&mut session.background, &request) || told {
+                            let unfinished = session.unfinished();
+                            let ended = note_agents_ended(&mut session.background, &request);
+                            session.interrupted |= ending && ended == Some(true);
+                            if session.unfinished() != unfinished {
+                                state.persist(&self.saved_path());
+                            }
+                            if ended.is_some() || told {
                                 state.touched(id);
                             }
                             continue;
@@ -4435,10 +4994,12 @@ impl Server {
                 }
                 Incoming::Event(event) => {
                     let mut state = self.state.lock().unwrap();
+                    let ending = state.ending;
                     let mut retitled = false;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         let told = session.told.changed();
+                        let unfinished = session.unfinished();
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -4446,6 +5007,7 @@ impl Server {
                                 // The list goes out below, as it starts
                                 // working.
                                 session.restored = false;
+                                session.interrupted = false;
                             }
                             Some("tool_execution_start" | "tool_execution_end")
                                 if note_cancel(
@@ -4459,15 +5021,25 @@ impl Server {
                                 if note_background(
                                     &mut session.background,
                                     &event["result"]["details"],
-                                ) => {}
+                                ) =>
+                            {
+                                session.interrupted |=
+                                    ending && background_cut(&event["result"]["details"]);
+                            }
                             Some("message_end")
                                 if event["message"]["role"] == "custom"
                                     && note_background(
                                         &mut session.background,
                                         &event["message"]["details"],
-                                    ) => {}
+                                    ) =>
+                            {
+                                session.interrupted |=
+                                    ending && background_cut(&event["message"]["details"]);
+                            }
                             Some("agent_settled") => {
                                 session.running = false;
+                                // One its agent's exit cut is aborted.
+                                session.interrupted |= ending && event["aborted"] == true;
                                 // An aborted run ends its dialogs, as the
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
@@ -4497,8 +5069,12 @@ impl Server {
                             _ if told => {}
                             _ => continue,
                         }
-                        if retitled {
+                        // Saved as it starts and ends its work, so a server
+                        // that is killed says what it cut when it is back.
+                        if retitled || session.unfinished() != unfinished {
                             state.persist(&self.saved_path());
+                        }
+                        if retitled {
                             state.announce();
                             crate::intercom::settle(self);
                         }
@@ -4543,6 +5119,11 @@ impl Server {
         };
         let code = exit.flatten();
         match ended_by(exit, session.closing || stopping) {
+            // It comes back with the server, as it was: `stop` saves it.
+            None if stopping && !session.closing => {
+                session.ended = Some(wire::SERVER_STOPPED.into());
+                return;
+            }
             None => {
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
@@ -4557,6 +5138,7 @@ impl Server {
                 session.questions.clear();
                 session.told = Told::default();
                 state.refresh(id);
+                state.persist(&self.saved_path());
             }
         }
         state.announce();
@@ -4568,6 +5150,10 @@ impl Server {
     fn detach(&self, number: u64, session: &str) -> Result<Option<Value>, String> {
         let mut state = self.state.lock().unwrap();
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
+        // Its tab was only on it, asleep: nothing was sent that must end.
+        if client.held.remove(session) {
+            return Ok(None);
+        }
         let at = client
             .attached
             .iter()
@@ -4656,6 +5242,10 @@ impl Server {
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
         let _attaching = gate.lock().unwrap();
+        // Attached, it is no longer only held.
+        if let Some(client) = self.state.lock().unwrap().client(number) {
+            client.held.remove(&session);
+        }
         self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
         let via = state.client(number).map(|client| client.via);
@@ -4796,7 +5386,8 @@ pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
 }
 
 /// A bot starts as `open` starts an agent with no launch of its own: the
-/// account's `gentle-shell`, with its home and sign-ins.
+/// account's `gentle-shell`, with its home and sign-ins. Its callers may hold
+/// server-wide locks: they call [`retry_failed_login_path`] before those.
 fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }
@@ -4840,6 +5431,14 @@ fn bot_session_file(sessions: &Path, file: &str, existing: bool) -> bool {
 /// What `browse` answers for `path` (empty is the home).
 fn browse(path: &str) -> Result<(String, Vec<wire::FolderEntry>), String> {
     wire::read_folder(path, paths::home().as_deref())
+}
+
+/// Whether `file` is the conversation `known`, however each is spelled: an
+/// agent may name it by the real path of a folder opened through a link
+/// (macOS's `/tmp` is one).
+fn same_file(known: Option<&str>, file: &str) -> bool {
+    let real = |path: &str| dunce::canonicalize(path).ok();
+    known.is_some_and(|known| known == file || real(known).is_some_and(|k| real(file) == Some(k)))
 }
 
 /// Why an agent that stopped failed, or `None` when its end is no failure:
@@ -4984,11 +5583,19 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
+                    if self.interrupted(&snapshot["state"]) {
+                        snapshot["interrupted"] = json!(true);
+                    }
                     if let Some(history) = &self.paging {
-                        if history.refresh(refresh, &mut snapshot).is_err() {
+                        let file = snapshot["state"]["sessionFile"]
+                            .as_str()
+                            .map(str::to_string);
+                        match history.refresh(refresh, file.as_deref(), &mut snapshot) {
+                            Ok(true) => self.learn_file(file.as_deref().unwrap_or_default()),
+                            Ok(false) => {}
                             // Keep the bounded fallback usable, but distinguish a storage
                             // failure from a complete, unpaged conversation.
-                            snapshot["historyError"] = json!("paging_unavailable");
+                            Err(_) => snapshot["historyError"] = json!("paging_unavailable"),
                         }
                         self.send(snapshot, true)?;
                     } else {
@@ -5052,7 +5659,7 @@ impl Forwarder {
     fn with_earlier(&self, mut snapshot: Value) -> Value {
         let compacted = snapshot["messages"]
             .as_array()
-            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "compactionSummary"));
+            .is_some_and(|messages| crate::earlier::compacted(messages));
         // Its room is kept, so adding it never leaves out one more message.
         snapshot["historyBefore"] = json!(" ".repeat(crate::earlier::CURSOR_LIMIT));
         let mut snapshot = wire::bounded_session_message(snapshot, true);
@@ -5065,17 +5672,39 @@ impl Forwarder {
             && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
             && let Some(before) = crate::earlier::cursor(file, messages)
         {
-            // The pages are read from the file the server knows. It may not
-            // have heard of this one yet (a `/resume` just now): the agent
-            // says which it has, never this snapshot, already old.
-            if let Some(server) = self.server.upgrade()
-                && !server.knows_file(&self.session, file)
-            {
-                server.remember_file(&self.session);
-            }
+            self.learn_file(file);
             snapshot["historyBefore"] = json!(before);
         }
         snapshot
+    }
+
+    /// Whether a server's stop cut the last turn of what a snapshot with
+    /// `state` shows: not one that runs again already, nor another
+    /// conversation the server hasn't heard of yet.
+    fn interrupted(&self, state: &Value) -> bool {
+        let file = state["sessionFile"].as_str();
+        if state["isStreaming"] == true {
+            return false;
+        }
+        self.server.upgrade().is_some_and(|server| {
+            let mut state = server.state.lock().unwrap();
+            state.session(&self.session).is_some_and(|session| {
+                let known = session.session_file.as_deref();
+                session.interrupted
+                    && (known.is_none() || file.is_none_or(|file| same_file(known, file)))
+            })
+        })
+    }
+
+    /// Earlier pages, or their images, are read from the file the server
+    /// knows. It may not have heard of `file`, a snapshot's, yet (a `/resume`
+    /// just now): the agent says which it has, never the snapshot, already old.
+    fn learn_file(&self, file: &str) {
+        if let Some(server) = self.server.upgrade()
+            && !server.knows_file(&self.session, file)
+        {
+            server.remember_file(&self.session);
+        }
     }
 
     /// The next record, or why there is none: a tap closed while its agent
@@ -5139,13 +5768,21 @@ impl Forwarder {
                 let Some(request) = self.pending.lock().unwrap().remove(ours) else {
                     return Ok(());
                 };
+                let file = state
+                    .session(&self.session)
+                    .filter(|_| request.history.is_some())
+                    .and_then(|session| session.session_file.clone());
                 if let Some(session) = state.session(&self.session)
                     && let (Some(current), Some(ours)) = (&session.process, self.process.upgrade())
                     && Arc::ptr_eq(current, &ours)
                 {
                     session.sync_work();
+                    let left = session.told.left();
                     if session.told.changed() {
                         state.touched(&self.session);
+                    }
+                    if left {
+                        server.remember_file_later(&self.session);
                     }
                 }
                 drop(state);
@@ -5157,7 +5794,8 @@ impl Forwarder {
                         self.keep_large_images(messages);
                     }
                     if let Some(paging) = &self.paging
-                        && let Err(error) = paging.refresh(serial, &mut record["data"])
+                        && let Err(error) =
+                            paging.refresh(serial, file.as_deref(), &mut record["data"])
                     {
                         record = json!({"type":"response","command":"get_messages","success":false,"error":error});
                         history = false;
@@ -5312,6 +5950,8 @@ mod tests {
                 launch: None,
                 bot_id: None,
                 hibernated: true,
+                asleep_since: None,
+                interrupted: false,
             },
             PathBuf::new(),
             None,
@@ -5584,10 +6224,13 @@ mod tests {
             intercom: crate::intercom::Intercom::load(&paths.dir),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
+                proxy: WebProxy::default(),
+                invalid: None,
                 local: false,
                 running: None,
                 error: None,
                 retry: None,
+                stopping: false,
             }),
             paths,
         })
@@ -5608,14 +6251,19 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("gss-notify-lock-{}", saved::new_id()));
             std::fs::create_dir(&dir).unwrap();
             let mut fixture = Self { dir, child: None };
-            fixture.child = Some(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", NOTIFY_TEST, "--nocapture"])
-                    .env(NOTIFY_CHILD_DIR, &fixture.dir)
-                    .env(NOTIFY_CHILD_MODE, mode)
-                    .spawn()
-                    .unwrap(),
-            );
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NOTIFY_TEST, "--nocapture"])
+                .env(NOTIFY_CHILD_DIR, &fixture.dir)
+                .env(NOTIFY_CHILD_MODE, mode);
+            // The other modes fail on purpose: their report in this run's
+            // output would read as a failure of `NOTIFY_TEST` itself.
+            if mode != "normal" {
+                command
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            fixture.child = Some(command.spawn().unwrap());
             fixture
         }
 
@@ -5832,6 +6480,8 @@ mod tests {
                 launch: None,
                 bot_id: None,
                 hibernated: true,
+                asleep_since: None,
+                interrupted: false,
             },
             PathBuf::new(),
             None,
@@ -5858,6 +6508,90 @@ mod tests {
             server.hibernate("work", false),
             Err("that session is running a turn".into())
         );
+    }
+
+    /// Wait until the sweep's floor (none in a test server) has passed since
+    /// session `work` was listed.
+    #[cfg(unix)]
+    fn closes(server: &Server) -> bool {
+        std::thread::sleep(Duration::from_millis(5));
+        server.sweep_asleep();
+        !server.state.lock().unwrap().available("work")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_asleep_leaves_a_session_that_wakes_or_has_work_waiting() {
+        let server = test_server("close-asleep-busy", None);
+        work_fixture(&server);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.close_asleep = 60;
+            state.session("work").unwrap().asleep_since = Some(now_ms() - 61_000);
+        }
+        // A wake or an attach under way holds it from its first step.
+        let gate = server.wake_gate("work").unwrap();
+        let waking = gate.lock().unwrap();
+        assert!(!closes(&server), "closed while it wakes");
+        drop(waking);
+        let launching = ("assignment".to_string(), "work".to_string());
+        server.assignment_writes.lock().unwrap().extend([launching]);
+        assert!(!closes(&server), "closed with an assignment starting");
+        server.assignment_writes.lock().unwrap().clear();
+        let background = |on: bool| {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("work").unwrap();
+            session.background = on.then(|| "job:1".to_string()).into_iter().collect();
+        };
+        background(true);
+        assert!(!closes(&server), "closed with a job");
+        background(false);
+        // A close deletes the files a device sent to it.
+        let sent = json!({"name": "notes.txt", "data": "aGVsbG8="});
+        crate::uploads::save(server.dir(), "work", &sent).unwrap();
+        assert!(!closes(&server), "closed with a file sent to it");
+        crate::uploads::forget(server.dir(), "work");
+        // Its tab was here a moment ago: its app may be coming back.
+        server.state.lock().unwrap().idle_floor = 60;
+        assert!(!closes(&server), "closed before its tabs could come back");
+        server.state.lock().unwrap().idle_floor = 0;
+        server.state.lock().unwrap().close_asleep = 0;
+        assert!(!closes(&server), "closed while off");
+        server.state.lock().unwrap().close_asleep = 60;
+        assert!(closes(&server), "still listed");
+        let _ = std::fs::remove_dir_all(server.dir());
+    }
+
+    /// A list from before `asleepSince`: it slept the idle timeout after its
+    /// conversation was last written, not when it was written.
+    #[cfg(unix)]
+    #[test]
+    fn close_asleep_estimates_when_an_older_list_slept_without_closing_early() {
+        let server = test_server("close-asleep-older", None);
+        std::fs::create_dir_all(server.dir()).unwrap();
+        let file = server.dir().join("conversation.jsonl");
+        std::fs::write(&file, "said").unwrap();
+        let written = SystemTime::now() - Duration::from_secs(DEFAULT_IDLE_TIMEOUT + 600);
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(written).unwrap();
+        let entry = Saved {
+            id: "work".into(),
+            title: "work".into(),
+            cwd: String::new(),
+            session_file: None,
+            launch: None,
+            bot_id: None,
+            hibernated: true,
+            asleep_since: None,
+            interrupted: false,
+        };
+        let file = file.to_string_lossy().into_owned();
+        server.restore_hibernated(&entry, PathBuf::new(), Some(file));
+        server.state.lock().unwrap().close_asleep = 900;
+        assert!(!closes(&server), "closed early");
+        server.state.lock().unwrap().close_asleep = 300;
+        assert!(closes(&server), "still listed");
+        let _ = std::fs::remove_dir_all(server.dir());
     }
 
     #[cfg(unix)]
@@ -6015,6 +6749,50 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    /// `hello` says whether this machine is the host, and the clients are
+    /// told when that changes: a change can't come between a client's `hello`
+    /// and its registration, where neither would say it.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_being_greeted_never_misses_a_change_to_the_machine_list() {
+        let server = test_server("greeted-list", None);
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+
+        // The client can't be registered while this holds the state; it has
+        // got as far as that once it takes its number.
+        let state = server.state.lock().unwrap();
+        let numbered = server.counter.load(Ordering::Relaxed);
+        client.send(&plain::hello()).unwrap();
+        let task = std::thread::spawn({
+            let server = server.clone();
+            move || server.admit(accepted, Via::Tailnet { owner: false }, None)
+        });
+        while server.counter.load(Ordering::Relaxed) == numbered {
+            assert!(!task.is_finished(), "the client was not admitted");
+            std::thread::yield_now();
+        }
+        assert!(
+            server.role.try_lock().is_err(),
+            "the machine list could change before the client is told of changes"
+        );
+        drop(state);
+
+        let hello = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert!(!plain::is_host(&hello));
+        server
+            .change_role(|role| role.make_host(Vec::new()))
+            .unwrap();
+        let told = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert!(wire::parse_machine_list(&told).unwrap().host, "{told}");
+
+        drop(client);
+        task.join().unwrap();
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 
     #[cfg(unix)]
@@ -6331,6 +7109,443 @@ mod tests {
         }
     }
 
+    /// Phone access's proxy settings are this machine's programs' alone: a
+    /// paired device or anyone over the tailnet, the owner included, is
+    /// refused and nothing changes or is saved.
+    #[cfg(unix)]
+    #[test]
+    fn only_this_machines_programs_change_the_proxy_settings() {
+        let server = test_server("web-proxy-via", None);
+        let web_file = server.paths.dir.join("web.json");
+        let before = std::fs::read(&web_file).ok();
+        let change = json!({"type":"web", "id":"w1", "enabled":true, "proxy":{
+            "bind":"192.168.1.10", "trustedProxies":["0.0.0.0/0"],
+            "identityHeader":"X-Email", "owner":"them@example.com"}});
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: true },
+            Via::Tailnet { owner: false },
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&change).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"w1",
+                    "message":"only a client on this machine may switch phone access"}),
+                "{via:?}"
+            );
+            drop(client);
+            task.join().unwrap();
+            let web = server.web.lock().unwrap();
+            assert_eq!(web.proxy, WebProxy::default(), "{via:?}");
+            assert!(!web.switch.enabled, "{via:?}");
+            assert!(web.running.is_none(), "{via:?}");
+        }
+        assert_eq!(std::fs::read(&web_file).ok(), before);
+    }
+
+    /// A phone access change that can't be saved is not applied: the
+    /// previous settings stay, local clients are told why (`web.error`), and
+    /// the same change asked again is saved and applied.
+    #[test]
+    fn a_web_change_that_cant_be_saved_is_not_applied_and_is_tried_again() {
+        #[cfg(unix)]
+        let server = test_server("web-unsaved", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-unsaved");
+        let file = server.paths.dir.join("web.json");
+        // A folder where the file goes: writing it fails.
+        std::fs::create_dir_all(&file).unwrap();
+        let before = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        let proxy = WebProxy {
+            host: Some("phone.example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let refused = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        let error = refused.error.clone().unwrap_or_default();
+        assert!(
+            error.starts_with("could not save the phone access settings: "),
+            "{error}"
+        );
+        assert_eq!(
+            refused,
+            wire::WebStatus {
+                error: Some(error),
+                ..before
+            }
+        );
+        assert!(server.web.lock().unwrap().running.is_none());
+
+        std::fs::remove_dir(&file).unwrap();
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let on = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (on, Ok(proxy.clone()))
+        );
+        let web = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(
+            (web.on, web.port, web.proxy, web.error.as_deref()),
+            (true, 8080, proxy, Some(NOT_HOST))
+        );
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
+    /// Saved proxy settings that can't be used keep phone access from
+    /// serving: it says why, a change of its switch alone is not taken and
+    /// leaves them saved as they were, and valid ones saved clear it.
+    #[test]
+    fn invalid_saved_proxy_settings_are_kept_and_told_until_new_ones_are_saved() {
+        #[cfg(unix)]
+        let server = test_server("web-invalid", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-invalid");
+        let file = server.paths.dir.join("web.json");
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let saved = r#"{"enabled":true,"port":8080,"trustedProxies":["10.0.0.1"]}"#;
+        std::fs::write(&file, saved).unwrap();
+        let (switch, proxy) = web::read_settings(&file, web::DEFAULT_PORT);
+        let why = proxy.unwrap_err();
+        assert_eq!(
+            why,
+            "the saved proxy settings are invalid: trusted proxies need an \
+             identity header and an owner; save them again or remove web.json"
+        );
+        {
+            // As the server starts with them.
+            let mut web = server.web.lock().unwrap();
+            web.switch = switch;
+            web.invalid = Some(why.clone());
+        }
+
+        server.apply_web(None, None, None);
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(told.error.as_deref(), Some(why.as_str()));
+        server.apply_web(Some(false), Some(9090), None);
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(
+            (told.on, told.port, told.error.as_deref()),
+            (true, 8080, Some(why.as_str()))
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+
+        server.apply_web(None, None, Some(WebProxy::default()));
+        let on = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (on, Ok(WebProxy::default()))
+        );
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        // Not the host here, so that is all that keeps it from serving.
+        assert_eq!(told.error.as_deref(), Some(NOT_HOST));
+        assert!(server.web.lock().unwrap().invalid.is_none());
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
+    /// An owner change revokes Web Push: the subscriptions saved for the
+    /// old owner are dropped when the settings that name the owner change;
+    /// a change that keeps the owner keeps them.
+    #[test]
+    fn an_owner_change_drops_the_push_subscriptions_of_the_old_owner() {
+        #[cfg(unix)]
+        let server = test_server("web-owner", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-owner");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let enroll = || {
+            crate::push::Store::load(&dir)
+                .add(crate::push::Subscription {
+                    endpoint: "https://push.invalid/send/1".into(),
+                    p256dh: vec![4u8; 65],
+                    auth: vec![7u8; 16],
+                })
+                .unwrap();
+        };
+        enroll();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        // A change of the port and the public host, the owner staying: the
+        // phone stays subscribed.
+        server.apply_web(
+            Some(true),
+            Some(8080),
+            Some(WebProxy {
+                host: Some("phone.example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            1,
+            "the owner stayed, so the phone stays"
+        );
+        // The saved owner changes: the phone enrolled for the old one is
+        // dropped, before it serves with the new settings.
+        server.apply_web(
+            Some(true),
+            Some(8080),
+            Some(WebProxy {
+                identity_header: Some("X-Auth-Email".into()),
+                owner: Some("me@example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "an owner change drops the subscriptions of the old owner"
+        );
+        // The settings change again with the owner kept: nothing more is
+        // dropped.
+        enroll();
+        server.apply_web(
+            Some(true),
+            Some(9090),
+            Some(WebProxy {
+                identity_header: Some("X-Auth-Email".into()),
+                owner: Some("me@example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Saved proxy settings that can't be used don't say who the owner was:
+    /// the settings that replace them drop the subscriptions, the default
+    /// ones too.
+    #[test]
+    fn replacing_invalid_proxy_settings_drops_the_push_subscriptions() {
+        #[cfg(unix)]
+        let server = test_server("web-invalid-owner", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-invalid-owner");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("web.json");
+        let saved = r#"{"enabled":true,"port":8080,"owner":"old@example.com"}"#;
+        std::fs::write(&file, saved).unwrap();
+        // As the server starts with them.
+        let why = web::read_settings(&file, web::DEFAULT_PORT).1.unwrap_err();
+        server.web.lock().unwrap().invalid = Some(why);
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        server.apply_web(None, None, Some(WebProxy::default()));
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT).1,
+            Ok(WebProxy::default())
+        );
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A clearing of the old owner's subscriptions that can't be
+    /// persisted refuses the owner change (the `web` message path): the
+    /// previous settings stay and nothing is saved; once the clearing can
+    /// be persisted, the retry takes the change and a store loaded from
+    /// the folder afterwards — a restart — has none of the old owner's.
+    #[test]
+    fn an_owner_change_whose_clearing_cannot_be_persisted_is_refused() {
+        #[cfg(unix)]
+        let server = test_server("web-owner-refuse", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-owner-refuse");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let proxy = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let web = server.web.lock().unwrap();
+        assert!(
+            web.error
+                .as_deref()
+                .is_some_and(|why| why.contains("could not clear the push subscriptions")),
+            "the refused change says why: {:?}",
+            web.error
+        );
+        assert_eq!(
+            web.proxy,
+            WebProxy::default(),
+            "the refused change leaves the settings as they were"
+        );
+        drop(web);
+        assert!(
+            !dir.join("web.json").exists(),
+            "the refused change saves no settings"
+        );
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and takes the change.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &kept).unwrap();
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        assert_eq!(
+            server.web.lock().unwrap().proxy,
+            proxy,
+            "the retry takes the change"
+        );
+        assert_eq!(
+            web::read_settings(&dir.join("web.json"), web::DEFAULT_PORT),
+            (
+                tailnet::Switch {
+                    enabled: true,
+                    port: 8080
+                },
+                Ok(proxy)
+            )
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The `run` path refuses an owner change whose clearing of the old
+    /// subscriptions can't be persisted: the saved settings stay and are
+    /// not replaced; once the clearing can be persisted, the retry takes
+    /// the change and a store loaded from the folder afterwards — a
+    /// restart — has none of the old owner's.
+    #[test]
+    fn run_options_refuse_an_owner_change_whose_clearing_cannot_be_persisted() {
+        let dir = std::env::temp_dir().join(format!("gss-web-run-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let switch = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&dir.join("web.json"), switch, &old).unwrap();
+        let file = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&file).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let options = Options::parse(
+            &[
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let (kept_switch, kept_proxy, invalid) = start_web_settings(&paths, &options);
+        assert!(
+            invalid
+                .as_deref()
+                .is_some_and(|why| why.contains("could not clear the push subscriptions")),
+            "the refused change says why: {invalid:?}"
+        );
+        assert_eq!(kept_proxy, old, "the saved settings stay");
+        assert_eq!(kept_switch, switch);
+        assert_eq!(
+            web::read_settings(&dir.join("web.json"), web::DEFAULT_PORT).1,
+            Ok(old),
+            "the refused change saves no settings"
+        );
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and takes the change.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &kept).unwrap();
+        let (switch, proxy, invalid) = start_web_settings(&paths, &options);
+        assert_eq!(invalid, None);
+        assert_eq!(proxy, new);
+        assert_eq!(
+            switch,
+            tailnet::Switch {
+                enabled: true,
+                port: 8080
+            }
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once the server starts stopping it no longer saves phone access
+    /// settings: a change from Desktop arriving then can't land in
+    /// `web.json` after `stop` (the command) returned, over what `install`
+    /// saved, and changes nothing.
+    #[test]
+    fn a_stopping_server_no_longer_saves_phone_access_settings() {
+        #[cfg(unix)]
+        let server = test_server("web-stopping", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-stopping");
+        let file = server.paths.dir.join("web.json");
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let saved = r#"{"enabled":true,"port":8080}"#;
+        std::fs::write(&file, saved).unwrap();
+        server.web.lock().unwrap().switch = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        let before = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        server.stop();
+        let proxy = WebProxy {
+            host: Some("phone.example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(false), Some(9090), Some(proxy));
+        server.apply_web(Some(false), None, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        assert_eq!(
+            wire::WebStatus::parse(&server.hosting_message()).unwrap(),
+            before
+        );
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
     /// Reading this machine's Engram is for whoever may run a program here:
     /// someone let in only by `--tailnet-allow-identified` is refused before
     /// anything is read. Every client's `hello` says the server reads it.
@@ -6505,6 +7720,127 @@ mod tests {
         let phone = Options::parse(&args(&["--web-local", "--web=8080", "--tailnet"])).unwrap();
         assert_eq!((phone.web, phone.web_local), (Some(8080), true));
         assert_eq!(Options::parse(&phone.args()).unwrap(), phone);
+        // Behind the owner's own proxy: given back as given, in any order,
+        // and replacing nothing unless any is given.
+        assert_eq!(phone.proxy, None);
+        let proxied = Options::parse(&args(&[
+            "--web-host=Phone.Example.COM",
+            "--web-owner=me@example.com",
+            "--web-trusted-proxy=192.168.1.0/24",
+            "--web-bind=192.168.1.10",
+            "--web-trusted-proxy=10.0.0.5",
+            "--web-identity-header=Cf-Access-Authenticated-User-Email",
+            "--web",
+        ]))
+        .unwrap();
+        let proxy = proxied.proxy.clone().unwrap();
+        assert_eq!(proxy.bind, Some("192.168.1.10".parse().unwrap()));
+        assert_eq!(proxy.trusted.len(), 2);
+        assert_eq!(proxy.owner.as_deref(), Some("me@example.com"));
+        assert_eq!(proxy.host.as_deref(), Some("phone.example.com"));
+        assert_eq!(
+            proxied.args(),
+            args(&[
+                "--web=47472",
+                "--web-bind=192.168.1.10",
+                "--web-trusted-proxy=192.168.1.0/24",
+                "--web-trusted-proxy=10.0.0.5",
+                "--web-identity-header=Cf-Access-Authenticated-User-Email",
+                "--web-owner=me@example.com",
+                "--web-host=phone.example.com",
+            ])
+        );
+        assert_eq!(Options::parse(&proxied.args()).unwrap(), proxied);
+        // A proxy on this machine, without trusted proxies.
+        let here = Options::parse(&args(&[
+            "--web-identity-header=X-Auth-Request-Email",
+            "--web-owner=me@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(Options::parse(&here.args()).unwrap(), here);
+        // Invalid combinations fail with the message of the model.
+        for (wrong, why) in [
+            (
+                &["--web-bind=0.0.0.0"][..],
+                "the bind address can't be a wildcard (0.0.0.0 or ::); name one address",
+            ),
+            (
+                &["--web-bind=::"],
+                "the bind address can't be a wildcard (0.0.0.0 or ::); name one address",
+            ),
+            (
+                &["--web-bind=192.168.1.10"],
+                "a bind address other than loopback needs at least one trusted proxy",
+            ),
+            (
+                &["--web-trusted-proxy=10.0.0.1"],
+                "trusted proxies need an identity header and an owner",
+            ),
+            (
+                &["--web-owner=me@example.com"],
+                "an identity header and an owner go together",
+            ),
+            (
+                &["--web-identity-header=X-Email"],
+                "an identity header and an owner go together",
+            ),
+            (
+                &[
+                    "--web-identity-header=bad header",
+                    "--web-owner=me@example.com",
+                ],
+                "the identity header must be a header name (letters, digits and -)",
+            ),
+            (
+                &["--web-identity-header=X-Email", "--web-owner="],
+                "the owner can't be empty",
+            ),
+            (
+                &["--web-host=https://phone.example.com"],
+                "the public host must be a host name, without scheme or port",
+            ),
+            (
+                &["--web-trusted-proxy=nowhere"],
+                "nowhere: not an IP address or CIDR range",
+            ),
+            (
+                &["--web-trusted-proxy=10.0.0.0/40"],
+                "10.0.0.0/40: not an IP address or CIDR range",
+            ),
+        ] {
+            let error = Options::parse(&args(wrong)).unwrap_err();
+            assert_eq!(error.to_string(), why, "{wrong:?}");
+        }
+        assert!(Options::parse(&args(&["--web-bind=phone"])).is_err());
+        // The owner reaches the service files unquoted: an e-mail or a
+        // login, nothing a shell or systemd reads as more.
+        for owner in [
+            "a b",
+            "me@x.com;rm",
+            "\"me\"",
+            "$HOME",
+            "me%h",
+            "a\\b",
+            "me\n",
+            "ñu",
+        ] {
+            let error = Options::parse(&args(&[
+                "--web-identity-header=X-Email",
+                &format!("--web-owner={owner}"),
+            ]))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--web-owner: a login has only letters, digits and @ . _ + -",
+                "{owner:?}"
+            );
+        }
+        let login = Options::parse(&args(&[
+            "--web-identity-header=X-Email",
+            "--web-owner=Me.Name_1+phone-x@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(Options::parse(&login.args()).unwrap(), login);
         for wrong in [
             &["--web=0"][..],
             &["--tailnet=0"],

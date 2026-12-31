@@ -1,15 +1,25 @@
 //! The Command center used as a person does: by its fields, its buttons and
 //! the keyboard. What reached an agent is what its backend read.
 
+mod another_place;
 mod answering;
 mod at_work;
+mod attaching;
 mod away;
+mod closing;
 mod glance;
 mod keyboard;
+mod load_all;
 mod loading;
 mod map;
+mod minimal;
 mod motion;
+mod new_session;
+mod notices;
 mod one_input;
+mod pages;
+mod picked;
+mod profile;
 mod question;
 mod refused;
 mod reopened;
@@ -19,6 +29,8 @@ mod to_do;
 mod traffic;
 mod truth;
 mod unopened;
+mod voice;
+mod welcome;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -28,6 +40,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{
     Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, px, size,
 };
+use pi_rpc::desktop_rpc::PROMPT_COMMAND;
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
@@ -135,7 +148,10 @@ impl Home {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "exec cat >> \"$1\"".into(),
+                // It keeps its stdout open, as an agent does: the app takes
+                // its end for the agent's, and what it was asked until then
+                // fails.
+                "exec cat 3>&1 >> \"$1\"".into(),
                 "sh".into(),
                 self.log(n).to_string_lossy().into_owned(),
             ],
@@ -241,8 +257,11 @@ impl Home {
                     !id.starts_with("mark-")
                 })
                 .filter(|line: &Value| {
+                    let message = line["message"].as_str().unwrap_or_default();
                     ["prompt", "steer", "extension_ui_response"]
                         .contains(&line["type"].as_str().unwrap_or_default())
+                        // What the app asks on its own.
+                        && !message.starts_with(PROMPT_COMMAND)
                 })
                 .map(|line| match line["type"].as_str() {
                     Some("extension_ui_response") => match &line["value"] {
@@ -810,8 +829,9 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.ask(TWO, "t", select(&["Up", "Down"]));
-    // Past the field: who it goes to, Send, the search, the map, the list.
-    home.keys("tab tab tab tab tab enter");
+    // Past the field: who it goes to, Attach, Send, a new session, the search, the
+    // minimal view, the map, the list.
+    home.keys("tab tab tab tab tab tab tab tab enter");
     home.says("1 of 2 for you");
     // From the panel: the way back to the list, then the first option.
     home.keys("tab tab enter");
@@ -887,7 +907,7 @@ impl Home {
         let field = nodes.find(|node| {
             let role = node["aria"]["role"].as_str().unwrap_or_default();
             let label = node["aria"]["label"].as_str().unwrap_or_default();
-            let mut names = ["What are you going", "Write to ", "Answer ", "Tell "].iter();
+            let mut names = ["New session", "Write to ", "Answer ", "Tell "].iter();
             names.any(|name| label.starts_with(name)) && role.contains("Input")
         });
         let field = field.unwrap_or_else(|| panic!("no message field in {tree}"));
@@ -1246,10 +1266,11 @@ fn with_no_draft_the_panel_follows_the_tab(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_message_during_a_switch_waits_with_the_user(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    // It waits only while the test runs, however that ends.
     let script = r#"while IFS= read -r l; do printf '%s\n' "$l" >> "$1"
 raw=$(printf '%s' "$l" | sed -n 's/.*"id":\("\{0,1\}[^",}]*"\{0,1\}\).*/\1/p')
 case "$l" in
-*'"switch_session"'*) while [ ! -e "$1.go" ]; do sleep 0.01; done
+*'"switch_session"'*) while [ ! -e "$1.go" ] && kill -0 $PPID 2>/dev/null; do sleep 0.01; done
 printf '{"type":"response","id":%s,"command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$raw";;
 *'"get_state"'*) printf '{"type":"response","id":%s,"command":"get_state","success":true,"data":{"sessionId":"other","sessionName":"Something else"}}\n' "$raw";;
 esac; done"#;
@@ -1315,7 +1336,7 @@ fn a_closed_screen_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 1), [json!(["w", "Rosa"])]);
     // The map had it: a digit still chooses.
     home.ask(TWO, "t", confirm());
-    home.keys("tab tab tab tab");
+    home.keys("tab tab tab tab tab tab tab");
     over(&mut home);
     home.keys("1");
     home.says("It goes to main");

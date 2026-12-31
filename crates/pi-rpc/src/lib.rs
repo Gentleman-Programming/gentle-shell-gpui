@@ -31,10 +31,11 @@ pub use job::contain;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
-    BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, bundled_install,
-    child_path, command, find_program, find_program_unaided, forget_cached, forget_versions,
-    managed_install_root, output_within, path_probe, remote_backend, resolve_backend,
-    resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
+    BundledInstall, FAILED_READ_RETRY, LaunchOptions, LaunchSpec, ManagedInstall, PathProbe,
+    backend_version, bundled_install, child_path, command, drop_relative_path_entries,
+    find_program, find_program_unaided, forget_cached, forget_versions, managed_install_root,
+    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
+    retry_failed_login_path, set_extensions, set_extra_path, set_login_path_file,
     set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
 #[cfg(unix)]
@@ -259,14 +260,17 @@ impl PiProcess {
     /// `command` must be a JSON object with a `type`; an `id` is assigned
     /// here. The command is written now and the future holds only the
     /// response channel, so a request still waiting (a quiet `bash`, a
-    /// compaction) never keeps the process alive.
+    /// compaction) never keeps the process alive. One the process left
+    /// unanswered fails as [`std::io::ErrorKind::ConnectionAborted`].
     pub fn request(&self, command: Value) -> impl Future<Output = Result<Response>> + use<> {
         let sent = self.send(command);
         async move {
-            let response = sent?
-                .recv()
-                .await
-                .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
+            let response = sent?.recv().await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "gentle-shell exited before answering",
+                )
+            })?;
             if response.success {
                 Ok(response)
             } else {
@@ -372,6 +376,19 @@ impl PiProcess {
     /// Whether the backend's output has ended: no record comes any more.
     pub fn ended(&self) -> bool {
         self.taps.lock().unwrap().ended
+    }
+
+    /// Whether the backend itself exited, though something it left may still
+    /// hold its output open ([`Self::ended`]). Never waits: while it is being
+    /// killed, it hasn't yet.
+    pub fn exited(&self) -> bool {
+        use std::sync::TryLockError;
+        let mut child = match self.child.try_lock() {
+            Ok(child) => child,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(child)) => child.into_inner(),
+        };
+        !matches!(child.try_wait(), Ok(None))
     }
 
     /// The dialog `id`'s `timeout` passed unanswered: Pi resolved it as a

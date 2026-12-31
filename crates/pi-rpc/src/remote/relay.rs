@@ -10,6 +10,14 @@
 //! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
 //!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
 //!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - With `"closeAsleep": true` ([`supports_close_asleep`]), the owner may
+//!   read or set, with `close_asleep` and the same fields, how long a session
+//!   stays asleep before the server closes it (`0`: never).
+//! - To a server whose `hello` says `"holdsAsleep": true`
+//!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
+//!   client is on that session, left asleep instead of attached, so the server
+//!   doesn't close it for sleeping too long. It lasts until the client
+//!   attaches, sends `detach`, or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -181,7 +189,9 @@
 //!   `{"type":"web"}` asks how phone access stands (the host's HTTP
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
-//!   optional, kept across restarts; answered `hosting`, whose `web` is
+//!   optional, kept across restarts; `"proxy":{…}` with them, or alone,
+//!   puts it behind the owner's own reverse proxy instead
+//!   ([`super::proxy::WebProxy`]); answered `hosting`, whose `web` is
 //!   [`WebStatus`].
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
@@ -210,7 +220,9 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `interrupted` while one that was at work when its server stopped hasn't,
+//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
+//!   what linked machines call it, once its agent said so.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -241,12 +253,15 @@
 //!   machine has no desktop app.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   questions (`extension_ui_request` records), and `"interrupted":true` as
+//!   the list says it. With `historyPaging:true` on
 //!   attach, large histories carry the newest page and `historyPage`
 //!   (generation, start, total, before/after cursors). Use host-only
 //!   `get_history_page` with a cursor, or `get_history_chunk` with a
 //!   placeholder's historyRef as ref and byte offset (initially 0).
-//!   A fresh history invalidates both. Without negotiation, if history would
+//!   A fresh history invalidates both. The pages go back to the first
+//!   message in the conversation's file, past its compactions, so a
+//!   compacted history is paged however short. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
 //!   inside `record.data` for a successful `get_messages` response. When
@@ -522,6 +537,14 @@ pub enum DeviceMessage {
         id: String,
         seconds: Option<u64>,
     },
+    CloseAsleep {
+        id: String,
+        seconds: Option<u64>,
+    },
+    /// A tab of the client is on this sleeping session, not attached.
+    Hold {
+        session: String,
+    },
     BotCreate {
         id: String,
         bot: BotSpec,
@@ -687,10 +710,11 @@ pub enum DeviceMessage {
     Tailnet {
         enabled: Option<bool>,
     },
-    /// Phone access: both `None` asks how it stands.
+    /// Phone access: all `None` asks how it stands.
     Web {
         enabled: Option<bool>,
         port: Option<u16>,
+        proxy: Option<super::proxy::WebProxy>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -1810,18 +1834,26 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and how it sits behind the owner's own proxy (`proxy`, default without).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub proxy: super::proxy::WebProxy,
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        json!({
+            "on": self.on,
+            "port": self.port,
+            "error": self.error,
+            "prefix": self.prefix,
+            "proxy": self.proxy.to_json(),
+        })
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1834,6 +1866,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            proxy: super::proxy::WebProxy::from_json(&web["proxy"]).unwrap_or_default(),
         })
     }
 }
@@ -1961,6 +1994,18 @@ pub struct MachineList {
     pub machines: Vec<Value>,
 }
 
+/// The optional `seconds` of a setting: absent, the message only reads it.
+fn seconds(message: &Value) -> Result<Option<u64>, String> {
+    message
+        .get("seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .ok_or_else(|| "seconds must be a non-negative integer".to_string())
+        })
+        .transpose()
+}
+
 impl DeviceMessage {
     /// Validate a message from a client: every field it needs, with its
     /// type; why not, otherwise.
@@ -1974,14 +2019,14 @@ impl DeviceMessage {
             },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
-                seconds: message
-                    .get("seconds")
-                    .map(|seconds| {
-                        seconds
-                            .as_u64()
-                            .ok_or("seconds must be a non-negative integer")
-                    })
-                    .transpose()?,
+                seconds: seconds(message)?,
+            },
+            "close_asleep" => Self::CloseAsleep {
+                id: id(message, "id")?,
+                seconds: seconds(message)?,
+            },
+            "hold" => Self::Hold {
+                session: id(message, "session")?,
             },
             "bot_create" => {
                 let id = id(message, "id")?;
@@ -2277,6 +2322,10 @@ impl DeviceMessage {
                             .filter(|port| *port > 0)
                             .ok_or("port must be a number from 1 to 65535")?,
                     ),
+                },
+                proxy: match message.get("proxy").filter(|proxy| !proxy.is_null()) {
+                    None => None,
+                    Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -2715,6 +2764,9 @@ pub struct SessionInfo {
     /// The server brought it back after a restart and it hasn't run since:
     /// its conversation is there, what was running then was interrupted.
     pub restored: bool,
+    /// Its server stopped while it was at work, which ended there, and it
+    /// hasn't run since. A server from before this doesn't say.
+    pub interrupted: bool,
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
@@ -2740,6 +2792,7 @@ impl SessionInfo {
             since: None,
             error: None,
             restored: false,
+            interrupted: false,
             closed: false,
             hibernated: false,
             session_file: None,
@@ -2763,6 +2816,9 @@ impl SessionInfo {
         }
         if self.restored {
             entry["restored"] = json!(true);
+        }
+        if self.interrupted {
+            entry["interrupted"] = json!(true);
         }
         if self.closed {
             entry["closed"] = json!(true);
@@ -2803,6 +2859,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 since: entry["since"].as_u64(),
                 error: text(entry, "error"),
                 restored: entry["restored"] == true,
+                interrupted: entry["interrupted"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
@@ -2883,6 +2940,37 @@ pub fn idle_timeout(id: &str, seconds: Option<u64>) -> Value {
 /// A server's configured idle timeout, in seconds (before applying its sweep floor).
 pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
     json!({"type": "idle_timeout", "id": id, "seconds": seconds})
+}
+
+/// Whether an owner connection can read and write how long a session stays
+/// asleep before the server closes it.
+pub fn supports_close_asleep(hello: &Value) -> bool {
+    hello["closeAsleep"] == true
+}
+
+/// Query or set how long a session stays asleep before the server closes it.
+/// Zero never closes one.
+pub fn close_asleep(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => close_asleep_value(id, seconds),
+        None => json!({"type": "close_asleep", "id": id}),
+    }
+}
+
+/// A server's configured time asleep before a close, in seconds (before
+/// applying its sweep floor).
+pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "close_asleep", "id": id, "seconds": seconds})
+}
+
+/// Whether the server takes `hold`.
+pub fn supports_hold(hello: &Value) -> bool {
+    hello["holdsAsleep"] == true
+}
+
+/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+pub fn hold(session: &str) -> Value {
+    json!({"type": "hold", "session": session})
 }
 
 /// `host`, to a server: set its pairing host, or with `None` ask how it
@@ -2976,6 +3064,12 @@ pub fn web(enabled: Option<bool>) -> Value {
         Some(enabled) => json!({"type": "web", "enabled": enabled}),
         None => json!({"type": "web"}),
     }
+}
+
+/// `web`, to a server: put phone access behind the owner's own proxy as
+/// `proxy` says (the default: back on `tailscale serve`).
+pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
+    json!({"type": "web", "proxy": proxy.to_json()})
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3384,6 +3478,10 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `detached` reason a server that stops gives: its sessions come back
+/// with it.
+pub const SERVER_STOPPED: &str = "the server stopped";
+
 /// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
 pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
 
@@ -3730,16 +3828,38 @@ mod tests {
             DeviceMessage::parse(&web(None)),
             Ok(DeviceMessage::Web {
                 enabled: None,
-                port: None
+                port: None,
+                proxy: None
             })
         ));
         assert!(matches!(
             DeviceMessage::parse(&json!({"type": "web", "enabled": true, "port": 8080})),
             Ok(DeviceMessage::Web {
                 enabled: Some(true),
-                port: Some(8080)
+                port: Some(8080),
+                proxy: None
             })
         ));
+        // Behind the owner's own proxy, checked as it is read.
+        let proxy = super::super::proxy::WebProxy {
+            identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+            ..Default::default()
+        };
+        match DeviceMessage::parse(&web_proxy(&proxy)) {
+            Ok(DeviceMessage::Web {
+                enabled: None,
+                port: None,
+                proxy: Some(read),
+            }) => assert_eq!(read, proxy),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "web", "proxy": {"owner": "me@example.com"}}))
+                .err(),
+            Some("an identity header and an owner go together".into())
+        );
         for bad in [
             json!({"type": "web", "enabled": "yes"}),
             json!({"type": "web", "port": 0}),
@@ -3752,9 +3872,17 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            proxy: proxy.clone(),
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
-        assert_eq!(WebStatus::parse(&hosting), Some(status));
+        assert_eq!(WebStatus::parse(&hosting), Some(status.clone()));
+        // A server from before the proxy settings: on tailscale serve.
+        let mut older = hosting.clone();
+        older["web"].as_object_mut().unwrap().remove("proxy");
+        assert_eq!(
+            WebStatus::parse(&older).map(|status| status.proxy),
+            Some(Default::default())
+        );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
     }
 
@@ -4543,6 +4671,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_sleeping_sessions_is_read_or_set_and_a_hold_names_its_session() {
+        for seconds in [None, Some(0), Some(86400)] {
+            assert!(matches!(
+                DeviceMessage::parse(&close_asleep("c", seconds)),
+                Ok(DeviceMessage::CloseAsleep { id, seconds: read }) if id == "c" && read == seconds
+            ));
+        }
+        let bad = json!({"type": "close_asleep", "id": "c", "seconds": "1"});
+        assert_eq!(
+            DeviceMessage::parse(&bad).unwrap_err(),
+            "seconds must be a non-negative integer"
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&hold("s")),
+            Ok(DeviceMessage::Hold { session }) if session == "s"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "hold"})).is_err());
+        // A server from before either says nothing of them.
+        let older = json!({"type": "hello", "idleTimeout": true});
+        assert!(!supports_close_asleep(&older) && !supports_hold(&older));
+    }
+
+    #[test]
     fn hibernate_names_the_session_to_put_to_sleep_and_nothing_else() {
         let message = hibernate("s");
         assert_eq!(message, json!({"type": "hibernate", "session": "s"}));
@@ -4677,6 +4828,7 @@ mod tests {
                 since: Some(1_700_000_000_000),
                 error: Some("the agent exited with code 1".into()),
                 restored: true,
+                interrupted: true,
                 closed: true,
                 hibernated: false,
                 session_file: None,

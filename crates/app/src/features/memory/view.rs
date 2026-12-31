@@ -51,7 +51,11 @@ impl MemoryView {
         }
         let shown = self.unavailable.is_none();
         let here = language::text(cx, "memory.machines.this_computer");
-        std::iter::once((None, here, shown && !self.folder.is_remote()))
+        // Also while read through another of this computer's addresses.
+        let reads_here = self.folder.machine().is_none_or(|machine| {
+            crate::features::remote::is_this_computer(machine.fingerprint(), cx)
+        });
+        std::iter::once((None, here, shown && reads_here))
             .chain(machines.into_iter().map(|machine| {
                 let current = shown
                     && self
@@ -484,7 +488,7 @@ impl Render for MemoryView {
                         d.child(self.project_picker(cx))
                     })
                     .when(self.loading, |d| {
-                        d.child(Spinner::new().small().color(ui::accent()))
+                        d.child(Spinner::new().small().color(ui::accent_icon()))
                     })
                     .child(
                         ActionButton::new("memory-close")

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use pi_rpc::Incoming;
 use pi_rpc::desktop_rpc::{ConfigStore, DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::relay::{self as wire, SessionInfo};
@@ -20,12 +20,14 @@ use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
 /// The session the tab follows, and the machine whose server it is.
-const SESSION: &str = "s1";
+pub(super) const SESSION: &str = "s1";
 
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
 const TAG: u64 = 3;
 const KEY: &str = "ssh://me@studio";
+/// What [`Played::settle`] sends behind the tab's messages.
+const MARK: &str = "played_mark";
 const MACHINE: &str = "studio";
 
 /// How long a played exchange may take before the test fails.
@@ -33,7 +35,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 /// A session as a server that hibernates lists it: asleep or awake, and idle
 /// either way.
-fn listed(hibernated: bool) -> SessionInfo {
+pub(super) fn listed(hibernated: bool) -> SessionInfo {
     SessionInfo {
         hibernated,
         activity: Some(wire::Activity::Idle),
@@ -42,7 +44,7 @@ fn listed(hibernated: bool) -> SessionInfo {
 }
 
 /// A loopback pair: the app's end, and the other machine's.
-fn pair() -> (Connection, Connection) {
+pub(super) fn pair() -> (Connection, Connection) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -54,19 +56,23 @@ fn pair() -> (Connection, Connection) {
 }
 
 /// What the tab sent on its session, in order.
-struct Played {
-    session: Arc<RemoteSession>,
-    items: async_channel::Receiver<Incoming>,
-    host: async_channel::Receiver<Value>,
-    sent: Vec<Value>,
-    _host: Connection,
+pub(super) struct Played {
+    pub(super) session: Arc<RemoteSession>,
+    pub(super) items: async_channel::Receiver<Incoming>,
+    pub(super) host: async_channel::Receiver<Value>,
+    pub(super) sent: Vec<Value>,
+    pub(super) _host: Connection,
+    /// The app's end of the session's connection. A machine keeps its own
+    /// while a session on it restarts, so what that one sent still goes out.
+    pub(super) app: Arc<Connection>,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
 }
 
 /// The app paired with a machine whose server lists `sessions`, and a tab
-/// following [`SESSION`] there, attached through a played connection.
-fn tab(
+/// following [`SESSION`] there, attached through a played connection. The
+/// window has the app's root, so the warnings the tab raises show.
+pub(super) fn tab(
     sessions: Vec<SessionInfo>,
     cx: &mut TestAppContext,
 ) -> (Entity<SessionView>, Played, &mut VisualTestContext) {
@@ -93,25 +99,33 @@ fn tab(
     });
     let (app_side, host_side) = pair();
     let (session, items) = RemoteSession::new(SESSION);
-    session.attach(Arc::new(app_side));
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let app = Arc::new(app_side);
+    session.attach(app.clone());
+    let mut built = None;
+    let (_root, cx) = cx.add_window_view(|window, cx| {
         let at = remote::SessionRef {
             machine: KEY.into(),
             machine_name: MACHINE.into(),
             session: SESSION.into(),
             title: "agent".into(),
         };
-        let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
-        view.backend.started = true;
-        view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
-        view
+        let tab = cx.new(|cx| {
+            let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
+            view.backend.started = true;
+            view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
+            view
+        });
+        built = Some(tab.clone());
+        gpui_kit::base::Root::new(tab, window, cx)
     });
+    let view = built.expect("the tab was built");
     let mut played = Played {
         session,
         items,
         host: host_side.incoming(),
         sent: Vec::new(),
         _host: host_side,
+        app,
         _machine: machine_host,
     };
     // The attachment the tab starts with: the host's snapshot of its
@@ -126,7 +140,7 @@ fn tab(
 impl Played {
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
-    fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         self.settle_answering(view, cx, false);
     }
 
@@ -139,10 +153,18 @@ impl Played {
         answering: bool,
     ) {
         let deadline = Instant::now() + DEADLINE;
+        // What the tab sends leaves on a writer thread and crosses a loopback
+        // pair, in order: once a mark sent behind it is here, so is all of it.
+        let (mut marks, mut marked) = (0, false);
         loop {
             cx.run_until_parked();
             let mut moved = false;
+            let mut here = false;
             while let Ok(message) = self.host.try_recv() {
+                if message["type"] == MARK {
+                    here = message["n"] == marks;
+                    continue;
+                }
                 moved = true;
                 if answering {
                     for reply in desktop_answer(&message) {
@@ -156,25 +178,21 @@ impl Played {
                 moved = true;
                 view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
             }
-            if !moved && self.quiet(cx) {
-                return;
-            }
             assert!(Instant::now() < deadline, "the played exchange never ended");
-        }
-    }
-
-    /// Whether the connection is quiet for a moment: what the tab sends
-    /// leaves on a writer thread and crosses a loopback pair, so an empty
-    /// channel right now is not the end of what it sent.
-    fn quiet(&self, cx: &mut VisualTestContext) -> bool {
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(5));
-            cx.run_until_parked();
-            if !self.host.is_empty() {
-                return false;
+            if moved {
+                // The tab may have sent more because of it.
+                marked = false;
+            } else if marked && here {
+                return;
+            } else if marked {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                marks += 1;
+                marked = true;
+                let mark = json!({"type": MARK, "n": marks});
+                self.app.send(&mark).expect("the played connection is open");
             }
         }
-        true
     }
 
     /// The requests the tab sent to wake its session.
@@ -200,7 +218,7 @@ impl Played {
     }
 
     /// What the tab sent of `kind`.
-    fn sent_of(&self, kind: &str) -> Vec<Value> {
+    pub(super) fn sent_of(&self, kind: &str) -> Vec<Value> {
         self.sent
             .iter()
             .filter(|message| message["type"] == kind)
@@ -645,7 +663,10 @@ fn a_server_that_never_says_leaves_the_tab_as_it_was(cx: &mut TestAppContext) {
 
 /// The attachment the tab follows its session through, to tell a restart of
 /// it from the tab keeping the one it has.
-fn attachment(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Arc<RemoteSession> {
+pub(super) fn attachment(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+) -> Arc<RemoteSession> {
     view.read_with(cx, |view, _| match view.link() {
         Some(Link::Remote(session)) => session,
         _ => panic!("the tab is not following its session"),
@@ -782,7 +803,11 @@ fn unstarted(cx: &mut TestAppContext) -> (Entity<SessionView>, Connection, &mut 
     };
     let hello = json!({"version": 1});
     cx.update(|cx| remote::serve_machine(machine, machine_side, &hello, vec![listed(true)], cx));
-    let (_, cx) = cx.add_window_view(|_, _| Blank);
+    // With the app's root, so the warnings the tab raises show.
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let blank = cx.new(|_| Blank);
+        gpui_kit::base::Root::new(blank, window, cx)
+    });
     let view = cx.update(|window, cx| {
         let at = remote::SessionRef {
             machine: KEY.into(),
@@ -878,7 +903,7 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         view.update_in(cx, |view, window, cx| {
             let sent = view.send_message(text, window, cx);
             assert_eq!(sent, Ok(Taken::OnceUp));
-            assert_eq!(view.backend.pending_prompt.as_deref(), Some(text));
+            assert_eq!(view.waiting_text(), Some(text));
         });
         attachment(&view, cx).deliver(&wire::snapshot(
             SESSION,
@@ -900,6 +925,91 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         view.update_in(cx, |view, window, cx| {
             view.backend.status = BackendStatus::Exited(None);
             view.restart_stopped(window, cx);
+        });
+    }
+}
+
+/// A tab its machine's reconnection left out because the session slept, and
+/// shown once another client's prompt woke it: with the answer half written,
+/// and with it in the snapshot but its end not told yet. It shows the prompt
+/// and the answer, once (#1504).
+#[gpui_kit::test]
+fn a_tab_shown_after_another_client_woke_its_session_shows_the_answer_once(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, host, cx) = unstarted(cx);
+    let hello = json!({"role": "user", "content": "hello"});
+    let asked = json!({"role": "user", "content": "connected?"});
+    let answer = json!({"role": "assistant", "timestamp": 7, "stopReason": "stop",
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Yes"}]});
+    let snapshot = |messages: Value, streaming: bool| {
+        let state = json!({"isStreaming": streaming});
+        wire::snapshot(SESSION, messages, state, Vec::new())
+    };
+    view.update_in(cx, |view, window, cx| view.ensure_started(window, cx));
+    hears(&host.incoming(), &mut Vec::new(), "attach", cx);
+    attachment(&view, cx).deliver(&snapshot(json!([hello]), false));
+    cx.run_until_parked();
+
+    let update = json!({"type": "message_update", "assistantMessageEvent":
+        {"type": "text_delta", "contentIndex": 1, "delta": "s"}});
+    let midway = (json!([hello, asked]), Some(update));
+    let at_its_end = (json!([hello, asked, answer]), None);
+    for (messages, update) in [midway, at_its_end] {
+        let (again, host) = pair();
+        let machine = json!({"version": 1});
+        cx.update(|_, cx| remote::reconnect(KEY, Some(again), &machine, cx));
+        let (incoming, mut heard) = (host.incoming(), Vec::new());
+        hears(&incoming, &mut heard, "list", cx);
+        host.send(&wire::sessions(&[listed(true)])).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while !view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.reconnecting() && view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed asleep");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The other client's prompt wakes it; this tab is still hidden.
+        host.send(&wire::sessions(&[listed(false)])).unwrap();
+        while view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed awake");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heard.iter().all(|message| message["type"] != "attach"));
+        view.update(cx, |view, cx| view.sync_sleep(true, cx));
+        hears(&incoming, &mut heard, "attach", cx);
+
+        let session = attachment(&view, cx);
+        session.deliver(&snapshot(messages, true));
+        let end = json!({"type": "message_end", "message": answer});
+        let settled = json!({"type": "agent_settled", "aborted": false});
+        for record in update.into_iter().chain([end, settled]) {
+            session.deliver(&wire::event(SESSION, record));
+        }
+        while view.read_with(cx, |view, _| view.reconnecting() || view.transcript.running) {
+            assert!(Instant::now() < deadline, "the turn never ended");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.read_with(cx, |view, _| {
+            let items = &view.transcript.items;
+            assert!(
+                matches!(&items[..], [
+                    Item::User { text: first, .. },
+                    Item::User { text: prompt, .. },
+                    Item::Assistant { blocks, streaming: false, error: None, .. },
+                ] if first == "hello" && prompt == "connected?"
+                    && blocks[1..] == [Block::Text("Yes".into())]),
+                "{items:?}"
+            );
         });
     }
 }

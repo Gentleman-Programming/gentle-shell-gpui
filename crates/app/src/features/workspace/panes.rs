@@ -334,7 +334,7 @@ impl Workspace {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
                         let (view, rows) = (view.clone(), self.workspace_rows(cx));
-                        view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                        view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
                     }
                 }
                 // Also when no pane's chrome changed: the Command center's
@@ -348,17 +348,36 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
-            SessionEvent::Settled { text, refused } => {
+            SessionEvent::UserWrote => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.user_wrote(&key, cx));
+                }
+            }
+            SessionEvent::RanSsh { to, sessions } => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
+                }
+            }
+            SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.
                 self.sync_command_center(cx);
-                if let Some((view, _)) = &self.command_center {
-                    let (key, why) = (SessionKey::Pane(id), refused.as_deref());
+                let ours = self.command_center.as_ref().is_some_and(|(view, _)| {
+                    let (key, why) = (SessionKey::Pane(id), refused.as_ref());
                     view.update(cx, |view, cx| {
-                        view.settled(&key, session, text, why, window, cx)
+                        view.settled(&key, session, message.id, why, window, cx)
+                    })
+                });
+                if let Some(why) = refused.as_ref().filter(|_| !ours) {
+                    session.update(cx, |session, cx| {
+                        session.not_taken(message.clone(), why, cx)
                     });
                 }
             }
             SessionEvent::AgentsPanelChanged => cx.notify(),
+            // For the Command center, which listens to the one it borrowed.
+            SessionEvent::Dictated(_) => {}
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
@@ -666,6 +685,8 @@ impl Workspace {
         })
     }
 
+    /// Put `connection`'s shell in the pane that had it, where it is, or in
+    /// a new one, shown.
     pub(super) fn show_relay_terminal(
         &mut self,
         machine: String,
@@ -744,7 +765,7 @@ impl Workspace {
             ._subscriptions
             .push(subscription);
         if replace.is_some() {
-            self.reveal_pane(id, window, cx);
+            cx.notify();
             return;
         }
         // Beside a pane of the shown tab, along the side `tile` picks.
@@ -917,25 +938,25 @@ impl Workspace {
             } else {
                 crate::cli::default_cwd()
             };
-            window.push_notification(
-                Notification::warning(format!(
-                    "{} {}. {} {} {} {}",
-                    language::text(cx, "workspace.restore.missing.prefix"),
-                    saved.cwd.display(),
-                    language::text(
-                        cx,
-                        match saved.kind {
-                            PaneKind::History => "workspace.restore.missing.git",
-                            PaneKind::Tower => "workspace.restore.missing.tower",
-                            _ => "workspace.restore.missing.terminal",
-                        }
-                    ),
-                    language::text(cx, "workspace.restore.missing.opened_in"),
-                    instead.display(),
-                    language::text(cx, "workspace.restore.missing.instead")
-                )),
-                cx,
-            );
+            let note = Notification::warning(format!(
+                "{} {}. {} {} {} {}",
+                language::text(cx, "workspace.restore.missing.prefix"),
+                saved.cwd.display(),
+                language::text(
+                    cx,
+                    match saved.kind {
+                        PaneKind::History => "workspace.restore.missing.git",
+                        PaneKind::Tower => "workspace.restore.missing.tower",
+                        _ => "workspace.restore.missing.terminal",
+                    }
+                ),
+                language::text(cx, "workspace.restore.missing.opened_in"),
+                instead.display(),
+                language::text(cx, "workspace.restore.missing.instead")
+            ));
+            // At launch the shown tab is restored while the window is being
+            // built, before it has the root that shows notifications.
+            window.defer(cx, move |window, cx| window.push_notification(note, cx));
             instead
         };
         let id = match saved.kind {
@@ -1107,6 +1128,7 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        self.reattach_shown(window, cx);
         // One selection: the tab shown selects its machine (another
         // machine's session) or its workspace (this computer).
         self.selected_machine = self.spaces[space_index]
@@ -1115,6 +1137,23 @@ impl Workspace {
             .and_then(|tab| self.tab_machine(&tab.state, cx));
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Attach again the shells of the shown tab whose connection dropped, of
+    /// this computer by another of its addresses: no row under Machines does
+    /// it for them. One left before that stays behind.
+    fn reattach_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dropped: Vec<_> = self
+            .tab()
+            .into_iter()
+            .flat_map(Tab::leaves)
+            .filter_map(|pane| self.reattaches(pane, cx))
+            .filter(|(owner, _)| crate::features::remote::is_this_computer(owner, cx))
+            .collect();
+        for (owner, id) in dropped {
+            let start = crate::features::remote::StartTerminal::Attach(id);
+            self.start_relay_terminal(&owner, start, None, false, window, cx);
+        }
     }
 
     /// Start the backends of the shown tab's agents: restored tabs start the
@@ -1792,7 +1831,10 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
+            .filter(|p| {
+                let session = p.session.as_ref();
+                p.running || p.needs_you || session.is_some_and(|s| s.read(cx).in_turn())
+            })
             .filter(|p| {
                 p.session
                     .as_ref()
@@ -1926,7 +1968,7 @@ impl Workspace {
         }
     }
 
-    fn close_panes_now_in_tab(
+    pub(super) fn close_panes_now_in_tab(
         &mut self,
         space: usize,
         index: usize,
@@ -2101,6 +2143,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
+        let Some(saved) = tab.and_then(|t| t.state.unbuilt()).cloned() else {
+            return;
+        };
+        close_unbuilt_agents(&saved, cx);
+        self.remove_unbuilt_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index`, not built yet, out of workspace `space`, to come back
+    /// with [`Self::reopen_closed`]. Its agents were told already.
+    pub(super) fn remove_unbuilt_tab(&mut self, space: usize, index: usize, cx: &App) {
         let (saved, tab_id, pinned) = {
             let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
             let saved = tab.and_then(|t| t.state.unbuilt()).cloned();
@@ -2109,7 +2163,6 @@ impl Workspace {
             (saved, id, pinned)
         };
         let Some(saved) = saved else { return };
-        close_unbuilt_agents(&saved, cx);
         let title = saved
             .layout
             .leaves()
@@ -2121,13 +2174,9 @@ impl Workspace {
             .map(|pane| super::sidebars::saved_title(pane, cx))
             .unwrap_or_default();
         if let Some(closed) = closed::Closed::unbuilt(space, tab_id, index, pinned, saved, title) {
-            if self.closed.len() == closed::KEEP {
-                self.closed.remove(0);
-            }
-            self.closed.push(closed);
+            self.keep_closed(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2149,16 +2198,37 @@ impl Workspace {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
+        self.remove_built_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index` out of workspace `space` with its panes, to come back
+    /// with [`Self::reopen_closed`].
+    pub(super) fn remove_built_tab(&mut self, space: usize, index: usize, cx: &mut App) {
         let leaves = self.spaces[space].tabs[index].leaves();
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
     }
 
     fn finish_tab_close(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_closed(space, index, window, cx);
+        if self.spaces[space].tabs.is_empty() {
+            self.after_last_tab(space, window, cx, |_, _, _, _| {});
+        }
+    }
+
+    /// Tab `index` of workspace `space` was taken out: show what comes next
+    /// and say so. A workspace left empty stays.
+    pub(super) fn tab_closed(
         &mut self,
         space: usize,
         index: usize,
@@ -2180,9 +2250,6 @@ impl Workspace {
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
-                self.after_last_tab(space, window, cx, |_, _, _, _| {});
-            }
         }
     }
 

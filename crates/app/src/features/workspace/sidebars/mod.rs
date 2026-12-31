@@ -132,11 +132,12 @@ fn expanded_agent_status(
         gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
-                .text_color(ui::accent()),
+                .text_color(ui::accent_icon()),
         ),
-        gentle_core::tab_attention::TabStatus::Running => {
-            slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
-        }
+        gentle_core::tab_attention::TabStatus::Running => slot.child(ui::spinner(
+            gpui_kit::component::Size::XSmall,
+            ui::accent_icon(),
+        )),
     })
 }
 
@@ -532,14 +533,16 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The machine (its key) whose session a tab follows: such a tab lists
-    /// under that machine, not under its workspace.
+    /// The other machine (its key) whose session a tab follows: such a tab
+    /// lists under that machine, not under its workspace. One following this
+    /// computer by another of its addresses stays under its workspace.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
         };
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
-        session.remote_session().map(|at| at.machine.clone())
+        let at = session.remote_session()?;
+        (!crate::features::remote::is_this_computer(&at.machine, cx)).then(|| at.machine.clone())
     }
 
     /// Whether open pane `id` shows a run finished unseen.
@@ -794,7 +797,12 @@ impl Workspace {
 
     /// A tab's kind icon in its state's tone.
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let color = if tab.running && !tab.needs_you {
+            ui::accent_icon()
+        } else {
+            tab.tone()
+        };
+        Icon::new(tab.kind.icon()).small().text_color(color)
     }
 
     /// A New workspace button: the workspace switcher, like Search
