@@ -138,14 +138,16 @@ impl Workspace {
     }
 
     /// The folder and the conversation file of session `at`, as this
-    /// computer reads what its server, or a WSL distro's, lists; none for
-    /// another machine's.
+    /// computer reads what its server, by whichever address, or a WSL
+    /// distro's, lists; none for another machine's.
     pub(super) fn listed_place(
         &self,
         at: &crate::features::remote::SessionRef,
         cx: &App,
     ) -> (Option<String>, Option<String>) {
-        let listed = implicit_machine(&at.machine, cx).and_then(|machine| {
+        let machine = all_sessions::lists(&at.machine, cx);
+        let machine = machine.filter(|machine| all_sessions::lists_here(machine));
+        let listed = machine.and_then(|machine| {
             let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
             let here =
                 |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
@@ -966,6 +968,10 @@ impl Workspace {
         };
         self.overlay = None;
         self.no_folder_chosen(cx);
+        // The screen may have changed it.
+        if self.welcomed == welcomes::Welcomes::Yes {
+            self.read_default_model(cx);
+        }
         if retry {
             self.retry_failed_sessions(window, cx);
         }
