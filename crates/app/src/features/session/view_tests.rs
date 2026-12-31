@@ -10191,12 +10191,18 @@ fn the_folded_question_line_fits_a_narrow_pane(cx: &mut TestAppContext) {
     let right =
         |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(bounds.origin.x + bounds.size.width);
     let left = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(bounds.origin.x);
+    // The frame after a resize is the one drawn for the new width (#1383).
+    let resize = |width: f32, cx: &mut VisualTestContext| {
+        cx.simulate_resize(gpui_kit::size(px(width), px(600.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    };
     for language in ["en", "es"] {
         cx.update(|_, cx| crate::shared::language::use_for_test(language, cx));
         for (percent, rem) in [(80, 12.8), (100, 16.), (150, 24.)] {
             cx.update(|window, _| window.set_rem_size(px(rem)));
-            cx.simulate_resize(gpui_kit::size(px(320.), px(600.)));
-            cx.run_until_parked();
+            resize(320., cx);
             assert!(
                 drawn(cx, "dialog-strip"),
                 "the strip draws at {percent}% in {language}"
@@ -10209,6 +10215,24 @@ fn the_folded_question_line_fits_a_narrow_pane(cx: &mut TestAppContext) {
                 right(chevron) <= right(strip) && left(chevron) >= left(strip),
                 "the chevron leaves the 320 px pane ({percent}%, {language}): \
                  strip {strip:?}, chevron {chevron:?}"
+            );
+            // Widening the pane, the chips come back in turn: how many wait
+            // first, the hint last.
+            let mut hint_seen = false;
+            for width in (320..=900).step_by(20) {
+                resize(width as f32, cx);
+                let hint = drawn(cx, "dialog-strip-hint");
+                let waiting = drawn(cx, "dialog-strip-waiting");
+                assert!(waiting || !hint, "{width} px, {percent}%, {language}");
+                assert!(hint || !hint_seen, "{width} px, {percent}%, {language}");
+                hint_seen |= hint;
+                let strip = cx.debug_bounds("dialog-strip").unwrap();
+                let chevron = cx.debug_bounds("dialog-strip-chevron").unwrap();
+                assert!(right(chevron) <= right(strip), "{width} px, {percent}%");
+            }
+            assert!(
+                hint_seen,
+                "the hint shows with room, {percent}%, {language}"
             );
         }
     }

@@ -17,16 +17,15 @@ use crate::shared::ui::{self, ScrollArea as _};
 
 /// The width a chip with `text` takes whole (`ui::chip`): its text at the
 /// chip's size, its padding and its 1 px borders.
-fn chip_width(text: &str, window: &Window) -> f32 {
-    let size = rems(10.5 / 16.).to_pixels(window.rem_size());
+fn chip_width(text: &str, window: &Window) -> Pixels {
+    let rem = window.rem_size();
     let run = window.text_style().to_run(text.len());
-    let width = window
-        .text_system()
-        .shape_text(text.to_owned().into(), size, &[run], None, None)
+    let size = rems(10.5 / 16.).to_pixels(rem);
+    let lines = (window.text_system()).shape_text(text.to_owned().into(), size, &[run], None, None);
+    let text = lines
         .ok()
-        .and_then(|lines| lines.first().map(|line| line.unwrapped_layout.width))
-        .unwrap_or_default();
-    f32::from(width) + 14.
+        .and_then(|lines| Some(lines.first()?.unwrapped_layout.width));
+    text.unwrap_or_default() + rems(12. / 16.).to_pixels(rem) + px(2.)
 }
 
 impl SessionView {
@@ -513,49 +512,28 @@ impl SessionView {
             Some(crate::features::session::CONTEXT),
             cx,
         );
-        // The line yields in order (docs/design-system.md#responsive-layout):
-        // the title truncates, then the hint chip, then the questionnaire
-        // step, then the waiting count; the icon and the chevron never leave.
-        // A chip only stays when it fits whole beside a title worth reading.
-        // The room is the composer column's: the pane's width less its
-        // gutters, as the conversation width caps it.
-        let rem = window.rem_size();
-        let column = f32::from(super::composer_width(
-            self.pane_width.get(),
-            rem,
-            crate::features::session::chat_width::cap(super::COMPOSER_MAX, cx),
-        ));
-        // The line's px_3 padding and its 1 px borders, its small icon and
-        // its xsmall chevron, and one gap_2 between every pair of children.
-        let pad = 26.;
-        let ends = f32::from(rems(26. / 16.).to_pixels(rem));
-        let gap = 8.;
-        let title_floor = f32::from(rems(96. / 16.).to_pixels(rem));
-        let fits = |kept: f32, count: usize, chip: f32| {
-            column - pad - ends - kept - chip - gap * (count as f32 + 2.) >= title_floor
-        };
-        let hint = chip_width(&answer_when_ready, window);
-        let step_chip = step.as_ref().map(|Step { index, total }| {
-            chip_width(
-                &format!("{question_label} {} {of_label} {total}", index + 1),
-                window,
-            )
+        let step = step.map(|Step { index, total }| {
+            format!("{question_label} {} {of_label} {total}", index + 1)
         });
-        let waiting_chip =
-            (waiting > 0).then(|| chip_width(&format!("{waiting} {more_waiting}"), window));
-        let mut kept = 0.;
-        let mut count = 0usize;
-        let show_hint = fits(kept, count, hint);
-        if show_hint {
-            kept += hint;
-            count += 1;
-        }
-        let show_step = step_chip.is_some() && fits(kept, count, step_chip.unwrap());
-        if show_step {
-            kept += step_chip.unwrap();
-            count += 1;
-        }
-        let show_waiting = waiting_chip.is_some() && fits(kept, count, waiting_chip.unwrap());
+        let waiting = (waiting > 0).then(|| format!("{waiting} {more_waiting}"));
+        // A narrow pane takes from the line in order
+        // (docs/design-system.md#responsive-layout): the title truncates, then
+        // the hint goes, the questionnaire's step and how many wait. The icon
+        // and the chevron stay.
+        let rem = window.rem_size();
+        let sized = |wide: f32| rems(wide / 16.).to_pixels(rem);
+        let cap = crate::features::session::chat_width::cap(super::COMPOSER_MAX, cx);
+        let column = super::composer_width(self.pane_width.get(), rem, cap);
+        // Its borders; its padding, both icons, the gaps beside the title and
+        // a title worth reading.
+        let mut room = column - px(2.) - sized(24. + 26. + 16. + 96.);
+        let mut fits = |text: &String| {
+            room -= chip_width(text, window) + sized(8.);
+            room >= px(0.)
+        };
+        let waiting = waiting.filter(&mut fits);
+        let step = step.filter(&mut fits);
+        let hint = Some(answer_when_ready.to_string()).filter(&mut fits);
         h_flex()
             .id("dialog-strip")
             .debug_selector(|| "dialog-strip".into())
@@ -595,33 +573,23 @@ impl SessionView {
                     .text_color(ui::fg())
                     .child(title.to_string()),
             )
-            .when(show_hint, |this| {
-                this.child(
-                    ui::chip(answer_when_ready, ui::muted())
-                        .flex_shrink_0()
-                        .whitespace_nowrap(),
-                )
-            })
-            .when_some(
-                show_step.then_some(step).flatten(),
-                |this, Step { index, total }| {
-                    this.child(
-                        ui::chip(
-                            format!("{question_label} {} {of_label} {total}", index + 1),
-                            ui::muted(),
-                        )
-                        .flex_shrink_0()
-                        .whitespace_nowrap(),
-                    )
-                },
-            )
-            .when(show_waiting, |this| {
-                this.child(
-                    ui::chip(format!("{waiting} {more_waiting}"), ui::warning())
-                        .flex_shrink_0()
-                        .whitespace_nowrap(),
-                )
-            })
+            .children(hint.map(|text| {
+                ui::chip(text, ui::muted())
+                    .debug_selector(|| "dialog-strip-hint".into())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+            }))
+            .children(step.map(|text| {
+                ui::chip(text, ui::muted())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+            }))
+            .children(waiting.map(|text| {
+                ui::chip(text, ui::warning())
+                    .debug_selector(|| "dialog-strip-waiting".into())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+            }))
             .child(
                 div()
                     .debug_selector(|| "dialog-strip-chevron".into())
