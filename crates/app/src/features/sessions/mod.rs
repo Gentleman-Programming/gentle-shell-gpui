@@ -2,10 +2,10 @@
 //!
 //! When the window's active agent tab runs a Gentle Shell that advertises
 //! `list_sessions` and `switch_session` (and its folder is the one browsed),
-//! that Shell lists the sessions (newest first, a page at a time) and opens
-//! one by id in the same tab, so the app reads no session file. Otherwise —
-//! no agent tab, an older Shell, a tab in another folder — the app reads the
-//! files itself:
+//! that Shell lists the sessions (newest first, a page at a time) and, while
+//! the tab is blank, opens one by id in it, so the app reads no session file.
+//! Otherwise — no agent tab, an older Shell, a tab in another folder — the app
+//! reads the files itself:
 //!
 //! Pi stores one JSONL file per session under `<agent>/sessions/--<cwd>--/`
 //! (`<timestamp>_<id>.jsonl`), unless `settings.json` sets `sessionDir`, in
@@ -14,10 +14,13 @@
 //! `SessionManager.list`/`listAll`, and resume with Pi's own `switch_session
 //! {sessionPath}`.
 //!
-//! Either way a session from another project opens in a new tab rooted at its
-//! folder, as does any session when no agent tab is left (the one that ran it
-//! was closed); Gentle Shell's listing names projects, not folders, so that one
-//! file is found by its id.
+//! Either way a session never takes the place of a conversation: the tab that
+//! already shows it comes to the front, a blank tab takes it, and otherwise it
+//! opens in a new tab rooted at its folder, as does one from another project,
+//! or any when no agent tab is left (the one that ran it was closed). Gentle
+//! Shell's listing names projects, not folders, so that one file is found by
+//! its id; one this computer has no file of (its agent runs in a WSL distro or
+//! a container) is resumed by its id in the new tab.
 //!
 //! Each row also renames or deletes its session the way Pi's `/resume` does
 //! (`manage`), since Gentle Shell's Desktop RPC offers neither for a saved
@@ -25,9 +28,10 @@
 //!
 //! A tab following another machine's session browses that session's folder
 //! there through its Shell only, over the relay: it resumes by id in the same
-//! tab, and never reads, opens, renames or deletes this computer's session
-//! files for it. When that Shell can't list (too old, its session gone) the
-//! screen says so, naming the machine.
+//! tab while it is blank, else in a new session there, and never reads, opens,
+//! renames or deletes this computer's session files for it. When that Shell
+//! can't list (too old, its session gone) the screen says so, naming the
+//! machine.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -91,9 +95,9 @@ pub(crate) fn project_sessions(
     (sessions, backend, owner)
 }
 
-/// The tab a conversation worked on in `cwd` opens in: `active`, the
-/// window's agent tab, when it works in that folder of this computer.
-/// `None`: a new tab.
+/// The window's agent tab `active` when it works in `cwd`, a folder of this
+/// computer: the one tab that may take a conversation of that folder, and
+/// only while it is blank ([`opening`]).
 pub(crate) fn receiver(
     active: Option<&Entity<SessionView>>,
     cwd: &Path,
@@ -107,26 +111,35 @@ pub(crate) fn receiver(
         .cloned()
 }
 
-/// Why a conversation kept by a store owned by `owner` cannot open in
-/// `receiver` ([`receiver()`]), or, with none, in a new tab of `cwd`: its
-/// agent runs, or would start, on another backend. A tab launched already
-/// stays on the one it started with, so it takes other advice than one that
-/// starts on the saved choice. `None` when it can open.
-pub(crate) fn open_refusal(
-    owner: &gentle_core::backend::Backend,
-    receiver: Option<&Entity<SessionView>>,
+/// Where a conversation opens when no tab shows it ([`opening`]).
+pub(crate) enum Opening {
+    /// In the folder's blank agent tab.
+    InTab(Entity<SessionView>),
+    /// In a new agent tab of its folder.
+    NewTab,
+}
+
+/// Where a conversation kept by a store owned by `owner` (`None`: not
+/// known) opens, worked on in `cwd`, when no tab shows it: in `blank`, the
+/// folder's blank agent tab, when the backend that tab runs on keeps it (one
+/// not launched yet starts on the saved choice); else in a new tab, when the
+/// backend `cwd` starts on keeps it. `Err`: why neither can.
+pub(crate) fn opening(
+    owner: Option<&gentle_core::backend::Backend>,
+    blank: Option<Entity<SessionView>>,
     cwd: &Path,
     cx: &App,
-) -> Option<String> {
-    let Some(tab) = receiver.map(|tab| tab.read(cx)) else {
-        return other_backend_refusal(owner, cwd, cx);
+) -> Result<Opening, String> {
+    let keeps = |backend: &gentle_core::backend::Backend| {
+        owner.is_none_or(|owner| owner.keeps_conversation_on(backend))
     };
-    let key = if tab.started() {
-        "sessions.error.other_backend_tab"
-    } else {
-        "sessions.error.other_backend"
-    };
-    refusal_on(owner, &tab.credential_backend(), key, cx)
+    if let Some(tab) = blank.filter(|tab| keeps(&tab.read(cx).credential_backend())) {
+        return Ok(Opening::InTab(tab));
+    }
+    match owner.and_then(|owner| other_backend_refusal(owner, cwd, cx)) {
+        Some(why) => Err(why),
+        None => Ok(Opening::NewTab),
+    }
 }
 
 /// Why a conversation kept by a store owned by `owner` cannot open in a new
@@ -140,16 +153,14 @@ pub(crate) fn other_backend_refusal(
     cwd: &Path,
     cx: &App,
 ) -> Option<String> {
-    let backend = crate::features::backend::for_tab(cwd);
-    refusal_on(owner, &backend, "sessions.error.other_backend", cx)
+    backend_refusal(owner, &crate::features::backend::for_tab(cwd), cx)
 }
 
-/// What `key` says of a conversation of `owner` that would open on `backend`;
-/// `None` when it can.
-fn refusal_on(
+/// Why a conversation kept by a store owned by `owner` cannot reach an agent
+/// on `backend`, naming both and how to open it there; `None` when it can.
+pub(crate) fn backend_refusal(
     owner: &gentle_core::backend::Backend,
     backend: &gentle_core::backend::Backend,
-    key: &'static str,
     cx: &App,
 ) -> Option<String> {
     if owner.keeps_conversation_on(backend) {
@@ -158,7 +169,7 @@ fn refusal_on(
     let owner_name = owner.label_text(&|key| crate::shared::language::text(cx, key));
     let backend_name = backend.label_text(&|key| crate::shared::language::text(cx, key));
     Some(
-        crate::shared::language::text(cx, key)
+        crate::shared::language::text(cx, "sessions.error.other_backend")
             .replace("{owner}", &owner_name)
             .replace("{backend}", &backend_name),
     )
@@ -241,14 +252,22 @@ fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json
 }
 
 pub enum SessionsEvent {
-    /// Resume `path`, as this computer spells it. The tab that works in
-    /// `cwd` switches to it ([`receiver`]); with none there it opens in a new
-    /// tab rooted at `cwd`. `owner`, the backend whose store keeps it (`None`:
-    /// not known), decides then whether it can ([`open_refusal`]).
+    /// Resume `path`, as this computer spells it: in the tab that shows it,
+    /// in the agent tab at `cwd` while it is blank (RPC `switch_session
+    /// {sessionPath}`), or in a new tab rooted at `cwd`. `owner`, the backend
+    /// whose store keeps it (`None`: not known), decides which ([`opening`]).
     Open {
         path: PathBuf,
         cwd: PathBuf,
         owner: Option<gentle_core::backend::Backend>,
+    },
+    /// Resume the session `id`, which the tab's Shell listed for `cwd` and
+    /// finds in `scope`, without touching what the tab shows: in the tab that
+    /// shows it, or in a new one on the same machine.
+    OpenById {
+        id: String,
+        scope: Option<SessionsScope>,
+        cwd: PathBuf,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
     NewSession,
@@ -395,6 +414,9 @@ pub struct SessionsView {
     filter: Entity<InputState>,
     /// Every conversation the window's tabs show, for renames and deletes.
     open_tabs: Vec<OpenTab>,
+    /// The ids of the conversations of the machine browsed that the window's
+    /// tabs show, or are about to.
+    shown: Vec<String>,
     renaming: Option<Renaming>,
     _load: Task<()>,
     /// The rename or delete in flight, until a rename through a tab is sent:

@@ -3064,3 +3064,120 @@ fn a_pipe_among_the_sessions_is_no_session() {
 fn a_pipe_in_a_snapshots_place_cannot_be_read() {
     assert!(of_a_pipe(|pipe| super::manage::read_snapshot(pipe).is_err()));
 }
+
+/// What [`super::opening`] chose: the blank tab, a new tab, or why neither.
+fn opened(choice: Result<super::Opening, String>) -> String {
+    match choice {
+        Ok(super::Opening::InTab(_)) => "the blank tab".into(),
+        Ok(super::Opening::NewTab) => "a new tab".into(),
+        Err(why) => why,
+    }
+}
+
+/// S35: a conversation of a WSL distro's store that no tab shows opens where
+/// that distro runs its agent: in the folder's blank tab when that tab runs
+/// there (one not launched yet goes by its folder), else in a new tab when
+/// one would run there, else nowhere, saying why. A conversation of this
+/// computer, or of an unknown store, opens as before.
+#[gpui::test]
+fn a_conversation_opens_only_where_its_distro_runs_it(cx: &mut TestAppContext) {
+    use crate::features::session::SessionView;
+    use gentle_core::backend::Backend;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let ubuntu = Backend::Wsl {
+        distro: "NoSuchGsUbuntu".into(),
+    };
+    let debian = Backend::Wsl {
+        distro: "NoSuchGsDebian".into(),
+    };
+    let in_ubuntu = PathBuf::from(r"\\wsl.localhost\NoSuchGsUbuntu\home\me\w");
+    let in_debian = PathBuf::from(r"\\wsl.localhost\NoSuchGsDebian\home\me\w");
+    let windows = PathBuf::from(r"C:\work");
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        SessionsView::empty(PathBuf::from("/w"), None, None, window, cx)
+    });
+    cx.update(|window, cx| {
+        let mut tab = |folder: &Path, runs_on: Option<Backend>| {
+            let tab = cx.new(|cx| SessionView::new(folder.to_path_buf(), None, window, cx, false));
+            if let Some(runs_on) = runs_on {
+                tab.update(cx, |tab, _| tab.runs_on_for_test(runs_on));
+            }
+            tab
+        };
+        let in_ubuntus = tab(&windows, Some(ubuntu.clone()));
+        let here_in_ubuntu = tab(&in_ubuntu, Some(Backend::Local));
+        let here_in_debian = tab(&in_debian, Some(Backend::Local));
+        let unlaunched = tab(&in_ubuntu, None);
+        let here = tab(&windows, Some(Backend::Local));
+        let refused = |backend: &Backend, cx: &gpui_kit::App| {
+            super::backend_refusal(&ubuntu, backend, cx).unwrap()
+        };
+
+        // Its distro's tab takes it, though its folder is one of Windows'.
+        let choice = super::opening(Some(&ubuntu), Some(in_ubuntus), &windows, cx);
+        assert_eq!(opened(choice), "the blank tab");
+        let choice = super::opening(Some(&ubuntu), Some(unlaunched), &in_ubuntu, cx);
+        assert_eq!(opened(choice), "the blank tab");
+        // A tab running elsewhere is passed over for a new one in the distro.
+        let choice = super::opening(Some(&ubuntu), Some(here_in_ubuntu), &in_ubuntu, cx);
+        assert_eq!(opened(choice), "a new tab");
+        // Nowhere to run it: neither that tab nor a new one would.
+        let choice = super::opening(Some(&ubuntu), Some(here_in_debian), &in_debian, cx);
+        assert_eq!(opened(choice), refused(&debian, cx));
+        let choice = super::opening(Some(&ubuntu), None, &in_debian, cx);
+        assert_eq!(opened(choice), refused(&debian, cx));
+        let choice = super::opening(Some(&ubuntu), None, &in_ubuntu, cx);
+        assert_eq!(opened(choice), "a new tab");
+        // This computer's conversation, or one of a store not known.
+        let choice = super::opening(Some(&Backend::Local), Some(here.clone()), &windows, cx);
+        assert_eq!(opened(choice), "the blank tab");
+        let choice = super::opening(Some(&Backend::Local), None, &in_debian, cx);
+        assert_eq!(opened(choice), "a new tab");
+        let choice = super::opening(None, Some(here), &in_debian, cx);
+        assert_eq!(opened(choice), "the blank tab");
+        assert_eq!(
+            opened(super::opening(None, None, &in_debian, cx)),
+            "a new tab"
+        );
+    });
+}
+
+/// S35: a conversation a tab already shows comes to the front, never
+/// refused, wherever that tab runs: no new tab would be started for it.
+#[gpui::test]
+fn a_conversation_a_tab_shows_is_never_refused(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = TempDir::new("shown-row");
+    let (session, home) = wsl_file_row(&tmp, "NoSuchGsDistroUbuntu", "/mnt/c/work/app");
+    let expected = (session.path.clone(), session.cwd.clone());
+    let app = local(&tmp.0.join("app"));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = SessionsView::empty(PathBuf::from("/w"), None, None, window, cx);
+        view.open_tabs = vec![super::OpenTab {
+            file: session.path.clone(),
+            session: None,
+        }];
+        view.sessions = vec![session];
+        view.files_home = Some(SessionHome::new(home, &app));
+        view
+    });
+    let (opens, closes, _subscription) = watch_open(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let target = view.target(Row::File(&view.sessions[0]));
+            view.open_target(&target, cx);
+        });
+    });
+    cx.run_until_parked();
+    let error = cx.update(|_, cx| view.read(cx).error_text().map(str::to_string));
+    assert_eq!(error, None);
+    assert_eq!(*opens.borrow(), vec![expected]);
+    assert_eq!(*closes.borrow(), 0);
+}

@@ -147,6 +147,17 @@ pub fn launch_spec(
         ));
     }
     let mut path = path.as_deref();
+    // Only wsl.exe passes variables on without showing them on its command
+    // line; a proxy's may hold a password.
+    let mut carried = Vec::new();
+    if matches!(choice, Backend::Wsl { .. }) {
+        let (env, argv) = backend::wsl_login_vars(
+            &login(choice).map(|login| login.vars).unwrap_or_default(),
+            |name| std::env::var(name).ok(),
+        );
+        launch.extend(argv);
+        carried = env;
+    }
     if matches!(choice, Backend::Wsl { .. })
         && let Some(bin) = crate::platform::shims::shim_dir()
         && let Ok(exe) = std::env::current_exe()
@@ -156,9 +167,12 @@ pub fn launch_spec(
         // The WSL prefix sets PATH before env starts the agent.
         path = None;
     }
-    pi_rpc::remote_backend(&launch, managed.as_ref(), path, &all, |file| {
+    let mut spec = pi_rpc::remote_backend(&launch, managed.as_ref(), path, &all, |file| {
         stage(choice, file)
-    })
+    })?;
+    spec.env
+        .extend(carried.into_iter().map(|(k, v)| (k, v.into())));
+    Ok(spec)
 }
 
 /// A backend's own `gentle-shell`.
@@ -944,10 +958,19 @@ fn reported_home_with(
     Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
-/// Each backend's login PATH, asked once and kept once known ([`login_path`]).
-static PATHS: LazyLock<Probed<Backend, String>> = LazyLock::new(Probed::new);
+/// What a backend's login shell sets up, once it printed its PATH. Not
+/// `Debug`: a proxy's address may hold a password.
+#[derive(Clone)]
+struct Login {
+    path: String,
+    /// Its [`backend::LOGIN_VARS`].
+    vars: Vec<(&'static str, String)>,
+}
 
-/// Ask the login PATHs (and what they find) again: something was
+/// Each backend's [`Login`], asked once and kept once known ([`login`]).
+static PATHS: LazyLock<Probed<Backend, Login>> = LazyLock::new(Probed::new);
+
+/// Ask the login shells (and what their PATHs find) again: something was
 /// installed there.
 pub fn forget_paths() {
     PATHS.forget();
@@ -1031,24 +1054,34 @@ impl Drop for Upgrading {
     }
 }
 
-/// The backend's login PATH, asked once per backend and kept. A probe that
-/// couldn't run, finish or print one (a distro still booting) is unknown:
-/// asked again after [`UNKNOWN_COOLDOWN`] ([`Probed::get_or_probe_known`]),
-/// by tab starts and agent-home probes alike.
-fn login_path(choice: &Backend) -> Option<String> {
-    login_path_in(&PATHS, choice, Instant::now, || {
-        run_in(choice, &backend::path_probe()).and_then(|(_, out)| backend::parse_path_probe(&out))
+/// The backend's [`Login`], asked once per backend and kept. A probe that
+/// couldn't run, finish or print a PATH (a distro still booting) is
+/// unknown: asked again after [`UNKNOWN_COOLDOWN`]
+/// ([`Probed::get_or_probe_known`]), by tab starts and agent-home probes
+/// alike.
+fn login(choice: &Backend) -> Option<Login> {
+    login_in(&PATHS, choice, Instant::now, || {
+        let (_, out) = run_in(choice, &backend::path_probe())?;
+        Some(Login {
+            path: backend::parse_path_probe(&out)?,
+            vars: backend::parse_login_vars(&out),
+        })
     })
 }
 
-/// [`login_path`] through `cache` on the clock `now`.
-fn login_path_in(
-    cache: &Probed<Backend, String>,
+/// [`login`] through `cache` on the clock `now`.
+fn login_in(
+    cache: &Probed<Backend, Login>,
     choice: &Backend,
     now: impl Fn() -> Instant,
-    probe: impl FnOnce() -> Option<String>,
-) -> Option<String> {
+    probe: impl FnOnce() -> Option<Login>,
+) -> Option<Login> {
     cache.get_or_probe_known_at(choice, now, probe)
+}
+
+/// The backend's login PATH ([`login`]).
+fn login_path(choice: &Backend) -> Option<String> {
+    login(choice).map(|login| login.path)
 }
 
 /// Run `argv` on `choice` from its root folder, within [`PROBE_TIMEOUT`]:
@@ -1295,7 +1328,10 @@ mod tests {
             },
         ] {
             // Known answers: nothing is asked of a backend.
-            PATHS.get_or_probe(&choice, || "/usr/bin:/bin".into());
+            PATHS.get_or_probe(&choice, || Login {
+                path: "/usr/bin:/bin".into(),
+                vars: Vec::new(),
+            });
             SHELLS.get_or_probe(&choice, || Shell {
                 path: Some("/home/ana/.local/bin/gentle-shell".into()),
                 managed: Some(managed_at(ROOT)),
@@ -1318,6 +1354,95 @@ mod tests {
                 spec.args
             );
         }
+    }
+
+    /// From the login shell to the agent, both through a stand-in for
+    /// `wsl.exe` that, like it, lets in only what `WSLENV` names: the agent
+    /// gets the proxy and certificate variables, and no command line shows
+    /// their values. A command's launcher forwards no environment, so there
+    /// they stay out.
+    #[cfg(unix)]
+    #[test]
+    fn a_wsl_agent_gets_the_login_shells_proxy_and_certificates() {
+        let home = std::env::temp_dir().join(format!("gsg-wsl-login-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        // Run as `gentle-shell`, a plain shell says what the agent was given.
+        std::os::unix::fs::symlink("/bin/sh", home.join("bin/gentle-shell")).unwrap();
+        std::fs::write(
+            home.join(".profile"),
+            r#"echo Welcome
+export PATH="$HOME/bin:$PATH" SOMETHING_ELSE=private
+export HTTPS_PROXY='http://ana:s3cr3t@upper:1' https_proxy='http://ana:s3cr3t@lower:2'
+export NO_PROXY='localhost, "a=b"
+.corp' NODE_EXTRA_CA_CERTS='/corp ca.pem'
+"#,
+        )
+        .unwrap();
+        let wsl = home.join("wsl.sh");
+        std::fs::write(
+            &wsl,
+            r#"home=${0%/*}
+while [ "$1" != --exec ]; do shift; done; shift
+for entry in $(echo "$WSLENV" | tr : ' '); do
+    name=${entry%%/*}; eval "set -- \"$name=\$$name\" \"\$@\""
+done
+exec env -i HOME="$home" SHELL=/bin/sh PATH=/usr/bin:/bin WSLENV="$WSLENV" "$@"
+"#,
+        )
+        .unwrap();
+        let through_wsl = |args: &[String], env: &[(String, std::ffi::OsString)]| {
+            let out = Command::new("/bin/sh")
+                .arg(&wsl)
+                .args(args)
+                .env_remove("WSLENV")
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let choice = Backend::Wsl {
+            distro: "login-vars-test".into(),
+        };
+        let mut probe = choice.launch("/").unwrap();
+        probe.extend(backend::path_probe());
+        let out = through_wsl(&probe[1..], &[]);
+        let known = |choice: &Backend| {
+            PATHS.get_or_probe(choice, || Login {
+                path: backend::parse_path_probe(&out).unwrap(),
+                vars: backend::parse_login_vars(&out),
+            });
+            SHELLS.get_or_probe(choice, || Shell {
+                path: Some("/bin/gentle-shell".into()),
+                managed: None,
+            });
+        };
+        known(&choice);
+        let mut spec = launch_spec(&choice, Path::new("/"), &[], &[]).unwrap();
+        assert!(!spec.args.concat().contains("s3cr3t"), "{:?}", spec.args);
+        let mode = spec.args.iter().position(|arg| arg == "--mode").unwrap();
+        spec.args.truncate(mode);
+        spec.args.extend([
+            "-c".to_string(),
+            r#"printf '%s|' "$HTTPS_PROXY" "$https_proxy" "$NO_PROXY" "$NODE_EXTRA_CA_CERTS" \
+                "${HTTP_PROXY-unset}" "${SOMETHING_ELSE-unset}" "${GENTLE_LOGIN_VAR_0-unset}""#
+                .to_string(),
+        ]);
+        let agent = through_wsl(&spec.args, &spec.env);
+
+        let command = Backend::Command {
+            prefix: vec!["login-vars-test".into()],
+        };
+        known(&command);
+        let elsewhere = launch_spec(&command, Path::new("/"), &[], &[]).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            agent,
+            "http://ana:s3cr3t@upper:1|http://ana:s3cr3t@lower:2|localhost, \"a=b\"\n.corp|\
+             /corp ca.pem|unset|unset|unset|"
+        );
+        assert!(elsewhere.env.is_empty());
+        assert!(!elsewhere.args.concat().contains("s3cr3t"));
     }
 
     /// A managed install's homes are its own whether or not its `--version`
@@ -1387,7 +1512,10 @@ mod tests {
             distro: "managed-home-test".into(),
         };
         // Known answers: nothing is asked of a backend.
-        PATHS.get_or_probe(&wsl, || "/usr/bin:/bin".into());
+        PATHS.get_or_probe(&wsl, || Login {
+            path: "/usr/bin:/bin".into(),
+            vars: Vec::new(),
+        });
         SHELLS.get_or_probe(&wsl, || Shell {
             path: Some("/home/ana/.local/bin/gentle-shell".into()),
             managed: Some(managed_at(ROOT)),
@@ -1860,8 +1988,8 @@ mod tests {
             asked.fetch_add(1, Ordering::SeqCst);
             None
         };
-        assert_eq!(login_path_in(&cache, &ubuntu, at(0), unknown), None);
-        assert_eq!(login_path_in(&cache, &ubuntu, at(60), unknown), None);
+        assert!(login_in(&cache, &ubuntu, at(0), unknown).is_none());
+        assert!(login_in(&cache, &ubuntu, at(60), unknown).is_none());
         assert_eq!(
             asked.load(Ordering::SeqCst),
             1,
@@ -1869,12 +1997,19 @@ mod tests {
         );
         let later = UNKNOWN_COOLDOWN.as_secs() + 1;
         assert_eq!(
-            login_path_in(&cache, &ubuntu, at(later), || Some("/usr/bin".to_string())).as_deref(),
+            login_in(&cache, &ubuntu, at(later), || Some(Login {
+                path: "/usr/bin".into(),
+                vars: Vec::new(),
+            }))
+            .map(|login| login.path)
+            .as_deref(),
             Some("/usr/bin"),
             "asked again after the cooldown"
         );
         assert_eq!(
-            login_path_in(&cache, &ubuntu, at(later + 999), || panic!("asked")).as_deref(),
+            login_in(&cache, &ubuntu, at(later + 999), || panic!("asked"))
+                .map(|login| login.path)
+                .as_deref(),
             Some("/usr/bin"),
             "a known login PATH is kept"
         );

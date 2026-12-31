@@ -4020,6 +4020,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     items: [],
     tools: new Map(),
     streamIx: null,
+    loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
     working: false,
     startedAt: null,
@@ -4056,6 +4057,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       touch(item);
     }
     c.streamIx = null;
+  }
+
+  // An answer being written, `blocks` so far: the records that follow go to it.
+  function startAnswer(blocks) {
+    push({ kind: 'assistant', id: sayId(), blocks, streaming: true, error: null });
+    c.streamIx = c.items.length - 1;
+    c.loadedAnswer = null;
   }
 
   function settleTools() {
@@ -4226,6 +4234,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
+    c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     for (const item of itemsOf(messages, streaming, 0)) {
       push(item);
       if (item.kind !== 'tool') continue;
@@ -4298,18 +4307,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
+          startAnswer(blocksOf(m.content));
         }
         break;
       }
       case 'message_update': {
         const update = r.assistantMessageEvent || {};
-        if (c.streamIx == null) {
-          // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
-        }
+        // Attached mid-message: the snapshot didn't hold it yet.
+        if (c.streamIx == null) startAnswer([]);
         const item = c.items[c.streamIx];
         const at = Number(update.contentIndex) || 0;
         // Blocks before this one that the stream hasn't described yet.
@@ -4337,7 +4342,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'custom') {
           if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-        } else if (m.role === 'assistant' && c.streamIx != null) {
+        } else if (m.role === 'assistant') {
+          // Pi adds the finished answer to its messages before it writes this
+          // record: a snapshot taken in between already holds it.
+          const loaded = c.loadedAnswer;
+          c.loadedAnswer = null;
+          if (loaded != null && loaded === m.timestamp) break;
+          if (c.streamIx == null) startAnswer([]);
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
           item.streaming = false;
@@ -4559,7 +4570,7 @@ export function conversation(machineId, sessionId) {
   let seen = 0; // its content's height when gap was last measured
   let pending = false; // gap was kept while the box was too tall to show it
   let resizedAt = -Infinity; // when the transcript's box last changed size
-  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let touched = true; // the reader put a finger, wheel or key on it, or lifted it, since that resize
   let dragging = false; // a finger or pointer is on it right now
   let scrolledAt = -Infinity; // when it last scrolled
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
@@ -4680,7 +4691,8 @@ export function conversation(machineId, sessionId) {
   // (to its very start, #1338), and reading that as the reader scrolling up
   // would stop it following its end. Such a scroll puts the transcript back.
   // A drag that began before the resize is still the reader's, and so is the
-  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // momentum after the finger lifts (the lift counts as touching it). Which
+  // came last is told by their order: both can share a millisecond. A finger's
   // drag lasts from touchstart to touchend: the browser cancels its pointer
   // (pointercancel) as soon as the native pan takes over, with the finger still
   // down, so pointer events only track a mouse or a pen.
@@ -4691,7 +4703,7 @@ export function conversation(machineId, sessionId) {
     if (dragPointer === null || e.pointerId !== dragPointer) return;
     dragPointer = null;
     dragging = false;
-    touchedAt = Date.now();
+    touched = true;
   };
   document.addEventListener('pointerup', release, true);
   document.addEventListener('pointercancel', release, true);
@@ -4700,7 +4712,7 @@ export function conversation(machineId, sessionId) {
     const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
     const pointer = name.startsWith('pointer');
     tx.addEventListener(name, (e) => {
-      touchedAt = Date.now();
+      touched = true;
       if (pointer && e?.pointerType === 'touch') return;
       if (down) {
         dragging = true;
@@ -4718,7 +4730,7 @@ export function conversation(machineId, sessionId) {
   });
   tx.addEventListener('scroll', () => {
     scrolledAt = Date.now();
-    const noInput = !dragging && touchedAt < resizedAt;
+    const noInput = !dragging && !touched;
     const settling = Date.now() - resizedAt < 500 && noInput;
     if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
@@ -4735,6 +4747,7 @@ export function conversation(machineId, sessionId) {
   // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
     resizedAt = Date.now();
+    touched = false;
     hold();
     edge();
     nearTop();

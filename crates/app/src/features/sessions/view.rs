@@ -188,6 +188,12 @@ impl SessionsView {
         this
     }
 
+    /// The conversations of the machine browsed that the window's tabs show,
+    /// or are about to, by id.
+    pub fn set_shown(&mut self, ids: Vec<String>) {
+        self.shown = ids;
+    }
+
     /// The screen with nothing listed or asked yet.
     pub(super) fn empty(
         cwd: PathBuf,
@@ -231,6 +237,7 @@ impl SessionsView {
             loading: false,
             filter,
             open_tabs: Vec::new(),
+            shown: Vec::new(),
             renaming: None,
             _load: Task::ready(()),
             _manage: Task::ready(()),
@@ -559,11 +566,15 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
-        // The window decides again when it opens it: its tabs may change.
-        let receiver = super::receiver(self.session.as_ref(), &cwd, cx);
-        if let Some(reason) =
-            owner.and_then(|owner| super::open_refusal(owner, receiver.as_ref(), &cwd, cx))
-        {
+        // The window decides again when it opens it: its tabs may change. A
+        // tab that shows it already comes to the front, wherever it runs.
+        let shown = self
+            .open_tabs
+            .iter()
+            .any(|tab| tab.host_file(cx) == session.path);
+        let blank =
+            super::receiver(self.session.as_ref(), &cwd, cx).filter(|tab| tab.read(cx).is_blank());
+        if !shown && let Err(reason) = super::opening(owner, blank, &cwd, cx) {
             self.error = Some(reason);
             cx.notify();
             return;
@@ -577,7 +588,8 @@ impl SessionsView {
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the
-    /// agent tab, or a new tab when it is another project's.
+    /// agent tab while it is blank, or another tab when it isn't, when one
+    /// shows that session already, or when it is another project's.
     pub(super) fn open_entry(&mut self, entry: &SessionEntry, cx: &mut Context<Self>) {
         if entry.current {
             cx.emit(SessionsEvent::Close);
@@ -593,6 +605,9 @@ impl SessionsView {
         ) else {
             return self.open_from_file(entry.clone(), cx);
         };
+        if !session.read(cx).is_blank() || self.shown.contains(&entry.id) {
+            return self.open_apart(entry, scope, cx);
+        }
         let request = ReadRequest::SwitchSession {
             id: entry.id.clone(),
             scope,
@@ -614,6 +629,46 @@ impl SessionsView {
             Err(_) => self.open_from_file(entry.clone(), cx),
         }
         cx.notify();
+    }
+
+    /// Open `entry`, one of the browsed folder's that the Shell finds in
+    /// `scope`, leaving the agent tab as it is. In a new tab, from its file
+    /// when this computer has it: an agent launched on it keeps the saved
+    /// permission mode, which one that switches to it doesn't.
+    fn open_apart(
+        &mut self,
+        entry: &SessionEntry,
+        scope: Option<SessionsScope>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, cwd) = (entry.id.clone(), self.cwd.clone());
+        if self.machine.is_some() || self.shown.contains(&id) {
+            cx.emit(SessionsEvent::OpenById { id, scope, cwd });
+            return;
+        }
+        self._load = cx.spawn(async move |this, cx| {
+            let (id, cwd, found) = cx
+                .background_executor()
+                .spawn(async move {
+                    // It may ask the saved backend: never on the UI thread.
+                    let app = crate::features::backend::app_agent_home();
+                    let here = crate::features::backend::for_tab(&cwd) == Backend::Local;
+                    let found = here.then(|| find_session(&app, &cwd, &id)).flatten();
+                    (id, cwd, found)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Some((mut session, (_, owner))) => {
+                    // The Shell listed it for this folder, however its file
+                    // spells it.
+                    if scope.is_none() {
+                        session.cwd = cwd;
+                    }
+                    this.open(&session, Some(&owner), cx);
+                }
+                None => cx.emit(SessionsEvent::OpenById { id, scope, cwd }),
+            });
+        });
     }
 
     /// Whether this is another machine's tab, where a session that doesn't
