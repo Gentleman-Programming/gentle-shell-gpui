@@ -3637,7 +3637,9 @@ mod tests {
     fn the_footer_shows_the_whole_path_of_the_open_database(cx: &mut TestAppContext) {
         let (base, clean) = scratch("footer");
         let mut deep = base.clone();
-        for _ in 0..8 {
+        // Deep enough to wrap the footer, and under Windows' limit of 260
+        // characters for the whole database path.
+        for _ in 0..4 {
             deep = deep.join("a-folder-with-a-long-name-0000000000");
         }
         database(&super::store::local_db(&deep), "Deep");
