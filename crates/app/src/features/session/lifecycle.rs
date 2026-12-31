@@ -502,7 +502,14 @@ impl SessionView {
     }
 
     pub(super) fn restart_due(&self) -> bool {
-        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
+        self.restart_due_without(None)
+    }
+
+    /// Whether a restart that waits is due once dialog `closing` is gone.
+    pub(super) fn restart_due_without(&self, closing: Option<&str>) -> bool {
+        self.backend.restart_pending
+            && !self.in_turn()
+            && (self.extension.dialogs.iter()).all(|dialog| Some(dialog.id.as_str()) == closing)
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {

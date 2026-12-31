@@ -897,6 +897,51 @@ fn send_now_does_not_send_into_a_restart(cx: &mut TestAppContext) {
     }
 }
 
+/// The same with a folded question that the stop cancels: it holds the restart
+/// back until then, so the restart comes right after, and what was queued waits
+/// in the composer. With another question behind it, no restart comes yet.
+#[gpui_kit::test]
+fn a_stop_that_cancels_a_folded_question_does_not_send_into_a_restart(cx: &mut TestAppContext) {
+    for another in [false, true] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        view.update_in(cx, |view, window, cx| {
+            let asks = ["first", "second"].map(|id| {
+                Incoming::Ui(pi_rpc::UiRequest {
+                    id: id.into(),
+                    timeout: None,
+                    method: pi_rpc::UiMethod::Confirm {
+                        title: "Go on?".into(),
+                        message: String::new(),
+                    },
+                })
+            });
+            let asks = asks.into_iter().take(if another { 2 } else { 1 });
+            view.handle_batch(asks, window, cx);
+            view.reload(cx);
+            view.stop_then(true, Some("first".into()), cx);
+        });
+        played.settle(&view, cx);
+        give_back(&view, &mut played, cx, &["go"]);
+        answer(&view, &mut played, cx, "abort", json!({"success": true}));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let left = view.extension.dialogs.iter().map(|d| d.id.as_str());
+            let expected: &[&str] = if another { &["second"] } else { &[] };
+            assert_eq!(left.collect::<Vec<_>>(), expected);
+        });
+        // The first prompt, and the queued text only when nothing restarts.
+        let sent = if another { 2 } else { 1 };
+        assert_eq!(commands(&played, "prompt").len(), sent, "{another}");
+        assert_eq!(restarts(cx), usize::from(!another), "{another}");
+        let kept = if another { "" } else { "go" };
+        assert_eq!(composer_text(&view, cx), kept, "{another}");
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
+    }
+}
+
 /// However a turn not seen yet goes on, the tab is not left working.
 #[gpui_kit::test]
 fn a_turn_not_seen_yet_never_leaves_the_tab_busy(cx: &mut TestAppContext) {

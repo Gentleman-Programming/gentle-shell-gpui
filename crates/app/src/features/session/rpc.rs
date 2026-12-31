@@ -1771,7 +1771,13 @@ impl SessionView {
                             this.live.reply_failed();
                             this.sync_view(cx);
                         }
-                        if stopped && let Some(id) = cancel {
+                        // A restart that waited for the turn would end the
+                        // one these start: they wait in the composer, and one
+                        // from outside for the new agent. The question
+                        // cancelled here holds it back no longer.
+                        let cancel = cancel.filter(|_| stopped);
+                        let restarts = this.restart_due_without(cancel.as_deref());
+                        if let Some(id) = cancel {
                             this.in_window(cx, move |this, window, cx| {
                                 this.cancel_dialog(&id, window, cx);
                             });
@@ -1779,10 +1785,6 @@ impl SessionView {
                         if let Some(held) = held {
                             this.release(&[held]);
                         }
-                        // A restart that waited for the turn would end the
-                        // one these start: they wait in the composer, and one
-                        // from outside for the new agent.
-                        let restarts = this.restart_due();
                         if stopped && send_queued && !restarts && !queued.is_empty() {
                             let draft = Message::only_words(&queued);
                             this.send_prompt_as(queued, draft, Turn::New, cx);
