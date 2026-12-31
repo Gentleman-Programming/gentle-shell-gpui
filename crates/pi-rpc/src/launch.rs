@@ -2315,12 +2315,12 @@ fn login_source() -> String {
 }
 
 /// Whether `shell` can be asked its login PATH as [`login_shell_path`] does:
-/// csh and tcsh take `-l` only alone.
+/// csh and tcsh take `-l` only alone, and Nushell doesn't expand `"$PATH"`.
 #[cfg(unix)]
 fn gives_login_path(shell: &Path) -> bool {
     !shell
         .file_name()
-        .is_some_and(|name| name == "csh" || name == "tcsh")
+        .is_some_and(|name| name == "csh" || name == "tcsh" || name == "nu")
 }
 
 /// The shell the password database gives this account, for a process started
@@ -2553,10 +2553,10 @@ mod tests {
     }
 
     #[test]
-    fn csh_is_not_asked_its_login_path() {
-        let asked =
-            ["/bin/bash", "/bin/csh", "/bin/tcsh"].map(|shell| gives_login_path(shell.as_ref()));
-        assert_eq!(asked, [true, false, false]);
+    fn csh_and_nushell_are_not_asked_their_login_path() {
+        let asked = ["/bin/bash", "/bin/csh", "/bin/tcsh", "/usr/bin/nu"]
+            .map(|shell| gives_login_path(shell.as_ref()));
+        assert_eq!(asked, [true, false, false, false]);
     }
 
     /// In a copy of this program: the environment is shared by every test.
