@@ -747,7 +747,9 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .composer .ft > .attach:first-child { margin-left: -2px }
 .keybar { display: none; flex: none; align-items: stretch; border-top: 1px solid var(--edge); background: var(--window); transition: opacity 120ms cubic-bezier(.2, .8, .2, 1) }
 html.keyboard .keybar { display: flex }
-@starting-style { html.keyboard .keybar { opacity: 0 } }
+html.typing .keybar { display: flex }
+@starting-style { html.keyboard .keybar, html.typing .keybar { opacity: 0 } }
+html.keybar-off .keybar { display: none }
 html.tight .keybar { display: none }
 .keybar-key { flex: 1 1 0; min-width: 0; height: 44px; display: grid; place-items: center; color: var(--muted); font: 500 1.05rem/1 var(--mono); -webkit-tap-highlight-color: transparent }
 .keybar-key + .keybar-key { border-left: 1px solid var(--edge) }
@@ -757,6 +759,7 @@ html.tight .keybar { display: none }
 .keybar-key:active > span { background: var(--hover); color: var(--fg); transform: scale(.94) }
 @media (hover: hover) and (pointer: fine) {
   html.keyboard .keybar { display: none }
+  html.typing .keybar { display: none }
   .keybar-key:hover > span { background: var(--hover); color: var(--fg) }
   .mach-btn:hover .mach-face { background: var(--raised) }
 }
@@ -1003,6 +1006,8 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .opts-row .ov .add { color: var(--success) }
 .opts-row .ov .del { color: var(--error) }
 .opts-row .go { color: var(--muted); width: 1rem; height: 1rem }
+.opts-row.switch { grid-template-columns: 28px minmax(0, 1fr) auto }
+.opts-row.switch .toggle { grid-row: 1; grid-column: 3 }
 .opts-track { display: inline-block; width: 44px; height: 3px; margin-right: 8px; border-radius: 2px; background: var(--hover); overflow: hidden; vertical-align: middle }
 .opts-fill { display: block; height: 100%; border-radius: 2px; background: var(--petal) }
 .opts-grabzone { cursor: grab; touch-action: none }

@@ -4754,6 +4754,27 @@ function findQueued(returned, shown, at) {
   return now[was.indexOf(at) - gone] ?? -1;
 }
 
+const KEYBAR_KEY = 'gentle-shell.keybar';
+let keybarFallback = true;
+function keybarShown() {
+  try {
+    const saved = globalThis.localStorage?.getItem(KEYBAR_KEY);
+    if (saved === 'off') return false;
+    if (saved === 'on') return true;
+    if (globalThis.localStorage) return true;
+  } catch {}
+  return keybarFallback;
+}
+function setKeybarShown(on) {
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem(KEYBAR_KEY, on ? 'on' : 'off');
+      return;
+    }
+  } catch {}
+  keybarFallback = on;
+}
+
 export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
@@ -4838,6 +4859,7 @@ export function conversation(machineId, sessionId) {
   };
 
   const builtins = [
+    { name: 'keybar', source: 'builtin', description: ui('commands_builtin_keybar') },
     { name: 'reload', source: 'builtin', description: ui('commands_builtin_reload') },
     { name: 'resume', source: 'builtin', description: ui('commands_builtin_resume') },
   ];
@@ -4921,7 +4943,16 @@ export function conversation(machineId, sessionId) {
       grow();
       drawAct();
       updateSlash();
-    }, onpaste: paste, onkeydown: slashKeys, onblur: () => closeSlash() });
+    }, onpaste: paste, onkeydown: slashKeys,
+    onfocus: () => {
+      keyInput = true;
+      syncKeybar();
+    },
+    onblur: () => {
+      keyInput = false;
+      closeSlash();
+      syncKeybar();
+    } });
   const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
     attach([...e.target.files]);
     e.target.value = '';
@@ -5214,6 +5245,19 @@ export function conversation(machineId, sessionId) {
   };
 
   const keybar = h('div', { class: 'keybar', role: 'toolbar', 'aria-label': ui('keys_label') });
+  let keyInput = false;
+  const syncKeybar = () => {
+    document.documentElement?.classList.toggle('keybar-off', !keybarShown());
+    document.documentElement?.classList.toggle('typing', keyInput && keybarShown() && globalThis.matchMedia?.('(pointer: coarse)')?.matches === true);
+  };
+  function toggleKeybar() {
+    const on = !keybarShown();
+    setKeybarShown(on);
+    syncKeybar();
+    sendError.textContent = ui(on ? 'keybar_on' : 'keybar_off');
+    ran('/keybar');
+  }
+  syncKeybar();
   let keyState = '';
   const keyRepeats = new Set();
   function stopKeyRepeats() {
@@ -5995,6 +6039,7 @@ export function conversation(machineId, sessionId) {
     // Alone, as on the desktop; with anything more it is a message.
     if (!attached && text === '/resume' && offers('list_sessions')) return showResume();
     if (!attached && text === '/reload') return reload();
+    if (!attached && text === '/keybar') return toggleKeybar();
     // Those of a send that failed and those added meanwhile.
     if (tooMuch(files)) {
       sendError.textContent = ui('files_limit', { name: files.at(-1).name });
@@ -6556,6 +6601,17 @@ export function conversation(machineId, sessionId) {
         aria: ui('bar_context', { percent: pctText }),
         onclick: dismiss(() => showStats()) }),
     ].filter(Boolean);
+    const keybarToggle = h('span', { class: `toggle${keybarShown() ? ' on' : ''}`, 'aria-hidden': 'true' });
+    const keybarRow = h('button', {
+      class: 'opts-row switch', type: 'button', role: 'switch', 'data-opt': 'keybar', 'aria-checked': String(keybarShown()),
+      onclick: () => {
+        const on = !keybarShown();
+        setKeybarShown(on);
+        syncKeybar();
+        keybarRow.setAttribute('aria-checked', String(on));
+        keybarToggle.classList.toggle('on', on);
+      },
+    }, h('span', { class: 'oi' }, icon('grid')), h('span', { class: 'ol' }, ui('options_keybar')), keybarToggle);
     const session = [
       offers('get_config') && optionRowNode({ key: 'profiles', iconName: 'profile', label: ui('profiles_title'), value: profile, tone: unsaved ? 'warn' : '',
         aria: unsaved ? ui('profiles_chip_unsaved') : ui('options_row', { label: ui('profiles_title'), value: profile }),
@@ -6570,6 +6626,7 @@ export function conversation(machineId, sessionId) {
         valueNode: changesValueNode(),
         aria: ui('options_row', { label: ui('options_changes'), value: bar.changes ? String(changesOf().files.length) : ui('options_loading') }),
         onclick: dismiss(() => showChanges()) }),
+      !finePointer() && keybarRow,
     ].filter(Boolean);
     return [
       agent.length && optionSectionNode(ui('options_agent'), agent),
@@ -7496,6 +7553,7 @@ export function conversation(machineId, sessionId) {
     leave() {
       left = true;
       closeSlash();
+      document.documentElement?.classList.toggle('typing', false);
       stopKeyRepeats();
       closeOptionsPopover(false);
       closeAttachMenu(false);

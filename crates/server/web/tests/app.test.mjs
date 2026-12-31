@@ -2694,6 +2694,7 @@ function page(t, machines = [], route) {
   globalThis.document = {
     createElement: (tag) => new Dom(tag),
     createElementNS: (_, tag) => new Dom(tag),
+    documentElement: new Dom('html'),
     querySelector: () => appEl,
     addEventListener: documentEvents.addEventListener.bind(documentEvents),
     removeEventListener(name, fn) { documentEvents.listeners[name] = documentEvents.listeners[name]?.filter((f) => f !== fn); },
@@ -6876,7 +6877,7 @@ test('tune button marks non-default options and opens the inset-grouped sheet on
   assert.equal(textOf(byTag(back, 'H2')[0]), 'Session options');
   assert.deepEqual(ofClass(back, 'opts-seclabel').map(textOf), ['Agent', 'Session']);
   assert.deepEqual(ofClass(back, 'opts-row').map((r) => textOf(ofClass(r, 'ol')[0])),
-    ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background processes', 'Changes']);
+    ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background processes', 'Changes', 'Keyboard bar']);
   assert.equal(textOf(ofClass(optionRowOf(back, 'model'), 'ov')[0]), 'Claude Opus 5.5');
   assert.equal(textOf(ofClass(optionRowOf(back, 'effort'), 'ov')[0]), 'medium');
   assert.equal(textOf(ofClass(optionRowOf(back, 'context'), 'ov')[0]), '17%');
@@ -6978,6 +6979,7 @@ test('options are a bottom sheet on touch and the native V2 popover on desktop',
       assert.deepEqual(ofClass(pop, 'opts-cap').map(textOf), ['Agent', 'Session']);
       assert.deepEqual(ofClass(pop, 'opts-row2').filter((r) => r.getAttribute('data-opt')).map((r) => r.getAttribute('data-opt')),
         ['model', 'effort', 'context', 'profiles', 'agents', 'jobs', 'changes']);
+      assert.equal(optionRowOf(pop, 'keybar'), undefined, 'no keyboard bar row on desktop');
       const seg = ofClass(pop, 'opts-seg')[0];
       assert.equal(seg.getAttribute('role'), 'group');
       assert.equal(seg.getAttribute('aria-label'), 'Effort');
@@ -11831,16 +11833,16 @@ test('slash tabs switch the list between groups, keeping every count', async (t)
   const field = slashField(root);
   await typeInto(field, '/');
   assert.deepEqual(slashTabs(root).map((tab) => [slashTabLabel(tab), slashTabCount(tab)]),
-    [['All', '14'], ['Gentle', '10'], ['Ext', '1'], ['Skills', '2'], ['Prompts', '1']]);
+    [['All', '15'], ['Gentle', '11'], ['Ext', '1'], ['Skills', '2'], ['Prompts', '1']]);
   assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
   await slashTabs(root).find((tab) => slashTabLabel(tab) === 'Skills').click();
   assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
   assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
-  assert.equal(textOf(slashLiveOf(root)), '2 of 14 results');
+  assert.equal(textOf(slashLiveOf(root)), '2 of 15 results');
   assert.equal(slashTabs(root).find((tab) => tab.getAttribute('aria-selected') === 'true').childNodes[0].childNodes[0].textContent, 'Skills');
   await slashTabs(root).find((tab) => slashTabLabel(tab) === 'All').click();
   assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
-  assert.equal(textOf(slashLiveOf(root)), '12 of 14 results', 'the capped rows are counted as shown');
+  assert.equal(textOf(slashLiveOf(root)), '12 of 15 results', 'the capped rows are counted as shown');
 });
 
 test('the slash panel says nothing matches in its empty state and live region', async (t) => {
@@ -11871,15 +11873,15 @@ test('Show all N expands a capped group and leaves once it is open', async (t) =
   const gentleRows = () => ofClass(ofClass(root, 'spop-sec')[0], 'spop-row');
   assert.equal(gentleRows().length, 8, 'capped at eight rows');
   assert.equal(ofClass(root, 'spop-row').length, 12);
-  assert.equal(textOf(slashLiveOf(root)), '12 of 14 results');
+  assert.equal(textOf(slashLiveOf(root)), '12 of 15 results');
   const showAll = ofClass(root, 'spop-showall')[0];
-  assert.equal(textOf(showAll), 'Show all 10');
+  assert.equal(textOf(showAll), 'Show all 11');
   await showAll.click();
-  assert.equal(gentleRows().length, 10);
+  assert.equal(gentleRows().length, 11);
   assert.deepEqual(gentleRows().map(slashRowName).slice(-2), ['reload', 'resume']);
   assert.deepEqual(ofClass(root, 'spop-showall').length, 0, 'the button leaves once the group is whole');
-  assert.equal(ofClass(root, 'spop-row').length, 14);
-  assert.equal(textOf(slashLiveOf(root)), '14 results');
+  assert.equal(ofClass(root, 'spop-row').length, 15);
+  assert.equal(textOf(slashLiveOf(root)), '15 results');
 });
 
 test('get_commands is read once per screen and read again after /reload', async (t) => {
@@ -12122,7 +12124,7 @@ test('contextual keyboard bar: state C drives the slash list move, complete and 
   await barKey(root, '↑').click();
   assert.equal(selected().getAttribute('id'), 'spop-opt-0');
   await barKey(root, '⇥').click();
-  assert.equal(field.value, '/reload ');
+  assert.equal(field.value, '/keybar ');
   assert.equal(pop.hidden, true);
   assert.equal(barState(root), 'A');
   field.value = '';
@@ -12133,6 +12135,110 @@ test('contextual keyboard bar: state C drives the slash list move, complete and 
   await barKey(root, 'esc').click();
   assert.equal(pop.hidden, true);
   assert.equal(barState(root), 'A');
+});
+
+test('the keyboard bar follows the focused composer on a touch screen without html.keyboard', async (t) => {
+  phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = t3Conversation(t, { id: 'sbar-focus' });
+  await settled();
+  const { root } = env;
+  const field = composerField(root);
+  const html = document.documentElement;
+  assert.match(rule('html.typing .keybar'), /display: flex/);
+  assert.match(rule('html.keybar-off .keybar'), /display: none/);
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*html\.keyboard \.keybar \{ display: none \}\s*html\.typing \.keybar \{ display: none \}/);
+  assert.equal(hasClass(html, 'typing'), false);
+  assert.equal(hasClass(html, 'keyboard'), false);
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), true, 'typing shows the bar without html.keyboard');
+  assert.equal(hasClass(html, 'keyboard'), false);
+  document.activeElement = null;
+  await field.fire('blur');
+  assert.equal(hasClass(html, 'typing'), false, 'blur hides it');
+});
+
+test('/keybar toggles the keyboard bar from the composer, persists it and never reaches the agent', async (t) => {
+  const kept = phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = slashPage(t);
+  await settled();
+  const { root } = env;
+  const field = slashField(root);
+  const html = document.documentElement;
+  const sent = () => env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message);
+  const error = () => textOf(classed(classed(root, 'composer')[0], 'err')[0]);
+  const submit = async (text) => {
+    field.value = text;
+    field.selectionStart = field.selectionEnd = text.length;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await settled();
+    await classed(root, 'composer')[0].fire('submit', { preventDefault() {} });
+    await settled();
+  };
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), true);
+  field.value = '/key';
+  field.selectionStart = field.selectionEnd = 4;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle']);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['keybar']);
+  assert.equal(textOf(ofClass(root, 'spop-desc')[0]), 'Turn the keyboard bar on or off');
+  await submit('/keybar');
+  assert.equal(kept.get('gentle-shell.keybar'), 'off');
+  assert.equal(error(), 'Keyboard bar off');
+  assert.equal(field.value, '');
+  assert.deepEqual(sent(), [], 'the command is not sent to the agent');
+  assert.equal(hasClass(html, 'typing'), false, 'turning it off hides the bar while typing');
+  document.activeElement = null;
+  await field.fire('blur');
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), false, 'off: focus never shows the bar');
+  await submit('/keybar');
+  assert.equal(kept.get('gentle-shell.keybar'), 'on');
+  assert.equal(error(), 'Keyboard bar on');
+  assert.equal(hasClass(html, 'typing'), true, 'turning it on shows it while typing');
+  assert.deepEqual(sent(), []);
+});
+
+test('Session options has a Keyboard bar switch that shares the setting, with no desktop row', async (t) => {
+  const kept = phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const field = composerField(env.root);
+  field.focus();
+  await field.fire('focus');
+  const sheet = await openOptionsOf(env);
+  const row = optionRowOf(sheet, 'keybar');
+  assert.ok(row);
+  assert.equal(row.getAttribute('role'), 'switch');
+  assert.equal(row.getAttribute('aria-checked'), 'true');
+  assert.equal(textOf(ofClass(row, 'ol')[0]), 'Keyboard bar');
+  assert.equal(hasClass(row, 'opts-row'), true);
+  const mark = () => ofClass(row, 'toggle')[0];
+  assert.equal(hasClass(mark(), 'on'), true);
+  assert.match(rule('.opts-row.switch'), /grid-template-columns: 28px minmax\(0, 1fr\) auto/);
+  await row.click();
+  await settle();
+  assert.equal(row.getAttribute('aria-checked'), 'false');
+  assert.equal(hasClass(mark(), 'on'), false);
+  assert.equal(kept.get('gentle-shell.keybar'), 'off');
+  assert.equal(hasClass(document.documentElement, 'typing'), false);
+  await row.click();
+  await settle();
+  assert.equal(row.getAttribute('aria-checked'), 'true');
+  assert.equal(hasClass(mark(), 'on'), true);
+  assert.equal(kept.get('gentle-shell.keybar'), 'on');
+  assert.equal(hasClass(document.documentElement, 'typing'), true);
 });
 
 test('machine button: round header icon, label, disclosure bubble with This computer/Remote, and its close paths', async (t) => {
