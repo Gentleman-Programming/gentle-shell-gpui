@@ -285,7 +285,8 @@ fn desktop_answer(message: &Value) -> Vec<Value> {
                 .unwrap_or_default();
             let data = match document["method"].as_str() {
                 Some("capabilities") => json!({"schema": SCHEMA, "command": PROMPT_COMMAND,
-                    "widget": WIDGET_KEY, "methods": ["get_status", "get_snapshot", "get_config"],
+                    "widget": WIDGET_KEY, "methods": ["get_status", "get_snapshot", "get_config",
+                        "set_permission_mode"],
                     "events": ["rate_limit"]}),
                 Some("get_snapshot") => json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
                 _ => return vec![handled()],
@@ -372,6 +373,46 @@ fn showing_a_sleeping_tab_wakes_it_once_and_asks_nothing_else(cx: &mut TestAppCo
     frame(&view, true, cx);
     played.settle(&view, cx);
     assert_eq!(played.woke().len(), 2, "{:?}", played.sent);
+}
+
+/// The channel takes one request at a time: a permission mode chosen behind
+/// another goes next, the last one chosen, and nothing says that it failed.
+#[gpui_kit::test]
+fn a_mode_chosen_behind_another_request_goes_next(cx: &mut TestAppContext) {
+    use gentle_core::gentle_state::PermissionMode;
+
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    let asked = |played: &Played| {
+        let all = played.desktop().into_iter();
+        all.map(|asked| (asked["method"].clone(), asked["params"].clone()))
+            .collect::<Vec<_>>()
+    };
+    view.update(cx, |view, cx| {
+        let _ = view.config_get(ConfigStore::Models, cx);
+    });
+    played.settle(&view, cx);
+    let reading = asked(&played);
+    assert_eq!(reading.len(), 1, "{reading:?}");
+    for mode in [PermissionMode::Yolo, PermissionMode::Normal] {
+        view.update_in(cx, |view, window, cx| view.choose_mode(mode, window, cx));
+        played.settle(&view, cx);
+    }
+    assert_eq!(asked(&played), reading, "one at a time");
+
+    let id = played.sent_of("desktop")[0]["id"].clone();
+    let refused = json!({"type": "response", "command": "prompt", "success": true, "data": {}});
+    let refused = wire::response(SESSION, id.as_str().unwrap(), refused);
+    played.session.deliver(&refused);
+    played.settle(&view, cx);
+    assert_eq!(
+        asked(&played)[1..],
+        [(
+            json!("set_permission_mode"),
+            json!({"mode": "normal", "persist": true})
+        )]
+    );
+    let said = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
+    assert!(!said.contains("permission mode"), "{said}");
 }
 
 #[gpui_kit::test]

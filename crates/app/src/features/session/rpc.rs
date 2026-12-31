@@ -345,9 +345,14 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Send the next queued config request once the channel is free, then
-    /// collect the default model and pump the reads queue. Both queues share one slot.
+    /// Once the channel is free, send the permission mode that waited for it,
+    /// or else the next queued config request, then collect the default model
+    /// and pump the reads queue. They all share one slot.
     pub(super) fn sync_config(&mut self, cx: &mut Context<Self>) {
+        let chosen = self.permission.resume(self.desktop.session());
+        if !chosen.sends.is_empty() || chosen.report.is_some() {
+            self.apply_permission(chosen, cx);
+        }
         // A sleeping session starts its agent for any message: the tab asks
         // it nothing of its own (`sleep.rs`).
         if !self.asks_on_its_own() {
