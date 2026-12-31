@@ -44,13 +44,15 @@ use std::time::Duration;
 
 use gentle_core::profiles::{
     ClaudeAccounts, Job, ORCHESTRATOR, OrchestratorMode, PinStatus, ProfilesFile, RouteEntry,
-    Routing, agent_jobs, assignment_names, evaluate_pin,
+    Routing, agent_jobs, assignment_names, evaluate_pin, is_of_run_agent,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{ConfigStore, ConfigWrite, DesktopMethod, SetConfigResult};
 
-use crate::features::session::{ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionView};
+use crate::features::session::{
+    ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionEvent, SessionView,
+};
 use crate::shared::language;
 
 mod actions;
@@ -239,8 +241,7 @@ fn job_row(job: Job) -> String {
     format!("__job:{job:?}")
 }
 
-/// The levels a model of `models` takes; an unknown one takes every level
-/// (`None`).
+/// The levels a model of `models` takes; `None` for an unknown one.
 fn supported_levels(models: &[ModelChoice], model: Option<&str>) -> Option<Vec<&'static str>> {
     let model = model?;
     let choice = models.iter().find(|choice| choice.route_id() == model)?;
@@ -504,6 +505,11 @@ impl ProfilesView {
         subscriptions.push(cx.on_release(|this, cx| this.park(cx)));
         if let Some(session) = &session {
             subscriptions.push(cx.observe(session, |this, _, cx| this.session_changed(cx)));
+            subscriptions.push(cx.subscribe(session, |this, session, event, cx| {
+                if matches!(event, SessionEvent::ChromeChanged) {
+                    this.add_late_models(&session, cx);
+                }
+            }));
         }
         let in_session = session
             .as_ref()
@@ -1336,6 +1342,20 @@ impl ProfilesView {
         evaluate_pin(self.pin.as_ref(), &self.file)
             .winner
             .map(|w| w.1)
+    }
+
+    /// The models of Claude and Antigravity that `session` lists by now and
+    /// didn't when the screen opened: its server asks their programs meanwhile.
+    fn add_late_models(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
+        let mut late = session_models(session.read(cx));
+        late.retain(|model| {
+            let route = model.route_id();
+            is_of_run_agent(&route) && self.catalog_model(&route).is_none()
+        });
+        if !late.is_empty() {
+            Rc::make_mut(&mut self.models).extend(late);
+            cx.notify();
+        }
     }
 
     fn catalog_model(&self, model: &str) -> Option<&ModelChoice> {

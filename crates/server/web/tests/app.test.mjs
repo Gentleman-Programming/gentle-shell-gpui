@@ -6624,6 +6624,16 @@ test('the efforts are asked again: another model has others', async (t) => {
   assert.deepEqual(await offered(), ['low', 'max']);
 });
 
+for (const [provider, expected] of [['claude-code', ['low', 'high', 'max']], ['antigravity', ['low', 'high', 'max']], ['openai', ['off', 'minimal', 'low', 'medium', 'high']]]) {
+  test(`when the efforts can’t be read, a model of ${provider} offers ${expected.join(', ')}`, async (t) => {
+    const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
+    const env = await modelPage(t, { state: { thinkingLevel: 'high', model: { provider, id: 'm', reasoning: true, thinkingLevelMap } }, on: { get_available_thinking_levels: () => answer({ success: false, error: 'no' }) } });
+    await env.chip('Effort').click();
+    await settled();
+    assert.deepEqual(byTag(env.body(), 'BUTTON').map(textOf), expected);
+  });
+}
+
 test('models that arrive later show in the open list, with what was searched kept', async (t) => {
   let models = nativeModels.slice(0, 2);
   const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data: { models } }) } });
@@ -6946,6 +6956,26 @@ test('a profile offers Anthropic and Gemini by subscription to the orchestrator,
   await phone.tap('Back to work');
   assert.match(phone.says('All agents'), /^opus/);
   assert.match(phone.says('Review2 agents'), /^opus/);
+});
+
+test('all the agents at once are offered only the efforts that every one’s model takes', async (t) => {
+  const taking = (...levels) => Object.fromEntries(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => [level, levels.includes(level) ? level : null]));
+  const models = [{ provider: 'claude-code', id: 'opus', reasoning: true, thinkingLevelMap: taking('low', 'high', 'max') }, { provider: 'antigravity', id: 'gemini', reasoning: true, thinkingLevelMap: taking('low', 'high') }];
+  const known = { orchestrator: { model: 'claude-code/opus' }, 'gentle-ai-explore': { model: 'antigravity/gemini' } };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }), profiles: { known, work: { ...known, 'gentle-ai-worker': { model: 'claude-code/gone' }, 'jd-fix-agent': { model: 'claude-code/gone' } } } });
+  const offered = () => byTag(ofClass(phone.body(), 'levels')[0], 'BUTTON').map(textOf).slice(1);
+  await phone.open('known', 'Orchestrator');
+  assert.deepEqual(offered(), ['low', 'high', 'max']);
+  await phone.tap('Back to known');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), ['low', 'high']);
+  await phone.tap('Back to known');
+  await phone.tap('Back to profiles');
+  await phone.open('work', 'Build2 agents');
+  assert.deepEqual(offered(), [], 'nobody here knows what it takes');
+  await phone.tap('Back to work');
+  await phone.tap('All agents');
+  assert.deepEqual(offered(), []);
 });
 
 test('the reviews show Antigravity’s models off, with why once over them, whatever is searched', async (t) => {

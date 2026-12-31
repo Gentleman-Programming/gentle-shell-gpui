@@ -361,6 +361,24 @@ impl Default for Models {
     }
 }
 
+impl Models {
+    /// The efforts to choose from, low to high. A model of Claude or
+    /// Antigravity says its own: the levels last read can be another model's.
+    pub(super) fn efforts(&self) -> Vec<String> {
+        let theirs = self.current.as_ref().filter(|model| {
+            gentle_core::profiles::RUN_AGENT_PROVIDERS.contains(&model.provider.as_str())
+        });
+        match theirs {
+            Some(model) => model
+                .thinking_levels
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+            None => self.thinking_levels.clone(),
+        }
+    }
+}
+
 /// Context and cost of the session, and its compaction.
 #[derive(Default)]
 pub(super) struct Usage {

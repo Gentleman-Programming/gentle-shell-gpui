@@ -1010,8 +1010,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
         const drawn = [];
         if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) drawn.push(h('p', { class: 'line warn' }, ui('profiles_no_rdd')));
         if (keys.some((name) => rules.takesEffort(config, name))) {
-          const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
-          const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
+          const offered = rules.offeredLevels(config, edit.base.config, keys, levels);
           const takes = model === rules.MIXED ? null : levels(model);
           const level = takes && thinking && thinking !== rules.MIXED ? rules.clampLevel(thinking, takes) : thinking ?? null;
           const choice = (value, text) => h('button', { type: 'button', 'aria-pressed': String(value === level), 'data-key': `effort ${value}`, onclick: () => set(rules.setThinking(edit.draft.config, keys, value, levels)) }, text);
@@ -5937,7 +5936,11 @@ export function conversation(machineId, sessionId) {
     try {
       levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
     } catch { /* the defaults */ }
-    levels = Array.isArray(levels) && levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high'];
+    if (!Array.isArray(levels) || !levels.length) {
+      const model = bar.model || c.state?.model;
+      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
+      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
+    }
     const current = bar.thinking ?? c.state?.thinkingLevel;
     const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),

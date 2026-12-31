@@ -339,6 +339,28 @@ fn the_model_is_read_again_when_the_models_arrive(cx: &mut TestAppContext) {
     }
 }
 
+/// The levels last read can be another model's, or nobody's yet: the card of a
+/// model of Claude or Antigravity has the ones of that model.
+#[gpui::test]
+fn the_effort_card_has_the_levels_of_a_model_of_theirs(cx: &mut TestAppContext) {
+    let (view, cx) = run_by(Some(Agent::Claude), cx);
+    let efforts = |provider: &str, cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            let model = json!({"provider": provider, "id": "m", "reasoning": true,
+                "thinkingLevelMap": {"off": null, "minimal": null, "low": "low",
+                    "medium": null, "high": "high", "xhigh": null, "max": "max"}});
+            view.apply_state(&json!({"model": model, "thinkingLevel": "low"}));
+            view.models.efforts()
+        })
+    };
+    for provider in ["claude-code", "antigravity"] {
+        assert_eq!(efforts(provider, cx), ["low", "high", "max"], "{provider}");
+    }
+    // Gentle Shell's own says them when asked.
+    let before = ["off", "minimal", "low", "medium", "high"];
+    assert_eq!(efforts("anthropic", cx), before);
+}
+
 /// S7: the switch of Gentle Shell's own compaction isn't drawn for an agent
 /// that compacts by its own rules.
 #[gpui::test]
