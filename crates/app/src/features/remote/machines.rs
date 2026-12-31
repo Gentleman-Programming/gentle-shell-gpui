@@ -52,6 +52,9 @@ use serde_json::{Value, json};
 use super::{Remote, Runner, SessionRef, TerminalInfo};
 use crate::shared::language;
 
+mod canvas;
+pub(crate) use canvas::{CanvasLinkError, canvas_link};
+
 /// The machine list, in the host's directory.
 const FILE: &str = "machines.json";
 
@@ -128,6 +131,14 @@ pub struct Machine {
     /// attached.
     answers_listed: bool,
     terminal_sessions: bool,
+    links_machines: bool,
+    canvas_links: HashMap<
+        String,
+        (
+            String,
+            async_channel::Sender<Result<String, CanvasLinkError>>,
+        ),
+    >,
     /// Present only on a connection whose hello offers this owner setting.
     pub(crate) idle_timeout: Option<IdleTimeout>,
     /// The same, for how long a session stays asleep before its server
@@ -390,6 +401,9 @@ impl Machines {
     fn set_host(&mut self, host: Option<String>) {
         if self.host == host {
             return;
+        }
+        for machine in &mut self.list {
+            machine.canvas_links.clear();
         }
         if let Some(dir) = self.dir.as_deref() {
             let removed = |file: &str| {
@@ -895,6 +909,8 @@ impl Machine {
             close_undo: false,
             answers_listed: false,
             terminal_sessions: false,
+            links_machines: false,
+            canvas_links: HashMap::new(),
             idle_timeout: None,
             close_asleep: None,
             holds_asleep: false,
@@ -2218,6 +2234,14 @@ async fn serve(
                     }
                 }
                 if !assignment && !run && !daily {
+                    if (kind == Some("page_link")
+                        || message["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("canvas-")))
+                        && !is_current_connection(fingerprint, source, cx)
+                    {
+                        return;
+                    }
                     route(fingerprint, &message, cx);
                 }
             });
@@ -2282,6 +2306,8 @@ fn attached(
     };
     let close_undo = plain::closes_with_undo(hello);
     machine.answers_listed = plain::answers_listed(hello);
+    machine.canvas_links.clear();
+    machine.links_machines = plain::links_machines(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
@@ -2382,6 +2408,9 @@ fn find_this_computer(fingerprint: &str, cx: &mut App) {
 /// the machine, the host's machine list to this computer's, a session's
 /// messages to the tabs following that session.
 pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
+    if canvas::receive(fingerprint, message, cx) {
+        return;
+    }
     // What this machine's server says of its host.
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
         return;
@@ -3411,6 +3440,8 @@ fn lost(fingerprint: &str, cx: &mut App) {
     }
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
+    machine.canvas_links.clear();
+    machine.links_machines = false;
     machine.asked.clear();
     machine.starting.clear();
     for follower in machine.followers() {
@@ -3473,6 +3504,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         close_undo: false,
         answers_listed: false,
         terminal_sessions: false,
+        links_machines: false,
+        canvas_links: HashMap::new(),
         idle_timeout: None,
         close_asleep: None,
         holds_asleep: false,
@@ -3724,6 +3757,7 @@ pub(crate) fn serve_machine(
     machine.close_undo = plain::closes_with_undo(hello);
     machine.answers_listed = plain::answers_listed(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
+    machine.links_machines = plain::links_machines(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);

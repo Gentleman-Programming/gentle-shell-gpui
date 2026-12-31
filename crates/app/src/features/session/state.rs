@@ -1237,6 +1237,32 @@ pub(in crate::features::session) mod desktop {
             self.design.seed(&mut self.session)
         }
 
+        /// A current, validated canvas, without exposing its tokenized URL.
+        pub(in crate::features::session) fn active_canvas(&self) -> bool {
+            self.step == Step::Ready
+                && !self.pending_resync
+                && !design::owns_pending(&self.session)
+                && self.design.active()
+        }
+
+        pub(in crate::features::session) fn canvas_page(&self) -> Option<(u16, String)> {
+            if !self.active_canvas() {
+                return None;
+            }
+            gentle_core::web::canvas_page(self.design.shown.as_deref()?)
+        }
+
+        /// A gap invalidates confirmation but the card still belongs to this
+        /// session until a new snapshot says it stopped or the agent goes away.
+        pub(in crate::features::session) fn has_canvas(&self) -> bool {
+            self.design.shown.is_some()
+        }
+
+        /// Re-read the canvas after a remote connection is interrupted.
+        pub(in crate::features::session) fn invalidate_canvas(&mut self) {
+            self.design.rearm();
+        }
+
         /// Whether `design_canvas` events are the canvas source on this
         /// backend: the channel is Ready and the peer advertised them. Then the
         /// legacy `notify` text would only navigate twice.
@@ -3790,10 +3816,16 @@ pub(in crate::features::session) mod desktop {
             /// The URL this slice last opened, so a re-seed or a repeated
             /// `open` does not reload the page. Never printed; the struct has
             /// no `Debug`.
-            shown: Option<String>,
+            pub(super) shown: Option<String>,
+            /// The last state was confirmed since the latest re-seed.
+            confirmed: bool,
         }
 
         impl Design {
+            pub(in crate::features::session) fn active(&self) -> bool {
+                self.seeded && self.confirmed && self.shown.is_some()
+            }
+
             pub(in crate::features::session) fn new() -> Self {
                 Self::default()
             }
@@ -3840,6 +3872,7 @@ pub(in crate::features::session) mod desktop {
                     Err(error) => return report(Report::Failure(error)),
                 };
                 self.seeded = true;
+                self.confirmed = false;
                 self.generation += 1;
                 Applied {
                     sends: vec![Send {
@@ -3854,6 +3887,7 @@ pub(in crate::features::session) mod desktop {
             /// once the resync snapshot lands. A peer without the method stays
             /// spent, so its silent `Unsupported` is not repeated.
             pub(in crate::features::session) fn rearm(&mut self) {
+                self.confirmed = false;
                 if self.capabilities.as_ref().is_some_and(|capabilities| {
                     capabilities.supports(DesktopMethod::GetDesignCanvas)
                 }) {
@@ -3938,6 +3972,7 @@ pub(in crate::features::session) mod desktop {
                 self.seeded = false;
                 self.generation += 1;
                 self.shown = None;
+                self.confirmed = false;
             }
 
             /// Drop the request in flight. The generation moves, so a late
@@ -3945,9 +3980,11 @@ pub(in crate::features::session) mod desktop {
             fn rollback(&mut self, session: &mut DesktopSession) {
                 session.abandon();
                 self.generation += 1;
+                self.confirmed = false;
             }
 
             fn apply_response(&mut self, response: DesktopResponse) -> Applied {
+                self.confirmed = false;
                 match response.design_canvas() {
                     Ok(canvas) => self.canvas_notice(None, &canvas),
                     Err(DesktopRpcError::RemoteError(info))
@@ -3965,6 +4002,7 @@ pub(in crate::features::session) mod desktop {
                 if event.event != DESIGN_CANVAS || !self.emits_events() {
                     return Applied::default();
                 }
+                self.confirmed = false;
                 match event.design_canvas() {
                     Ok(event) => self.canvas_notice(Some(event.transition), &event.state),
                     Err(error) => report(Report::Failure(error)),
@@ -4001,6 +4039,7 @@ pub(in crate::features::session) mod desktop {
                 if !is_loopback(url) {
                     return report(Report::NotLoopback);
                 }
+                self.confirmed = true;
                 let refreshed = transition == Some(DesignTransition::Refresh);
                 if !refreshed && self.shown.as_deref() == Some(url) {
                     if transition != Some(DesignTransition::Open) {
@@ -4044,7 +4083,7 @@ pub(in crate::features::session) mod desktop {
 
         /// Whether the pending request is this slice's: the other slices
         /// share the session, so a stale design timer must not drop theirs.
-        fn owns_pending(session: &DesktopSession) -> bool {
+        pub(super) fn owns_pending(session: &DesktopSession) -> bool {
             session.pending().map(|(_, method)| method) == Some(DesktopMethod::GetDesignCanvas)
         }
     }
@@ -7734,6 +7773,93 @@ mod tests {
         assert_eq!(sends[0].request.method(), DesktopMethod::GetSnapshot);
         let id = sends[0].request.request_id().to_string();
         let _ = desktop.ui(&desktop_widget(snapshot_lines(&id, sequence)));
+    }
+
+    #[test]
+    fn remote_canvas_action_tracks_confirmed_desktop_state() {
+        let mut desktop = design_probed(4);
+        assert!(!desktop.active_canvas());
+        let open = desktop.design_apply(&desktop_widget(design_event_lines(
+            5,
+            "open",
+            canvas_json(true, Some(CANVAS_URL)),
+        )));
+        assert!(opens(&open.notice, CANVAS_URL, false));
+        assert!(desktop.active_canvas());
+        assert_eq!(
+            desktop.canvas_page(),
+            gentle_core::web::canvas_page(CANVAS_URL)
+        );
+        let refresh = desktop.design_apply(&desktop_widget(design_event_lines(
+            6,
+            "refresh",
+            canvas_json(true, Some(CANVAS_URL)),
+        )));
+        assert!(opens(&refresh.notice, CANVAS_URL, true));
+        assert!(desktop.active_canvas());
+        let sends = desktop.resync();
+        assert!(!desktop.active_canvas());
+        land_resync(&mut desktop, &sends, 6);
+        assert!(!desktop.active_canvas());
+        let seed = desktop.design_seed();
+        assert!(!desktop.active_canvas());
+        let id = seed.sends[0].request.request_id().to_string();
+        desktop.design_apply(&desktop_widget(design_response_lines(
+            &id,
+            canvas_json(false, None),
+        )));
+        assert!(!desktop.active_canvas());
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            7,
+            "open",
+            canvas_json(true, Some(CANVAS_URL)),
+        )));
+        assert!(desktop.active_canvas());
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            8,
+            "refresh",
+            canvas_json(true, None),
+        )));
+        assert!(!desktop.active_canvas());
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            9,
+            "open",
+            canvas_json(true, Some("https://example.com/")),
+        )));
+        assert!(!desktop.active_canvas());
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            10,
+            "open",
+            canvas_json(true, Some(CANVAS_URL)),
+        )));
+        assert!(desktop.active_canvas());
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            11,
+            "stop",
+            canvas_json(false, None),
+        )));
+        assert!(!desktop.active_canvas());
+        let sends = desktop.resync();
+        land_resync(&mut desktop, &sends, 11);
+        let seed = desktop.design_seed();
+        desktop.design_expire(seed.sends[0].generation);
+        assert!(!desktop.active_canvas());
+        assert_eq!(desktop.canvas_page(), None);
+
+        // The next confirmation must recover the action without resetting the channel.
+        let recovered = "http://127.0.0.1:4200/new-token/d/pricing/";
+        desktop.design_apply(&desktop_widget(design_event_lines(
+            12,
+            "open",
+            canvas_json(true, Some(recovered)),
+        )));
+        assert!(desktop.active_canvas());
+        assert_eq!(
+            desktop.canvas_page(),
+            Some((4200, "/new-token/d/pricing/".into()))
+        );
+        desktop.reset();
+        assert!(!desktop.active_canvas());
     }
 
     #[test]

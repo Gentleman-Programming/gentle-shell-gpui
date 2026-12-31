@@ -98,6 +98,7 @@ impl SessionView {
                 self.extension.dialogs.clear();
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.
+                self.close_remote_canvas(cx);
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
@@ -193,7 +194,7 @@ impl SessionView {
             // shows stays. It marks the tab `live`: a question that follows
             // is one this agent just asked.
             Some(pi_rpc::remote::AGENT_REPLACED) => {
-                self.reset_desktop_channel();
+                self.reset_desktop_channel(cx);
                 self.permission.reset(self.desktop.session());
                 self.refresh_commands(cx);
             }
@@ -213,6 +214,10 @@ impl SessionView {
             }
             Some(pi_rpc::remote::RECONNECTING) => {
                 self.history.invalidate();
+                if self.is_remote() {
+                    self.close_remote_canvas(cx);
+                    self.desktop.invalidate_canvas();
+                }
                 self.reconnecting = true;
                 self.waking = None;
                 self.wake_asked = false;
@@ -607,7 +612,13 @@ impl SessionView {
                 self.sync_voice(cx);
             }
             DesktopRoute::Design => {
-                let applied = self.desktop.design_apply_decoded(decoded);
+                let had_canvas = self.is_remote() && self.desktop.has_canvas();
+                let mut applied = self.desktop.design_apply_decoded(decoded);
+                // Only a remote card has a unique owner. A stopped seed must
+                // not close a local design shared with another conversation.
+                if had_canvas && !self.desktop.has_canvas() {
+                    applied.notice = Some(CanvasNotice::Stopped);
+                }
                 match applied.report.as_ref() {
                     // Events were lost: the channel owns the get_snapshot
                     // resync, and the canvas re-seeds once it lands.

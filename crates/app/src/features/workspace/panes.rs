@@ -204,6 +204,15 @@ impl Workspace {
                 this.on_session_event(id, session, event, window, cx)
             },
         )];
+        if session.read(cx).is_remote() {
+            let owner = session.entity_id();
+            // Outlive the pane's subscriptions: those go away just before
+            // the agent is released when its tab or workspace closes.
+            cx.observe_release_in(&session, window, move |this, _, window, cx| {
+                this.close_remote_canvas(owner, window, cx);
+            })
+            .detach();
+        }
         let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
             item: PaneItem {
@@ -274,6 +283,89 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
+    /// Only an explicit click may create a card. A refresh that finishes after
+    /// the user closed it, or after a new attachment, must not bring it back.
+    fn request_remote_canvas(
+        &mut self,
+        pane: PaneId,
+        session: &Entity<SessionView>,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::{CanvasLinkError as Error, canvas_link};
+        use crate::features::session::CanvasOpen;
+        let owner = session.entity_id();
+        let has_card = self.has_remote_canvas(owner, cx);
+        let Some((request, machine, port, path)) = session.update(cx, |s, _| {
+            if refresh && !has_card && !matches!(s.canvas_open_pending, Some(CanvasOpen::Create)) {
+                return None;
+            }
+            let request = s.request_canvas_page()?;
+            if !refresh {
+                s.canvas_open_pending = Some(if has_card {
+                    CanvasOpen::Reveal
+                } else {
+                    CanvasOpen::Create
+                });
+            }
+            Some(request)
+        }) else {
+            return;
+        };
+        let pending = canvas_link(&machine, port, &path, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match pending {
+                Ok(rx) => rx.recv().await.unwrap_or(Err(Error::Disconnected)),
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(session) = this.pane_agent(pane, cx).filter(|s| s.entity_id() == owner)
+                else {
+                    return;
+                };
+                let intent = session.update(cx, |s, _| {
+                    if !s.current_canvas_request(request) {
+                        return None;
+                    }
+                    Some(s.canvas_open_pending.take())
+                });
+                let Some(intent) = intent else { return };
+                // A manual close wins even if a refresh replaced the reopen request.
+                if !matches!(intent, Some(CanvasOpen::Create)) && !this.has_remote_canvas(owner, cx)
+                {
+                    return;
+                }
+                let error = match result {
+                    Ok(link) => {
+                        return this.show_remote_canvas(owner, link, intent.is_some(), window, cx);
+                    }
+                    Err(error) => error,
+                };
+                let key = match error {
+                    Error::NoHost | Error::Disconnected | Error::HostChanged => {
+                        "session.view.remote_canvas_host"
+                    }
+                    Error::UnknownMachine | Error::MachineMissing => {
+                        "session.view.remote_canvas_missing"
+                    }
+                    Error::MachineRefused | Error::OutOfReach => {
+                        "session.view.remote_canvas_machine"
+                    }
+                    Error::PairedOnly => "session.view.remote_canvas_paired",
+                    Error::TooOld => "session.view.remote_canvas_old",
+                    Error::OwnPort => "session.view.remote_canvas_reserved",
+                    Error::NoAnswer | Error::NoPort => "session.view.remote_canvas_offline",
+                    Error::Unsupported => "session.view.remote_canvas_update",
+                    Error::InvalidReply => "session.view.remote_canvas_invalid",
+                    Error::Refused => "session.view.remote_canvas_unavailable",
+                };
+                window.push_notification(Notification::info(language::text(cx, key)), cx);
+            });
+        })
+        .detach();
+    }
+
     /// What an agent asks of the window: pane `id` shows it (its own pane, or
     /// the canvas it floats in).
     pub(super) fn on_session_event(
@@ -296,8 +388,15 @@ impl Workspace {
                     self.refuse_for_remote(Some(session), window, cx);
                     return;
                 }
+                SessionEvent::DesignCanvas(canvas) => {
+                    if matches!(canvas, crate::features::browser::CanvasNotice::Stopped) {
+                        self.close_remote_canvas(session.entity_id(), window, cx);
+                    } else {
+                        self.request_remote_canvas(id, session, true, window, cx);
+                    }
+                    return;
+                }
                 SessionEvent::AgentWeb(_)
-                | SessionEvent::DesignCanvas(_)
                 | SessionEvent::Device(_)
                 | SessionEvent::DeviceCommand(_) => return,
                 _ => {}
@@ -426,6 +525,9 @@ impl Workspace {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
                     self.play_surge(level, cx)
                 }
+            }
+            SessionEvent::OpenRemoteCanvas => {
+                self.request_remote_canvas(id, session, false, window, cx)
             }
             SessionEvent::DesignCanvas(canvas) => {
                 self.show_design_canvas(canvas.clone(), id, window, cx)

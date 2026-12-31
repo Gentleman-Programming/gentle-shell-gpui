@@ -666,6 +666,8 @@ With a Shell newer than 4.8 (its `main`), Local stats come from Shell's own `/ge
 
 Use **Zoom browser** in a page’s header, or press your configured leader then `z` with the header focused. **Restore** or the same shortcut returns a docked page to its slot, a floating page to its frame, or a browser pane to its split, without reloading the page.
 
+When a remote session confirms a running canvas, **Open canvas** appears above the composer. It asks the [host that shares your machines](remote.md) for a one-time link to that machine's page and opens it in a private card. The card follows refreshes and closes when the canvas stops or the session disconnects. After reconnecting, wait for the session to confirm the canvas before opening it again. If sharing is off or the host cannot reach the page, the app explains the problem instead of trying the same port on this computer.
+
 When Gentle Shell's design canvas opens (`/gentle:design`, or the model's `gentle_design` tool), it waits in the title bar's instance tray (see Instances); open it from there and it shows in a floating browser card, bottom-right by default: drag its header to move it, any edge or corner to resize it, double-click the header or use the button to maximize it. A maximized card shows **Restore** in its header; that button, Esc or another double-click puts it back where it was. Esc works with the keyboard on the card or in its page, but the page gets it first: an Esc the site uses (to close its own menu or dialog) stays there. The header's − hides the card in the instance tray, and its ✕ (last in the header) closes it, page and all, like ✕ in the tray. With the keyboard on a card, ⌘K also offers **Maximize**, **Restore**, **Hide** and **Close browser card**.
 
 <details>
