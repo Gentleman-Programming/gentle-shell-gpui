@@ -290,6 +290,19 @@ pub fn parent(pid: u32) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// When `pid` started, in clock ticks since this boot.
+pub fn birth(pid: u32) -> Option<super::Birth> {
+    // Bytes: the kernel may cut the name (comm) inside a UTF-8 character.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let rest = std::str::from_utf8(&stat[stat.iter().rposition(|b| *b == b')')? + 1..]).ok()?;
+    Some(super::Birth {
+        boot: boot.trim().to_string(),
+        // Field 22 of the line, `starttime`; `rest` starts at the third.
+        at: rest.split_whitespace().nth(19)?.parse().ok()?,
+    })
+}
+
 pub fn alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
