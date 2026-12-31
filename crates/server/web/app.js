@@ -5744,6 +5744,7 @@ export function conversation(machineId, sessionId) {
     else if (said?.event === 'profile_applied') refreshAgent();
     else if (said?.event === 'permission_mode_changed') {
       bar.mode = said.data?.mode || null;
+      bar.modeSaid = said;
       drawBar();
     }
   }
@@ -5973,8 +5974,9 @@ export function conversation(machineId, sessionId) {
           class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
           onclick: async () => {
             try {
+              const said = bar.modeSaid;
               await ask('set_permission_mode', { mode });
-              bar.mode = mode;
+              if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
               sheet.close();
               drawBar();
             } catch (error) {

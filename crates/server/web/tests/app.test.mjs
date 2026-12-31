@@ -6661,6 +6661,19 @@ test('the permission mode is chosen for this session, and the bar says it', asyn
   assert.equal(textOf(env.chip('Permission')), 'Auto');
 });
 
+test('a mode chosen elsewhere while this one is answered is the one the bar keeps', async (t) => {
+  const set = held(() => answer({ ok: true, data: {} }));
+  const env = await modeSheet(t, { set: set.answer });
+  await env.open();
+  const choosing = byTag(env.body(), 'BUTTON')[2].click(); // not awaited: its answer is held
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
+  set.finish();
+  await choosing;
+  await settled();
+  assert.equal(textOf(env.chip('Permission')), 'Normal');
+});
+
 test('a mode Antigravity doesn’t have shows disabled, with why', async (t) => {
   const env = await modeSheet(t, { provider: 'antigravity' });
   await env.open();
