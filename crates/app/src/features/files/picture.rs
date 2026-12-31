@@ -74,6 +74,8 @@ thread_local! {
     static NESTED_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // The calls of `parse_svg`; the tests count.
     static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The payloads handed to usvg's classifier; the tests count.
+    static CLASSIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `Refused::NotAnImage`, whatever went wrong reading it.
@@ -211,6 +213,14 @@ fn parse_svg(svg: &[u8], found: &Found) -> Result<(), resvg::usvg::Error> {
                 // is inside this payload.
                 found.depth.fetch_add(1, Ordering::Relaxed);
                 inspect_payload(mime, &data, found);
+                // A refused payload stops here: usvg's classifier would
+                // inflate a gzip whole, with no cap.
+                if found.refused().is_err() {
+                    found.depth.fetch_sub(1, Ordering::Relaxed);
+                    return None;
+                }
+                #[cfg(test)]
+                CLASSIFIED.with(|count| count.set(count.get() + 1));
                 let kind = classify(mime, data, options);
                 found.depth.fetch_sub(1, Ordering::Relaxed);
                 match &kind {
@@ -989,6 +999,12 @@ mod tests {
         PARSED.with(|parsed| parsed.replace(0))
     }
 
+    /// The payloads handed to usvg's classifier up to now, for the test
+    /// that counts.
+    fn classified() -> usize {
+        CLASSIFIED.with(|count| count.replace(0))
+    }
+
     /// An SVG with a picture of the media `mime` in its `href` as written,
     /// `encoded` being what follows `base64,`.
     fn with_payload(mime: &str, encoded: &str) -> Vec<u8> {
@@ -1087,5 +1103,23 @@ mod tests {
             shown(&with_payload("image/svg+xml", &format!("{file}#x"))),
             Err(Refused::ReadsFiles)
         );
+    }
+
+    /// A payload the inspection refuses is never handed to usvg's
+    /// classifier: it inflates a gzip whole, with no cap, so a nested bomb
+    /// must stop at the refusal.
+    #[test]
+    fn a_refused_payload_is_never_classified() {
+        let bomb = BASE64.encode(bomb(' ', INFLATED_SVG_BYTES));
+        classified();
+        assert_eq!(
+            shown(&with_payload("image/svg+xml", &bomb)),
+            Err(Refused::TooLarge)
+        );
+        assert_eq!(classified(), 0);
+        // One within the cap is classified, as a picture or an SVG.
+        let small = BASE64.encode(svg("<path d='M0 0'/>").as_bytes());
+        assert!(shown(&with_payload("image/svg+xml", &small)).is_ok());
+        assert_eq!(classified(), 1);
     }
 }
