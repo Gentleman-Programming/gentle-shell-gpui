@@ -12,18 +12,8 @@ use crate::shared::{language, ui};
 use gentle_core::commands::{self, SlashCommand};
 
 impl SessionView {
-    /// The commands the `/` menu offers for the composer's text, ranked by
-    /// [`commands::slash_matches`] (the exact name first) over
-    /// [`SessionView::commands`]' order (hidden ones left out). Empty when
-    /// the text isn't a bare `/name` being typed.
-    fn slash_matches(&self, text: &str) -> Vec<SlashCommand> {
-        let Some(query) = text.strip_prefix('/') else {
-            return Vec::new();
-        };
-        if query.contains(char::is_whitespace) {
-            return Vec::new();
-        }
-        commands::slash_matches(self.commands(), query)
+    fn slash_matches(&self, text: &str, cursor: usize) -> Vec<SlashCommand> {
+        commands::slash_menu_matches(self.commands(), text, cursor)
     }
 
     /// The highlighted row of the `/` menu showing `count` rows for `text`.
@@ -55,10 +45,11 @@ impl SessionView {
             return false;
         }
         let text = self.composer.read(cx).value().to_string();
+        let caret = self.composer.read(cx).cursor();
         if self.live.slash_dismissed.as_deref() == Some(text.as_str()) {
             return false;
         }
-        let matches = self.slash_matches(&text);
+        let matches = self.slash_matches(&text, caret);
         let n = matches.len();
         if n == 0 {
             return false;
@@ -77,7 +68,11 @@ impl SessionView {
             }
             "tab" => {
                 if !matches[cursor].is_soon() {
-                    self.insert_command(&matches[cursor].name, window, cx);
+                    let name = matches[cursor].name.clone();
+                    match pick(&name) {
+                        Pick::Skill => self.insert_skill_reference(&name, window, cx),
+                        _ => self.insert_command(&name, window, cx),
+                    }
                 }
             }
             "enter" => {
@@ -127,16 +122,18 @@ impl SessionView {
     /// Whether the `/` menu is up (it opens over what is above the composer).
     pub(in crate::features::session) fn slash_menu_open(&self, cx: &App) -> bool {
         let text = self.composer.read(cx).value().to_string();
+        let caret = self.composer.read(cx).cursor();
         self.live.slash_dismissed.as_deref() != Some(text.as_str())
-            && !self.slash_matches(&text).is_empty()
+            && !self.slash_matches(&text, caret).is_empty()
     }
 
     pub(super) fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = self.composer.read(cx).value().to_string();
+        let caret = self.composer.read(cx).cursor();
         if self.live.slash_dismissed.as_deref() == Some(text.as_str()) {
             return None;
         }
-        let matches = self.slash_matches(&text);
+        let matches = self.slash_matches(&text, caret);
         if matches.is_empty() {
             return None;
         }
