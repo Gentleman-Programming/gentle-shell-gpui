@@ -115,6 +115,9 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
+    /// What linked machines call each of its sessions, by its id, as it last
+    /// listed them: an older server says nothing.
+    activations: HashMap<String, String>,
     /// Session ids hidden during the close-with-undo window, with their
     /// last listed hibernation flag. They never appear in the visible list.
     closed: Vec<(String, bool)>,
@@ -154,6 +157,8 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// The version of its server, as its `hello` said.
+    server: Option<String>,
     /// The run of its server, as its last `hello` said; none from one that
     /// doesn't say.
     instance: Option<String>,
@@ -713,6 +718,14 @@ impl Machine {
         self.state == State::Connected && self.listed
     }
 
+    /// Nothing more is awaited to know all it runs: it listed it, couldn't
+    /// list its terminals, or can't be reached.
+    pub(crate) fn resolved(&self) -> bool {
+        matches!(self.state, State::Unreachable(_) | State::Refused(_))
+            || self.inventory_known()
+            || (self.sessions_known() && self.terminals_error.is_some())
+    }
+
     /// All it runs is known: its sessions and, when it offers terminals,
     /// its shells, listed apart. Until then none listed doesn't mean none.
     pub(crate) fn inventory_known(&self) -> bool {
@@ -805,6 +818,11 @@ impl Machine {
         self.os.as_deref()
     }
 
+    /// The version of its server, as its last `hello` said.
+    pub fn server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
     /// Whether its folders compare without case: its own file system, as
     /// its `hello` said which system its server runs on.
     pub fn ignore_case(&self) -> bool {
@@ -827,6 +845,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.interrupted,
             info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
@@ -879,6 +898,7 @@ impl Machine {
             saved,
             state,
             sessions: Vec::new(),
+            activations: HashMap::new(),
             closed: Vec::new(),
             close_undo: false,
             answers_listed: false,
@@ -900,6 +920,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            server: None,
             instance: None,
             same_run: None,
             first_host_recovery: false,
@@ -987,6 +1008,16 @@ impl Machine {
             .filter_map(|follower| follower.session.upgrade())
             .collect()
     }
+}
+
+/// What linked machines call each session of a `sessions` message that says it.
+fn activations(message: &Value) -> HashMap<String, String> {
+    let sessions = message["sessions"].as_array().into_iter().flatten();
+    let named = sessions.filter_map(|entry| {
+        let part = |name: &str| entry[name].as_str().map(str::to_owned);
+        Some((part("id")?, part("activationId")?))
+    });
+    named.collect()
 }
 
 /// Whether this session's server last listed it asleep.
@@ -2262,6 +2293,7 @@ fn attached(
     machine.answers_listed = plain::answers_listed(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.server = hello["server"].as_str().map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -2445,6 +2477,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
+            machine.activations = activations(message);
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
             return;
@@ -3058,6 +3091,19 @@ pub(crate) fn listed_session<'a>(
     sessions.find(|listed| listed.id == session)
 }
 
+/// What linked machines call `session`, as the machine whose key is
+/// `fingerprint` last listed it.
+pub(crate) fn activation<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&'a str> {
+    let machine = match fingerprint == remote_machines::THIS_MACHINE {
+        true => this_computer(cx)?,
+        false => {
+            let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)?
+        }
+    };
+    machine.activations.get(session).map(String::as_str)
+}
+
 /// Send `message`, whose id is `id`, to the server of `session`, which isn't
 /// followed for it. What answers it comes on the receiver, which closes with
 /// none when the connection drops; `None` when it couldn't be sent.
@@ -3417,7 +3463,7 @@ pub fn this_machine(cx: &App) -> Option<State> {
 
 /// Put this machine first in the list as `state`, never reached: what local
 /// tabs do with its server in that state, without starting one.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn set_this_machine(state: State, cx: &mut App) {
     let list = &mut cx.global_mut::<Remote>().machines.list;
     list.retain(|machine| !machine.saved.is_this_machine());
@@ -3432,6 +3478,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         saved,
         state,
         sessions: Vec::new(),
+        activations: HashMap::new(),
         closed: Vec::new(),
         close_undo: false,
         answers_listed: false,
@@ -3453,6 +3500,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        server: None,
         instance: None,
         same_run: None,
         first_host_recovery: false,
@@ -3522,7 +3570,7 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
         .machines
         .list
         .iter()
-        .filter(|machine| machine.engram && !machine.saved.is_this_machine())
+        .filter(|machine| machine.engram && !machine.is_this_computer())
         .map(|machine| {
             let sessions = machine.sessions.iter().filter_map(|s| s.cwd.as_deref());
             let terminals = machine.terminals.iter().flatten().map(|t| t.cwd.as_str());
@@ -3703,6 +3751,14 @@ pub(crate) fn serve_machine(
 pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
     if let Some(machine) = machine(fingerprint, cx) {
         machine.state = state;
+    }
+}
+
+/// The machine whose key is `fingerprint` couldn't list its terminals.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_terminal_list(fingerprint: &str, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.terminals_error = Some("no answer".into());
     }
 }
 

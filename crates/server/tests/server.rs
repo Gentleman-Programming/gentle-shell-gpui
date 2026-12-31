@@ -28,10 +28,10 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// lines, `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
-/// once and starting only when told, `slow-turn` answering after three
-/// seconds then starting one second after its answer, `fails` with a failed
+/// once and starting only when told, `fails` with a failed
 /// response, a `prompt` or `steer` whose message says `reject` with a failed
-/// response and nothing else, `slow` with its answer a second later, from a
+/// response and nothing else, one that says `say-emit` with the records in the
+/// file `emit` of its folder, `slow` with its answer a second later, from a
 /// subshell so the stand-in reads commands meanwhile, and an Agent UI event
 /// with the outcome widget, its `reply` back. `no-state` makes every
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
@@ -166,15 +166,9 @@ while IFS= read -r line; do
         printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"handled"}}\n' "$id"
       ) &
       continue ;;
+    *'"type":"prompt"'*say-emit*) cat emit ;;
     *'"type":"prompt"'*held-turn*)
       printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
-      continue ;;
-    *'"type":"prompt"'*slow-turn*)
-      ( sleep 3
-        printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
-        sleep 1
-        printf '{"type":"agent_start"}\n'
-      ) &
       continue ;;
     *'"type":"fails"'*) printf '{"type":"response","id":"%s","command":"x","success":false,"error":"no"}\n' "$id"; continue ;;
     *'"type":"slow"'*)
@@ -1033,6 +1027,71 @@ fn bot_run_never_replays_an_unacknowledged_prompt() {
     again.send(&json!({"type": "list"})).unwrap();
     assert_eq!(next(&again, "sessions")["sessions"][0]["id"], *session);
     assert_assignment_list(&again, &bot, &[assignment]);
+}
+
+/// A login shell read again for a bot's start (the last read failed) doesn't
+/// hold up the other assignments meanwhile, and the bot starts once it ends.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only login retry")]
+fn a_bot_start_reads_the_login_shell_without_holding_up_other_assignments() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("br-shell");
+    bot_launcher(&scratch);
+    let shell = scratch.0.join("login-shell");
+    let file = |name: &str| scratch.0.join(name);
+    // It fails until `hold` is there; then it says its pid and answers only
+    // once `release` is.
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\ncd '{}'\n[ -e hold ] || exit 1\n\
+             echo $$ > pid.new; mv pid.new reading\n\
+             while [ ! -e release ]; do sleep 0.02; done\n\
+             printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /usr/bin:/bin\n",
+            scratch.0.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = scratch
+        .command("start")
+        .env("SHELL", &shell)
+        .env("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS", "0")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (client, other) = (scratch.client(), scratch.client());
+    let bot = assignment_bot(&scratch, &client);
+    let [first, second] = ["first", "second"]
+        .map(|name| submitted_assignment(&client, &assignment_submit(&bot, name, name, "Do it")));
+    // The first start reads the shell, which fails.
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &first));
+    assert_eq!(run["state"], "delivered", "{run}");
+
+    std::fs::write(file("hold"), "").unwrap();
+    let start = bot_run("bot_assignment_start", &bot, &second);
+    client.send(&start).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !file("reading").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shell is not read"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = run_request(&other, &bot_run("bot_assignment_status", &bot, &second));
+    assert_eq!(status["state"], "queued", "{status}");
+    let pid = std::fs::read_to_string(file("reading")).unwrap();
+    assert!(running(pid.trim()), "answered only after the shell's read");
+
+    std::fs::write(file("release"), "").unwrap();
+    let run = loop {
+        let reply = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+        if reply["id"] == start["id"] {
+            break reply;
+        }
+    };
+    assert_eq!(run["state"], "delivered", "{run}");
 }
 
 #[test]
@@ -5270,6 +5329,558 @@ fn stop_ends_the_server_and_its_sessions() {
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
 }
 
+/// The server run by the test itself, which can kill it; stopped with it.
+struct Killable(std::process::Child);
+
+impl Killable {
+    /// Started, and not waited for.
+    fn spawn(scratch: &Scratch, args: &[&str]) -> Self {
+        scratch
+            .command("run")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+            .unwrap()
+    }
+
+    /// Started, and answering: until then a client would start another one.
+    fn run(scratch: &Scratch, args: &[&str]) -> Self {
+        let mut server = Self::spawn(scratch, args);
+        for _ in 0..400 {
+            let status = scratch.command("status").output().unwrap();
+            if status.stdout.starts_with(b"running;") {
+                return server;
+            }
+            // One killed as it forked an agent leaves its lock to that child
+            // until it execs: this one found it taken, and is started again.
+            if server.0.try_wait().unwrap().is_some() {
+                server = Self::spawn(scratch, args);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the server did not start");
+    }
+
+    /// SIGKILL: it saves and says nothing.
+    fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Killable {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A new session in the scratch's folder `name`.
+fn open_in(scratch: &Scratch, client: &Connection, name: &str) -> String {
+    let folder = scratch.0.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    client
+        .send(&relay::open(name, folder.to_str().unwrap()))
+        .unwrap();
+    next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// #703: a turn the server's end cut is said to every client that comes
+/// back, until the session runs again; one at rest then has nothing cut.
+fn a_cut_turn_is_told(name: &str, end: impl Fn(&Scratch, Killable)) {
+    let scratch = Scratch::new(name);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    let rest = open_in(&scratch, &client, "rest");
+    for (session, command) in [(&cut, "run"), (&rest, "run"), (&rest, "settle")] {
+        client.send(&relay::attach(session)).unwrap();
+        let request = relay::request(session, "1", json!({"type": command}));
+        client.send(&request).unwrap();
+        next(&client, "response");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+    }
+    let listed = |client: &Connection, session: &str, state: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(client, session, |entry| entry["state"] == state)
+    };
+    listed(&client, &cut, "working");
+    listed(&client, &rest, "idle");
+    end(&scratch, server);
+    drop(client);
+
+    // Nobody looked before the second end: it is still told after it.
+    let server = Killable::run(&scratch, &[]);
+    server.kill();
+    let port = free_port();
+    let web = format!("--web={port}");
+    let _server = Killable::run(&scratch, &[&web, "--web-local"]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+
+    // The list, which Desktop's sidebar shows, and the tab's snapshot.
+    let snapshot = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        let snapshot = next(&client, "snapshot");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+        snapshot
+    };
+    let entry = listed(&client, &cut, "idle");
+    assert_eq!(entry["interrupted"], true, "{entry}");
+    assert_eq!(snapshot(&cut)["interrupted"], true);
+    let entry = listed(&client, &rest, "idle");
+    assert_eq!(entry["restored"], true, "{entry}");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&rest).get("interrupted"), None);
+
+    // The phone's list and conversation.
+    let phone = (port, prefix.as_str());
+    let mut events = Events::open(phone, "/api/events");
+    let machines = events.next_of("machines");
+    let sessions = machines[0]["sessions"].as_array().unwrap();
+    let told = |id: &str| {
+        let entry = sessions.iter().find(|entry| entry["id"] == id).unwrap();
+        entry["interrupted"].clone()
+    };
+    assert_eq!((told(&cut), told(&rest)), (json!(true), Value::Null));
+    let viewed = |session: &str| {
+        let target = format!("/api/session?machine=this&session={session}");
+        Events::open(phone, &target).next_of("snapshot")["interrupted"].clone()
+    };
+    assert_eq!((viewed(&cut), viewed(&rest)), (json!(true), Value::Null));
+
+    // The headless commands: `list`, and `rpc` on stderr, its stdout Pi's.
+    let printed: Value = serde_json::from_slice(&list(&scratch, true).stdout).unwrap();
+    for entry in printed.as_array().unwrap() {
+        let is = entry["id"] == cut.as_str();
+        assert_eq!(entry["interrupted"] == true, is, "{printed}");
+    }
+    let table = String::from_utf8(list(&scratch, false).stdout).unwrap();
+    assert_eq!(table.matches("interrupted").count(), 1, "{table}");
+    for (session, says) in [(&cut, true), (&rest, false)] {
+        let mut bridge = Bridge::start(&scratch, session);
+        bridge.close_input();
+        let (status, said) = bridge.wait();
+        assert!(status.success(), "{status}: {said}");
+        assert_eq!(said.contains("was interrupted"), says, "{said}");
+    }
+
+    // Nothing ran again by itself, and it still works: its next run ends it.
+    client.send(&relay::attach(&cut)).unwrap();
+    client
+        .send(&relay::request(&cut, "2", json!({"type": "run"})))
+        .unwrap();
+    assert_eq!(next(&client, "response")["record"]["success"], true);
+    client.send(&relay::detach(&cut)).unwrap();
+    next(&client, "detached");
+    let entry = listed(&client, &cut, "working");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&cut).get("interrupted"), None);
+}
+
+#[test]
+fn a_turn_cut_by_a_stop_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-stop", |scratch, _server| {
+        let stopped = scratch.command("stop").output().unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+    });
+}
+
+#[test]
+fn a_turn_cut_by_a_killed_server_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-kill", |_, server| server.kill());
+}
+
+/// An agent that plays `steps` in the files of its folder: `before` when it
+/// is told to, `reads` as the stopping server asks for its conversation, and
+/// `exiting` once it is asked to exit. It leaves in `<file>-begun` and
+/// `<file>-done` the steps it came to: a busy machine may end it before all.
+const STEPS: &str = r#"
+tell() {
+  printf '{"type":"%s","%s":{"role":"custom","details":{"%s":{"%s":"%s","status":"%s"}}}}\n' "$@"
+}
+play() {
+  steps="$(cat "$1" 2>/dev/null) "
+  rm -f "$1"
+  # Not `for step in $steps`: macOS's bash 3.2 plays the exit inside the
+  # `IFS= read` below, where nothing splits.
+  while [ -n "${steps% }" ]; do step=${steps%% *}; steps=${steps#* }; printf '%s ' "$step" >> "$1-begun"; case $step in
+    start) printf '{"type":"agent_start"}\n' ;;
+    settle) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    aborted) printf '{"type":"agent_settled","aborted":true}\n' ;;
+    job) tell tool_execution_end result gentleJobs jobId j running ;;
+    jobend) tell message_end message gentleJobs jobId j exited ;;
+    jobcut) tell message_end message gentleJobs jobId j stopped ;;
+    agent) tell tool_execution_end result gentleAgents taskId a running ;;
+    agentend) tell message_end message gentleAgents taskId a completed ;;
+    agentcut) tell message_end message gentleAgents taskId a cancelled ;;
+    listcut) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    other) printf other > file-name ;;
+    exit) exit 0 ;;
+  esac; printf '%s ' "$step" >> "$1-done"; done
+}
+trap 'play exiting; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  data='{}'
+  case "$line" in
+    *'"type":"before"'*) play before ;;
+    *'"type":"get_messages"'*) data='{"messages":[]}' ;;
+    *'"type":"get_state"'*)
+      if [ -f ../stopping ]; then play reads; fi
+      data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/$(cat file-name).jsonl\"}" ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+done
+exit 0
+"#;
+
+/// Whatever the order a turn or background work starts, ends or moves to
+/// another conversation in while the server stops, it is saved as interrupted
+/// when its agent's end cut it, or an earlier stop did in that conversation,
+/// and only then. An agent ended before it played all its part at the exit is
+/// held to the row of what it did play, and one too slow to answer the
+/// stopping server's read to nothing that depends on it.
+#[test]
+fn a_stop_says_what_it_cut_whatever_the_order() {
+    // Interrupted already; played before, during the reads and at the exit;
+    // then whether it comes back interrupted, and in the other conversation.
+    let cases = [
+        (false, "", "", "", false, false),
+        (false, "start settle", "", "", false, false),
+        (false, "start", "", "", true, false),
+        (false, "start", "", "aborted", true, false),
+        (false, "start", "", "settle", false, false),
+        (false, "start", "settle", "", false, false),
+        (false, "start", "exit", "", true, false),
+        (false, "other start", "", "", true, true),
+        (false, "other start", "", "aborted", true, true),
+        (false, "start", "settle other start", "", true, true),
+        (false, "", "start", "", true, false),
+        (false, "", "start settle", "", false, false),
+        (false, "", "other start", "", true, true),
+        (false, "", "", "start", true, false),
+        (false, "", "", "start aborted", true, false),
+        (false, "", "", "start settle", false, false),
+        (false, "", "exit", "", false, false),
+        (true, "", "", "", true, false),
+        (true, "", "exit", "", true, false),
+        (true, "", "other", "", false, true),
+        (true, "", "other start", "", true, true),
+        (true, "start settle", "", "", false, false),
+        (true, "", "start settle", "", false, false),
+        (true, "", "", "start", true, false),
+        (true, "", "", "start settle", false, false),
+        // Work in the background: a job and a subagent, without a turn…
+        (false, "job", "", "", true, false),
+        (false, "job jobend", "", "", false, false),
+        (false, "job", "jobend", "", false, false),
+        (false, "job", "", "jobend", false, false),
+        (false, "job", "jobcut", "", false, false),
+        (false, "job", "", "jobcut", true, false),
+        (false, "agent", "", "", true, false),
+        (false, "agent", "", "agentend", false, false),
+        (false, "agent", "", "agentcut", true, false),
+        (false, "agent", "", "listcut", true, false),
+        (false, "job agent", "", "", true, false),
+        (false, "job agent", "jobend", "", true, false),
+        (false, "job agent", "", "jobend", true, false),
+        (false, "job agent", "", "jobend agentend", false, false),
+        (false, "job agent", "", "jobend agentcut", true, false),
+        (true, "job", "", "", true, false),
+        (true, "job", "", "jobend", true, false),
+        // …and with one.
+        (false, "start job", "", "", true, false),
+        (false, "start job", "", "settle", true, false),
+        (false, "start job", "", "settle jobend", false, false),
+        (false, "start job", "", "jobend", true, false),
+        (false, "start job", "", "jobend settle", false, false),
+        (false, "start job", "", "jobend aborted", true, false),
+        (false, "start job", "", "jobcut", true, false),
+        (false, "start job", "", "jobcut settle", true, false),
+        (false, "start job", "jobend settle", "", false, false),
+    ];
+    let scratch = Scratch::new("stop-order");
+    let saved = scratch.0.join("state/sessions.json");
+    // Opened through a link, whose real path is what an agent names its
+    // conversation by: still the same one.
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&scratch.0, &link).unwrap();
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let mut before = Vec::new();
+    for (n, (old, plays, reads, exiting, ..)) in cases.iter().enumerate() {
+        let folder = link.join(format!("s{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation.jsonl");
+        for (name, text) in [
+            ("startup", STEPS),
+            ("before", plays),
+            ("reads", reads),
+            ("exiting", exiting),
+            ("file-name", "conversation"),
+            ("conversation.jsonl", ""),
+        ] {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        before.push(json!({"id": format!("s{n}"), "title": "t", "cwd": folder,
+            "sessionFile": file, "interrupted": old}));
+    }
+    std::fs::write(&saved, Value::Array(before).to_string()).unwrap();
+    let client = scratch.client();
+    for (n, (_, plays, ..)) in cases.iter().enumerate() {
+        let id = format!("s{n}");
+        client.send(&relay::attach(&id)).unwrap();
+        // It answers, so it is ready to play its part at the exit too.
+        next(&client, "snapshot");
+        if plays.is_empty() {
+            continue;
+        }
+        let play = relay::request(&id, "1", json!({"type": "before"}));
+        client.send(&play).unwrap();
+        next(&client, "response");
+        let rests = ["start settle", "job jobend"].contains(plays);
+        let state = if rests { "idle" } else { "working" };
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &id, |entry| {
+            // Only a turn makes it more than brought back.
+            entry["state"] == state && (entry["restored"] != true || !plays.contains("start"))
+        });
+    }
+    std::fs::write(scratch.0.join("stopping"), "").unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let mut wrong = Vec::new();
+    for (n, case) in cases.iter().enumerate() {
+        let (old, plays, reads, ..) = *case;
+        let slow = log.lines().any(|line| {
+            line.starts_with(&format!("session s{n}: could not read"))
+                && line.contains("did not answer within")
+        });
+        if slow && (!reads.is_empty() || plays.contains("other")) {
+            continue;
+        }
+        // How far it came: between the two when it was ended in a step.
+        let played = |mark: &str| {
+            let file = scratch.0.join(format!("s{n}/exiting-{mark}"));
+            std::fs::read_to_string(file).unwrap_or_default()
+        };
+        let may_be = [played("begun"), played("done")].map(|exiting| {
+            let row = cases
+                .iter()
+                .find(|row| (row.0, row.1, row.2, row.3) == (old, plays, reads, exiting.trim()));
+            let row = row.unwrap_or_else(|| panic!("no row for {case:?} up to {exiting:?}"));
+            Some((row.4, row.5))
+        });
+        let entry = saved.as_array().unwrap().iter();
+        let entry = entry.clone().find(|entry| entry["id"] == format!("s{n}"));
+        let found = entry.map(|entry| {
+            let file = entry["sessionFile"].as_str().unwrap();
+            (entry["interrupted"] == true, file.ends_with("other.jsonl"))
+        });
+        if !may_be.contains(&found) {
+            wrong.push(format!("{case:?}, which may be {may_be:?}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A server killed while it brings its sessions back has all of them saved
+/// still, not only the ones it came to.
+#[test]
+fn a_server_killed_while_it_restores_loses_no_session() {
+    let scratch = Scratch::new("kill-restore");
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = (0..40)
+        .map(|n| json!({"id": format!("s{n}"), "title": "t", "cwd": scratch.0.join("project")}))
+        .collect();
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::spawn(&scratch, &[]);
+    // It started some of them, and not all yet.
+    let pids = scratch.0.join("state/agents.pids");
+    while !pids.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    server.kill();
+    let left: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 40);
+}
+
+/// What a stop cut is of one conversation: `/new` and the like leave it, and
+/// neither the list, nor whoever attaches, nor the next server says it of the
+/// other. What isn't a turn, nor another conversation, leaves it said.
+#[test]
+fn an_interruption_stays_with_its_conversation() {
+    let scratch = Scratch::new("cut-moved");
+    let kinds = ["new_session", "switch_session", "fork", "clone"];
+    let stay = ["refused", "cancelled", "reload", "sleep"];
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = kinds
+        .iter()
+        .chain(&stay)
+        .map(|name| {
+            let folder = scratch.0.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("conversation.jsonl");
+            std::fs::write(&file, "").unwrap();
+            json!({"id": name, "title": "t", "cwd": folder, "sessionFile": file,
+                "interrupted": true})
+        })
+        .collect();
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let flagged = |entry: &Value| entry["interrupted"] == true;
+    let snapshot = |session: &str| {
+        let other = scratch.client();
+        other.send(&relay::attach(session)).unwrap();
+        next(&other, "snapshot")["interrupted"] == true
+    };
+    let asks = |session: &str, command: Value| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot");
+        client.send(&relay::request(session, "1", command)).unwrap();
+        next(&client, "response");
+    };
+    for kind in kinds {
+        std::fs::write(scratch.0.join(kind).join("file-name"), "newer").unwrap();
+        asks(kind, json!({"type": kind}));
+        assert!(!snapshot(kind), "{kind}");
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, kind, |entry| !flagged(entry));
+    }
+    asks("refused", json!({"type": "new_session", "tag": "refuse"}));
+    std::fs::write(scratch.0.join("cancelled/moved"), r#"{"cancelled":true}"#).unwrap();
+    asks("cancelled", json!({"type": "new_session"}));
+    let folder = scratch.0.join("reload");
+    let file = folder.join("conversation.jsonl");
+    let reload = relay::restart(
+        "reload",
+        folder.to_str().unwrap(),
+        None,
+        Some(file.to_str().unwrap()),
+    );
+    client.send(&reload).unwrap();
+    client.send(&relay::hibernate("sleep")).unwrap();
+    entry_where(&client, "sleep", |entry| entry["hibernated"] == true);
+    for name in stay {
+        client.send(&json!({"type": "list"})).unwrap();
+        assert!(flagged(&entry_where(&client, name, |_| true)), "{name}");
+        assert!(snapshot(name), "{name}");
+    }
+    server.kill();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    for entry in saved.as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let newer = entry["sessionFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("newer.jsonl");
+        let moved = kinds.contains(&id);
+        assert_eq!((flagged(entry), newer), (!moved, moved), "{entry}");
+    }
+}
+
+/// `/new` starts a conversation without a run: the stop asks which one each
+/// session has, so that one comes back and not the one it left.
+#[test]
+fn a_stop_keeps_the_conversation_each_session_has_then() {
+    let scratch = Scratch::new("stop-file");
+    let client = scratch.client();
+    open_in(&scratch, &client, "project");
+    let saved = scratch.0.join("state/sessions.json");
+    let names = |file: &str| {
+        std::fs::read_to_string(&saved)
+            .unwrap_or_default()
+            .contains(file)
+    };
+    for _ in 0..200 {
+        if names("conversation.jsonl") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(scratch.0.join("project/file-name"), "newer").unwrap();
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert!(names("newer.jsonl") && !names("conversation.jsonl"));
+}
+
+/// Agents that answer nothing are waited for together, not one after the
+/// other, so `stop` says it stopped and the server is gone.
+#[test]
+fn stop_does_not_give_up_on_agents_that_do_not_answer() {
+    let scratch = Scratch::new("stop-stall");
+    let client = scratch.client();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::create_dir_all(scratch.0.join(name)).unwrap();
+        std::fs::write(scratch.0.join(name).join("stall-state"), "").unwrap();
+        open_in(&scratch, &client, name);
+    }
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(stopped.stdout, b"stopped\n");
+}
+
+/// A busy machine may be late to ask an agent to exit: the server waits for
+/// its end all the same, and leaves none running.
+#[test]
+fn a_stop_waits_for_an_agent_asked_late() {
+    let scratch = Scratch::new("stop-late");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let kill = bin.join("kill");
+    std::fs::write(
+        &kill,
+        "#!/bin/sh\nif [ \"$1\" = -TERM ]; then sleep 3; fi\nPATH=${PATH#*:}\nexec kill \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Neither the exit request nor its input closing ends it at once.
+    let startup = "trap '' TERM\ntrap 'sleep 20' EXIT\n";
+    std::fs::write(scratch.0.join("project/startup"), startup).unwrap();
+    let mut command = scratch.command("stdio");
+    let path = std::env::var("PATH").unwrap();
+    command.env("PATH", format!("{}:{path}", bin.display()));
+    let (client, _) = Scratch::greet(command);
+    open_in(&scratch, &client, "project");
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let pids = std::fs::read_to_string(scratch.0.join("state/agents.pids")).unwrap();
+    for pid in pids.lines() {
+        assert!(!running(pid), "agent {pid} outlived the server");
+    }
+}
+
+/// The phone's stream of a session whose server stops says the session is
+/// out of reach (`lost`), not over: the page follows it again once back.
+#[test]
+fn a_stopped_server_loses_the_phones_session_and_does_not_end_it() {
+    let scratch = Scratch::new("web-lost");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| {});
+    let session = open_in(&scratch, &client, "project");
+    let target = format!("/api/session?machine=this&session={session}");
+    let mut events = Events::open((port, &prefix), &target);
+    events.next_of("snapshot");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert_eq!(
+        events.next_of("ended"),
+        json!({"reason": "the server stopped", "lost": true})
+    );
+}
+
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in
 /// `ssh` found first on the search PATH: it logs its arguments and runs the
 /// remote command in `sh`, as sshd would in the login shell, on the PATH
@@ -6338,14 +6949,17 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
     );
     let second = entry("w2", "Worker 2", "gentle-ai-worker 2", "Task w2", "running");
     let explore = entry("f", "Explore", "gentle-ai-explore", "Task f", "failed");
+    let label = format!("{}…", "x".repeat(80));
+    let verify = entry("v", "Verify", "verify", &label, "finished");
     assert_eq!(
         listed["subagents"],
-        json!({"shown": [first, second, explore], "more": 1, "rev": 1})
+        json!({"shown": [explore, verify, second], "more": 1, "rev": 1}),
+        "the last launched first"
     );
     let whole = told.details()["subagents"].clone();
     assert_eq!(whole.as_array().unwrap().len(), 4);
     assert_eq!(whole[2]["name"], "Verify", "as launched");
-    assert_eq!(whole[2]["task"], format!("{}…", "x".repeat(80)));
+    assert_eq!(whole[2]["task"], label);
 
     let about = |told: &Told, id: &str| {
         let path = format!(
@@ -6392,7 +7006,7 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
         subagents_say(tasks("cancelled")),
     ]);
     let listed = told.listed(|session| session["subagents"]["rev"] == 2);
-    assert_eq!(listed["subagents"]["shown"][1]["state"], "stopped");
+    assert_eq!(listed["subagents"]["shown"][2]["state"], "stopped");
     // Another conversation has its own.
     told.does(json!({"type": "new_session"}));
     told.emit(&[json!({"type": "agent_start"})]);
@@ -6433,7 +7047,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         subagents_update(&[("w", "worker", "running"), ("d", "docs", "completed")]),
         subagents_say(both),
     ]);
-    told.listed(|session| states(session) == ["running", "finished"]);
+    told.listed(|session| states(session) == ["finished", "running"]);
     // One the event told first isn't in the widget yet: it works.
     told.emit(&[
         subagents_update(&[
@@ -6445,7 +7059,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         json!({"type": "session_info_changed", "name": "Reloaded"}),
     ]);
     let session = told.listed(|session| session["title"] == "Reloaded");
-    assert_eq!(states(&session), ["stopped", "finished", "running"]);
+    assert_eq!(states(&session), ["running", "finished", "stopped"]);
 }
 
 /// The end one told with the event stays when the widget drops it at work:
@@ -6624,14 +7238,14 @@ fn phone_access_numbers_restored_subagents_and_lists_none_of_a_session_asleep() 
         subagents_update(&[("old", "worker", "completed"), ("new", "worker", "running")]),
         subagents_say(json!([subagent("new", "worker", "running", 5, json!({}))])),
     ]);
-    let listed = told.listed(|session| session["subagents"]["shown"][1]["task"] == "Task new");
+    let listed = told.listed(|session| session["subagents"]["shown"][0]["task"] == "Task new");
     let names: Vec<&Value> = listed["subagents"]["shown"]
         .as_array()
         .unwrap()
         .iter()
         .map(|one| &one["name"])
         .collect();
-    assert_eq!(names, ["Worker 1", "Worker 2"]);
+    assert_eq!(names, ["Worker 2", "Worker 1"]);
     let path = format!(
         "/api/session-details?machine=this&session={}&subagent=old",
         told.session
@@ -7053,6 +7667,88 @@ fn phone_access_gives_an_open_questions_context_when_asked() {
     told.emit(&[done("c2"), done("c3"), dialog("q3", "Same?")]);
     told.listed(|session| session["question"]["id"] == "q3");
     assert_eq!(told.details(), json!({}));
+}
+
+/// The login shell couldn't be read when the server first needed its PATH
+/// (a busy machine), and `gentle-shell` is found without that PATH, as a
+/// self-contained install is: a session started once the shell answers, from
+/// the phone or the app, finds the Node only the login shell knows (#1424).
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only login retry")]
+fn a_session_finds_node_once_the_login_shell_answers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("webnode");
+    let bin = scratch.0.join("mise");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (node, shell) = (bin.join("node"), scratch.0.join("login-shell"));
+    let busy = scratch.0.join("busy");
+    std::fs::write(&busy, "").unwrap();
+    std::fs::write(&node, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n[ ! -e '{}' ] || exit 1\n\
+             printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{}'\n",
+            busy.display(),
+            bin.display()
+        ),
+    )
+    .unwrap();
+    for script in [&node, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The agent's one message is the `node` it finds.
+    std::fs::write(
+        scratch.project().join("project/startup"),
+        "message=$(command -v node || echo none)\n",
+    )
+    .unwrap();
+    let (client, port, prefix) = phone_host(&scratch, &[], |start| {
+        start
+            .env("SHELL", &shell)
+            .env("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS", "0");
+    });
+    // The page offers to start one only on a connected machine; until the hub
+    // reaches its own server, that is refused as not reachable.
+    let mut events = Events::open((port, prefix.as_str()), "/api/events");
+    while events.next_of("machines")[0]["status"] != "connected" {}
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let project = project.to_str().unwrap();
+    let from_phone = || {
+        let body = json!({"machine": "this", "cwd": project});
+        let (status, answer) = http(
+            (port, prefix.as_str()),
+            "POST",
+            "/api/open",
+            None,
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{answer}");
+        answer["session"].as_str().expect("a session").to_string()
+    };
+    let node_of = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot")["messages"][0]["content"].clone()
+    };
+    let found = json!(node.to_str().unwrap());
+    assert_ne!(node_of(&from_phone()), found, "the shell isn't read yet");
+
+    std::fs::remove_file(&busy).unwrap();
+    assert_eq!(node_of(&from_phone()), found, "from the phone");
+    client
+        .send(&relay::open_with(
+            "app",
+            project,
+            &relay::Launch::default(),
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    assert_eq!(
+        node_of(session.as_str().unwrap()),
+        found,
+        "from the app, the same"
+    );
 }
 
 /// The new agent can't start: the phone is told why, not that it restarted.
@@ -8984,6 +9680,34 @@ fn raw(port: u16, request: &str) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
+/// The head of a JSON `POST` to phone access on loopback `port`, taken by
+/// it and waiting for its body. It takes connections in order, so one made
+/// later being answered says this one was taken.
+fn held_post((port, prefix): (u16, &str), target: &str, body: &Value) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    held.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        held,
+        "POST /{prefix}{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.to_string().len()
+    )
+    .unwrap();
+    assert_eq!(http((port, prefix), "GET", "/", None, None).0, 200);
+    held
+}
+
+/// The answer to a [`held_post`] once its `body` arrives.
+fn send_held(mut held: std::net::TcpStream, body: &Value) -> String {
+    use std::io::{Read as _, Write as _};
+    held.write_all(body.to_string().as_bytes()).unwrap();
+    let mut answer = String::new();
+    held.read_to_string(&mut answer).unwrap();
+    answer
+}
+
 /// A Server-Sent Events stream of phone access.
 struct Events(std::io::BufReader<std::net::TcpStream>);
 
@@ -9624,6 +10348,42 @@ fn phone_access_has_no_way_to_open_a_terminal() {
         next(&client, "terminals"),
         json!({"type": "terminals", "id": "l1", "terminals": []})
     );
+}
+
+/// No other page may show Phone access inside it, whatever it answers.
+#[test]
+fn phone_access_is_never_shown_inside_another_page() {
+    let scratch = Scratch::new("frames");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    for (path, status) in [("", 200), ("api/themes", 200), ("nothing-here", 404)] {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: me@example.com\r\n\r\n",
+                web.prefix
+            ),
+        );
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(
+            head.contains("\r\nX-Frame-Options: DENY\r\n"),
+            "{path}: {head}"
+        );
+    }
 }
 
 #[test]
@@ -11628,6 +12388,1059 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert!(!status().contains("phone access"));
 }
 
+/// Phone access behind the owner's own proxy: the options set it (kept
+/// across a restart, shown in `hosting`), only the owner named by the
+/// proxy's header gets in, a `web` message changes it while serving, with a
+/// new prefix once it lets another owner in, and `phone-url` says where the
+/// proxy forwards to.
+#[test]
+fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_url() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webproxy");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    // An invalid combination fails before anything starts.
+    let wrong = scratch
+        .command("start")
+        .arg("--web-bind=0.0.0.0")
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("the bind address can't be a wildcard"),
+        "{wrong:?}"
+    );
+
+    start(&[
+        format!("--web={port}"),
+        "--web-bind=127.0.0.1".into(),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=Phone.Example.com".into(),
+    ]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let proxy = WebProxy {
+        bind: Some("127.0.0.1".parse().unwrap()),
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    assert_eq!(
+        (web.on, web.error.clone(), web.proxy.clone()),
+        (true, None, proxy.clone())
+    );
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    let status = |answer: String| answer.lines().next().unwrap_or_default().to_string();
+    assert!(status(ask("phone.example.com", "X-Auth-Email: ME@example.com\r\n")).contains(" 200"),);
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "X-Auth-Email: you@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    // Tailscale's header is ignored, and without the proxy's, nobody gets in.
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    assert!(status(ask("phone.example.com", "")).contains(" 403"));
+
+    // phone-url: where the proxy forwards to, and the public address.
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        )
+    );
+
+    // Another header and owner while serving: it serves again, under another
+    // prefix, and nothing under the old one.
+    let other = WebProxy {
+        identity_header: Some("X-Other".into()),
+        owner: Some("you@example.com".into()),
+        ..proxy.clone()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix.len(), web.proxy.clone()), (64, other.clone()));
+    assert_ne!(web.prefix, prefix);
+    assert!(status(ask("phone.example.com", "X-Auth-Email: me@example.com\r\n")).contains(" 404"));
+    assert!(status(ask("phone.example.com", "X-Other: you@example.com\r\n")).contains(" 404"));
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    assert!(status(ask("phone.example.com", "X-Auth-Email: me@example.com\r\n")).contains(" 403"));
+    assert!(status(ask("phone.example.com", "X-Other: you@example.com\r\n")).contains(" 200"));
+    // An invalid one is refused and changes nothing.
+    client
+        .send(&json!({"type": "web", "proxy": {"owner": "x@example.com"}}))
+        .unwrap();
+    let refused = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["type"], "error", "{refused}");
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+
+    // Kept owner-only across a restart, with no option given.
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = scratch.0.join("state/web.json");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "you@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    // It serves once the server has started it.
+    let mut web = web_of(&client);
+    for _ in 0..100 {
+        if !web.prefix.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        client.send(&relay::web(None)).unwrap();
+        web = web_of(&client);
+    }
+    assert_eq!(
+        (web.prefix.as_str(), web.proxy.clone()),
+        (prefix.as_str(), other)
+    );
+
+    // Back to the default: loopback, Tailscale's header.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix.len(), web.proxy), (64, WebProxy::default()));
+    assert_ne!(web.prefix, prefix);
+    let tailscale = "Tailscale-User-Login: me@example.com\r\n";
+    assert!(status(ask(&format!("127.0.0.1:{port}"), tailscale)).contains(" 404"));
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    assert!(
+        status(ask(
+            &format!("127.0.0.1:{port}"),
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+
+    // A public host with no identity header: phone-url claims no sign-in
+    // through the proxy, and says who it answers to.
+    let bare = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&bare)).unwrap();
+    assert_eq!(web_of(&client).proxy, bare);
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone. With no identity \
+             header it answers to this machine's owner in Tailscale, or, with --web-local, to \
+             anyone your proxy forwards from this machine: then only the secret prefix and \
+             your network protect it.\n"
+        )
+    );
+}
+
+/// `start` passes the phone access options it is given to the server it
+/// starts, which keeps them in `web.json` once it owns the state: started
+/// again as the service would (no proxy option), the server keeps a change
+/// made since through the `web` message.
+#[test]
+fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webkeep");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    start(&[
+        format!("--web={port}"),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=phone.example.com".into(),
+    ]);
+    let given = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    let file = scratch.0.join("state/web.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"enabled": true, "port": port, "bind": null, "trustedProxies": [],
+            "identityHeader": "X-Auth-Email", "owner": "me@example.com",
+            "host": "phone.example.com"})
+    );
+    // The server's own command line: `run`, with the options given.
+    let client = scratch.client();
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&exec(
+            "args",
+            &project,
+            &["sh", "-c", "ps -o args= -p $PPID"],
+            json!({}),
+        ))
+        .unwrap();
+    let answer = exec_answer(&client);
+    let args = answer["stdout"].as_str().unwrap_or_default().trim();
+    assert!(
+        args.ends_with(&format!(
+            " run --web={port} --web-identity-header=X-Auth-Email \
+             --web-owner=me@example.com --web-host=phone.example.com"
+        )),
+        "{answer}"
+    );
+
+    // Changed from this machine, then started again as the service would.
+    let other = WebProxy {
+        owner: Some("you@example.com".into()),
+        ..given
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[format!("--web={port}")]);
+    let client = scratch.client();
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+}
+
+/// Saved proxy settings that can't be used are not swapped for the default
+/// ones: phone access doesn't serve, even with `--web-local`, and says why
+/// until valid ones are saved.
+#[test]
+fn invalid_saved_proxy_settings_keep_phone_access_from_serving_until_saved_again() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webinvalid");
+    let port = free_port();
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // An identity header without its owner.
+    let saved = json!({"enabled": true, "port": port, "identityHeader": "X-Auth-Email"});
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.on, web.prefix.as_str(), web.error.as_deref()),
+        (
+            true,
+            "",
+            Some(
+                "the saved proxy settings are invalid: an identity header and an \
+                 owner go together; save them again or remove web.json"
+            )
+        )
+    );
+    // Nothing answers a request without a login from this machine.
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // The saved settings stay as they were.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, saved);
+
+    // Saved again, valid: it serves.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+    assert_eq!(http((port, &web.prefix), "GET", "/", None, None).0, 200);
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, json!({"enabled": true, "port": port}));
+}
+
+/// A phone access change that can't be saved, while it serves, changes
+/// nothing: it serves on as it was, local clients hear why, and asked for
+/// what it serves, it says it serves again.
+#[test]
+fn a_web_change_that_cant_be_saved_leaves_phone_access_serving_as_it_was() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webunsaved");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let serving = web_of(&client);
+    assert_eq!((serving.error.as_deref(), serving.prefix.len()), (None, 64));
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let other = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let refused = web_of(&client);
+    let error = refused.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!(
+        relay::WebStatus {
+            error: None,
+            ..refused
+        },
+        serving
+    );
+    assert_eq!(http((port, &serving.prefix), "GET", "/", None, None).0, 200);
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client), serving);
+}
+
+/// `run` with proxy options it can't save in `web.json` doesn't serve phone
+/// access with them: it says why (stderr and `hosting`), leaves `web.json`
+/// as it was, and the same settings sent again once it can save them are
+/// saved and served.
+#[test]
+fn a_run_whose_proxy_options_cant_be_saved_serves_no_phone_access_until_saved() {
+    use pi_rpc::remote::proxy::WebProxy;
+    use std::io::BufRead as _;
+    let scratch = Scratch::new("webrunsave");
+    let port = free_port();
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let mut server = scratch
+        .command("run")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=me@example.com")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (said, lines) = std::sync::mpsc::channel();
+    let stderr = std::io::BufReader::new(server.stderr.take().unwrap());
+    // Read to its end: a full pipe would stop the server.
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    let mut before = Vec::new();
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(20)).unwrap();
+        if line.contains(" listening at ") {
+            break;
+        }
+        before.push(line);
+    }
+    assert!(
+        before
+            .iter()
+            .any(|line| line.starts_with("could not save the phone access settings: ")),
+        "{before:?}"
+    );
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.port, web.prefix.as_str()), (true, port, ""));
+    let get =
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+
+    // The same settings again, once the file can be written.
+    std::fs::remove_dir(&file).unwrap();
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.error.as_deref(), web.prefix.len(), web.proxy),
+        (None, 64, proxy)
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&saved["enabled"], &saved["port"], &saved["owner"]),
+        (&json!(true), &json!(port), &json!("me@example.com"))
+    );
+    let get = format!(
+        "GET /{}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n",
+        web.prefix
+    );
+    assert!(raw(port, &get).starts_with("HTTP/1.1 200"));
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    server.wait().unwrap();
+}
+
+/// `run --web` (no proxy option) whose switch can't be saved in `web.json`
+/// doesn't switch phone access on with it: the switch stays as saved, and it
+/// says why.
+#[test]
+fn a_run_whose_web_switch_cant_be_saved_keeps_the_saved_switch() {
+    let scratch = Scratch::new("webswitchsave");
+    let port = free_port();
+    // A folder where the file goes: it can't be read or written.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("the saved proxy settings are invalid: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.prefix.as_str()), (false, ""));
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// `start` while a server answers leaves it as it is: phone access options
+/// given to it are not applied, and it says so.
+#[test]
+fn start_with_phone_access_options_while_a_server_answers_says_they_were_not_applied() {
+    let scratch = Scratch::new("webanswers");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let again = |args: &[&str]| {
+        let again = scratch.command("start").args(args).output().unwrap();
+        assert!(again.status.success(), "{again:?}");
+        assert!(
+            String::from_utf8_lossy(&again.stdout).starts_with("already running; endpoint "),
+            "{again:?}"
+        );
+        String::from_utf8_lossy(&again.stderr).into_owned()
+    };
+    assert_eq!(again(&[]), "");
+    // `--web-local` alone (the Windows run line at every sign-in) changes no
+    // phone access setting: nothing to say.
+    assert_eq!(again(&["--web-local"]), "");
+    let told = "a server is already running here; its phone access settings were not \
+                changed: change them in Desktop, or stop it and start again\n";
+    assert_eq!(again(&["--web=8080"]), told);
+    assert_eq!(
+        again(&[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com"
+        ]),
+        told
+    );
+    assert!(!scratch.0.join("state/web.json").exists());
+}
+
+/// `install` whose phone access settings can't be saved fails before it
+/// stops the server running here or sets anything up: it keeps running and
+/// `web.json` stays as it was.
+#[test]
+fn install_that_cannot_save_its_phone_access_settings_leaves_the_running_server() {
+    let scratch = Scratch::new("webinstall");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let file = scratch.0.join("state/web.json");
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(&file, invalid).unwrap();
+    let install = scratch.command("install").arg("--web").output().unwrap();
+    assert!(!install.status.success(), "{install:?}");
+    let told = String::from_utf8_lossy(&install.stderr).into_owned();
+    assert!(
+        told.contains("the saved proxy settings are invalid: "),
+        "{install:?}"
+    );
+    assert!(
+        !told.contains("phone access: the saved proxy settings"),
+        "the reason is not prefixed again: {install:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&install.stdout).contains("stopped"),
+        "{install:?}"
+    );
+    let status = scratch.command("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).starts_with("running; "),
+        "{status:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+}
+
+/// An owner change revokes Web Push end to end: the phone enrolled for the
+/// old owner is dropped from the sender that serves with the new settings,
+/// so it hears no more of the new owner's sessions, and the file keeping
+/// the subscriptions is empty for the next start.
+#[test]
+fn an_owner_change_drops_the_push_subscriptions_of_the_old_owner() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webowner");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        web.prefix.len(),
+        64,
+        "serving: {}",
+        web.error.as_deref().unwrap_or_default()
+    );
+    // A phone enrolls for the old owner (the default proxy: no identity
+    // header yet).
+    let (status, push) = http((port, &web.prefix), "GET", "/api/push", None, None);
+    assert_eq!(status, 200, "{push}");
+    let subscription = json!({"endpoint": "https://push.invalid/send/1", "keys": {
+        "p256dh": push["key"].as_str().unwrap(),
+        "auth": "BTBZMqHH6r4Tts7J_aSIgg"}});
+    let body = json!({"subscribe": subscription});
+    assert_eq!(
+        http((port, &web.prefix), "POST", "/api/push", None, Some(&body)).1,
+        json!({"ok": true})
+    );
+    let kept = http(
+        (port, &web.prefix),
+        "GET",
+        "/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1",
+        None,
+        None,
+    )
+    .1;
+    assert_eq!(kept["subscribed"], true);
+    // The saved settings name another owner: it serves again with them.
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..Default::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.proxy.owner.as_deref(), Some("new@example.com"));
+    assert_eq!(web.prefix.len(), 64, "still serving");
+    // The old owner's phone is dropped from the sender that serves now:
+    // it is no longer subscribed, asked with the new owner's header.
+    let answer = raw(
+        port,
+        &format!(
+            "GET /{prefix}/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1 \
+             HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: new@example.com\r\nConnection: close\r\n\r\n",
+            prefix = web.prefix
+        ),
+    );
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    let kept: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        kept["subscribed"], false,
+        "the old owner's phone is dropped: {answer}"
+    );
+    // And the file keeping them is empty, so a restart loads none.
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
+        "[]"
+    );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// How phone access stands once it serves: a server just started may still
+/// be starting it.
+fn serving(client: &Connection) -> relay::WebStatus {
+    for _ in 0..100 {
+        client.send(&relay::web(None)).unwrap();
+        let web = web_of(client);
+        if !web.prefix.is_empty() {
+            return web;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("phone access doesn't serve")
+}
+
+/// The secret path belongs to who is let in: with the settings and files of
+/// a server from before it was kept with them it stays, as it does with any
+/// other change; another identity gets another one, however `web.json` came
+/// to name it, and nothing answers under the old one.
+#[test]
+fn the_secret_path_changes_with_who_is_let_in_and_with_nothing_else() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webidentity");
+    let port = free_port();
+    let state = scratch.0.join("state");
+    let file = state.join("web.json");
+    std::fs::create_dir_all(&state).unwrap();
+    let old = "ab".repeat(32);
+    std::fs::write(state.join("web-prefix"), &old).unwrap();
+    std::fs::write(&file, json!({"enabled": true, "port": port}).to_string()).unwrap();
+    let start = || {
+        let started = scratch.command("start").arg("--web-local").output();
+        let started = started.unwrap();
+        assert!(started.status.success(), "{started:?}");
+        scratch.client()
+    };
+    let stop = |client: Connection| {
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+    };
+    let get = |prefix: &str, header: &str| {
+        let answer = raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}\r\n"),
+        );
+        answer.split(' ').nth(1).unwrap_or_default().to_string()
+    };
+
+    // An upgrade keeps it, and so do the public host and the switch.
+    let client = start();
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    let named = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&named)).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(web_of(&client).prefix, "");
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    stop(client);
+
+    // `web.json` edited by hand to let a proxy's user in.
+    let behind = json!({"enabled": true, "port": port,
+        "identityHeader": "X-Auth-Email", "owner": "me@example.com"});
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    let proxied = serving(&client).prefix;
+    assert_ne!(proxied, old);
+    let me = "X-Auth-Email: me@example.com\r\n";
+    assert_eq!(
+        (get(&old, me), get(&proxied, me)),
+        ("404".into(), "200".into())
+    );
+    // The same owner, written otherwise, on another trusted proxy.
+    let same = WebProxy {
+        identity_header: Some("x-auth-email".into()),
+        owner: Some("Me@example.com".into()),
+        trusted: vec!["10.0.0.5".parse().unwrap()],
+        ..WebProxy::default()
+    };
+    // Asked anew: only its own answer comes.
+    let client = {
+        drop(client);
+        scratch.client()
+    };
+    client.send(&relay::web_proxy(&same)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix, web.proxy), (proxied.clone(), same));
+    stop(client);
+    let client = start();
+    assert_eq!(serving(&client).prefix, proxied);
+    stop(client);
+
+    // `web.json` deleted: back to Tailscale's owner.
+    std::fs::remove_file(&file).unwrap();
+    let client = start();
+    client
+        .send(&json!({"type": "web", "enabled": true, "port": port}))
+        .unwrap();
+    let tailscale = serving(&client).prefix;
+    assert!(![&old, &proxied].contains(&&tailscale));
+    assert_eq!(get(&proxied, ""), "404");
+    assert_eq!(get(&tailscale, ""), "200");
+    stop(client);
+
+    // Settings that can't be used don't say who was let in.
+    let invalid = json!({"enabled": true, "port": port, "owner": "x@example.com"});
+    std::fs::write(&file, invalid.to_string()).unwrap();
+    let client = start();
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let after = serving(&client).prefix;
+    assert_ne!(after, tailscale);
+    assert_eq!(
+        (get(&tailscale, ""), get(&after, "")),
+        ("404".into(), "200".into())
+    );
+    stop(client);
+
+    // The log says each time that the address changed, never which it is,
+    // and nothing of a first one, whoever is let in.
+    let changes = || {
+        let log = std::fs::read_to_string(state.join("server.log")).unwrap();
+        for secret in [&old, &proxied, &tailscale, &after] {
+            assert!(!log.contains(secret.as_str()), "{log}");
+        }
+        let told = "phone access: its address changed with who is let in; \
+                    run `gentle-shell-server phone-url` for the new one\n";
+        log.matches(told).count()
+    };
+    assert_eq!(changes(), 3);
+    std::fs::remove_file(state.join("web-prefix")).unwrap();
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    serving(&client);
+    stop(client);
+    assert_eq!(changes(), 3);
+}
+
+/// The push subscriptions of `web-push.json` are of whom phone access let in
+/// then: those of a server from before that was kept are Tailscale's
+/// owner's, who keeps them; another identity `web.json` is edited to name
+/// has none of them.
+#[test]
+fn push_subscriptions_stay_with_whom_they_were_made_for() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let scratch = Scratch::new("webpushwhose");
+    let port = free_port();
+    let state = scratch.0.join("state");
+    let file = state.join("web.json");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&file, json!({"enabled": true, "port": port}).to_string()).unwrap();
+    std::fs::write(
+        state.join("web-push.json"),
+        json!([{"endpoint": "https://push.invalid/send/1", "keys": {
+            "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+        .to_string(),
+    )
+    .unwrap();
+    let start = || {
+        let started = scratch.command("start").arg("--web-local").output();
+        let started = started.unwrap();
+        assert!(started.status.success(), "{started:?}");
+        scratch.client()
+    };
+    let stop = |client: Connection| {
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+    };
+    let subscribed = |prefix: &str, header: &str| {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{prefix}/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1 \
+                 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}\r\n"
+            ),
+        );
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()["subscribed"].clone()
+    };
+    let client = start();
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(subscribed(&web_of(&client).prefix, ""), true);
+    stop(client);
+    let behind = json!({"enabled": true, "port": port,
+        "identityHeader": "X-Auth-Email", "owner": "me@example.com"});
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    let prefix = serving(&client).prefix;
+    let me = "X-Auth-Email: me@example.com\r\n";
+    assert_eq!(subscribed(&prefix, me), false);
+    stop(client);
+}
+
+/// A phone let in before the owner changed, whose subscription arrives
+/// after, is refused: nothing is kept for the new owner's sessions.
+#[test]
+fn a_subscription_let_in_before_the_owner_changed_is_refused_after() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webpushlate");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
+    let body = json!({"subscribe": {"endpoint": "https://push.invalid/send/1", "keys": {
+        "p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}});
+    let late = held_post((port, &prefix), "/api/push", &body);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).proxy, proxy);
+    let answer = send_held(late, &body);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
+        "[]"
+    );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A command let in before the owner changed, whose body arrives after, is
+/// refused before it reaches the session's agent.
+#[test]
+fn a_command_let_in_before_the_owner_changed_does_not_run_after() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webcommandlate");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    // The agent leaves the file `no-state` when this command reaches it.
+    let body = json!({"machine": "this", "session": session, "command": {"type": "no-state"}});
+    let late = held_post((port, &prefix), "/api/command", &body);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).proxy, proxy);
+    let answer = send_held(late, &body);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(
+        answer.contains("phone access stopped or changed since this request was let in"),
+        "{answer}"
+    );
+    assert!(!scratch.0.join("state/no-state").exists());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A subscription let in before phone access was switched off and on, whose
+/// body arrives once another owner subscribed, leaves that owner's alone.
+#[test]
+fn a_subscription_let_in_before_a_restart_leaves_the_next_owners_alone() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webpushrestart");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
+    let phone = |name: &str| {
+        json!({"subscribe": {"endpoint": format!("https://push.invalid/send/{name}"),
+            "keys": {"p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}})
+    };
+    let late = held_post((port, &prefix), "/api/push", &phone("a"));
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(web_of(&client).prefix, "");
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).prefix, prefix);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("b@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let prefix = web.prefix;
+    let body = phone("b").to_string();
+    let answer = raw(
+        port,
+        &format!(
+            "POST /{prefix}/api/push HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: b@example.com\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let file = scratch.0.join("state/web-push.json");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("https://push.invalid/send/b"), "{kept}");
+    let answer = send_held(late, &phone("a"));
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// `start` with proxy options naming another owner drops the push
+/// subscriptions enrolled for the old one: they are gone before the server
+/// serves with the new settings.
+#[test]
+fn start_with_another_owner_drops_the_push_subscriptions_of_the_old_one() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let scratch = Scratch::new("webowner-start");
+    let port = free_port();
+    // Saved for the old owner, with a phone enrolled for it.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("web.json"),
+        json!({"enabled": false, "port": port, "identityHeader": "X-Auth-Email",
+               "owner": "old@example.com"})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("web-push.json"),
+        json!([{"endpoint": "https://push.invalid/send/1", "keys": {
+            "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+        .to_string(),
+    )
+    .unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=new@example.com")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    // The saved owner changed with the options: the old owner's phone is
+    // dropped, and the new settings are the ones saved.
+    assert_eq!(
+        std::fs::read_to_string(state.join("web-push.json")).unwrap(),
+        "[]"
+    );
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("web.json")).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "new@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A save the server couldn't write is told by `status` and `phone-url`
+/// while Phone access is off, as the page does: the switch's state and the
+/// reason, not silence.
+#[test]
+fn a_failed_save_is_told_by_status_and_phone_url_while_phone_access_is_off() {
+    let scratch = Scratch::new("webofferror");
+    // Saved proxy settings that can't be used: phone access stays off and
+    // says why.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(state.join("web.json"), invalid).unwrap();
+    let started = scratch.command("start").output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let status = scratch.command("status").output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let said = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(!url.status.success(), "{url:?}");
+    let said = String::from_utf8_lossy(&url.stderr).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.
@@ -11730,6 +13543,7 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
         port,
         error: Some("this machine isn't the host: make it the host to serve phone access".into()),
         prefix: String::new(),
+        proxy: Default::default(),
     };
     assert_eq!(web_of(&client), off);
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -11768,7 +13582,8 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
             on: false,
             port,
             error: None,
-            prefix: String::new()
+            prefix: String::new(),
+            proxy: Default::default()
         }
     );
     use std::os::unix::fs::PermissionsExt as _;
@@ -11801,6 +13616,8 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     let bin = host.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    // The legacy server answers a keepalive (an empty line) with its own: only
+    // what it can't do is unexpected.
     let ssh = bin.join("ssh");
     std::fs::write(
         &ssh,
@@ -11812,7 +13629,10 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
                  printf '%s\\n' '{{\"type\":\"hello\",\"version\":1}}'\n\
                  read -r list || exit 1\n\
                  printf '%s\\n' '{{\"type\":\"sessions\",\"sessions\":[]}}'\n\
-                 if read -r unexpected; then echo \"unexpected relay: $unexpected\" >> '{log}'; fi\n\
+                 while read -r line; do\n\
+                   if [ -z \"$line\" ]; then echo; continue; fi\n\
+                   echo \"unexpected relay: $line\" >> '{log}'\n\
+                 done\n\
                  exit 0 ;;\n\
                *me@self*) state='{host}' ;; *) state='{other}' ;; esac\n\
              export GENTLE_SHELL_SERVER_DIR=\"$state\" GENTLE_SHELL_BIN='{agent}'\n\
@@ -13118,6 +14938,192 @@ printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","titl
     assert_eq!(seen, ["q1", "s1", "agent_start"], "the bridge");
 }
 
+/// A client as the app's tab follows a session: what its conversation shows
+/// of the snapshots and the records it gets.
+struct Following {
+    connection: Connection,
+    shown: gentle_core::transcript::Transcript,
+}
+
+impl Following {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            shown: Default::default(),
+        }
+    }
+
+    /// Follow `session`, up to its snapshot.
+    fn attach(&mut self, session: &str) {
+        self.connection.send(&relay::attach(session)).unwrap();
+        self.until("snapshot");
+    }
+
+    /// Take what comes, up to a snapshot or a record of `kind`.
+    fn until(&mut self, kind: &str) {
+        loop {
+            let message = plain::first_message(&self.connection, Duration::from_secs(30))
+                .unwrap_or_else(|| panic!("no {kind} came"));
+            let came = match message["type"].as_str() {
+                Some("snapshot") => {
+                    let messages = message["messages"].as_array().unwrap();
+                    self.shown.load_messages(messages);
+                    if message["state"]["isStreaming"] == true {
+                        self.shown.resume(messages);
+                    }
+                    &message["type"]
+                }
+                Some("event") => {
+                    self.shown.apply(&message["record"]);
+                    &message["record"]["type"]
+                }
+                Some("error" | "detached") => panic!("{message}"),
+                _ => continue,
+            };
+            if came == kind {
+                return;
+            }
+        }
+    }
+
+    /// Who said what, in order.
+    fn says(&self) -> Vec<String> {
+        use gentle_core::transcript::{Block, Item};
+        let item = |item: &Item| match item {
+            Item::User { text, .. } => format!("user: {text}"),
+            Item::Assistant {
+                blocks,
+                streaming: false,
+                error: None,
+            } => {
+                let text = blocks.iter().filter_map(|block| match block {
+                    Block::Text(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                format!("agent: {}", text.collect::<String>())
+            }
+            other => format!("{other:?}"),
+        };
+        self.shown.items.iter().map(item).collect()
+    }
+}
+
+/// One client's prompt wakes a session that others followed when it went to
+/// sleep. One of them kept its connection. Two lost theirs and came back
+/// while it slept, which leaves their tabs out until they are shown: here
+/// with the answer half written, and with it in the agent's messages but its
+/// end not told yet. All show the prompt and its answer, once (#1504).
+#[test]
+fn every_client_of_a_woken_session_shows_the_prompt_and_its_answer_once() {
+    let scratch = Scratch::new("hib-reply");
+    let cwd = scratch.project().join("project");
+    let write = |name: &str, bytes: Vec<u8>| std::fs::write(cwd.join(name), bytes).unwrap();
+    let pages = |messages: &[&Value]| write("pages", serde_json::to_vec(messages).unwrap());
+    let emit = |records: &[Value]| {
+        let lines = records.iter().map(|record| format!("{record}\n"));
+        write("emit", lines.collect::<String>().into_bytes());
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let agent = |at: u64, text: &str| {
+        json!({"role": "assistant", "timestamp": at, "stopReason": "stop",
+            "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}]})
+    };
+    let (hello, hi) = (user("hello"), agent(1, "Hi"));
+    let (asked, answer) = (user("say-emit"), agent(2, "Connected"));
+    let delta = |text: &str| {
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 1, "delta": text}})
+    };
+    pages(&[&hello, &hi]);
+
+    let mut sender = Following::new(scratch.client());
+    let session = open_for_sweep(&sender.connection, &cwd);
+    sender.attach(&session);
+    let [mut stayed, mut midway, mut at_its_end] = std::array::from_fn(|_| {
+        let mut client = Following::new(scratch.client());
+        client.attach(&session);
+        client
+    });
+    waiting_for_its_file(&scratch);
+    // Refused while something just happened: asked until it sleeps.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        sender.connection.send(&relay::hibernate(&session)).unwrap();
+        let slept = loop {
+            let message = plain::first_message(&sender.connection, Duration::from_secs(30))
+                .expect("no answer came");
+            match message["type"].as_str() {
+                Some("error") => break false,
+                Some("sessions") if message["sessions"][0]["hibernated"] == true => break true,
+                _ => {}
+            }
+        };
+        if slept {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "it never slept");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for client in [&mut midway, &mut at_its_end] {
+        client.connection = scratch.client();
+        client.connection.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client.connection, &session, |entry| {
+            entry["hibernated"] == true
+        });
+    }
+
+    emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "message_start", "message": asked}),
+        json!({"type": "message_end", "message": asked}),
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        delta("Conn"),
+    ]);
+    let send = |id: &str, command: Value| relay::request(&session, id, command);
+    sender
+        .connection
+        .send(&send(
+            "p1",
+            json!({"type": "prompt", "message": "say-emit"}),
+        ))
+        .unwrap();
+    sender.until("message_update");
+    stayed.until("message_update");
+    write("agent-busy", b"isStreaming\n".to_vec());
+    pages(&[&hello, &hi, &asked]);
+    midway.attach(&session);
+    pages(&[&hello, &hi, &asked, &answer]);
+    at_its_end.attach(&session);
+    emit(&[
+        json!({"type": "message_end", "message": answer}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    sender
+        .connection
+        .send(&send("e1", json!({"type": "emit"})))
+        .unwrap();
+
+    for (name, client) in [
+        ("the one that sent it", &mut sender),
+        ("the one that stayed", &mut stayed),
+        ("the one shown midway", &mut midway),
+        ("the one shown at its end", &mut at_its_end),
+    ] {
+        client.until("agent_settled");
+        assert_eq!(
+            client.says(),
+            [
+                "user: hello",
+                "agent: Hi",
+                "user: say-emit",
+                "agent: Connected"
+            ],
+            "{name}"
+        );
+    }
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
 /// An agent slow to start still gives its snapshot: the wait for it counts
 /// from the agent's first record, not from the wake (#1173).
 #[test]
@@ -13193,6 +15199,20 @@ fn attach_for_sweep(client: &Connection, session: &str) -> Value {
     snapshot
 }
 
+/// Turn the idle timeout on and wait until the sweep puts a session to sleep
+/// that did something just now, in a folder of its own: any other that did
+/// nothing since, and wasn't at work, slept too.
+fn sweeps_an_idle_one(client: &Connection, scratch: &Scratch) {
+    let folder = scratch.0.join("idle");
+    std::fs::create_dir(&folder).unwrap();
+    let idle = open_for_sweep(client, &folder);
+    attach_for_sweep(client, &idle);
+    let prompt = relay::request(&idle, "idle", json!({"type": "prompt", "message": "hi"}));
+    assert_eq!(run_request(client, &prompt)["record"]["success"], true);
+    assert_idle_timeout(client, Some(1), 1);
+    entry_where(client, &idle, |entry| entry["hibernated"] == true);
+}
+
 fn awake_for_sweep(client: &Connection, session: &str, activity: &str) -> Value {
     client.send(&json!({"type": "list"})).unwrap();
     let entry = entry_where(client, session, |entry| entry["state"] == activity);
@@ -13251,7 +15271,6 @@ fn idle_sweep_stops_a_headless_agent_and_keeps_its_conversation() {
     let scratch = Scratch::new("ish");
     let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
     let client = scratch.client();
-    assert_idle_timeout(&client, Some(1), 1);
     let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
     let command = relay::request(
@@ -13261,6 +15280,7 @@ fn idle_sweep_stops_a_headless_agent_and_keeps_its_conversation() {
     );
     assert_eq!(run_request(&client, &command)["record"]["success"], true);
     let pid = agent_pids(&scratch).remove(0);
+    assert_idle_timeout(&client, Some(1), 1);
     drop(client);
     assert!(gone(&pid), "the idle headless agent still runs");
 
@@ -13281,11 +15301,13 @@ fn idle_sweep_retains_an_attachment_and_a_prompt_resumes_the_conversation() {
     let scratch = Scratch::new("isa");
     let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
     let client = scratch.client();
-    assert_idle_timeout(&client, Some(1), 1);
     let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
     let pid = agent_pids(&scratch).remove(0);
+    assert_idle_timeout(&client, Some(1), 1);
     entry_where(&client, &session, |entry| entry["hibernated"] == true);
+    // Off, or it could sleep again before what follows is read.
+    assert_idle_timeout(&client, Some(0), 0);
     let reply = run_request(
         &client,
         &relay::request(
@@ -13346,10 +15368,10 @@ fn idle_sweep_skips_a_timed_out_agent_on_the_next_pass() {
 fn idle_sweep_is_not_postponed_by_relay_or_agent_reads() {
     let scratch = Scratch::new("isp");
     let client = scratch.client();
-    assert_idle_timeout(&client, Some(1), 1);
     let session = open_for_sweep(&client, &scratch.0.join("project"));
     attach_for_sweep(&client, &session);
     let first = awake_for_sweep(&client, &session, "idle");
+    assert_idle_timeout(&client, Some(1), 1);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let (send, received) = std::sync::mpsc::channel();
     let incoming = client.incoming().clone();
@@ -13409,14 +15431,16 @@ fn idle_sweep_wakes_a_never_used_session_fresh_in_the_same_folder() {
     let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
     std::fs::write(project.join("no-file"), "").unwrap();
     let client = scratch.client();
-    assert_idle_timeout(&client, Some(1), 1);
     let session = open_for_sweep(&client, &project);
     assert_eq!(
         attach_for_sweep(&client, &session)["state"],
         json!({"isStreaming": false})
     );
+    assert_idle_timeout(&client, Some(1), 1);
     let entry = entry_where(&client, &session, |entry| entry["hibernated"] == true);
     assert_eq!(entry["cwd"], project.to_str().unwrap());
+    // Off, or it could sleep again before what follows is read.
+    assert_idle_timeout(&client, Some(0), 0);
     let reply = run_request(
         &client,
         &relay::request(&session, "show", json!({"type": "get_state"})),
@@ -13424,40 +15448,50 @@ fn idle_sweep_wakes_a_never_used_session_fresh_in_the_same_folder() {
     assert_eq!(reply["record"]["data"], json!({"isStreaming": false}));
     awake_for_sweep(&client, &session, "idle");
     assert_eq!(agents_started(&scratch), ["--mode rpc", "--mode rpc"]);
+    assert_idle_timeout(&client, Some(1), 1);
     entry_where(&client, &session, |entry| entry["hibernated"] == true);
 }
 
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
-fn idle_sweep_does_not_stop_a_recent_prompt_or_one_with_a_slow_ack() {
+fn idle_sweep_does_not_stop_a_prompt_with_a_slow_ack() {
     let scratch = Scratch::new("iss");
     let client = scratch.client();
-    assert_idle_timeout(&client, Some(2), 2);
-    let session = open_for_sweep(&client, &scratch.0.join("project"));
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
-    let before = awake_for_sweep(&client, &session, "idle")["since"]
-        .as_u64()
-        .unwrap();
-    let sent_at = std::time::Instant::now();
-    let reply = run_request(
-        &client,
-        &relay::request(
+    client
+        .send(&relay::request(
             &session,
             "prompt",
-            json!({"type": "prompt", "message": "slow-turn"}),
-        ),
-    );
-    assert_eq!(reply["record"]["success"], true);
-    assert!(sent_at.elapsed() > Duration::from_secs(2));
-    let entry = awake_for_sweep(&client, &session, "idle");
-    assert!(
-        entry["since"].as_u64().unwrap() >= before + 2_000,
-        "{entry}"
-    );
+            json!({"type": "prompt", "message": "late-continuation"}),
+        ))
+        .unwrap();
+    let barrier = relay::request(&session, "barrier", json!({"type": "get_state"}));
+    assert_eq!(run_request(&client, &barrier)["record"]["success"], true);
+    let sent_at = awake_for_sweep(&client, &session, "idle")["since"]
+        .as_u64()
+        .unwrap();
+    // Only now, with the prompt written: an idle session may sleep before it.
+    sweeps_an_idle_one(&client, &scratch);
+    awake_for_sweep(&client, &session, "idle");
     let error = refused(&client, &relay::hibernate(&session));
     assert_eq!(error["message"], "that session is running a turn");
+    // Off, or it could sleep between the ack and the start.
+    assert_idle_timeout(&client, Some(0), 0);
+    std::fs::write(project.join("release-ack"), "").unwrap();
+    let ack = next(&client, "response");
+    assert_eq!(ack["id"], "prompt");
+    assert_eq!(ack["record"]["success"], true);
+    // It is quiet since the ack, not since the prompt.
+    let entry = awake_for_sweep(&client, &session, "idle");
+    assert!(
+        entry["since"].as_u64().unwrap() >= sent_at + 1_000,
+        "{entry}"
+    );
+    std::fs::write(project.join("release-start"), "").unwrap();
     entry_where(&client, &session, |entry| entry["state"] == "working");
-    assert_eq!(agents_started(&scratch), ["--mode rpc"]);
+    assert_eq!(agents_started(&scratch), ["--mode rpc", "--mode rpc"]);
     sent(
         &client,
         &session,
@@ -13465,6 +15499,7 @@ fn idle_sweep_does_not_stop_a_recent_prompt_or_one_with_a_slow_ack() {
         json!({"type": "settle"}),
         "idle",
     );
+    assert_idle_timeout(&client, Some(1), 1);
     entry_where(&client, &session, |entry| entry["hibernated"] == true);
 }
 
@@ -13474,25 +15509,29 @@ fn idle_sweep_keeps_a_slow_prompt_after_its_sender_disconnects() {
     let scratch = Scratch::new("isdrop");
     let sender = scratch.client();
     let observer = scratch.client();
-    assert_idle_timeout(&observer, Some(1), 1);
-    let session = open_for_sweep(&sender, &scratch.0.join("project"));
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&sender, &project);
     attach_for_sweep(&sender, &session);
     sender
         .send(&relay::request(
             &session,
             "prompt",
-            json!({"type": "prompt", "message": "slow-turn"}),
+            json!({"type": "prompt", "message": "late-continuation"}),
         ))
         .unwrap();
     let barrier = relay::request(&session, "barrier", json!({"type": "get_state"}));
     assert_eq!(run_request(&sender, &barrier)["record"]["success"], true);
     let pid = agent_pids(&scratch).remove(0);
     drop(sender);
-    observer.send(&json!({"type": "list"})).unwrap();
-    let entry = entry_where(&observer, &session, |entry| {
-        entry["hibernated"] == true || entry["state"] == "working"
-    });
-    assert_eq!(entry["state"], "working", "{entry}");
+    sweeps_an_idle_one(&observer, &scratch);
+    awake_for_sweep(&observer, &session, "idle");
+    assert!(running(&pid));
+    // Off, or it could sleep between the ack and the start.
+    assert_idle_timeout(&observer, Some(0), 0);
+    for release in ["release-ack", "release-start"] {
+        std::fs::write(project.join(release), "").unwrap();
+    }
+    entry_where(&observer, &session, |entry| entry["state"] == "working");
     assert!(running(&pid));
 }
 
@@ -13500,12 +15539,9 @@ fn idle_sweep_keeps_a_slow_prompt_after_its_sender_disconnects() {
 #[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
 fn idle_sweep_keeps_an_acked_prompt_until_its_turn_finishes() {
     let scratch = Scratch::new("isheld");
-    let mut command = scratch.command("stdio");
-    // Keep an effective floor above QUIET, but short enough to watch the
-    // session sweep after the turn really finishes.
-    command.env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "5");
-    let client = Scratch::greet(command).0;
-    assert_idle_timeout(&client, Some(1), 1);
+    let client = scratch.client();
+    // Far above QUIET until the turn runs.
+    assert_idle_timeout(&client, Some(3600), 3600);
     let project = scratch.0.join("project");
     let session = open_for_sweep(&client, &project);
     attach_for_sweep(&client, &session);
@@ -13522,6 +15558,7 @@ fn idle_sweep_keeps_an_acked_prompt_until_its_turn_finishes() {
     let run = relay::request(&session, "start", json!({"type": "run"}));
     assert_eq!(run_request(&client, &run)["record"]["success"], true);
     awake_for_sweep(&client, &session, "working");
+    assert_idle_timeout(&client, Some(1), 1);
     let end = relay::request(&session, "end", json!({"type": "settle"}));
     assert_eq!(run_request(&client, &end)["record"]["success"], true);
     entry_where(&client, &session, |entry| entry["hibernated"] == true);
@@ -13663,7 +15700,6 @@ fn idle_sweep_keeps_an_update_refresh_after_its_sender_disconnects() {
     let sender = scratch.client();
     let observer = scratch.client();
     let project = scratch.0.join("project");
-    assert_idle_timeout(&observer, Some(1), 1);
     let session = open_for_sweep(&sender, &project);
     attach_for_sweep(&sender, &session);
     let pid = agent_pids(&scratch).remove(0);
@@ -13676,8 +15712,7 @@ fn idle_sweep_keeps_an_update_refresh_after_its_sender_disconnects() {
     let barrier = relay::request(&session, "barrier", json!({"type": "get_state"}));
     assert_eq!(run_request(&sender, &barrier)["record"]["success"], true);
     drop(sender);
-    let witness = open_for_sweep(&observer, &project);
-    entry_where(&observer, &witness, |entry| entry["hibernated"] == true);
+    sweeps_an_idle_one(&observer, &scratch);
     awake_for_sweep(&observer, &session, "idle");
     assert!(running(&pid));
     std::fs::write(project.join("release-refresh"), "").unwrap();
@@ -14706,11 +16741,11 @@ fn a_refused_hibernation_leaves_the_saved_sessions_as_they_were() {
     next(&client, "snapshot");
     waiting_for_its_file(&scratch);
     let saved = state_dir(&scratch).join("sessions.json");
-    let before = std::fs::read(&saved).unwrap();
 
     // Its turn running: refused, and what a restart would bring back is
     // exactly what it was before the hibernate.
     sent(&client, &session, "1", json!({"type": "run"}), "working");
+    let before = std::fs::read(&saved).unwrap();
     let error = refused(&client, &relay::hibernate(&session));
     assert_eq!(error["message"], "that session is running a turn");
     assert_eq!(
