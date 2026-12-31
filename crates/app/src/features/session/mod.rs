@@ -1123,7 +1123,13 @@ impl SessionView {
         self.pending_name
             .shown(self.conversation())
             .map(str::to_string)
-            .or_else(|| self.session_name.clone())
+            .or_else(|| self.title_had())
+    }
+
+    /// [`Self::named_title`] without a name still waiting for its agent.
+    fn title_had(&self) -> Option<String> {
+        self.session_name
+            .clone()
             .or_else(|| self.title.clone())
             .or_else(|| self.restored_title.clone())
             .or_else(|| {

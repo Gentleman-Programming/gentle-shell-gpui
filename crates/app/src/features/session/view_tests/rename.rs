@@ -548,6 +548,41 @@ fn a_rename_waiting_survives_a_compaction_of_its_conversation(cx: &mut TestAppCo
     assert_eq!(renames(&played), ["Plan"]);
 }
 
+/// A compaction keeps the title the tab had, never a name still waiting: one
+/// the agent then refuses goes back to that title.
+#[gpui_kit::test]
+fn a_rename_refused_after_a_compaction_goes_back_to_the_title_it_had(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "user", "content": "first"}, {"role": "assistant", "content": "b"}]),
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("first"));
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "compactionSummary", "summary": "a and b"},
+               {"role": "user", "content": "c"}]),
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "set_session_name",
+        json!({"type": "response", "command": "set_session_name", "success": false,
+               "error": "no"}),
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("first"));
+}
+
 /// The next attachment's snapshot lands before the lost request's failure
 /// reaches the tab: the name still goes again, once.
 #[gpui_kit::test]

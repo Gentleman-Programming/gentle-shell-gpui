@@ -1445,7 +1445,8 @@ impl SessionView {
             let capture = self.capture.take();
             // A long one can come back without its first prompt.
             let is_same = session.is_string() && session.as_str() == self.identity.session_id();
-            let title = self.named_title().filter(|_| is_same);
+            // Not a name given here still waiting: that one may be refused.
+            let title = self.title_had().filter(|_| is_same);
             self.reset_conversation();
             self.capture = capture;
             self.restored_title = title;
@@ -2276,7 +2277,7 @@ impl SessionView {
     /// its connection down: nothing answered it.
     fn never_left(&self, error: &anyhow::Error) -> bool {
         matches!(self.link(), Some(Link::Remote(_)))
-            && error.to_string() == "not connected to the other machine"
+            && error.to_string() == pi_rpc::remote::NOT_CONNECTED
     }
 
     /// Whether the snapshot the tab applied last is its server session's
