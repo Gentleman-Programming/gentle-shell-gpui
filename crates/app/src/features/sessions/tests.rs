@@ -1275,7 +1275,7 @@ fn a_rename_names_the_file_and_keeps_its_conversation() {
     );
     let before = super::resumed_messages(&path).unwrap();
 
-    append_name(&path, "Login fixes").unwrap();
+    append_name(&path, "abc", "Login fixes").unwrap();
     let first = last_entry(&path);
     assert_eq!(first["type"], "session_info");
     assert_eq!(first["parentId"], "a1");
@@ -1289,7 +1289,7 @@ fn a_rename_names_the_file_and_keeps_its_conversation() {
     assert_eq!(super::resumed_messages(&path).unwrap(), before);
 
     // A second name goes under the first, and wins.
-    append_name(&path, "Auth").unwrap();
+    append_name(&path, "abc", "Auth").unwrap();
     assert_eq!(last_entry(&path)["parentId"], first["id"]);
     assert_eq!(read_summary(&path).unwrap().name.as_deref(), Some("Auth"));
     assert_eq!(super::resumed_messages(&path).unwrap(), before);
@@ -1301,13 +1301,16 @@ fn a_rename_names_the_file_and_keeps_its_conversation() {
 fn a_rename_never_creates_or_corrupts_a_file() {
     let tmp = TempDir::new("rename-safe");
     let gone = tmp.0.join("gone.jsonl");
-    assert!(matches!(append_name(&gone, "x"), Err(RenameError::Io(_))));
+    assert!(matches!(
+        append_name(&gone, "x", "x"),
+        Err(RenameError::Io(_))
+    ));
     assert!(!gone.exists());
 
     let notes = write_session(&tmp.0, "notes.jsonl", &[user("u1", "hi", 1)]);
     let text = std::fs::read_to_string(&notes).unwrap();
     assert!(matches!(
-        append_name(&notes, "x"),
+        append_name(&notes, "x", "x"),
         Err(RenameError::NotASession)
     ));
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), text);
@@ -1322,7 +1325,7 @@ fn a_rename_never_creates_or_corrupts_a_file() {
         .join("\n"),
     )
     .unwrap();
-    append_name(&open, "Named").unwrap();
+    append_name(&open, "o", "Named").unwrap();
     let text = std::fs::read_to_string(&open).unwrap();
     assert!(text.ends_with('\n'));
     for line in text.lines() {
@@ -3180,4 +3183,50 @@ fn a_conversation_a_tab_shows_is_never_refused(cx: &mut TestAppContext) {
     assert_eq!(error, None);
     assert_eq!(*opens.borrow(), vec![expected]);
     assert_eq!(*closes.borrow(), 0);
+}
+
+/// S36: the identity read before a delete reads at most its limit: a file
+/// with no header in it, or one long line past it, reads as no session, so
+/// the delete is refused instead of reading the whole file. A header within
+/// the limit is still found.
+#[test]
+fn the_identity_read_before_a_delete_stops_at_its_limit() {
+    use super::summary::session_id_within;
+
+    let tmp = TempDir::new("identity-limit");
+    let garbage = "x".repeat(200);
+    let late = tmp.0.join("late.jsonl");
+    let head = header("abc", "/w", "2024-12-03T14:00:00.000Z");
+    std::fs::write(&late, format!("{garbage}\n{head}\n")).unwrap();
+    assert_eq!(session_id_within(&late, 100).unwrap(), None);
+    assert_eq!(
+        session_id_within(&late, 10_000).unwrap().as_deref(),
+        Some("abc")
+    );
+    let endless = tmp.0.join("endless.jsonl");
+    std::fs::write(&endless, &garbage).unwrap();
+    assert_eq!(session_id_within(&endless, 100).unwrap(), None);
+}
+
+/// S37: a rename through the file names only the conversation it was asked
+/// for: a file that now holds another one is left exactly as it is.
+#[test]
+fn a_rename_through_the_file_leaves_another_conversation_alone() {
+    let tmp = TempDir::new("rename-replaced");
+    let path = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let replacement = format!(
+        "{}\n{}\n",
+        header("xyz", "/w", "2024-12-03T14:00:00.000Z"),
+        user("u1", "someone else's", 1)
+    );
+    std::fs::write(&path, &replacement).unwrap();
+    assert!(matches!(
+        append_name(&path, "abc", "Renamed"),
+        Err(RenameError::Changed)
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
 }

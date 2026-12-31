@@ -4542,6 +4542,7 @@
   "sessions.rename.ambiguous": "another open tab reports the same path for a different conversation.",
   "sessions.rename.tab_changed": "the tab that has it open closed or changed meanwhile. Open Sessions again and retry.",
   "sessions.rename.no_answer": "its agent stopped before confirming the new name.",
+  "sessions.rename.changed": "its file now holds a different conversation. Reload the list and try again.",
   "sessions.delete.tooltip": "Move to Trash",
   "sessions.delete.title_prefix": "Delete session",
   "sessions.delete.why": "It moves to the Trash, where you can still restore it. Gentle Shell stops listing it, here and in the terminal's /resume.",

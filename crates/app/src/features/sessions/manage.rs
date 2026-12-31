@@ -5,21 +5,21 @@
 //! file to the system's trash once no tab shows it and no Gentle Shell runs
 //! it. The file work runs off the UI thread.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gentle_core::backend::Backend;
-use gentle_core::sessions::SessionSummary;
 use gentle_core::sessions::manage::{self, DeleteBlocker, Publisher};
+use gentle_core::sessions::{MAX_SCAN_BYTES, SessionSummary};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::discovery::find_session;
-use super::summary::open_regular;
+use super::summary::{open_regular, open_regular_with};
 use super::view::{Row, Target, same_file};
 use super::{Renaming, RowKey, SessionsEvent, SessionsView, Source};
 use crate::features::session::{RunningConversation, SessionView};
@@ -41,6 +41,8 @@ pub(super) enum RenameError {
     Refused(String),
     /// The agent that runs it went before it answered.
     NoAnswer,
+    /// Its file now holds another conversation.
+    Changed,
     Io(io::Error),
 }
 
@@ -78,23 +80,36 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Name the session in `path` (an already cleaned name) by appending Pi's
-/// `session_info` entry. The entry hangs under the file's last entry, so the
-/// file is read again if it grew before the write (its Gentle Shell wrote a
-/// message meanwhile). The file is opened for appending only: one that
-/// vanished is not created again. Blocking: call off the UI thread.
-pub(super) fn append_name(path: &Path, name: &str) -> Result<(), RenameError> {
+/// Name the session `id` in `path` (an already cleaned name) by appending
+/// Pi's `session_info` entry. The file is opened once, to read it and to
+/// append to it, so the entry goes to the file that was read, and only while
+/// its header names `id`: another conversation may have taken its place.
+/// The entry hangs under the file's last entry, so the file is read again if
+/// it grew before the write (its Gentle Shell wrote a message meanwhile). One
+/// that vanished is not created again. Blocking: call off the UI thread.
+pub(super) fn append_name(path: &Path, id: &str, name: &str) -> Result<(), RenameError> {
+    let Some((file, _)) = open_regular_with(path, OpenOptions::new().read(true).append(true))?
+    else {
+        return Err(RenameError::NotASession);
+    };
     for _ in 0..3 {
-        let mut file = File::open(path)?;
+        let mut reader = &file;
         let len = file.metadata()?.len();
+        reader.rewind()?;
+        let head = BufReader::new(reader.take(len.min(MAX_SCAN_BYTES)));
+        match super::summary::header_id(head)? {
+            Some(found) if found == id => {}
+            Some(_) => return Err(RenameError::Changed),
+            None => return Err(RenameError::NotASession),
+        }
         let ends_with_newline = len == 0 || {
             let mut last = [0u8; 1];
-            file.seek(SeekFrom::Start(len - 1))?;
-            file.read_exact(&mut last)?;
-            file.rewind()?;
+            reader.seek(SeekFrom::Start(len - 1))?;
+            reader.read_exact(&mut last)?;
             last[0] == b'\n'
         };
-        let lines = BufReader::new(file.take(len))
+        reader.rewind()?;
+        let lines = BufReader::new(reader.take(len))
             .split(b'\n')
             .map_while(Result::ok)
             .map(|line| {
@@ -105,11 +120,10 @@ pub(super) fn append_name(path: &Path, name: &str) -> Result<(), RenameError> {
         let entry =
             manage::session_info_append(lines, ends_with_newline, name, &timestamp, short_id)
                 .map_err(|_| RenameError::NotASession)?;
-        let mut out = OpenOptions::new().append(true).open(path)?;
-        if out.metadata()?.len() != len {
+        if file.metadata()?.len() != len {
             continue;
         }
-        out.write_all(entry.as_bytes())?;
+        (&file).write_all(entry.as_bytes())?;
         return Ok(());
     }
     Err(RenameError::Busy)
@@ -506,11 +520,12 @@ impl SessionsView {
                 .background_executor()
                 .spawn(async move {
                     // A file row names its file: nothing to ask the backend.
-                    let path = match target {
-                        Target::File(session, _) => session.path,
+                    let (path, id) = match target {
+                        Target::File(session, _) => (session.path, session.id),
                         Target::Shell(entry) => {
                             let app = crate::features::backend::app_agent_home();
-                            find_session(&app, &cwd, &entry.id)?.0.path
+                            let found = find_session(&app, &cwd, &entry.id)?.0;
+                            (found.path, found.id)
                         }
                     };
                     let files = open.iter().map(|tab| tab.files.clone()).collect();
@@ -525,10 +540,10 @@ impl SessionsView {
                         .flatten()
                         .find(|(_, _, host)| same_file(host, &path))
                         .map(|(tab, running, _)| (tab, running));
-                    Some((path, shown, hosts, ambiguous, running))
+                    Some((path, id, shown, hosts, ambiguous, running))
                 })
                 .await;
-            let Some((path, shown, hosts, ambiguous, running)) = found else {
+            let Some((path, id, shown, hosts, ambiguous, running)) = found else {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(language::text(cx, "sessions.error.missing"));
                     cx.notify();
@@ -553,7 +568,7 @@ impl SessionsView {
                 Ok(Ok(false)) => {
                     let name = name.clone();
                     cx.background_executor()
-                        .spawn(async move { append_name(&path, &name) })
+                        .spawn(async move { append_name(&path, &id, &name) })
                         .await
                 }
                 Ok(Err(error)) => Err(error),
@@ -829,6 +844,7 @@ fn rename_error(error: &RenameError, cx: &App) -> String {
         RenameError::TabChanged => language::text(cx, "sessions.rename.tab_changed"),
         RenameError::Refused(why) => why.clone(),
         RenameError::NoAnswer => language::text(cx, "sessions.rename.no_answer"),
+        RenameError::Changed => language::text(cx, "sessions.rename.changed"),
         RenameError::Io(error) => error.to_string(),
     };
     format!("{}: {why}", language::text(cx, "sessions.rename.failed"))

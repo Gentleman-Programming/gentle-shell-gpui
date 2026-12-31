@@ -3,7 +3,7 @@
 //! length.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -68,10 +68,16 @@ fn content_text(content: &Value) -> String {
 /// listed there, and a named pipe is opened without waiting for a writer.
 /// Blocking.
 pub(super) fn open_regular(path: &Path) -> std::io::Result<Option<(File, Metadata)>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
+    open_regular_with(path, OpenOptions::new().read(true))
+}
+
+/// [`open_regular`], opened with `options` (also to write to it).
+pub(super) fn open_regular_with(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> std::io::Result<Option<(File, Metadata)>> {
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
     let file = options.open(path)?;
     let meta = file.metadata()?;
     if meta.is_dir() {
@@ -127,14 +133,25 @@ fn header_of(entry: &LightEntry) -> Option<Header> {
 }
 
 /// The session id `path`'s header holds right now, read fresh from disk and
-/// stopping at that header (never through the summary cache); `Ok(None)`
-/// when the file no longer reads as a session, or is no regular file.
-/// Blocking.
+/// stopping at that header (never through the summary cache), within
+/// [`MAX_SCAN_BYTES`] as a summary is; `Ok(None)` when the file no longer
+/// reads as a session within them, or is no regular file. Blocking.
 pub(super) fn session_id(path: &Path) -> std::io::Result<Option<String>> {
+    session_id_within(path, MAX_SCAN_BYTES)
+}
+
+/// [`session_id`], reading at most `limit` bytes of the file: one with no
+/// header in them, or a line longer than that, reads as no session.
+pub(super) fn session_id_within(path: &Path, limit: u64) -> std::io::Result<Option<String>> {
     let Some((file, _)) = open_regular(path)? else {
         return Ok(None);
     };
-    let mut reader = BufReader::new(file);
+    header_id(BufReader::new(file.take(limit)))
+}
+
+/// The session id of the header `reader` starts with, its first entry that
+/// parses; `None` when that entry is no header, or none parses.
+pub(super) fn header_id(mut reader: impl BufRead) -> std::io::Result<Option<String>> {
     let mut line = Vec::new();
     loop {
         line.clear();
