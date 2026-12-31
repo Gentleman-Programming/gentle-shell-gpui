@@ -248,7 +248,8 @@ extern "C" fn before_main() {
 
 /// Copies the `fixture` beside it into its home, slowly enough to overlap
 /// another run; the plugins only when it sets Engram up, which fails half way
-/// when there is a file `breaks`. Given no Engram, it only installs one, where
+/// when there is a file `breaks`; one that says `held` also has it leave a
+/// folder that can't be removed. Given no Engram, it only installs one, where
 /// gentle-ai does when it can't write in `/usr/local/bin`.
 fn generates(here: &Path) {
     let runs = std::fs::File::options()
@@ -282,6 +283,12 @@ fn generates(here: &Path) {
         }
     }
     if sets_up && here.join("breaks").exists() {
+        #[cfg(unix)]
+        if read(here, "breaks") == "held" {
+            write(&home, "held/file", "");
+            let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+            std::fs::set_permissions(home.join("held"), read_only).unwrap();
+        }
         eprintln!("The connection was lost.");
         std::process::exit(1);
     }

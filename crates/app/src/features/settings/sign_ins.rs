@@ -10,6 +10,7 @@ use pi_rpc::desktop_rpc::{AuthStatus, AuthType, DesktopMethod};
 use pi_rpc::remote::relay::Agent;
 
 use super::SettingsView;
+use super::claude::ClaudeAuth;
 use super::snapshot::Snapshot;
 use crate::features::session::{ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
 use crate::shared::language;
@@ -94,8 +95,9 @@ impl SettingsView {
     }
 
     /// The subscriptions signed in on this computer, by name, when the tab's
-    /// agents run on it: what its server says, and what Setup found.
-    fn subscriptions(&self, cx: &App) -> Vec<String> {
+    /// agents run on it: what its server says, else what Setup found or, for
+    /// Claude, what it says itself.
+    fn subscriptions(&self, s: &Snapshot, cx: &App) -> Vec<String> {
         let session = self.session.as_ref().map(|session| session.read(cx));
         let here = session.map_or_else(
             || crate::features::backend::for_tab(&self.cwd) == Backend::Local,
@@ -103,9 +105,14 @@ impl SettingsView {
         );
         let found = self.setup.read(cx).subscriptions();
         let signed_in = |agent: Agent| {
-            let name = language::provider_name(cx, agent.provider());
+            let id = agent.provider();
             let said = session.and_then(|session| session.signed_in_here(agent));
-            (said == Some(true) || found.contains(&name)).then_some(name)
+            let known = || {
+                found.iter().any(|known| known == id)
+                    || agent == Agent::Claude
+                        && matches!(s.claude_code, Some(ClaudeAuth::SignedIn(_)))
+            };
+            (said.unwrap_or_else(known)).then(|| language::provider_name(cx, id))
         };
         let all = Agent::ALL.into_iter().filter(|_| here);
         all.filter_map(signed_in).collect()
@@ -116,7 +123,7 @@ impl SettingsView {
         let mut all: Vec<_> = (s.sign_ins.iter())
             .map(|(provider, kind)| format!("{provider} ({kind})"))
             .collect();
-        all.extend(self.subscriptions(cx));
+        all.extend(self.subscriptions(s, cx));
         match all.is_empty() {
             true => language::text(cx, "settings.models.none"),
             false => all.join(", "),

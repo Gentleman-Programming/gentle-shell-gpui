@@ -118,7 +118,10 @@ pub struct OnboardingView {
     entrance: std::time::Duration,
     platform: Option<String>,
     first_run: bool,
-    /// `None` until the first look finishes.
+    /// The checks as the last look left them: what it can't tell may change
+    /// without another.
+    looked: Option<Vec<Check>>,
+    /// The same with that put in; `None` until the first look finishes.
     checks: Option<Vec<Check>>,
     checking: bool,
     installing: Option<CheckId>,
@@ -164,6 +167,7 @@ impl OnboardingView {
             entrance: std::time::Duration::ZERO,
             platform: None,
             first_run: false,
+            looked: None,
             checks: None,
             checking: false,
             installing: None,
@@ -299,23 +303,24 @@ impl OnboardingView {
 
     /// Put in the provider check what a look can't tell.
     fn apply_sign_ins(&mut self, cx: &App) {
-        let Some(checks) = self.checks.as_mut() else {
+        let Some(mut checks) = self.looked.clone() else {
             return;
         };
+        let name = |id: &str| language::provider_name(cx, id);
         // Its sign-in is this computer's, and the look is where agents run.
         let here = crate::features::backend::saved() == gentle_core::backend::Backend::Local;
         if let Some(signed_in) = self.antigravity.filter(|_| here) {
-            let name = language::text(cx, "provider.antigravity");
             let none = language::text(cx, "setup.provider.none");
-            with_antigravity(checks, signed_in, &name, &none);
+            with_antigravity(&mut checks, signed_in, &name, &none);
         }
         if let Some(answer) = &self.registry_sign_in {
-            with_registry(checks, answer);
+            with_registry(&mut checks, answer, &name);
         }
+        self.checks = Some(checks);
     }
 
-    /// The subscriptions signed in on this computer, by name, when that is
-    /// what this looks at.
+    /// The subscriptions signed in on this computer, by their provider's id,
+    /// when that is what this looks at.
     pub(crate) fn subscriptions(&self) -> &[String] {
         let mut checks = self.checks.iter().flatten();
         let provider = checks.find(|check| check.id == CheckId::Provider);

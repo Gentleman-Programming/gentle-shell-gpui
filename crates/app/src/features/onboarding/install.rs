@@ -56,7 +56,7 @@ impl OnboardingView {
         self.rechecking = None;
         self.platform = Some(probe.platform);
         self.first_run = probe.first_run;
-        self.checks = Some(probe.checks);
+        self.looked = Some(probe.checks);
         self.apply_sign_ins(cx);
         let mut recovered = false;
         if let Some(id) = self.pending_retry.take() {

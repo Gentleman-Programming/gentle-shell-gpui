@@ -76,8 +76,8 @@ pub struct Check {
     pub need: Need,
     pub status: Status,
     pub fix: Fix,
-    /// The subscriptions signed in here, by name: the Shell's registry knows
-    /// nothing of them.
+    /// The subscriptions signed in here, by their provider's id: the Shell's
+    /// registry knows nothing of them.
     pub subscriptions: Vec<String>,
     /// What to say instead of that nobody is signed in: a subscription's
     /// program is here, and whether somebody is signed in to it isn't known.
@@ -754,7 +754,7 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 status,
                 fix,
                 subscriptions: (id == CheckId::Provider && signed_in == Some(true))
-                    .then(|| words.subscription.clone())
+                    .then(|| pi_rpc::remote::relay::Agent::Claude.provider().into())
                     .into_iter()
                     .collect(),
                 unchecked: unchecked.clone().filter(|_| id == CheckId::Provider),

@@ -56,7 +56,7 @@ pub fn update(
     let make = || {
         std::fs::create_dir(&base)
             .with_context(|| format!("Couldn't create {}", base.display()))?;
-        generate::base(
+        let base = generate::base(
             &binaries.gentle_ai,
             binaries.engram.as_deref(),
             binaries.engram_setup,

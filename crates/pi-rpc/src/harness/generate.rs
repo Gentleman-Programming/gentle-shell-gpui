@@ -2,7 +2,7 @@
 //! of the harness, or to install Engram (`engram.rs`). The user's own Claude
 //! and Gemini folders are never used.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -24,21 +24,22 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How much of gentle-ai's output an error shows.
 const OUTPUT_LINES: usize = 20;
 
-/// Generates the base in `destination`, an existing empty folder. A failed
-/// run removes it. With `setup` Engram also sets itself up for Claude, which
-/// takes the network: when that run fails, the base is made without it. Blocks
-/// until gentle-ai ends.
+/// Generates the base in `destination`, an existing empty folder, and returns
+/// where it is, by its real path. A failed run removes its folder. With
+/// `setup` Engram also sets itself up for Claude, which takes the network: when
+/// that run fails, the base is made without it, in a new folder beside
+/// `destination`. Blocks until gentle-ai ends.
 pub fn base(
     gentle_ai: &GentleAi,
     engram: Option<&Path>,
     setup: bool,
     destination: &Path,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let engram = engram
         .context("The harness needs Engram, and none was found. Install Engram and try again.")?;
     // gentle-ai refuses to lock its state in a home reached through a link
     // (macOS's /var).
-    let home = dunce::canonicalize(destination)
+    let mut home = dunce::canonicalize(destination)
         .with_context(|| format!("Couldn't open {}", destination.display()))?;
     let mut entries =
         std::fs::read_dir(&home).with_context(|| format!("Couldn't read {}", home.display()))?;
@@ -49,25 +50,29 @@ pub fn base(
             home.display()
         );
     }
-    let generate = |setup| {
-        run(gentle_ai, Some(engram), setup, &home).map_err(|error| {
-            match std::fs::remove_dir_all(&home) {
+    let generate = |setup, home: &Path| {
+        run(gentle_ai, Some(engram), setup, home).map_err(|error| {
+            match std::fs::remove_dir_all(home) {
                 Ok(()) => error,
                 Err(kept) => anyhow!("{error}\nCouldn't remove {}: {kept}", home.display()),
             }
         })
     };
     if setup {
-        if generate(true).is_ok() {
+        if generate(true, &home).is_ok() {
             // The clone that the plugin comes from, of 45 MB.
             let clone = home.join(".claude").join("plugins").join("marketplaces");
             let _ = std::fs::remove_dir_all(clone);
-            return Ok(());
+            return Ok(home);
         }
+        // On Windows, what a run that timed out started goes on, and keeps
+        // its folder from being removed.
+        home.set_file_name("plain");
         std::fs::create_dir(&home)
             .with_context(|| format!("Couldn't create {}", home.display()))?;
     }
-    generate(false)
+    generate(false, &home)?;
+    Ok(home)
 }
 
 /// Has gentle-ai generate the base in `home`, an empty folder, with `engram`;
@@ -168,7 +173,6 @@ mod tests {
     use super::super::fixture::stand_in_program;
     use super::*;
     use std::env::consts::EXE_SUFFIX;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Set in the copy of the test binary that runs a test with the user's
@@ -206,7 +210,7 @@ mod tests {
             }
         }
 
-        fn generate(&self) -> Result<()> {
+        fn generate(&self) -> Result<PathBuf> {
             base(
                 &self.gentle_ai,
                 Some(Path::new("/opt/engram")),
@@ -437,7 +441,7 @@ mod tests {
         let destination = PathBuf::from(std::env::var_os("GENTLE_TEST_HARNESS_BASE").unwrap());
         let found = super::super::binaries::find(&std::env::temp_dir()).unwrap();
         println!("{found:?}");
-        base(
+        let destination = base(
             &found.gentle_ai,
             found.engram.as_deref(),
             found.engram_setup,

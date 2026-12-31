@@ -231,6 +231,28 @@ mod tests {
         assert_eq!(stand_in.runs(), 2);
     }
 
+    /// As on Windows, where what a run that timed out started keeps its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_setup_whose_folder_cant_be_removed_still_leaves_a_harness() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut stand_in = StandIn::new();
+        add_engram(&stand_in.dir.0.join("fixture"));
+        stand_in.binaries.engram_setup = true;
+        write(&stand_in.dir.0, "breaks", "held");
+        let made = ready(&stand_in);
+        for version in stand_in.versions() {
+            let held = stand_in.root.join("versions").join(version);
+            let held = held.join("base").join("held");
+            std::fs::set_permissions(held, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        let harness = made.unwrap();
+        assert_eq!((harness.claude_engram, harness.update_error), (None, None));
+        assert!(harness.claude_settings.is_file());
+        assert_eq!(stand_in.runs(), 2);
+    }
+
     #[test]
     fn engrams_plugin_is_in_the_harness_when_it_can_be_set_up() {
         let mut stand_in = StandIn::new();
