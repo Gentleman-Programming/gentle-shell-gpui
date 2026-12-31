@@ -402,6 +402,10 @@ mod tests {
     type Notices = Rc<RefCell<Vec<Result<String, String>>>>;
 
     fn probe(cx: &mut TestAppContext) -> (Entity<Probe>, Notices) {
+        // The theme's colors are the whole process's: loaded first, a test
+        // that loads them meanwhile changes nothing.
+        cx.update(gpui_kit::init);
+        cx.update(crate::shared::themes::init);
         let probe = cx.new(|_| Probe);
         let notices = Notices::default();
         let seen = notices.clone();
