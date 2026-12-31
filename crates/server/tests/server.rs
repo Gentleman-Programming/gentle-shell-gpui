@@ -10146,6 +10146,36 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     )
     .1;
     assert_eq!(kept["subscribed"], true);
+    assert_eq!(
+        kept["events"],
+        json!({"needsYou": true, "failed": true, "finished": true})
+    );
+    let chosen = json!({"events": {"endpoint": "https://push.invalid/send/1",
+        "needsYou": true, "failed": false, "finished": false}});
+    assert_eq!(
+        http(port, "POST", "/api/push", None, Some(&chosen)).1,
+        json!({"ok": true})
+    );
+    let kept = http(
+        port,
+        "GET",
+        "/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1",
+        None,
+        None,
+    )
+    .1;
+    assert_eq!(
+        kept["events"],
+        json!({"needsYou": true, "failed": false, "finished": false})
+    );
+    let saved = std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap();
+    assert!(saved.contains("\"failed\":false"), "{saved}");
+    let unknown = json!({"events": {"endpoint": "https://push.invalid/send/2",
+        "needsYou": true, "failed": true, "finished": true}});
+    assert_eq!(http(port, "POST", "/api/push", None, Some(&unknown)).0, 404);
+    let invalid = json!({"events": {"endpoint": "https://push.invalid/send/1",
+        "needsYou": true, "failed": "no", "finished": true}});
+    assert_eq!(http(port, "POST", "/api/push", None, Some(&invalid)).0, 400);
     let body = json!({"subscribe": {"endpoint": "http://push.invalid/x", "keys": {}}});
     assert_eq!(http(port, "POST", "/api/push", None, Some(&body)).0, 400);
     let body = json!({"unsubscribe": "https://push.invalid/send/1"});

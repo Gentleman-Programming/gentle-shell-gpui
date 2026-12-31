@@ -221,6 +221,51 @@ fn origin(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("https://{host}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Events {
+    pub needs_you: bool,
+    pub failed: bool,
+    pub finished: bool,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Self {
+            needs_you: true,
+            failed: true,
+            finished: true,
+        }
+    }
+}
+
+impl Events {
+    pub fn parse(value: Option<&Value>) -> Self {
+        let on = |name: &str| {
+            value
+                .and_then(|value| value.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        };
+        Self {
+            needs_you: on("needsYou"),
+            failed: on("failed"),
+            finished: on("finished"),
+        }
+    }
+
+    pub fn to_value(self) -> Value {
+        json!({"needsYou": self.needs_you, "failed": self.failed, "finished": self.finished})
+    }
+
+    pub fn allows(self, change: &Change) -> bool {
+        match change {
+            Change::NeedsYou => self.needs_you,
+            Change::Failed => self.failed,
+            Change::Finished => self.finished,
+        }
+    }
+}
+
 /// The subscriptions kept in `state` for one identity. In the file, each
 /// says whose it is (`"identity"`); one that doesn't, as an older server
 /// wrote it, is the default identity's, Tailscale's owner.
@@ -232,7 +277,12 @@ pub struct Store {
 struct Kept {
     /// Whose `list` is; none while the saved settings can't be used.
     identity: Option<Identity>,
-    list: Vec<Subscription>,
+    list: Vec<Entry>,
+}
+
+struct Entry {
+    subscription: Subscription,
+    events: Events,
 }
 
 impl Store {
@@ -251,14 +301,21 @@ impl Store {
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default()
             .iter()
-            .filter(|value| {
+            .filter_map(|value| {
                 let whose = match value.get("identity") {
                     None => Some(Identity::default()),
                     Some(whose) => Identity::from_json(whose),
                 };
-                whose == identity
+                if whose != identity {
+                    return None;
+                }
+                let subscription = Subscription::parse(value).ok()?;
+                let events = Events::parse(value.get("events"));
+                Some(Entry {
+                    subscription,
+                    events,
+                })
             })
-            .filter_map(|value| Subscription::parse(value).ok())
             .collect();
         Self {
             file,
@@ -267,7 +324,13 @@ impl Store {
     }
 
     pub fn list(&self) -> Vec<Subscription> {
-        self.kept.lock().unwrap().list.clone()
+        self.kept
+            .lock()
+            .unwrap()
+            .list
+            .iter()
+            .map(|e| e.subscription.clone())
+            .collect()
     }
 
     pub fn has(&self, endpoint: &str) -> bool {
@@ -276,7 +339,49 @@ impl Store {
             .unwrap()
             .list
             .iter()
-            .any(|s| s.endpoint == endpoint)
+            .any(|e| e.subscription.endpoint == endpoint)
+    }
+
+    pub fn events(&self, endpoint: &str) -> Option<Events> {
+        self.kept
+            .lock()
+            .unwrap()
+            .list
+            .iter()
+            .find(|e| e.subscription.endpoint == endpoint)
+            .map(|e| e.events)
+    }
+
+    pub fn set_events(&self, endpoint: &str, events: Events) -> Result<bool> {
+        let mut kept = self.kept.lock().unwrap();
+        let Some(at) = kept
+            .list
+            .iter()
+            .position(|e| e.subscription.endpoint == endpoint)
+        else {
+            return Ok(false);
+        };
+        let before = kept.list[at].events;
+        if before == events {
+            return Ok(true);
+        }
+        kept.list[at].events = events;
+        if let Err(error) = self.save(&kept) {
+            kept.list[at].events = before;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn hearing(&self, change: &Change) -> Vec<Subscription> {
+        self.kept
+            .lock()
+            .unwrap()
+            .list
+            .iter()
+            .filter(|e| e.events.allows(change))
+            .map(|e| e.subscription.clone())
+            .collect()
     }
 
     /// Keep `subscription`, asked for by a request let in as `from`, newest
@@ -287,9 +392,18 @@ impl Store {
         if kept.identity.as_ref() != from {
             return Ok(false);
         }
+        let events = kept
+            .list
+            .iter()
+            .find(|e| e.subscription.endpoint == subscription.endpoint)
+            .map(|e| e.events)
+            .unwrap_or_default();
         let list = &mut kept.list;
-        list.retain(|s| s.endpoint != subscription.endpoint);
-        list.push(subscription);
+        list.retain(|e| e.subscription.endpoint != subscription.endpoint);
+        list.push(Entry {
+            subscription,
+            events,
+        });
         let extra = list.len().saturating_sub(MAX_SUBSCRIPTIONS);
         list.drain(..extra);
         self.save(&kept)?;
@@ -306,7 +420,7 @@ impl Store {
     pub fn remove(&self, endpoint: &str) -> Result<()> {
         let mut kept = self.kept.lock().unwrap();
         let before = kept.list.len();
-        kept.list.retain(|s| s.endpoint != endpoint);
+        kept.list.retain(|e| e.subscription.endpoint != endpoint);
         if kept.list.len() == before {
             return Ok(());
         }
@@ -347,8 +461,11 @@ impl Store {
     }
 
     fn save(&self, kept: &Kept) -> Result<()> {
-        let entry = |subscription: &Subscription| {
-            let mut value = subscription.to_value();
+        let entry = |entry: &Entry| {
+            let mut value = entry.subscription.to_value();
+            if entry.events != Events::default() {
+                value["events"] = entry.events.to_value();
+            }
             if kept.identity != Some(Identity::default()) {
                 value["identity"] = json!(kept.identity.as_ref().map(Identity::to_json));
             }
@@ -365,6 +482,12 @@ pub enum Change {
     NeedsYou,
     Failed,
     Finished,
+}
+
+impl Change {
+    pub fn urgent(&self) -> bool {
+        matches!(self, Self::NeedsYou)
+    }
 }
 
 /// The sessions' states in a `machines` list: (machine, session) → (state,
@@ -483,11 +606,12 @@ impl Sender {
         })
     }
 
-    /// `message` to every phone; how many took it.
-    pub fn send_all(&self, message: &Value, urgent: bool) -> usize {
+    /// `message` to every phone that chose to hear of `change`; how many took it.
+    pub fn send_all(&self, message: &Value, change: &Change) -> usize {
         let payload = message.to_string();
+        let urgent = change.urgent();
         let mut sent = 0;
-        for subscription in self.store.list() {
+        for subscription in self.store.hearing(change) {
             match self.send(&subscription, payload.as_bytes(), urgent) {
                 Delivery::Delivered => sent += 1,
                 Delivery::Gone => {
@@ -582,10 +706,9 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                     .then(|| hub.confirm_question(&key.0, &key.1))
                     .flatten();
                 let message = message(&key, (title, machine_name), &change, question.as_deref());
-                let urgent = change == Change::NeedsYou;
                 crate::notify::fan_out(&targets, |channel| match channel {
                     NotifyChannel::Push => {
-                        sender.send_all(&message, urgent);
+                        sender.send_all(&message, &change);
                         Ok(())
                     }
                     NotifyChannel::Ntfy => match &channels.ntfy {
@@ -828,5 +951,140 @@ mod tests {
             )
             .unwrap();
         let _ = std::fs::remove_dir_all(state);
+    }
+
+    fn choices_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gss-push-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn phone_at(endpoint: &str) -> Subscription {
+        Subscription {
+            endpoint: endpoint.into(),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+        }
+    }
+
+    fn heard(store: &Store, change: &Change) -> Vec<String> {
+        store
+            .hearing(change)
+            .into_iter()
+            .map(|subscription| subscription.endpoint)
+            .collect()
+    }
+
+    #[test]
+    fn a_subscription_saved_before_choices_hears_of_every_event() {
+        let dir = choices_dir("legacy-events");
+        let endpoint = "https://push.invalid/send/1";
+        std::fs::write(
+            dir.join("web-push.json"),
+            json!([{"endpoint": endpoint, "keys": {
+                "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+            .to_string(),
+        )
+        .unwrap();
+        let store = Store::load(&dir);
+        assert_eq!(store.events(endpoint), Some(Events::default()));
+        assert_eq!(store.events("https://push.invalid/send/other"), None);
+        for change in [Change::NeedsYou, Change::Failed, Change::Finished] {
+            assert_eq!(heard(&store, &change), [endpoint], "{change:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_subscription_keeps_its_own_events_across_a_restart() {
+        let dir = choices_dir("events-persist");
+        let (a, b) = ("https://push.invalid/send/a", "https://push.invalid/send/b");
+        let store = Store::load(&dir);
+        store.add(phone_at(a)).unwrap();
+        store.add(phone_at(b)).unwrap();
+        let only_needs_you = Events {
+            failed: false,
+            finished: false,
+            ..Events::default()
+        };
+        assert!(store.set_events(a, only_needs_you).unwrap());
+        assert!(
+            !store
+                .set_events("https://push.invalid/send/none", only_needs_you)
+                .unwrap()
+        );
+        assert_eq!(store.events(a), Some(only_needs_you));
+        assert_eq!(store.events(b), Some(Events::default()));
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("web-push.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved[0]["events"],
+            json!({"needsYou": true, "failed": false, "finished": false})
+        );
+        assert!(saved[1].get("events").is_none(), "{saved}");
+        store.add(phone_at(a)).unwrap();
+        let loaded = Store::load(&dir);
+        assert_eq!(loaded.events(a), Some(only_needs_you));
+        assert_eq!(loaded.events(b), Some(Events::default()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_device_hears_only_of_the_events_it_chose_and_needs_you_keeps_its_actions() {
+        let dir = choices_dir("events-filter");
+        let all = "https://push.invalid/send/all";
+        let needs = "https://push.invalid/send/needs";
+        let failed = "https://push.invalid/send/failed";
+        let finished = "https://push.invalid/send/finished";
+        let none = "https://push.invalid/send/none";
+        let store = Store::load(&dir);
+        for endpoint in [all, needs, failed, finished, none] {
+            store.add(phone_at(endpoint)).unwrap();
+        }
+        let choose = |endpoint: &str, needs_you: bool, is_failed: bool, is_finished: bool| {
+            store
+                .set_events(
+                    endpoint,
+                    Events {
+                        needs_you,
+                        failed: is_failed,
+                        finished: is_finished,
+                    },
+                )
+                .unwrap();
+        };
+        choose(needs, true, false, false);
+        choose(failed, false, true, false);
+        choose(finished, false, false, true);
+        choose(none, false, false, false);
+        assert_eq!(heard(&store, &Change::NeedsYou), [all, needs]);
+        assert_eq!(heard(&store, &Change::Failed), [all, failed]);
+        assert_eq!(heard(&store, &Change::Finished), [all, finished]);
+        assert!(Change::NeedsYou.urgent());
+        assert!(!Change::Failed.urgent());
+        assert!(!Change::Finished.urgent());
+        let key = ("mac".to_string(), "s1".to_string());
+        let needs_you = message(
+            &key,
+            ("Fix the build", "mac"),
+            &Change::NeedsYou,
+            Some("q1"),
+        );
+        assert_eq!(
+            (
+                &needs_you["state"],
+                &needs_you["confirm"],
+                &needs_you["question"]
+            ),
+            (&json!("waiting"), &json!(true), &json!("q1"))
+        );
+        for change in [Change::Failed, Change::Finished] {
+            let other = message(&key, ("Fix the build", "mac"), &change, None);
+            assert_eq!(&other["confirm"], &json!(false), "{change:?}");
+            assert_eq!(&other["question"], &Value::Null, "{change:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
