@@ -32,7 +32,7 @@ pub const ENGRAM_FOLDER: &str = "engram";
 /// Builds `out` from `base`. Both are absolute, real paths, and `out` is where
 /// the clients will read it: its files name that path. The hooks run
 /// `gentle_ai`, but Momentum's run `generator`, the one that wrote `base`:
-/// another may not know them. A session gets its memories from `engram` when
+/// another may not know them. A session uses `engram` when
 /// `base` has no plugin of Engram's. `overlay` holds block names and the bodies
 /// that replace them.
 pub fn build(
@@ -144,7 +144,7 @@ fn claude(
     run_hooks_with(&mut hooks, gentle_ai, generator, cfg!(windows));
     match engrams {
         Some(plugin) => copy_tree(&plugin, &out.join(ENGRAM_FOLDER), &[])?,
-        None => add_memories(&mut hooks, engram),
+        None => add_session(&mut hooks, engram),
     }
     for (name, hooks) in [(ROLE_SETTINGS, role), ("settings.json", hooks)] {
         // Also here, because a project's own settings win over the environment
@@ -174,16 +174,16 @@ fn engram_plugin(base: &Path) -> Option<PathBuf> {
     hooks.is_file().then_some(plugin)
 }
 
-/// Has `engram` register the conversation and give its memories when it starts
-/// and after each compaction. With `args` Claude starts it without a shell. One
-/// that fails or takes too long adds nothing.
-fn add_memories(hooks: &mut Value, engram: &Path) {
+/// Has `engram` register the conversation and tell its id when it starts and
+/// after each compaction. The memories aren't given: the prompt says how to
+/// look for them when they're needed. With `args` Claude starts it without a
+/// shell. One that fails or takes too long adds nothing.
+fn add_session(hooks: &mut Value, engram: &Path) {
     let engram = engram.to_string_lossy();
-    let run =
-        |args: &[&str]| json!({"type": "command", "command": engram, "args": args, "timeout": 5});
+    let args = ["hook", "claude-session-context"];
     let group = json!({
         "matcher": "startup|resume|clear|fork|compact",
-        "hooks": [run(&["hook", "claude-session-context"]), run(&["context"])],
+        "hooks": [{"type": "command", "command": engram, "args": args, "timeout": 5}],
     });
     match hooks["SessionStart"].as_array_mut() {
         Some(groups) => groups.push(group),
@@ -626,7 +626,7 @@ mod tests {
     /// there: what is written never depends on its version, because updating
     /// it in place doesn't make the harness again.
     #[test]
-    fn a_session_starts_with_engrams_memories_and_a_role_does_not() {
+    fn a_session_is_registered_in_engram_and_a_role_is_not() {
         let engram = r#"/my "own" engram's/engram"#;
         let settings = |base: &Path, out: &Path, name: &str| {
             build(
@@ -640,13 +640,13 @@ mod tests {
             .unwrap();
             json(&out.join("claude").join(name)).unwrap()["hooks"]["SessionStart"].take()
         };
-        let hook = |args: &[&str]| json!({"type": "command", "command": engram, "args": args, "timeout": 5});
-        let memories = json!({
+        let args = ["hook", "claude-session-context"];
+        let registers = json!({
             "matcher": "startup|resume|clear|fork|compact",
-            "hooks": [hook(&["hook", "claude-session-context"]), hook(&["context"])],
+            "hooks": [{"type": "command", "command": engram, "args": args, "timeout": 5}],
         });
         let (_dir, base, out) = generated(base_5_1_0);
-        assert_eq!(settings(&base, &out, "settings.json"), json!([memories]));
+        assert_eq!(settings(&base, &out, "settings.json"), json!([registers]));
         assert_eq!(settings(&base, &out, ROLE_SETTINGS), Value::Null);
 
         // Beside the one of gentle-ai 5.5.1.
@@ -665,7 +665,7 @@ mod tests {
         let review = own["hooks"]["SessionStart"][0].take();
         assert_eq!(
             settings(&base, &out, "settings.json"),
-            json!([review, memories])
+            json!([review, registers])
         );
         assert_eq!(settings(&base, &out, ROLE_SETTINGS), json!([review]));
     }

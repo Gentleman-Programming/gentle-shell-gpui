@@ -37,7 +37,7 @@ impl ProvidersView {
                 }))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn list_for_test(&mut self, providers: Vec<ProviderInfo>) {
         self.providers = providers;
     }

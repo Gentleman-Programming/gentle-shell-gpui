@@ -1402,7 +1402,7 @@ impl SessionView {
     }
 
     /// Its list of models came, as `get_available_models` answers it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn models_for_test(&mut self, data: &serde_json::Value) {
         let all = |key: &str| data[key].as_array().cloned().unwrap_or_default();
         let models = all("models");
