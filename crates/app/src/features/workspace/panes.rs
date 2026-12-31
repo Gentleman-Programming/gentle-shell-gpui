@@ -966,8 +966,20 @@ impl Workspace {
                 // its folder's backend says now: a WSL distro's, or this
                 // machine's though the backend became a distro since. A
                 // command backend keeps running it as before.
-                let owner = saved
-                    .served
+                //
+                // Except one saved before panes kept their machine whose
+                // conversation is a distro's file: the app ran it there last,
+                // so it goes on there.
+                let there = matches!(
+                    crate::features::backend::for_tab(&saved.cwd),
+                    gentle_core::backend::Backend::Wsl { .. }
+                );
+                let ran_there = there
+                    && saved.machine.is_none()
+                    && (saved.session.as_ref())
+                        .is_some_and(|file| file.to_string_lossy().starts_with('/'));
+                let served = saved.served.clone().filter(|_| !ran_there);
+                let owner = served
                     .as_ref()
                     .map(|_| saved_owner(saved))
                     .and_then(|machine| {
@@ -980,12 +992,8 @@ impl Workspace {
                                 }
                             });
                         }
-                        (machine == gentle_core::remote_machines::THIS_MACHINE
-                            && matches!(
-                                crate::features::backend::for_tab(&saved.cwd),
-                                gentle_core::backend::Backend::Wsl { .. }
-                            ))
-                        .then_some(gentle_core::backend::Backend::Local)
+                        (machine == gentle_core::remote_machines::THIS_MACHINE && there)
+                            .then_some(gentle_core::backend::Backend::Local)
                     });
                 let runs_on = owner
                     .clone()
@@ -997,7 +1005,7 @@ impl Workspace {
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
-                    let (title, served) = (saved.title.clone(), saved.served.clone());
+                    let title = saved.title.clone();
                     session.update(cx, |s, cx| {
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
@@ -3199,6 +3207,34 @@ mod tests {
                 session.read(cx).served_machine(),
                 gentle_core::remote_machines::THIS_MACHINE
             );
+        });
+    }
+
+    /// One whose conversation is a file of the distro already ran there, by
+    /// the app, before the distro's server did: it goes on there, and what it
+    /// was served as on this machine before that is of no use.
+    #[gpui::test]
+    fn a_restored_agent_whose_conversation_is_in_the_distro_goes_on_there(cx: &mut TestAppContext) {
+        let file = PathBuf::from("/home/shop/.pi/agent/sessions/one.jsonl");
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+            path: None,
+            session: Some(file.clone()),
+            title: None,
+            served: Some("s1".into()),
+            machine: None,
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            let session = session.read(cx);
+            assert_eq!(session.served_machine(), "wsl://ubuntu");
+            assert_eq!(session.served(), None);
+            assert_eq!(session.session_file(), Some(file));
         });
     }
 
