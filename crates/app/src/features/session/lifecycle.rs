@@ -563,6 +563,16 @@ impl SessionView {
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
+        // Launched on the conversation the old backend was yet to go to, the
+        // tab is on it from here on: a name given meanwhile is its, and one
+        // still on its way to the conversation left isn't. A tab of another
+        // machine learns from its snapshot which one it is on.
+        if self.remote.is_none()
+            && let Some((asked, file)) = &self.opening
+            && self.backend.pending_session.as_ref() == Some(file)
+        {
+            self.identity.answered(*asked, true);
+        }
         // A name given during a switch the old backend never answered is the
         // conversation left's too when this start resumes it; one that asks
         // for the switch again leaves the name waiting for where it goes.

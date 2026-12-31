@@ -9,8 +9,8 @@ use async_channel::TryRecvError;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
-use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::super::{InertTestBackend, SessionView};
 use super::sleep::{self, Played, SESSION};
 use pi_rpc::Incoming;
 use pi_rpc::remote::relay as wire;
@@ -860,6 +860,74 @@ fn a_name_on_its_way_when_a_restart_interrupts_a_switch_stays_with_the_conversat
     played.settle(&view, cx);
     assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
     assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
+}
+
+/// Restart a tab of this computer whose switch from A to B is unanswered:
+/// the start goes on to B, launched on it. `known` is the id A's agent gave.
+fn restart_onto_b(
+    played: &mut Played,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    known: Option<&str>,
+    during: &str,
+) {
+    cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+    view.update(cx, |view, _| {
+        view.remote = None;
+        view.session_file = Some("a.jsonl".into());
+        if let Some(id) = known {
+            view.identity.identified(id);
+        }
+    });
+    start_switch(played, view, cx);
+    view.update(cx, |view, cx| view.rename(during.into(), cx));
+    // Its session plays the next agent too: the restart doesn't get to end it.
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
+    // The rest of the start, which the inert backend leaves out.
+    view.update(cx, |view, _| {
+        let launched = view.backend.pending_session.take();
+        assert_eq!(launched, Some("b.jsonl".into()), "it goes on to B");
+        view.pending_name.resend();
+    });
+    linked_to_server(view, up, cx);
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        json!([{"role": "user", "content": "hello"}]),
+        json!({"isStreaming": false, "sessionId": "b"}),
+        Vec::new(),
+    ));
+    played.settle(view, cx);
+}
+
+/// A restart during a switch goes on to B: a name still on its way to A is
+/// A's, neither shown nor sent there.
+#[gpui_kit::test]
+fn a_name_on_its_way_never_goes_to_the_conversation_a_restart_goes_on_to(cx: &mut TestAppContext) {
+    for known in [None, Some("a")] {
+        let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+        view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+        played.settle(&view, cx);
+        // An empty name changes nothing: A's is the one still waiting.
+        restart_onto_b(&mut played, &view, cx, known, "");
+        assert_eq!(renames(&played), ["Plan A"], "{known:?}: only to A");
+        assert_ne!(named(&view, cx).as_deref(), Some("Plan A"), "{known:?}");
+    }
+}
+
+/// The name given during that switch is B's, and goes to it.
+#[gpui_kit::test]
+fn a_name_given_during_a_switch_goes_to_the_conversation_a_restart_goes_on_to(
+    cx: &mut TestAppContext,
+) {
+    for known in [None, Some("a")] {
+        let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+        restart_onto_b(&mut played, &view, cx, known, "Plan B");
+        assert_eq!(renames(&played), ["Plan B"], "{known:?}");
+        assert_eq!(named(&view, cx).as_deref(), Some("Plan B"), "{known:?}");
+    }
 }
 
 /// A name given while the connection to the server is down waits for it:
