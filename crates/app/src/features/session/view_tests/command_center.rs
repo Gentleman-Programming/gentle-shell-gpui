@@ -420,10 +420,13 @@ fn an_answer_nobody_takes_leaves_the_question(cx: &mut TestAppContext) {
     assert_eq!(question_id(&view, cx).as_deref(), Some("a"));
 }
 
-/// Answered from outside its tab, the last question lets go of a restart it
-/// was holding back once its turn had settled.
+/// Answered from outside its tab, a question never releases a restart: an
+/// extension may ask another one as soon as this answer lands, and answering
+/// the last must not restart in its face. The restart waits for an event of
+/// its own: the next batch — anything at all, the turn's end included —
+/// finds no dialog waiting and goes, as main does today.
 #[gpui::test]
-fn an_answer_from_outside_releases_a_pending_restart(cx: &mut TestAppContext) {
+fn an_answer_from_outside_never_releases_a_pending_restart(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     let restarts = Rc::new(std::cell::Cell::new(0));
     cx.update(|_, cx| {
@@ -448,13 +451,34 @@ fn an_answer_from_outside_releases_a_pending_restart(cx: &mut TestAppContext) {
     for id in ["a", "b"] {
         ask(&view, cx, id, select(&["Yes"]));
     }
-    for (id, restarted) in [("a", 0), ("b", 1)] {
+    for id in ["a", "b"] {
         let delivered = view.update_in(cx, |view, window, cx| {
             view.answer_question(id, UiAnswer::Value("Yes".into()), window, cx)
         });
         assert!(delivered);
-        assert_eq!(restarts.get(), restarted, "after answering {id}");
+        assert_eq!(restarts.get(), 0, "answering {id} releases nothing");
+        assert!(
+            view.read_with(cx, |view, _| view.backend.restart_pending),
+            "the restart still waits after answering {id}"
+        );
     }
+    // No event followed the last answer above: nothing released the restart
+    // while the extension could still ask again. The next batch that arrives
+    // — a session info note here; a turn's end works the same — finds no
+    // dialog waiting and releases it. (`agent_settled` itself also reads the
+    // session stats, which this echo backend never answers, so the plain
+    // event stands in for it.)
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({
+                "type": "session_info_changed",
+                "name": "still here"
+            }))],
+            window,
+            cx,
+        );
+    });
+    assert_eq!(restarts.get(), 1, "the next batch releases the restart");
     assert!(!view.read_with(cx, |view, _| view.backend.restart_pending));
 }
 

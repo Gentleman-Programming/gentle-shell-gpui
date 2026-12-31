@@ -835,10 +835,15 @@ impl SessionView {
     }
 
     /// Cancel the dialog `id` if it still waits; one already answered or
-    /// gone is left alone.
+    /// gone is left alone. Only a stop's cancel ends a question this way
+    /// ([`Self::stop_then`], once its abort is answered), so a restart the
+    /// question held back goes ahead here. A person's answer releases none:
+    /// the extension may ask another one, and the next batch — the turn's
+    /// end, or anything else — releases it instead.
     pub(super) fn cancel_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
             self.answer_dialog_at(index, UiAnswer::Cancelled, window, cx);
+            self.restart_if_due(window, cx);
         }
     }
 
@@ -867,9 +872,6 @@ impl SessionView {
             self.prepare_dialog(window, cx);
             self.sync_chrome(cx);
             cx.notify();
-            // As in `answer_dialog_at`: the last question releases a restart
-            // once its turn has settled.
-            self.restart_if_due(window, cx);
         }
         delivered
     }
@@ -896,9 +898,6 @@ impl SessionView {
         }
         self.sync_chrome(cx);
         cx.notify();
-        // A dialog can be what held a requested restart back, its turn having
-        // settled while it waited: removing the last one releases the restart.
-        self.restart_if_due(window, cx);
     }
 
     pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
