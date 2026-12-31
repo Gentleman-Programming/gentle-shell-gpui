@@ -283,6 +283,9 @@ pub struct ProjectsView {
     /// change that replaces everything (Load example, Delete all) is refused
     /// until a read says what the database holds.
     unread: bool,
+    /// Counted up on every store change ([`Self::reset_list`]): what a
+    /// confirmation or a folder pick started on is known by it.
+    generation: u64,
     /// Whether the shown tab works on another machine, as last told by the
     /// owner ([`Self::on_another_machine`]); `None` until then.
     elsewhere: Option<bool>,
@@ -375,6 +378,7 @@ impl ProjectsView {
             picked: false,
             tree: Vec::new(),
             unread: false,
+            generation: 0,
             elsewhere: None,
             expanded: HashSet::new(),
             selected: None,
@@ -1037,6 +1041,14 @@ impl ProjectsView {
         self.tree.clear();
         self.rows.clear();
         self.unread = false;
+        self.generation += 1;
+    }
+
+    /// Which store the pane shows, counted from its building: it changes on
+    /// every store change (for tests).
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Say why an Open project tasks db choice didn't open.
@@ -1060,6 +1072,7 @@ impl ProjectsView {
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity().downgrade();
+        let generation = self.generation;
         let (title, why) = (language::text(cx, title), language::text(cx, why));
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let this = this.clone();
@@ -1069,8 +1082,14 @@ impl ProjectsView {
                 .ok_text(language::text(cx, ok))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
+                // Only on the store that was shown when it asked: a workspace
+                // switch meanwhile changes nothing.
                 .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, then);
+                    let _ = this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            then(this, cx);
+                        }
+                    });
                     true
                 })
         });
@@ -1094,6 +1113,7 @@ impl ProjectsView {
     /// goes through [`Self::folder_chosen`].
     pub fn choose_folder(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = language::text(cx, "projects.choose_folder_prompt");
+        let generation = self.generation;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1105,9 +1125,26 @@ impl ProjectsView {
                 return;
             };
             let picked = paths.pop();
-            let _ = this.update_in(cx, |this, _, cx| this.folder_chosen(id, picked, cx));
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.folder_picked(generation, id, picked, cx)
+            });
         })
         .detach();
+    }
+
+    /// [`Self::folder_chosen`] for the picker of [`Self::choose_folder`]: only
+    /// while `generation` is still the pane's, so a pick that outlived a
+    /// workspace switch links nothing in the new store.
+    pub fn folder_picked(
+        &mut self,
+        generation: u64,
+        id: i64,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation == generation {
+            self.folder_chosen(id, folder, cx);
+        }
     }
 
     /// Link the project `id` to `folder`, or unlink it (`None`), keeping the
@@ -2898,6 +2935,50 @@ mod tests {
         assert!(!asking(cx), "the dialog closed");
         assert_eq!(rows(&view, cx), ["Alpha", "Beta"]);
         assert_eq!(view.read_with(cx, |view, _| view.tree.clone()).len(), 2);
+    }
+
+    /// A confirmed Delete all acts on the store shown when it asked: when the
+    /// workspace switched meanwhile, agreeing deletes nothing of the new one.
+    #[gpui::test]
+    fn a_confirmation_agreed_after_a_store_change_writes_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = rooted_seeded(cx);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.delete_all(window, cx)));
+        cx.run_until_parked();
+        assert!(asking(cx));
+        let (root, clean) = scratch("confirm-switched");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Other");
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(root.clone()), cx)));
+        assert_eq!(rows(&view, cx), ["Other"]);
+        answer(cx, "enter");
+        assert!(!asking(cx), "the dialog closed");
+        assert_eq!(rows(&view, cx), ["Other"], "the new store is untouched");
+        clean();
+    }
+
+    /// A folder picked for a project links it in the store the pick started
+    /// in: after a store change the pick writes nothing.
+    #[gpui::test]
+    fn a_folder_picked_across_a_store_change_writes_nothing(cx: &mut TestAppContext) {
+        let (store, [_, _, _, beta]) = seeded();
+        let (view, cx) = rooted(store, cx);
+        let (root, clean) = scratch("pick-switched");
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&local, "Other");
+        let generation = view.read_with(cx, |view, _| view.generation());
+        cx.update(|_, cx| view.update(cx, |view, cx| view.reroot(Some(root.clone()), cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.folder_picked(generation, beta, Some(PathBuf::from("/tmp/beta")), cx)
+            })
+        });
+        let other = Store::open(local).unwrap();
+        assert_eq!(other.tree().unwrap()[0].folder, None, "not linked there");
+        clean();
     }
 
     /// When the list can't be read (the database is locked), the rows shown
