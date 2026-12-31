@@ -103,25 +103,51 @@ pub(super) fn log_text(log: &[String], failure: &str) -> String {
 /// (`get_auth_status` of the active agent tab), over what the files and
 /// environment suggested: signed in when it has credentials for any
 /// provider; otherwise missing, keeping the look's own fix when it already
-/// said so and offering the Providers screen when it guessed otherwise.
+/// said so and offering the Providers screen when it guessed otherwise. The
+/// registry knows nothing of the subscriptions: they stay as they were.
 pub(super) fn with_registry(checks: &mut [Check], answer: &Result<String, String>) {
     for check in checks.iter_mut().filter(|c| c.id == CheckId::Provider) {
         match answer {
             Ok(found) => {
-                check.status = Status::Ok(found.clone());
+                let mut all = vec![found.clone()];
+                all.extend(check.subscriptions.iter().cloned());
+                check.status = Status::Ok(all.join(", "));
                 check.fix = Fix::None;
             }
             Err(missing) => {
-                if let Some(subscription) = &check.subscription {
-                    check.status = Status::Ok(subscription.clone());
+                if !check.subscriptions.is_empty() {
+                    check.status = Status::Ok(check.subscriptions.join(", "));
                     check.fix = Fix::None;
                     continue;
                 }
                 if is_ok(check) {
                     check.fix = Fix::SignIn;
                 }
+                let missing = check.unchecked.as_ref().unwrap_or(missing);
                 check.status = Status::Missing(missing.clone());
             }
+        }
+    }
+}
+
+/// The provider check with what is known of Antigravity's sign-in on this
+/// computer, `name` being its name and `none` what is said when nobody is
+/// signed in to anything. Before [`with_registry`], which keeps it.
+pub(super) fn with_antigravity(checks: &mut [Check], signed_in: bool, name: &str, none: &str) {
+    for check in checks.iter_mut().filter(|c| c.id == CheckId::Provider) {
+        let unchecked = check.unchecked.take();
+        if signed_in {
+            if check.subscriptions.iter().any(|known| known == name) {
+                continue;
+            }
+            check.subscriptions.push(name.into());
+            check.status = Status::Ok(match &check.status {
+                Status::Ok(found) => format!("{found}, {name}"),
+                _ => name.into(),
+            });
+            check.fix = Fix::None;
+        } else if unchecked.is_some() && !is_ok(check) {
+            check.status = Status::Missing(none.into());
         }
     }
 }
@@ -132,7 +158,7 @@ mod tests {
 
     use super::{
         Check, CheckId, Fix, LOG_KEEP, Need, Status, Tone, all_set, install_plan, push_lines,
-        required_ok, tone, usable, with_registry,
+        required_ok, tone, usable, with_antigravity, with_registry,
     };
 
     /// The registry's answer replaces the files' guess for the provider
@@ -180,10 +206,13 @@ mod tests {
     #[test]
     fn first_run_registry_cannot_rule_out_a_separate_subscription() {
         let mut provider = ok(CheckId::Provider, Need::Recommended);
-        provider.subscription = Some("Anthropic · subscription".into());
+        provider.subscriptions = vec!["Anthropic · subscription".into()];
         let checks = std::slice::from_mut(&mut provider);
         with_registry(checks, &Ok("Signed in: groq".into()));
-        assert_eq!(checks[0].status, Status::Ok("Signed in: groq".into()));
+        assert_eq!(
+            checks[0].status,
+            Status::Ok("Signed in: groq, Anthropic · subscription".into())
+        );
         with_registry(checks, &Err("No provider signed in".into()));
         assert_eq!(
             checks[0].status,
@@ -191,6 +220,77 @@ mod tests {
         );
         assert_eq!(checks[0].fix, Fix::None);
         assert!(required_ok(checks));
+    }
+
+    const NONE: &str = "No provider signed in";
+    const CLAUDE: &str = "Anthropic · subscription";
+    const GEMINI: &str = "Gemini · subscription";
+    const UNCHECKED: &str = "installed, not checked";
+
+    /// The provider check of a computer with Antigravity's program, and with
+    /// Claude signed in or not.
+    fn with_agy(claude: bool) -> Vec<Check> {
+        let (status, fix) = match claude {
+            true => (Status::Ok(CLAUDE.into()), Fix::None),
+            false => (Status::Missing(UNCHECKED.into()), Fix::SignIn),
+        };
+        let mut provider = check(CheckId::Provider, Need::Required, status, fix);
+        provider.subscriptions = claude.then(|| CLAUDE.into()).into_iter().collect();
+        provider.unchecked = Some(UNCHECKED.into());
+        vec![provider]
+    }
+
+    /// S1: Antigravity signed in passes the check, alone or beside Claude, and
+    /// what the registry answers undoes neither.
+    #[test]
+    fn antigravity_signed_in_is_a_provider() {
+        let both = format!("{CLAUDE}, {GEMINI}");
+        for (claude, says) in [(false, GEMINI), (true, &*both)] {
+            let mut checks = with_agy(claude);
+            // As often as the tab says it.
+            for _ in 0..2 {
+                with_antigravity(&mut checks, true, GEMINI, NONE);
+                assert_eq!(checks[0].status, Status::Ok(says.into()));
+                assert_eq!(checks[0].fix, Fix::None);
+            }
+            with_registry(&mut checks, &Err(NONE.into()));
+            assert_eq!(checks[0].status, Status::Ok(says.into()));
+            assert_eq!(checks[0].fix, Fix::None);
+            with_registry(&mut checks, &Ok("Signed in: groq".into()));
+            let all = format!("Signed in: groq, {says}");
+            assert_eq!(checks[0].status, Status::Ok(all));
+        }
+    }
+
+    /// S1: what the files found signed in is still named beside it.
+    #[test]
+    fn antigravity_joins_what_the_files_found() {
+        let mut checks = with_agy(false);
+        checks[0].status = Status::Ok("Signed in: groq".into());
+        checks[0].fix = Fix::None;
+        for _ in 0..2 {
+            with_antigravity(&mut checks, true, GEMINI, NONE);
+            let all = format!("Signed in: groq, {GEMINI}");
+            assert_eq!(checks[0].status, Status::Ok(all));
+        }
+    }
+
+    /// S1: until its sign-in is known, nobody says that there is none.
+    #[test]
+    fn the_registry_does_not_answer_for_antigravity() {
+        let mut checks = with_agy(false);
+        with_registry(&mut checks, &Err(NONE.into()));
+        assert_eq!(checks[0].status, Status::Missing(UNCHECKED.into()));
+        assert_eq!(checks[0].fix, Fix::SignIn);
+        with_antigravity(&mut checks, false, GEMINI, NONE);
+        assert_eq!(checks[0].status, Status::Missing(NONE.into()));
+        assert_eq!(checks[0].fix, Fix::SignIn);
+        with_registry(&mut checks, &Err(NONE.into()));
+        assert_eq!(checks[0].status, Status::Missing(NONE.into()));
+        // Signed out of it, another sign-in stays.
+        let mut checks = with_agy(true);
+        with_antigravity(&mut checks, false, GEMINI, NONE);
+        assert_eq!(checks[0].status, Status::Ok(CLAUDE.into()));
     }
 
     fn check(id: CheckId, need: Need, status: Status, fix: Fix) -> Check {
@@ -201,7 +301,8 @@ mod tests {
             need,
             status,
             fix,
-            subscription: None,
+            subscriptions: Vec::new(),
+            unchecked: None,
         }
     }
 

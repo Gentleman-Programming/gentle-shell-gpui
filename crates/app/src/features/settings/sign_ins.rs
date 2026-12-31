@@ -4,11 +4,15 @@
 //! the Setup & requirements provider check. A Shell without the method keeps
 //! the reads of `auth.json`, `models.json` and the environment.
 
+use gentle_core::backend::Backend;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{AuthStatus, AuthType, DesktopMethod};
+use pi_rpc::remote::relay::Agent;
 
 use super::SettingsView;
+use super::snapshot::Snapshot;
 use crate::features::session::{ReadOutcome, ReadRequest, ReadSupport, ReadTicket};
+use crate::shared::language;
 
 /// Gentle Shell's answer and the read in flight.
 #[derive(Default)]
@@ -89,6 +93,46 @@ impl SettingsView {
         }
     }
 
+    /// The subscriptions signed in on this computer, by name, when the tab's
+    /// agents run on it: what its server says, and what Setup found.
+    fn subscriptions(&self, cx: &App) -> Vec<String> {
+        let session = self.session.as_ref().map(|session| session.read(cx));
+        let here = session.map_or_else(
+            || crate::features::backend::for_tab(&self.cwd) == Backend::Local,
+            |session| session.runs_here(),
+        );
+        let found = self.setup.read(cx).subscriptions();
+        let signed_in = |agent: Agent| {
+            let name = language::provider_name(cx, agent.provider());
+            let said = session.and_then(|session| session.signed_in_here(agent));
+            (said == Some(true) || found.contains(&name)).then_some(name)
+        };
+        let all = Agent::ALL.into_iter().filter(|_| here);
+        all.filter_map(signed_in).collect()
+    }
+
+    /// What Models › Sign-ins says.
+    pub(super) fn sign_ins_text(&self, s: &Snapshot, cx: &App) -> String {
+        let mut all: Vec<_> = (s.sign_ins.iter())
+            .map(|(provider, kind)| format!("{provider} ({kind})"))
+            .collect();
+        all.extend(self.subscriptions(cx));
+        match all.is_empty() {
+            true => language::text(cx, "settings.models.none"),
+            false => all.join(", "),
+        }
+    }
+
+    /// Hand what the tab's server says of Antigravity to the same check.
+    pub(super) fn adopt_antigravity(&self, cx: &mut Context<Self>) {
+        let session = self.session.as_ref().map(|session| session.read(cx));
+        let said = session.and_then(|session| session.signed_in_here(Agent::Antigravity));
+        if let Some(signed_in) = said {
+            self.setup
+                .update(cx, |setup, cx| setup.adopt_antigravity(signed_in, cx));
+        }
+    }
+
     /// Hand the registry's answer to Setup & requirements' provider check.
     pub(super) fn adopt_sign_ins(&self, cx: &mut Context<Self>) {
         let Some(status) = &self.sign_ins.status else {
@@ -140,3 +184,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/subscriptions.rs"]
+mod subscription_tests;
