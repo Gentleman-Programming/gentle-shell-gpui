@@ -145,6 +145,139 @@ function osIcon(os) {
   return 'server';
 }
 
+
+export const COMMAND_GROUPS = ['Gentle', 'Extensions', 'Skills', 'Prompts'];
+export const COMMAND_CAP = 8;
+
+export function commandGroup(command) {
+  if (command?.source === 'skill') return 'Skills';
+  if (command?.source === 'prompt') return 'Prompts';
+  if (command?.source === 'builtin') return 'Gentle';
+  if (command?.source === 'extension') return /^gentle[:_]/.test(command.name || '') ? 'Gentle' : 'Extensions';
+  return 'Extensions';
+}
+
+export function commandItems(commands) {
+  return (Array.isArray(commands) ? commands : [])
+    .filter((command) => command && typeof command.name === 'string')
+    .map((command) => {
+      const group = commandGroup(command);
+      const label = group === 'Skills' ? command.name.replace(/^skill:/, '') : command.name;
+      return {
+        group,
+        label,
+        lower: label.toLowerCase(),
+        insert: `/${command.name} `,
+        desc: typeof command.description === 'string' ? command.description : '',
+      };
+    });
+}
+
+export function commandScore(item, query) {
+  const q = String(query || '').toLowerCase();
+  if (!q) return 0;
+  const lower = item.lower ?? String(item.label || '').toLowerCase();
+  if (lower.startsWith(q)) return 0;
+  const at = lower.indexOf(q);
+  if (at >= 0) {
+    const before = lower[at - 1];
+    return before === ':' || before === '_' || before === '.' || before === '-' ? 1 : 2;
+  }
+  let pos = 0;
+  for (const ch of q) {
+    pos = lower.indexOf(ch, pos);
+    if (pos < 0) return -1;
+    pos += 1;
+  }
+  return 3;
+}
+
+export function commandHighlight(label, query) {
+  const text = String(label ?? '');
+  const q = String(query || '').toLowerCase();
+  if (!q) return text ? [{ text, match: false }] : [];
+  const parts = [];
+  const push = (value, match) => {
+    if (!value) return;
+    const last = parts[parts.length - 1];
+    if (last && last.match === match) last.text += value;
+    else parts.push({ text: value, match });
+  };
+  const at = text.toLowerCase().indexOf(q);
+  if (at >= 0) {
+    push(text.slice(0, at), false);
+    push(text.slice(at, at + q.length), true);
+    push(text.slice(at + q.length), false);
+    return parts;
+  }
+  let pos = 0;
+  for (const ch of text) {
+    if (pos < q.length && ch.toLowerCase() === q[pos]) {
+      push(ch, true);
+      pos += 1;
+    } else push(ch, false);
+  }
+  return parts;
+}
+
+export function commandSearch(items, query = '', { filter = 'all', expanded = new Set(), cap = COMMAND_CAP } = {}) {
+  const q = String(query || '').toLowerCase();
+  const scored = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const score = commandScore(item, q);
+    if (score >= 0) scored.push({ item, score });
+  }
+  const best = scored.reduce((low, row) => Math.min(low, row.score), 9);
+  const limit = best <= 1 ? 1 : best;
+  const kept = scored.filter((row) => row.score <= limit);
+  const counts = { all: kept.length };
+  for (const group of COMMAND_GROUPS) counts[group] = kept.filter((row) => row.item.group === group).length;
+  const tabs = [
+    { id: 'all', count: counts.all },
+    ...COMMAND_GROUPS.filter((group) => counts[group] > 0).map((group) => ({ id: group, count: counts[group] })),
+  ];
+  const active = filter !== 'all' && counts[filter] > 0 ? filter : 'all';
+  const inFilter = kept
+    .filter((row) => active === 'all' || row.item.group === active)
+    .sort((a, b) => a.score - b.score || a.item.label.localeCompare(b.item.label));
+  const present = COMMAND_GROUPS.filter((group) => inFilter.some((row) => row.item.group === group));
+  const order = q
+    ? [...present].sort((a, b) => {
+      const rowsOf = (group) => inFilter.filter((row) => row.item.group === group);
+      const bestOf = (rows) => Math.min(...rows.map((row) => row.score));
+      return bestOf(rowsOf(a)) - bestOf(rowsOf(b)) || rowsOf(b).length - rowsOf(a).length || COMMAND_GROUPS.indexOf(a) - COMMAND_GROUPS.indexOf(b);
+    })
+    : present;
+  const sections = [];
+  const rows = [];
+  for (const group of order) {
+    const all = inFilter.filter((row) => row.item.group === group).map((row) => row.item);
+    if (!all.length) continue;
+    const shown = expanded.has(group) ? all : all.slice(0, cap);
+    rows.push(...shown);
+    sections.push({ group, items: all, shown, more: all.length - shown.length });
+  }
+  return {
+    query: q,
+    counts,
+    tabs,
+    filter: active,
+    order,
+    sections,
+    rows,
+    matches: rows.length,
+    empty: rows.length === 0,
+  };
+}
+
+export function slashToken(value, caret = String(value || '').length) {
+  const text = String(value ?? '');
+  const at = Math.max(0, Math.min(text.length, caret ?? text.length));
+  const match = /(^|\s)\/([\w:.\-]*)$/.exec(text.slice(0, at));
+  if (!match) return null;
+  return { q: match[2], start: at - match[2].length - 1, end: at };
+}
+
 // ---------------------------------------------------------------------------
 // Host connection: the machines and their sessions
 
@@ -4688,6 +4821,38 @@ export function conversation(machineId, sessionId) {
     return desktop(machineId, sessionId, method, params);
   };
 
+  const builtins = [
+    { name: 'reload', source: 'builtin', description: ui('commands_builtin_reload') },
+    { name: 'resume', source: 'builtin', description: ui('commands_builtin_resume') },
+  ];
+  function slashItemsFrom(list) {
+    const items = commandItems([...builtins, ...list]);
+    return items.filter((item, at) => items.findIndex((other) => other.insert === item.insert) === at);
+  }
+  let slashCommands = null;
+  let slashItems = [];
+  let commandsAsked = null;
+  async function readCommands() {
+    commandsAsked ??= (async () => {
+      try {
+        const list = (await command({ type: 'get_commands' }))?.data?.commands;
+        if (Array.isArray(list)) {
+          slashCommands = list;
+          slashItems = slashItemsFrom(list);
+        }
+      } catch { /* keep the last list */ }
+      commandsAsked = null;
+      if (!left && slashCommands !== null && (!slashPop.hidden || document.activeElement === input)) updateSlash();
+      return slashCommands;
+    })();
+    return commandsAsked;
+  }
+  function refreshCommands() {
+    slashCommands = null;
+    slashItems = [];
+    return readCommands();
+  }
+
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
@@ -4706,15 +4871,13 @@ export function conversation(machineId, sessionId) {
   const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
   const queued = h('section', { class: 'queued', 'aria-label': ui('queue_label') });
-  const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
-    grow();
-    drawAct();
-  }, onpaste: paste, onkeydown: (e) => {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      send();
-    }
-  } });
+  const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off',
+    role: 'combobox', 'aria-autocomplete': 'list', 'aria-haspopup': 'listbox',
+    'aria-expanded': 'false', 'aria-controls': 'spop-list', oninput: () => {
+      grow();
+      drawAct();
+      updateSlash();
+    }, onpaste: paste, onkeydown: slashKeys, onblur: () => closeSlash() });
   const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
     attach([...e.target.files]);
     e.target.value = '';
@@ -4732,11 +4895,242 @@ export function conversation(machineId, sessionId) {
     }
   } }, icon('up'));
   const sendError = h('p', { class: 'err', role: 'alert' });
+  const box = h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
+    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), chips, more, act));
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
-  } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
-    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), chips, more, act)), sendError, picker);
+  } }, thumbs, box, sendError, picker);
+
+  let slashQuery = null;
+  let slashSelected = 0;
+  let slashFilter = 'all';
+  const slashExpanded = new Set();
+  let slashMatches = [];
+  let slashSegTabs = [];
+  const slashSegInd = h('span', { class: 'spop-segind', 'aria-hidden': 'true' });
+  const slashSeg = h('div', { class: 'spop-seg', role: 'tablist', 'aria-label': ui('commands_filter') }, slashSegInd);
+  const slashList = h('div', { class: 'spop-list', id: 'spop-list' });
+  const slashPop = h('div', { class: 'spop', role: 'group', 'aria-label': ui('commands_panel'), hidden: true },
+    h('div', { class: 'spop-segwrap' }, slashSeg), slashList,
+    h('div', { class: 'spop-foot', 'aria-hidden': 'true' },
+      h('span', {}, h('b', {}, '↑↓'), ' ', ui('commands_hint_navigate')),
+      h('span', {}, h('b', {}, '⇥'), ' ', ui('commands_hint_complete')),
+      h('span', {}, h('b', {}, 'esc'), ' ', ui('commands_hint_close'))));
+  const slashLive = h('p', { class: 'sr', id: 'spop-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+  form.append(slashPop, slashLive);
+  slashPop.addEventListener('mousedown', (e) => e.preventDefault());
+
+  function selectSlashTab(id) {
+    if (slashFilter === id) return;
+    slashFilter = id;
+    slashSelected = 0;
+    drawSlashList(true);
+    slashList.scrollTop = 0;
+  }
+  slashSeg.addEventListener('keydown', (e) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step || !slashSegTabs.length) return;
+    e.preventDefault?.();
+    const at = Math.max(0, slashSegTabs.findIndex((entry) => entry.id === slashFilter));
+    const entry = slashSegTabs[(at + step + slashSegTabs.length) % slashSegTabs.length];
+    entry.el.focus?.();
+    selectSlashTab(entry.id);
+  });
+
+  function slashGroupLabel(group) {
+    return {
+      Gentle: ui('commands_group_gentle'),
+      Extensions: ui('commands_group_extensions'),
+      Skills: ui('commands_group_skills'),
+      Prompts: ui('commands_group_prompts'),
+    }[group] || group;
+  }
+
+  function slashTabLabel(id) {
+    if (id === 'all') return ui('commands_all');
+    if (id === 'Extensions') return ui('commands_tab_ext');
+    return slashGroupLabel(id);
+  }
+
+  function placeSlashIndicator(animate) {
+    const tab = slashSegTabs.find((entry) => entry.id === slashFilter) || slashSegTabs[0];
+    if (!tab) return;
+    slashSegInd.classList.toggle('anim', Boolean(animate));
+    slashSegInd.style.width = `${tab.el.offsetWidth}px`;
+    slashSegInd.style.transform = `translateX(${tab.el.offsetLeft}px)`;
+  }
+
+  function drawSlashSeg(view, animate) {
+    const tabs = view.tabs;
+    const same = slashSegTabs.length === tabs.length && slashSegTabs.every((entry, i) => entry.id === tabs[i].id);
+    if (same) {
+      slashSegTabs.forEach((entry, i) => {
+        entry.countEl.textContent = String(tabs[i].count);
+        entry.el.setAttribute('aria-selected', String(entry.id === slashFilter));
+        entry.el.setAttribute('tabindex', entry.id === slashFilter ? '0' : '-1');
+      });
+      placeSlashIndicator(animate);
+      return;
+    }
+    for (const old of [...slashSeg.querySelectorAll('.spop-tab')]) old.remove();
+    slashSegTabs = tabs.map((tab) => {
+      const countEl = h('span', { class: 'n' }, String(tab.count));
+      const selected = tab.id === slashFilter;
+      const el = h('button', {
+        type: 'button', class: 'spop-tab', role: 'tab', 'aria-controls': 'spop-list',
+        'aria-selected': String(selected), tabindex: selected ? '0' : '-1',
+        onclick: (e) => { e.preventDefault?.(); selectSlashTab(tab.id); },
+      }, h('span', {}, slashTabLabel(tab.id), countEl));
+      slashSeg.append(el);
+      return { id: tab.id, el, countEl };
+    });
+    placeSlashIndicator(animate);
+  }
+
+  function drawSlashList(animate = false) {
+    if (!slashQuery) return;
+    const view = commandSearch(slashItems, slashQuery.q, { filter: slashFilter, expanded: slashExpanded });
+    slashFilter = view.filter;
+    drawSlashSeg(view, animate);
+    if (slashSelected >= view.matches) slashSelected = 0;
+    const parts = [];
+    const rows = [];
+    for (const [groupAt, section] of view.sections.entries()) {
+      const headId = `spop-grp-${groupAt}`;
+      const shown = [];
+      for (const item of section.shown) {
+        const index = rows.length;
+        rows.push(item);
+        const name = h('span', { class: 'spop-name' },
+          ...commandHighlight(item.label, view.query).map((part) => (part.match ? h('b', {}, part.text) : part.text)));
+        shown.push(h('button', {
+          type: 'button', class: `spop-row${index === slashSelected ? ' sel' : ''}`, id: `spop-opt-${index}`,
+          role: 'option', 'aria-selected': String(index === slashSelected),
+          onclick: () => completeSlash(item),
+        }, name, h('span', { class: 'spop-desc' }, item.desc)));
+      }
+      parts.push(h('div', { class: 'spop-sec' },
+        h('div', { class: 'spop-group', id: headId }, slashGroupLabel(section.group)),
+        h('div', { class: 'spop-opts', role: 'listbox', 'aria-labelledby': headId }, shown),
+        section.more > 0
+          ? h('button', { type: 'button', class: 'spop-showall', onclick: () => { slashExpanded.add(section.group); drawSlashList(false); } },
+            ui('commands_show_all', { n: section.items.length }))
+          : null));
+    }
+    slashMatches = rows;
+    if (!rows.length) parts.push(h('p', { class: 'spop-empty' }, ui('commands_nothing', { q: view.query }), h('span', {}, ui('commands_try_fewer'))));
+    slashList.replaceChildren(...parts);
+    slashList.querySelector('.spop-row.sel')?.scrollIntoView({ block: 'nearest' });
+    if (slashPop.hidden) return;
+    if (slashMatches.length) input.setAttribute('aria-activedescendant', `spop-opt-${slashSelected}`);
+    else input.removeAttribute('aria-activedescendant');
+    const said = slashMatches.length
+      ? (view.counts.all === slashMatches.length
+        ? ui(slashMatches.length === 1 ? 'commands_result' : 'commands_results', { n: slashMatches.length })
+        : ui('commands_results_of', { shown: slashMatches.length, total: view.counts.all }))
+      : ui('commands_nothing', { q: view.query });
+    if (slashLive.textContent !== said) slashLive.textContent = said;
+  }
+
+  function placeSlash() {
+    const anchor = form.getBoundingClientRect().top;
+    const field = box.getBoundingClientRect();
+    const height = globalThis.window?.innerHeight || globalThis.innerHeight || 0;
+    slashPop.style.left = `${Math.max(8, field.left)}px`;
+    slashPop.style.width = `${field.width}px`;
+    slashPop.style.bottom = `${Math.max(8, height - anchor + 8)}px`;
+    slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, anchor - 68))}px`;
+  }
+
+  function openSlash() {
+    placeSlash();
+    if (slashPop.hidden) {
+      slashPop.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+    }
+    drawSlashList(false);
+  }
+
+  function closeSlash() {
+    slashQuery = null;
+    if (slashPop.hidden) return;
+    slashPop.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+
+  function updateSlash() {
+    const next = slashToken(input.value, input.selectionStart ?? input.value.length);
+    if (!next) {
+      closeSlash();
+      return;
+    }
+    if (!slashQuery || slashQuery.q !== next.q) {
+      slashSelected = 0;
+      slashFilter = 'all';
+      slashExpanded.clear();
+      slashList.scrollTop = 0;
+    }
+    slashQuery = next;
+    if (slashCommands === null) {
+      readCommands();
+      return;
+    }
+    openSlash();
+  }
+
+  function completeSlash(item) {
+    if (!item || !slashQuery) return;
+    const { start, end } = slashQuery;
+    input.value = input.value.slice(0, start) + item.insert + input.value.slice(end);
+    input.setSelectionRange(start + item.insert.length, start + item.insert.length);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    closeSlash();
+    input.focus();
+  }
+
+  function moveSlash(delta) {
+    if (slashPop.hidden || !slashMatches.length) return;
+    slashSelected = ((slashSelected + delta) % slashMatches.length + slashMatches.length) % slashMatches.length;
+    drawSlashList(false);
+  }
+
+  function slashKeys(e) {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      send();
+      return;
+    }
+    if (slashPop.hidden) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSlash();
+      return;
+    }
+    if (!slashMatches.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveSlash(e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Tab' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      completeSlash(slashMatches[slashSelected]);
+    } else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      completeSlash(slashMatches[slashSelected]);
+    }
+  }
+
+  const slashResize = () => {
+    if (slashPop.hidden) return;
+    placeSlash();
+    placeSlashIndicator(false);
+  };
+  globalThis.window?.addEventListener?.('resize', slashResize);
+  globalThis.visualViewport?.addEventListener?.('resize', slashResize);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
@@ -5304,6 +5698,7 @@ export function conversation(machineId, sessionId) {
       sendError.textContent = ui('files_limit', { name: files.at(-1).name });
       return;
     }
+    closeSlash();
     c.sending = true;
     c.sendingText = text;
     sendError.textContent = '';
@@ -5476,7 +5871,10 @@ export function conversation(machineId, sessionId) {
 
   // Clear the composer of the command it ran, unless it was edited since.
   function ran(name) {
-    if (input.value.trim() === name) input.value = '';
+    if (input.value.trim() === name) {
+      input.value = '';
+      closeSlash();
+    }
     grow();
   }
 
@@ -5496,6 +5894,7 @@ export function conversation(machineId, sessionId) {
       await request('api/restart', { machine: machineId, session: sessionId });
       ran('/reload');
       live.reopen();
+      refreshCommands();
     } catch (error) {
       sendError.textContent = ui('reload_failed', { error: error.message });
     }
@@ -5530,6 +5929,7 @@ export function conversation(machineId, sessionId) {
       c.stick = true;
       schedule();
       live.reopen();
+      refreshCommands();
     };
 
     async function choose(entry, button) {
@@ -6316,6 +6716,9 @@ export function conversation(machineId, sessionId) {
     drawBar,
     leave() {
       left = true;
+      closeSlash();
+      globalThis.window?.removeEventListener?.('resize', slashResize);
+      globalThis.visualViewport?.removeEventListener?.('resize', slashResize);
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
       found();
