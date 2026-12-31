@@ -2313,19 +2313,53 @@ fn login_path(source: &str) -> Option<OsString> {
     path
 }
 
+/// Variables of the login shell, by name.
+type LoginVars = Vec<(&'static str, String)>;
+
+/// The script that prints them, and how its output reads.
+type LoginVarsRead = (String, fn(&str) -> LoginVars);
+
+/// How the login shell read also reads variables ([`read_login_vars`]).
+static LOGIN_VARS_READ: Mutex<Option<LoginVarsRead>> = Mutex::new(None);
+
+/// What the last login shell read that answered found. In memory only: a
+/// proxy's address may hold a password.
+static LOGIN_VARS: Mutex<LoginVars> = Mutex::new(Vec::new());
+
+/// Have the run of the login shell that reads its PATH also run `script`
+/// (`sh`), whose output `parse` reads as variables, for [`login_vars`]
+/// (`gentle_core::backend::login_vars_script` and `parse_login_vars`). Set
+/// before first use.
+pub fn read_login_vars(script: String, parse: fn(&str) -> LoginVars) {
+    *LOGIN_VARS_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((script, parse));
+}
+
+/// The variables the login shell exports, as read with its PATH; none
+/// unless [`read_login_vars`] asked for them. Never log their values.
+pub fn login_vars() -> LoginVars {
+    // Read first, if nothing needed the PATH yet.
+    let _ = base_path();
+    LOGIN_VARS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn login_shell_path(shell: &str) -> Option<OsString> {
     const START: &str = "__GENTLE_PATH_START__";
     const END: &str = "__GENTLE_PATH_END__";
     // Interactive login so rc files that set up nvm/fnm/mise run; markers fence
     // the value from anything those files print.
+    let mut script = format!("printf '{START}%s{END}' \"$PATH\"");
     let mut command = crate::command(shell);
+    let vars = LOGIN_VARS_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some((print, _)) = &vars {
+        // Through `sh`, so any login shell will do (fish too).
+        script.push_str("; /bin/sh -c \"$GENTLE_LOGIN_VARS\"");
+        command.env("GENTLE_LOGIN_VARS", print);
+    }
     command
-        .args([
-            "-l",
-            "-i",
-            "-c",
-            &format!("printf '{START}%s{END}' \"$PATH\""),
-        ])
+        .args(["-l", "-i", "-c", &script])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     // Its own session, so a run past the deadline is killed with what its rc
@@ -2347,6 +2381,9 @@ fn login_shell_path(shell: &str) -> Option<OsString> {
     let (_, out) = output_within(&mut command, LOGIN_PATH_TIMEOUT)?;
     let start = out.find(START)? + START.len();
     let end = out[start..].find(END)? + start;
+    if let Some((_, parse)) = vars {
+        *LOGIN_VARS.lock().unwrap_or_else(|e| e.into_inner()) = parse(&out);
+    }
     Some(OsString::from(&out[start..end]))
 }
 

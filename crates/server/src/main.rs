@@ -165,6 +165,7 @@ fn run(command: &str) -> anyhow::Result<()> {
         "run" => {
             service::drop_forwarded_agent();
             service::use_installed_path();
+            host::use_login_vars_in_wsl();
             host::serve(&paths, &options()?)
         }
         "start" => service::start(&paths, &options()?).map(|started| {
