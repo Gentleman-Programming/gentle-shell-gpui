@@ -202,10 +202,13 @@ impl Workspace {
                 return (None, space.map(|space| all_sessions::space_site(space).id));
             }
             SavedRecipient::NewOn { machine } => return (None, Some(machine.clone())),
-            SavedRecipient::Session { machine, session } => Some(SessionKey::Detached {
-                machine: machine.clone(),
-                session: session.clone(),
-            }),
+            SavedRecipient::Session { machine, session } => {
+                let tab = self.saved_tab_with(machine, session);
+                Some(tab.unwrap_or_else(|| SessionKey::Detached {
+                    machine: machine.clone(),
+                    session: session.clone(),
+                }))
+            }
             SavedRecipient::Tab {
                 workspace,
                 tab,
@@ -227,6 +230,21 @@ impl Workspace {
             leaf: 0,
         };
         (Some(key.unwrap_or_else(|| gone(self))), None)
+    }
+
+    /// The tab not built yet that has `session` of `machine`: no tab had it
+    /// when it was saved as its recipient, and one did later.
+    fn saved_tab_with(&self, machine: &str, session: &str) -> Option<SessionKey> {
+        if machine != THIS_MACHINE {
+            return None;
+        }
+        let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        tabs.find_map(|tab| {
+            let panes = tab.state.unbuilt()?.layout.leaves();
+            let mut panes = panes.into_iter();
+            let leaf = panes.position(|pane| pane.served.as_deref() == Some(session))?;
+            Some(SessionKey::Saved { tab: tab.id, leaf })
+        })
     }
 
     /// Show the Command center, or go back from it to the tab the user came
