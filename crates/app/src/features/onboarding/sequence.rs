@@ -53,7 +53,8 @@ impl OnboardingView {
             ));
         };
         let required: Vec<&Check> = checks.iter().filter(|c| c.need == Need::Required).collect();
-        let extras: Vec<&Check> = checks.iter().filter(|c| c.need != Need::Required).collect();
+        let of = |need| -> Vec<&Check> { checks.iter().filter(|c| c.need == need).collect() };
+        let (extras, optional) = (of(Need::Recommended), of(Need::Optional));
         let done = required.iter().filter(|c| is_ok(c)).count();
         // The next step to do: signing in can wait, so it never holds the
         // highlight.
@@ -81,7 +82,11 @@ impl OnboardingView {
                 ),
             )
             .when(!extras.is_empty(), |d| {
-                d.child(self.render_extras(&extras, steps, cx))
+                d.child(self.render_extras("onboarding.sequence.extras", &extras, steps, cx))
+            })
+            .when(!optional.is_empty(), |d| {
+                let after = steps + extras.len();
+                d.child(self.render_extras("onboarding.group.optional", &optional, after, cx))
             })
     }
 
@@ -243,10 +248,16 @@ impl OnboardingView {
         .into_any_element()
     }
 
-    /// Recommended and optional checks: compact rows under the steps.
-    fn render_extras(&self, extras: &[&Check], after: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Recommended or optional checks: compact rows under the steps.
+    fn render_extras(
+        &self,
+        group: &'static str,
+        extras: &[&Check],
+        after: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // Read before the row closure holds `cx`: the rows ask for it too.
-        let label = language::text(cx, "onboarding.sequence.extras");
+        let label = language::text(cx, group);
         let rows = extras.iter().enumerate().map(|(i, check)| {
             let index = after + i;
             let step = self.step_of(check, false);
@@ -318,7 +329,7 @@ impl OnboardingView {
                 .children(self.render_log(check, LOG_LINES, cx))
         });
         ui::appear_after(
-            "sequence-extras",
+            group,
             self.entrance + STEP_GAP * (after as u32 + 1),
             12.,
             v_flex()

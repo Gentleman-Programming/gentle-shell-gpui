@@ -1,0 +1,667 @@
+//! ♪ with an external player as its source: the saved choice (the `music`
+//! key of the app's `settings.json`), the connection while it is chosen and
+//! what the player says. The protocol and the state are
+//! `gentle_core::external_player`; the socket is [`super::external`].
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gentle_core::external_player::{
+    Control, Found, Message, PlayerSnapshot, SETTINGS_KEY, Search, Searching, Settings, Source,
+    StartFailure, Track, UrlError, connect_url,
+};
+use gpui_kit::*;
+
+use super::{Music, MusicChanged, VOLUME_SETTLE, covers, external, start};
+use crate::shared::{language, themes};
+
+/// The chosen source, shared by every window.
+pub struct Chosen(Settings);
+
+impl Global for Chosen {}
+
+fn load() -> Settings {
+    let value = themes::store_path().and_then(|path| themes::read_key(&path, SETTINGS_KEY));
+    Settings::from_json(value.as_ref())
+}
+
+pub fn settings(cx: &App) -> Settings {
+    cx.try_global::<Chosen>()
+        .map_or_else(load, |chosen| chosen.0.clone())
+}
+
+/// Save the choice; every window's ♪ follows it.
+pub fn set_settings(settings: Settings, cx: &mut App) {
+    // Before writing: without a saved choice in memory, this reads the file.
+    let old = self::settings(cx);
+    if let Some(path) = themes::store_path()
+        && let Err(error) = themes::write_key(&path, SETTINGS_KEY, settings.to_json())
+    {
+        eprintln!("gentle-shell-gpui: could not save the music source: {error}");
+    }
+    if old.start_command != settings.start_command {
+        start::forget(cx);
+    }
+    if old.url != settings.url {
+        start::unheard(cx);
+    }
+    cx.set_global(Chosen(settings));
+}
+
+/// The queue's covers fetched at most, the ones nearest the current piece.
+const QUEUE_COVERS: usize = 100;
+
+/// Why there is no connection.
+#[derive(Clone, Debug, PartialEq)]
+enum Problem {
+    Address(UrlError),
+    Unreachable,
+    Refused(String),
+}
+
+/// The catalog key that says why an address is refused.
+pub fn address_problem(error: UrlError) -> &'static str {
+    match error {
+        UrlError::NotWebSocket => "music.external.problem.not_websocket",
+        UrlError::Invalid => "music.external.problem.invalid_address",
+        UrlError::NotLoopback => "music.external.problem.not_loopback",
+    }
+}
+
+pub(super) struct Remote {
+    settings: Settings,
+    /// `None`: the address can't be used.
+    client: Option<external::Client>,
+    snapshot: PlayerSnapshot,
+    connected: bool,
+    problem: Option<Problem>,
+    /// The player's last reported failure.
+    failure: Option<String>,
+    covers: covers::Covers,
+    search: Search,
+    /// The found songs added to the queue since the search.
+    added: HashSet<String>,
+    /// Ends a search nobody answers.
+    search_timeout: Task<()>,
+    _events: Task<()>,
+}
+
+impl Remote {
+    pub(super) fn connected(&self) -> bool {
+        self.connected
+    }
+
+    pub(super) fn playing(&self) -> bool {
+        self.connected && self.snapshot.playing
+    }
+
+    pub(super) fn track(&self) -> Option<&Track> {
+        self.snapshot.track.as_ref()
+    }
+
+    pub(super) fn snapshot(&self) -> &PlayerSnapshot {
+        &self.snapshot
+    }
+
+    /// A cover already on disk.
+    pub(super) fn cover(&self, url: Option<&str>) -> Option<Arc<Path>> {
+        self.covers.get(url)
+    }
+
+    pub(super) fn searching(&self) -> Searching<'_> {
+        self.search.view()
+    }
+
+    /// Ask for `query`'s songs; the search's number, `None` for a blank one.
+    pub(super) fn search(&mut self, query: &str) -> Option<u64> {
+        let (run, request) = self.search.begin(query)?;
+        self.added.clear();
+        self.send(request);
+        Some(run)
+    }
+
+    pub(super) fn wait_for_search(&mut self, timeout: Task<()>) {
+        self.search_timeout = timeout;
+    }
+
+    pub(super) fn search_expired(&mut self, run: u64) -> bool {
+        self.search.expire(run)
+    }
+
+    pub(super) fn close_search(&mut self) {
+        self.search.clear();
+    }
+
+    /// Whether the found song `id` was added to the queue.
+    pub(super) fn added(&self, id: &str) -> bool {
+        self.added.contains(id)
+    }
+
+    /// The result at `index`, if it is still the song `id`.
+    fn found(&self, index: usize, id: &str) -> Option<Found> {
+        let Searching::Results(found) = self.search.view() else {
+            return None;
+        };
+        found.get(index).filter(|f| f.track.id == id).cloned()
+    }
+
+    pub(super) fn play_result(&mut self, index: usize, id: &str) {
+        if let Some(found) = self.found(index, id)
+            && let Some(control) = self.snapshot.play_now(&found, Instant::now())
+        {
+            self.send(control);
+        }
+    }
+
+    pub(super) fn add_result(&mut self, index: usize, id: &str) {
+        if let Some(found) = self.found(index, id) {
+            // `None`: already on its way, so it counts as added too.
+            if let Some(control) = self.snapshot.add(&found, Instant::now()) {
+                self.send(control);
+            }
+            self.added.insert(found.track.id);
+        }
+    }
+
+    /// The start command is running and the player hasn't answered yet.
+    pub(super) fn starting(&self, cx: &App) -> bool {
+        !self.connected
+            && self.client.is_some()
+            && cx
+                .try_global::<start::Starting>()
+                .is_some_and(|starting| starting.0.running())
+    }
+
+    /// What went wrong, to show under the controls.
+    pub(super) fn note(&self, cx: &App) -> Option<String> {
+        if self.starting(cx) {
+            return None;
+        }
+        // A start that failed says more than "can't reach".
+        if let Some(Problem::Unreachable) = &self.problem
+            && let Some(failure) = cx
+                .try_global::<start::Starting>()
+                .and_then(|starting| starting.0.failure())
+        {
+            let (key, detail) = match failure {
+                StartFailure::Exit(code) => ("music.external.problem.start_exit", code.to_string()),
+                StartFailure::Other(error) => {
+                    ("music.external.problem.start_failed", error.clone())
+                }
+            };
+            return Some(format!("{} {detail}", language::text(cx, key)));
+        }
+        match &self.problem {
+            Some(Problem::Address(error)) => Some(language::text(cx, address_problem(*error))),
+            Some(Problem::Unreachable) => Some(format!(
+                "{} {}",
+                language::text(cx, "music.external.problem.unreachable"),
+                self.settings.url
+            )),
+            Some(Problem::Refused(reason)) => Some(format!(
+                "{} {reason}",
+                language::text(cx, "music.external.problem.refused")
+            )),
+            None => self.failure.clone().or_else(|| self.snapshot.error.clone()),
+        }
+    }
+
+    fn send(&self, control: Control) {
+        if let Some(client) = &self.client {
+            client.send(control);
+        }
+    }
+
+    /// The connection is gone; `true` when that is news.
+    fn lose(&mut self, problem: Problem) -> bool {
+        let news = self.connected || self.problem.as_ref() != Some(&problem);
+        self.connected = false;
+        self.snapshot = PlayerSnapshot::default();
+        self.failure = None;
+        self.search = Search::default();
+        self.added.clear();
+        self.search_timeout = Task::ready(());
+        self.problem = Some(problem);
+        news
+    }
+}
+
+impl Music {
+    /// Connect to the external player, or drop the connection, as chosen.
+    pub(super) fn follow_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_global::<Chosen>() {
+            cx.set_global(Chosen(load()));
+        }
+        let settings = settings(cx);
+        if settings.source != Source::External {
+            if self.external.take().is_none() {
+                return;
+            }
+        } else if self
+            .external
+            .as_ref()
+            .is_some_and(|external| external.settings == settings)
+        {
+            return;
+        } else {
+            self.external = Some(connect(settings, window, cx));
+        }
+        cx.emit(MusicChanged);
+        cx.notify();
+    }
+
+    /// The popover opens: try again now, run the start command if the
+    /// player isn't there, and show the player's volume.
+    pub(super) fn open_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(external) = &self.external else {
+            return;
+        };
+        // Nothing starts for an address that can't be used.
+        if let Some(client) = &external.client {
+            if !external.connected {
+                client.retry();
+            }
+            let refused = matches!(external.problem, Some(Problem::Refused(_)));
+            start::open(
+                &external.settings.start_command,
+                external.connected,
+                refused,
+                cx,
+            );
+        }
+        self.show_external_volume(window, cx);
+        self.seeking = None;
+        self.show_external_progress(window, cx);
+        self.show_current_in_queue();
+        self.fetch_covers(cx);
+    }
+
+    /// The start command began or ended: once it has, don't wait out the
+    /// reconnection pause.
+    pub(super) fn follow_start(&mut self, cx: &mut Context<Self>) {
+        let Some(external) = &self.external else {
+            return;
+        };
+        if !external.connected
+            && !external.starting(cx)
+            && let Some(client) = &external.client
+        {
+            client.retry();
+        }
+        cx.notify();
+    }
+
+    fn show_external_volume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(volume) = self.external.as_ref().and_then(|e| e.snapshot.volume) else {
+            return;
+        };
+        let settling = self
+            .volume_touched
+            .is_some_and(|at| at.elapsed() < VOLUME_SETTLE);
+        if !self.sliding && !settling {
+            let volume = volume as f32;
+            self.volume
+                .update(cx, |s, cx| s.set_value(volume, window, cx));
+        }
+    }
+
+    fn show_external_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(external) = &self.external else {
+            return;
+        };
+        let (elapsed, duration) = external.snapshot.clock();
+        if self.seeking.is_none() && duration > 0 {
+            self.seek.update(cx, |s, cx| {
+                s.set_max(duration as f32, window, cx);
+                s.set_value(elapsed as f32, window, cx);
+            });
+        }
+    }
+
+    fn show_current_in_queue(&self) {
+        if let Some(external) = &self.external {
+            self.queue_scroll
+                .scroll_to_item(external.snapshot.position, ScrollStrategy::Top);
+        }
+    }
+
+    /// Fetch the covers ♪ shows, while it is open.
+    pub(super) fn fetch_covers(&mut self, cx: &mut Context<Self>) {
+        if !self.watching {
+            return;
+        }
+        let Some(external) = &mut self.external else {
+            return;
+        };
+        let now = Instant::now();
+        external
+            .covers
+            .want(external.snapshot.covers(QUEUE_COVERS), now);
+        // What is searched for is looked at first.
+        if let Searching::Results(found) = external.search.view() {
+            let found = found.iter().filter_map(|f| f.track.thumbnail.as_deref());
+            external.covers.want(found, now);
+        }
+        while let Some(url) = external.covers.next() {
+            cx.spawn(async move |this, cx| {
+                let job = url.clone();
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move { covers::fetch(&job) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(external) = &mut this.external {
+                        // A new connection has its own, and never asked.
+                        if external.covers.asked(&url) {
+                            let retry = external.covers.done(url, fetched, Instant::now());
+                            if let Some(wait) = retry {
+                                this.fetch_covers_after(wait, cx);
+                            }
+                            this.fetch_covers(cx);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// A failed cover is wanted again once its pause is over.
+    fn fetch_covers_after(&self, wait: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.fetch_covers(cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn external_seek(&mut self, seconds: f32) {
+        if let Some(external) = &mut self.external
+            && let Some(control) = external.snapshot.seek(f64::from(seconds))
+        {
+            external.send(control);
+        }
+    }
+
+    pub(super) fn external_play_at(&mut self, index: usize, id: &str) {
+        if let Some(external) = &self.external
+            && let Some(control) = external.snapshot.play_at(index, id)
+        {
+            external.send(control);
+        }
+    }
+
+    pub(super) fn external_remove_at(&mut self, index: usize, id: &str) {
+        if let Some(external) = &self.external
+            && let Some(control) = external.snapshot.remove_at(index, id)
+        {
+            external.send(control);
+        }
+    }
+
+    fn on_external(&mut self, event: external::Event, window: &mut Window, cx: &mut Context<Self>) {
+        let was_playing = self.playing();
+        let Some(external) = &mut self.external else {
+            return;
+        };
+        let mut volume = false;
+        let before = (external.snapshot.clock(), external.snapshot.position);
+        let changed = match event {
+            external::Event::Connected => {
+                external.connected = true;
+                external.problem = None;
+                start::answered(cx);
+                true
+            }
+            external::Event::Message(Message::State(update)) => {
+                start::heard(cx);
+                volume = update.volume.is_some();
+                if update.track.is_some() {
+                    self.seeking = None;
+                    external.failure = None;
+                }
+                let queued = update.queue.is_some();
+                let changed = external.snapshot.apply(update);
+                if queued {
+                    for control in external.snapshot.finish_play_now(Instant::now()) {
+                        external.send(control);
+                    }
+                }
+                changed
+            }
+            external::Event::Message(Message::Results(found)) => external.search.answer(found),
+            external::Event::Message(Message::Error(error) | Message::Refused(error)) => {
+                external.failure = Some(error);
+                true
+            }
+            external::Event::Unreachable => {
+                if external.connected {
+                    start::lost(cx);
+                }
+                external.lose(Problem::Unreachable)
+            }
+            external::Event::Refused(reason) => {
+                start::answered(cx);
+                external.lose(Problem::Refused(reason))
+            }
+        };
+        if volume {
+            self.show_external_volume(window, cx);
+        }
+        let Some(external) = &self.external else {
+            return;
+        };
+        // The progress is shown only while ♪ is open.
+        let ticked = self.watching && external.snapshot.clock() != before.0;
+        if external.snapshot.position != before.1 {
+            self.show_current_in_queue();
+        }
+        if ticked {
+            self.show_external_progress(window, cx);
+        }
+        if changed {
+            self.fetch_covers(cx);
+        }
+        if was_playing != self.playing() {
+            cx.emit(MusicChanged);
+        }
+        // Repeated failures to connect are not news.
+        if changed || ticked {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn external_toggle(&mut self) {
+        if let Some(external) = &self.external {
+            external.send(external.snapshot.toggle());
+        }
+    }
+
+    pub(super) fn external_toggle_video(&self) {
+        if let Some(external) = &self.external {
+            external.send(external.snapshot.toggle_video());
+        }
+    }
+
+    pub(super) fn external_next(&mut self) {
+        if let Some(external) = &self.external {
+            external.send(Control::Next);
+        }
+    }
+
+    pub(super) fn external_previous(&mut self) {
+        let Some(external) = &mut self.external else {
+            return;
+        };
+        let control = external.snapshot.previous();
+        let restarts = control == Control::Restart;
+        external.send(control);
+        if restarts {
+            // A second press right away goes to the piece before.
+            external.snapshot.progress = 0.;
+        }
+    }
+
+    pub(super) fn set_external_volume(&mut self, percent: u32) {
+        self.volume_touched = Some(Instant::now());
+        if let Some(external) = &mut self.external
+            && external.snapshot.volume != Some(percent)
+        {
+            external.snapshot.volume = Some(percent);
+            external.send(Control::Volume(percent));
+        }
+    }
+
+    /// `/gentle:music` with an external player: its controls; it has no mood.
+    pub(super) fn run_external_command(&mut self, args: &str, cx: &mut Context<Self>) {
+        let Some(external) = &mut self.external else {
+            return;
+        };
+        external.failure = None;
+        match args {
+            "" | "status" => {}
+            "next" => external.send(Control::Next),
+            "play" => external.send(Control::Resume),
+            "pause" | "stop" => external.send(Control::Pause),
+            _ => external.failure = Some(language::text(cx, "music.external.no_mood")),
+        }
+        cx.notify();
+    }
+}
+
+fn connect(settings: Settings, window: &mut Window, cx: &mut Context<Music>) -> Remote {
+    let (tx, rx) = async_channel::unbounded();
+    let (client, problem) = match connect_url(&settings.url, &settings.token) {
+        Ok(url) => match external::Client::start(url, tx) {
+            Ok(client) => (Some(client), None),
+            Err(_) => (None, Some(Problem::Unreachable)),
+        },
+        Err(error) => (None, Some(Problem::Address(error))),
+    };
+    let events = cx.spawn_in(window, async move |this, cx| {
+        while let Ok(event) = rx.recv().await {
+            if this
+                .update_in(cx, |this, window, cx| this.on_external(event, window, cx))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    Remote {
+        settings,
+        client,
+        snapshot: PlayerSnapshot::default(),
+        connected: false,
+        problem,
+        failure: None,
+        covers: covers::Covers::default(),
+        search: Search::default(),
+        added: HashSet::new(),
+        search_timeout: Task::ready(()),
+        _events: events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chosen, Music, external};
+    use crate::features::music::title_button;
+    use crate::features::workspace::isolate_test_homes;
+    use crate::shared::themes;
+    use gentle_core::external_player::{Settings, Source, parse};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, VisualTestContext, Window, WindowOptions, div, px, size,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// The title bar's end, with the player's button in it, as in the app.
+    struct Bar(Entity<Music>);
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let button = title_button(&self.0, cx);
+            div()
+                .size_full()
+                .flex()
+                .justify_end()
+                .items_start()
+                .children(button)
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+    }
+
+    /// As with gentle-stream: the island never goes past the window, and what
+    /// doesn't fit scrolls.
+    #[gpui::test]
+    fn an_external_player_fits_a_short_window(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::an_external_player_fits_a_short_window",
+        ) {
+            return;
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            themes::init(cx);
+            crate::features::browser::init(cx);
+            cx.set_global(Chosen(Settings {
+                source: Source::External,
+                url: "ws://127.0.0.1:9/ws".into(),
+                ..Settings::default()
+            }));
+        });
+        // As the app opens its windows, so the interface size applies.
+        let made = Arc::new(Mutex::new(None));
+        let make = made.clone();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let music = cx.new(|cx| Music::new(window, cx));
+                *make.lock().unwrap() = Some(music.clone());
+                cx.new(|_| Bar(music))
+            })
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let cx = &mut cx;
+        let music = made.lock().unwrap().take().unwrap();
+        draw(cx);
+        music.update_in(cx, |music, window, cx| {
+            music.set_open(true, window, cx);
+            let queue: Vec<String> = (0..12)
+                .map(|at| format!(r#"{{"videoId":"v{at}","title":"Song {at}"}}"#))
+                .collect();
+            let state = format!(
+                r#"{{"type":"state-update","state":{{"isPlaying":true,"queue":[{}],
+                "queuePosition":0,"currentTrack":{{"videoId":"v0","title":"Song 0"}},
+                "duration":200,"progress":10}}}}"#,
+                queue.join(",")
+            );
+            music.on_external(external::Event::Connected, window, cx);
+            let message = parse(&state).expect("a state");
+            music.on_external(external::Event::Message(message), window, cx);
+        });
+        for scale in [0.8, 1., 1.5] {
+            cx.update(|_, cx| {
+                gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
+            });
+            // The smallest window the app allows.
+            cx.simulate_resize(size(px(720.), px(480.)));
+            draw(cx);
+            let player = cx.debug_bounds("music-player").expect("the player");
+            assert!(player.bottom() <= px(480.), "{scale}: {player:?}");
+        }
+    }
+}

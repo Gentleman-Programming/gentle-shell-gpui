@@ -13,12 +13,14 @@ mod fetch;
 mod gentle;
 pub mod maestro;
 pub mod music;
+pub mod player_tools;
 mod probe;
 mod remote;
 pub mod tower;
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::player_tools::PlayerTool;
 use gpui_kit::App;
 use serde_json::json;
 
@@ -39,12 +41,17 @@ pub enum CheckId {
     Provider,
     Git,
     Engram,
+    /// A tool of the external music player, always on this computer.
+    Tool(PlayerTool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Required,
     Recommended,
+    /// For a feature of the app's own (the music player): never installed
+    /// unasked, never counted as missing.
+    Optional,
 }
 
 /// The text says what was found, or why not.
@@ -58,12 +65,14 @@ pub enum Status {
 
 /// `Auto`: `install` does it unattended. `Terminal`: needs the user (sudo or
 /// an interactive login); run the command in a terminal. `SignIn`: Providers.
+/// `Page`: the user follows the installation page at this address.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fix {
     None,
     Auto,
     Terminal(String),
     SignIn,
+    Page(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -689,6 +698,16 @@ fn meta(id: CheckId) -> (&'static str, &'static str, Need) {
             "setup.check.engram.summary",
             Need::Recommended,
         ),
+        CheckId::Tool(PlayerTool::Mpv) => (
+            "setup.check.mpv.title",
+            "setup.check.mpv.summary",
+            Need::Optional,
+        ),
+        CheckId::Tool(PlayerTool::YtDlp) => (
+            "setup.check.ytdlp.title",
+            "setup.check.ytdlp.summary",
+            Need::Optional,
+        ),
     }
 }
 
@@ -703,9 +722,35 @@ fn check_order(os: &str) -> Vec<CheckId> {
     ids
 }
 
-/// Blocking: probes every dependency relevant to this OS.
+/// A check's row for what was found of it.
+fn row(id: CheckId, status: Status, fix: Fix) -> Check {
+    let (title, summary, need) = meta(id);
+    Check {
+        id,
+        title,
+        summary,
+        need,
+        status,
+        fix,
+        subscription: None,
+    }
+}
+
+/// Blocking: probes every dependency relevant to this OS, then the music
+/// player's tools, which are this computer's wherever agents run.
 pub fn run_checks(words: &Words) -> Vec<Check> {
     apply_toolchain_path();
+    let mut checks = agent_checks(words);
+    checks.extend(
+        player_tools::status(words)
+            .into_iter()
+            .map(|found| row(CheckId::Tool(found.tool), found.status, found.fix)),
+    );
+    checks
+}
+
+/// What agents need, where they run.
+fn agent_checks(words: &Words) -> Vec<Check> {
     let choice = crate::features::backend::saved();
     if choice != gentle_core::backend::Backend::Local {
         return remote::run_checks(&choice, words);
@@ -728,22 +773,17 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 CheckId::Provider => extras::check_provider(&agent, signed_in, words),
                 CheckId::Git => extras::check_git(words),
                 CheckId::Engram => extras::check_engram(words),
+                CheckId::Tool(_) => unreachable!("not in check_order"),
             };
             let (status, fix) = if managed {
                 for_managed_install(id, status, fix, words)
             } else {
                 (status, fix)
             };
-            let (title, summary, need) = meta(id);
             Check {
-                id,
-                title,
-                summary,
-                need,
-                status,
-                fix,
                 subscription: (id == CheckId::Provider && signed_in == Some(true))
                     .then(|| words.subscription.clone()),
+                ..row(id, status, fix)
             }
         })
         .collect()
@@ -861,6 +901,7 @@ pub fn install(
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
         CheckId::Engram => extras::install_engram(log, words),
+        CheckId::Tool(tool) => player_tools::install(tool, log, words),
     };
     refresh_paths();
     crate::features::settings::forget_claude_auth();
@@ -932,6 +973,9 @@ mod tests {
         assert_eq!(meta(Provider).2, Need::Required);
         assert_eq!(meta(Git).2, Need::Recommended);
         assert_eq!(meta(Engram).2, Need::Recommended);
+        for tool in [PlayerTool::Mpv, PlayerTool::YtDlp] {
+            assert_eq!(meta(Tool(tool)).2, Need::Optional);
+        }
     }
 
     #[test]

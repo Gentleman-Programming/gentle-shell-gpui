@@ -35,6 +35,7 @@ mod maestro;
 mod miniatures;
 mod models;
 mod music;
+mod music_tools;
 mod navigation;
 mod notifications;
 mod packages;
@@ -130,7 +131,8 @@ pub struct SettingsView {
     _setup: Subscription,
     /// UI testing (Maestro): what was found, the job running and its log.
     maestro: maestro::Maestro,
-    /// Music (gentle-stream): what was found, the job running and its log.
+    /// Music: the player source; gentle-stream's finding, job and log, and
+    /// the external player's fields.
     music: music::Music,
     /// Gentle Tower: whether its web app is there, building it.
     tower: tower::Tower,
@@ -328,7 +330,7 @@ impl SettingsView {
             setup,
             _setup: setup_sub,
             maestro: maestro::Maestro::default(),
-            music: music::Music::default(),
+            music: music::Music::new(window, cx),
             tower: tower::Tower::default(),
             devices: devices::Devices::default(),
             browsers: browser::Browsers::default(),

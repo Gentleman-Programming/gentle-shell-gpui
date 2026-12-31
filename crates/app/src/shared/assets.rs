@@ -111,8 +111,12 @@ gpui_kit::assets::icon_assets!(
         Power,
         // The music player.
         Music,
+        SkipBack,
         SkipForward,
         Volume2,
+        Video,
+        VideoOff,
+        ListPlus,
         // Composer voice dictation: the recording stop glyph.
         CircleStop,
         Square,

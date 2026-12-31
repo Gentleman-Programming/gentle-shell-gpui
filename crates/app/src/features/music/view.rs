@@ -13,9 +13,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::Path;
+use std::sync::Arc;
+
+use gentle_core::text::elapsed_clock;
 
 use super::library::Tab;
-use super::{Job, Music};
+use super::{Job, Music, remote};
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -62,50 +66,16 @@ impl Music {
                 language::text(cx, "music.subtitle"),
             ),
         };
-        h_flex()
-            .gap_2p5()
-            .child(
-                div()
-                    .size(rems(36. / 16.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(rems(ui::ISLAND_ROW / 16.))
-                    .bg(ui::petal().opacity(0.14))
-                    .text_color(ui::accent_icon_tinted())
-                    .child(Icon::new(IconName::Music).small()),
+        header(title, details, None).when(self.state.is_some(), |d| {
+            d.child(
+                ActionButton::new("music-stop")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Square))
+                    .tooltip(language::text(cx, "music.stop_tip"))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg())
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .truncate()
-                            .child(details),
-                    ),
-            )
-            .when(self.state.is_some(), |d| {
-                d.child(
-                    ActionButton::new("music-stop")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::Square))
-                        .tooltip(language::text(cx, "music.stop_tip"))
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                )
-            })
+        })
     }
 
     /// The equalizer, in a sunken well: bars moving with the music while it
@@ -174,7 +144,6 @@ impl Music {
         };
         let keeps = self.keeps_pieces();
         let playing = state.playing;
-        let volume = self.volume.read(cx).value().start();
         v_flex()
             .gap_3()
             .child(self.render_equalizer(playing, cx))
@@ -182,42 +151,8 @@ impl Music {
                 h_flex()
                     .gap_2()
                     .child(
-                        // The main control: a round petal button.
-                        div()
-                            .id("music-toggle")
-                            .role(Role::Button)
-                            .aria_label(if playing {
-                                language::text(cx, "music.pause_tip")
-                            } else {
-                                language::text(cx, "music.play_tip")
-                            })
-                            .size(rems(32. / 16.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(ui::petal())
-                            .text_color(ui::popover_bg())
-                            .hover(|d| d.bg(ui::petal_active()))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(if playing {
-                                    language::text(cx, "music.pause_tip")
-                                } else {
-                                    language::text(cx, "music.play_tip")
-                                })
-                                .build(window, cx)
-                            })
+                        play_button(playing, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
-                            .child(
-                                Icon::new(if playing {
-                                    IconName::Pause
-                                } else {
-                                    IconName::Play
-                                })
-                                .small(),
-                            )
                             .test_support(),
                     )
                     .child(
@@ -229,26 +164,175 @@ impl Music {
                             .on_click(cx.listener(|this, _, _, cx| this.next(cx))),
                     )
                     .when(keeps, |row| row.child(self.render_save(cx)))
-                    .child(div().w(px(1.)).h(rems(1.)).mx_1().bg(ui::border()))
-                    .child(Icon::new(IconName::Volume2).small().text_color(ui::faint()))
-                    .child(
-                        div().flex_1().child(
-                            Slider::new(&self.volume)
-                                .horizontal()
-                                .accessibility_label(language::text(cx, "music.volume_label")),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .w(rems(30. / 16.))
-                            .text_right()
-                            .text_size(ui::code_rems(12.))
-                            .font_family(ui::mono())
-                            .text_color(ui::faint())
-                            .child(format!("{volume:.0}%")),
-                    ),
+                    .children(self.volume_controls(cx)),
             )
             .when(keeps, |now| now.children(self.render_extras(cx)))
+    }
+
+    /// The separator, the volume slider and its percent, for a controls row.
+    fn volume_controls(&self, cx: &App) -> [AnyElement; 4] {
+        let volume = self.volume.read(cx).value().start();
+        [
+            div()
+                .w(px(1.))
+                .h(rems(1.))
+                .mx_1()
+                .bg(ui::border())
+                .into_any_element(),
+            Icon::new(IconName::Volume2)
+                .small()
+                .text_color(ui::faint())
+                .into_any_element(),
+            div()
+                .flex_1()
+                .child(
+                    Slider::new(&self.volume)
+                        .horizontal()
+                        .accessibility_label(language::text(cx, "music.volume_label")),
+                )
+                .into_any_element(),
+            div()
+                .w(rems(30. / 16.))
+                .text_right()
+                .text_size(ui::code_rems(12.))
+                .font_family(ui::mono())
+                .text_color(ui::faint())
+                .child(format!("{volume:.0}%"))
+                .into_any_element(),
+        ]
+    }
+
+    /// How far into the piece the player is, and the bar that seeks.
+    fn render_progress(&self, external: &remote::Remote, cx: &App) -> Option<Div> {
+        let (elapsed, duration) = external.snapshot().clock();
+        if !external.connected() || external.track().is_none() || duration == 0 {
+            return None;
+        }
+        let elapsed = self.seeking.map_or(elapsed, |to| to as u64);
+        let time = |seconds: u64| {
+            div()
+                .flex_none()
+                .min_w(rems(32. / 16.))
+                .text_size(ui::code_rems(12.))
+                .font_family(ui::mono())
+                .text_color(ui::faint())
+                .child(elapsed_clock(seconds))
+        };
+        Some(
+            h_flex()
+                .gap_2()
+                .child(time(elapsed).text_right())
+                .child(
+                    div().flex_1().min_w_0().px_1p5().child(
+                        Slider::new(&self.seek)
+                            .horizontal()
+                            .accessibility_label(language::text(cx, "music.external.seek_label")),
+                    ),
+                )
+                .child(time(duration)),
+        )
+    }
+
+    /// What scrolls under the player's header.
+    fn render_scrolled(&self, body: Div) -> Div {
+        v_flex()
+            .relative()
+            .min_h_0()
+            .flex_shrink(1.)
+            .child(
+                div()
+                    .id("music-body")
+                    .min_h_0()
+                    .flex_shrink(1.)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.shelf.scroll)
+                    .child(body.debug_selector(|| "music-body-content".into())),
+            )
+            .vertical_scrollbar(&self.shelf.scroll)
+    }
+
+    /// The external player's header, and its body: progress, previous,
+    /// play/pause, next, volume and queue, or why there is no connection.
+    fn render_external(
+        &self,
+        external: &remote::Remote,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Div) {
+        let playing = external.playing();
+        let connected = external.connected();
+        let track = external.track();
+        let title = match track {
+            Some(track) => track.title.clone(),
+            None if connected => language::text(cx, "music.external.nothing"),
+            None => language::text(cx, "music.title"),
+        };
+        let details = match track {
+            Some(track) => track.artist_line(),
+            None => language::text(cx, "music.external.subtitle"),
+        };
+        let note = external.note(cx);
+        let waiting = if external.starting(cx) {
+            Some("music.job.starting")
+        } else {
+            (!connected && note.is_none()).then_some("music.external.connecting")
+        };
+        let cover = external.cover(track.and_then(|track| track.thumbnail.as_deref()));
+        // The queue, or the open search's results in its place.
+        let list = match self.render_results(external, window, cx) {
+            Some(results) => Some(results),
+            None => self.render_queue(external, window, cx),
+        };
+        let top =
+            header(title, details, cover).when(connected, |d| d.child(video_toggle(external, cx)));
+        let body = v_flex()
+            .gap_3()
+            .child(self.render_equalizer(playing, cx))
+            .children(self.render_progress(external, cx))
+            .when(connected, |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            ActionButton::new("music-previous")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::SkipBack))
+                                .tooltip(language::text(cx, "music.external.previous_tip"))
+                                .on_click(cx.listener(|this, _, _, _| this.external_previous())),
+                        )
+                        .child(
+                            play_button(playing, cx)
+                                .on_click(cx.listener(|this, _, _, _| this.external_toggle()))
+                                .test_support(),
+                        )
+                        .child(
+                            ActionButton::new("music-next")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::SkipForward))
+                                .tooltip(language::text(cx, "music.external.next_tip"))
+                                .on_click(cx.listener(|this, _, _, _| this.external_next())),
+                        )
+                        .children(self.volume_controls(cx)),
+                )
+            })
+            .when_some(waiting, |d, key| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(Spinner::new().xsmall().color(ui::accent_icon()))
+                        .child(language::text(cx, key)),
+                )
+            })
+            .when_some(note, |d, note| {
+                d.child(div().text_xs().text_color(ui::danger()).child(note))
+            })
+            .when(connected, |d| d.child(self.render_search(cx)))
+            .children(list.filter(|_| connected));
+        (top, body)
     }
 
     fn render_mood(&self, cx: &mut Context<Self>) -> Div {
@@ -316,8 +400,126 @@ impl Music {
     }
 }
 
+/// Shows or hides the video, which the player draws in its own window.
+fn video_toggle(external: &remote::Remote, cx: &mut Context<Music>) -> ActionButton {
+    let on = external.snapshot().video;
+    let tip = if on {
+        "music.external.video.hide_tip"
+    } else {
+        "music.external.video.show_tip"
+    };
+    ActionButton::new("music-video")
+        .ghost()
+        .small()
+        .selected(on)
+        .icon(Icon::new(if on {
+            IconName::Video
+        } else {
+            IconName::VideoOff
+        }))
+        .tooltip(language::text(cx, tip))
+        .on_click(cx.listener(|this, _, _, _| this.external_toggle_video()))
+}
+
+/// The note icon on its petal tile.
+fn note_icon() -> AnyElement {
+    Icon::new(IconName::Music).small().into_any_element()
+}
+
+/// The piece's cover, or the petal disc with a note while there is none, then
+/// the title and what it is; a caller adds its own trailing control.
+fn header(title: String, details: String, cover: Option<Arc<Path>>) -> Div {
+    h_flex()
+        .gap_2p5()
+        .child(
+            div()
+                .size(rems(36. / 16.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(rems(ui::ISLAND_ROW / 16.))
+                .bg(ui::petal().opacity(0.14))
+                .text_color(ui::accent_icon_tinted())
+                .child(match cover {
+                    Some(path) => img(path)
+                        .size_full()
+                        .rounded(rems(ui::ISLAND_ROW / 16.))
+                        .with_fallback(note_icon)
+                        .into_any_element(),
+                    None => note_icon(),
+                }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::fg())
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .truncate()
+                        .child(details),
+                ),
+        )
+}
+
+/// The main control: a round petal button. The caller adds the click.
+fn play_button(playing: bool, cx: &App) -> Stateful<Div> {
+    let tip = if playing {
+        "music.pause_tip"
+    } else {
+        "music.play_tip"
+    };
+    div()
+        .id("music-toggle")
+        .role(Role::Button)
+        .aria_label(language::text(cx, tip))
+        .size(rems(32. / 16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(ui::petal())
+        .text_color(ui::popover_bg())
+        .hover(|d| d.bg(ui::petal_active()))
+        .tooltip(move |window, cx| Tooltip::new(language::text(cx, tip)).build(window, cx))
+        .child(
+            Icon::new(if playing {
+                IconName::Pause
+            } else {
+                IconName::Play
+            })
+            .small(),
+        )
+}
+
 impl Render for Music {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Under the title bar, never past the window: the body scrolls.
+        let room = window.viewport_size().height - rems(56. / 16.).to_pixels(window.rem_size());
+        let frame = v_flex()
+            .debug_selector(|| "music-player".into())
+            .w_full()
+            .max_h(room)
+            .p_3()
+            .gap_3();
+        if let Some(external) = &self.external {
+            let (top, body) = self.render_external(external, window, cx);
+            return frame
+                .child(top.flex_none())
+                .child(self.render_scrolled(body));
+        }
         let keeps = self.keeps_pieces();
         let library = keeps && self.shelf.tab == Tab::Library;
         let body = if library {
@@ -328,39 +530,18 @@ impl Render for Music {
                 .child(self.render_now(cx))
                 .child(self.render_mood(cx))
         };
-        // Under the title bar, never past the window: the body scrolls.
-        let room = window.viewport_size().height - rems(56. / 16.).to_pixels(window.rem_size());
-        v_flex()
-            .debug_selector(|| "music-player".into())
-            .w_full()
-            .max_h(room)
-            .p_3()
-            .gap_3()
+        frame
             .child(self.render_header(cx).flex_none())
             .when(keeps, |player| player.child(self.render_tabs(cx)))
-            .child(
-                v_flex()
-                    .relative()
-                    .min_h_0()
-                    .flex_shrink(1.)
-                    .child(
-                        div()
-                            .id("music-body")
-                            .min_h_0()
-                            .flex_shrink(1.)
-                            .overflow_y_scroll()
-                            .track_scroll(&self.shelf.scroll)
-                            .child(body.debug_selector(|| "music-body-content".into())),
-                    )
-                    .vertical_scrollbar(&self.shelf.scroll),
-            )
+            .child(self.render_scrolled(body))
             .when(library, |player| {
                 player.children(self.render_status(None, cx))
             })
     }
 }
 
-/// The title bar's ♪ button, once gentle-stream is installed. It wears a
+/// The title bar's ♪ button, once gentle-stream is installed or an external
+/// player is chosen. It wears a
 /// small equalizer while the music plays.
 pub fn title_button(music: &Entity<Music>, cx: &App) -> Option<AnyElement> {
     let model = music.read(cx);

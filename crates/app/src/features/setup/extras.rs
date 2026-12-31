@@ -121,12 +121,12 @@ pub fn verify_node(log: &Log, words: &Words) -> Result<(), String> {
 
 // ── winget (Windows) ───────────────────────────────────────────────────────
 
-fn winget() -> Option<PathBuf> {
+pub fn winget() -> Option<PathBuf> {
     pi_rpc::find_program("winget")
 }
 
 /// A per-machine package via winget; Windows may show its own UAC prompt.
-fn winget_install(id: &str, what: &str, log: &Log, words: &Words) -> Result<(), String> {
+pub fn winget_install(id: &str, what: &str, log: &Log, words: &Words) -> Result<(), String> {
     let winget = winget().ok_or_else(|| words.winget_missing.clone())?;
     let mut command = pi_rpc::command(winget);
     command.args([
@@ -155,6 +155,8 @@ pub fn windows_fallback_dirs() -> Vec<(&'static str, PathBuf)> {
         ("go", program_files.join("Go").join("bin")),
         ("git", program_files.join("Git").join("cmd")),
         ("node", program_files.join("nodejs")),
+        // shinchiro's installer adds nothing to the PATH.
+        ("mpv", program_files.join("MPV Player")),
     ];
     if let Some(local) = env("LOCALAPPDATA") {
         dirs.push(("git", local.join("Programs").join("Git").join("cmd")));
@@ -362,7 +364,7 @@ pub(super) fn engram_status(text: &str, words: &Words) -> (Status, Fix) {
     }
 }
 
-fn brew() -> Option<PathBuf> {
+pub fn brew() -> Option<PathBuf> {
     pi_rpc::find_program("brew").or_else(|| {
         [
             "/opt/homebrew/bin/brew",
@@ -844,6 +846,17 @@ mod tests {
         let asked_at = cache.generation();
         cache.found("wsl", asked_at, Some("1.1.0".into()), now);
         assert_eq!(cache.known(&"wsl", now), Some(Some("1.1.0".into())));
+    }
+
+    /// shinchiro's mpv installer doesn't add its folder to the PATH.
+    #[cfg(windows)]
+    #[test]
+    fn mpvs_install_folder_is_a_fallback() {
+        assert!(
+            windows_fallback_dirs()
+                .iter()
+                .any(|(program, dir)| *program == "mpv" && dir.ends_with("MPV Player"))
+        );
     }
 
     #[test]

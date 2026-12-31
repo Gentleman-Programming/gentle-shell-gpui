@@ -17,22 +17,36 @@
 //!
 //! Cheap when idle: the state is polled every few seconds (to follow a player
 //! started elsewhere); the popover polls a little faster while it is open.
+//!
+//! Configuration → Music can point ♪ at an external player instead
+//! ([`external`], [`remote`]): it pushes its state over a WebSocket, so
+//! nothing is polled and gentle-stream's gating (macOS and Linux) doesn't
+//! apply. Its optional start command runs when ♪ opens without a connection
+//! ([`start`]).
 
 pub mod client;
+mod covers;
+mod external;
 mod library;
 mod library_view;
+mod queue;
+mod remote;
+mod search;
 #[cfg(unix)]
 mod socket;
+mod start;
 #[cfg(all(test, unix))]
 mod tests;
 mod view;
 
+pub use remote::{address_problem, set_settings, settings};
 pub use view::title_button;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gentle_core::backend::Backend;
+use gentle_core::external_player::{Source, stops_gentle_stream};
 use gentle_core::music::MusicState;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -125,6 +139,8 @@ pub struct MusicChanged;
 
 pub struct Music {
     status: Option<MusicStatus>,
+    /// The external player, when it is the chosen source.
+    external: Option<remote::Remote>,
     /// `None`: nothing is playing.
     state: Option<MusicState>,
     job: Option<Job>,
@@ -134,6 +150,14 @@ pub struct Music {
     watching: bool,
     mood: Entity<InputState>,
     volume: Entity<SliderState>,
+    /// The external player's position in its piece, in seconds.
+    seek: Entity<SliderState>,
+    /// Where the user is dragging it: the player's position doesn't move it.
+    seeking: Option<f32>,
+    queue_scroll: UniformListScrollHandle,
+    /// What to search the external player for.
+    search: Entity<InputState>,
+    results_scroll: UniformListScrollHandle,
     /// The user is dragging the volume: the player's value doesn't move it.
     sliding: bool,
     /// A `volume` request is running: drags only update `volume_pending`.
@@ -149,7 +173,7 @@ pub struct Music {
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 7],
 }
 
 impl EventEmitter<MusicChanged> for Music {}
@@ -159,6 +183,11 @@ impl Music {
         let mood = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "music.mood.placeholder"))
         });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language::text(cx, "music.external.search.placeholder"))
+                .clean_on_escape()
+        });
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -166,11 +195,17 @@ impl Music {
                 .step(1.)
                 .default_value(80.)
         });
+        let seek = cx.new(|_| SliderState::new().min(0.).max(1.).step(1.));
         let subscriptions = [
             cx.subscribe_in(&mood, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.submit_mood(window, cx);
                 }
+            }),
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_search(cx),
+                InputEvent::Change => this.search_edited(cx),
+                _ => {}
             }),
             cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
                 let (value, done) = match event {
@@ -179,7 +214,22 @@ impl Music {
                 };
                 this.sliding = !done;
                 let percent = value.round().clamp(0., 100.) as u32;
-                this.set_volume(percent, cx);
+                if this.external.is_some() {
+                    this.set_external_volume(percent);
+                } else {
+                    this.set_volume(percent, cx);
+                }
+            }),
+            // Release to seek: a drag only moves the bar.
+            cx.subscribe(&seek, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(value) => this.seeking = Some(value.start()),
+                    SliderEvent::Release(value) => {
+                        this.seeking = None;
+                        this.external_seek(value.start());
+                    }
+                }
+                cx.notify();
             }),
             // A language chosen later: the mood field keeps the prompt it was
             // made with until it is given the new one (this view is made once
@@ -187,15 +237,32 @@ impl Music {
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
                 this.refresh_placeholder(window, cx)
             }),
+            // Configuration chose the source, in this window or another.
+            cx.observe_global_in::<remote::Chosen>(window, |this, window, cx| {
+                let was = this.source();
+                this.follow_source(window, cx);
+                // ♪ no longer controls gentle-stream: don't leave it playing.
+                if stops_gentle_stream(was, this.source()) {
+                    this.stop(cx);
+                }
+            }),
+            // The start command began or ended, here or in another window.
+            cx.observe_global::<start::Starting>(|this, cx| this.follow_start(cx)),
         ];
         let mut this = Self {
             status: None,
+            external: None,
             state: None,
             job: None,
             note: None,
             watching: false,
             mood,
             volume,
+            seek,
+            seeking: None,
+            queue_scroll: UniformListScrollHandle::new(),
+            search,
+            results_scroll: UniformListScrollHandle::new(),
             sliding: false,
             volume_in_flight: false,
             volume_pending: None,
@@ -236,6 +303,7 @@ impl Music {
             }
         });
         this.refresh(cx);
+        this.follow_source(window, cx);
         this
     }
 
@@ -244,6 +312,10 @@ impl Music {
     fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = language::text(cx, "music.mood.placeholder");
         self.mood.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
+        let placeholder = language::text(cx, "music.external.search.placeholder");
+        self.search.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx)
         });
         cx.notify();
@@ -268,13 +340,25 @@ impl Music {
         });
     }
 
-    /// The button shows: gentle-stream is installed and runs here.
+    /// The button shows: an external player is chosen, or gentle-stream is
+    /// installed and runs here.
     pub fn available(&self) -> bool {
-        self.status.as_ref().is_some_and(MusicStatus::usable)
+        self.external.is_some() || self.status.as_ref().is_some_and(MusicStatus::usable)
+    }
+
+    /// The source this window's ♪ is following.
+    fn source(&self) -> Source {
+        match self.external {
+            Some(_) => Source::External,
+            None => Source::GentleStream,
+        }
     }
 
     pub fn playing(&self) -> bool {
-        self.state.as_ref().is_some_and(|s| s.playing)
+        match &self.external {
+            Some(external) => external.playing(),
+            None => self.state.as_ref().is_some_and(|s| s.playing),
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -288,7 +372,10 @@ impl Music {
         }
         self.watching = open;
         crate::features::browser::popover_open("music", open, window, cx);
-        if open {
+        // An external player has no library: don't ask gentle-stream.
+        if open && self.external.is_some() {
+            self.open_external(window, cx);
+        } else if open {
             self.opened(cx);
         }
         cx.emit(MusicChanged);
@@ -297,6 +384,9 @@ impl Music {
 
     /// Use the existing ctl client and mood workflow, never a chat prompt.
     pub fn run_command(&mut self, args: &str, cx: &mut Context<Self>) {
+        if self.external.is_some() {
+            return self.run_external_command(args.trim(), cx);
+        }
         match args.trim() {
             "" | "status" => self.send_status(cx),
             "next" => self.next(cx),
@@ -308,7 +398,8 @@ impl Music {
     }
 
     fn next_poll(&self) -> (Duration, Option<&'static str>) {
-        if !self.available() {
+        // An external player pushes its state.
+        if self.external.is_some() || !self.available() {
             return (Duration::from_secs(5), None);
         }
         let wait = if self.watching {
@@ -558,9 +649,14 @@ impl Music {
                     Ok(_) => None,
                     Err(error) => Some((error.clone(), false)),
                 };
-                // Show the new piece now rather than at the next slow poll.
-                this.send_status(cx);
-                this.read_cli_grooves(cx);
+                if this.external.is_some() {
+                    // The source changed while gentle-stream was busy.
+                    this.stop(cx);
+                } else {
+                    // Show the new piece now rather than at the next slow poll.
+                    this.send_status(cx);
+                    this.read_cli_grooves(cx);
+                }
                 cx.notify();
             });
         });

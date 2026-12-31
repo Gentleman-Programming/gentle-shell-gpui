@@ -1,15 +1,19 @@
 //! Downloads the engine installs into the app's own toolchain folder: Node.js
-//! from nodejs.org, the Engram and Maestro releases from GitHub and a Java
-//! runtime from Adoptium, each verified against the checksums its release
-//! publishes.
+//! from nodejs.org, the Engram, Maestro and yt-dlp releases from GitHub and a
+//! Java runtime from Adoptium, each verified against the checksums its
+//! release publishes.
 
 use std::fs;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use gentle_core::player_tools::{PlayerTool, YTDLP_SUMS, tool_version, ytdlp_asset};
 use serde_json::Value;
 
+use super::player_tools::ytdlp_path;
 use super::{Log, MIN_NODE, Words, capture, parse_version, prefix_bin, toolchain_dir};
 use crate::features::app_update::{expected_digest, extract_tar_gz, extract_tar_xz, extract_zip};
 use crate::shared::http::{GITHUB, latest_release_tag};
@@ -18,6 +22,7 @@ const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION")
 const NODE_DIST: &str = "https://nodejs.org/dist";
 const ENGRAM_REPO: &str = "Gentleman-Programming/engram";
 const MAESTRO_REPO: &str = "mobile-dev-inc/maestro";
+const YTDLP_REPO: &str = "yt-dlp/yt-dlp";
 const ADOPTIUM_LATEST: &str = "https://api.adoptium.net/v3/assets/latest";
 /// The Java Maestro runs on: Temurin's LTS JRE (Maestro needs 17 or newer).
 const JAVA_FEATURE: u32 = 21;
@@ -339,7 +344,7 @@ pub(super) fn download(url: &str, dest: &Path, log: &Log, words: &Words) -> Resu
 }
 
 /// Refuse anything but an exact match with the published digest.
-fn verify(name: &str, actual: &str, sums: &str, words: &Words) -> Result<(), String> {
+pub(super) fn verify(name: &str, actual: &str, sums: &str, words: &Words) -> Result<(), String> {
     match expected_digest(sums, name) {
         Some(expected) if expected == actual => Ok(()),
         Some(_) => Err(format!("{name} {}", words.error_checksum)),
@@ -367,7 +372,10 @@ pub(super) struct Staging(pub(super) PathBuf);
 
 impl Staging {
     pub(super) fn new(toolchain: &Path, tag: &str, words: &Words) -> Result<Self, String> {
-        let dir = toolchain.join(format!(".{tag}-{}", std::process::id()));
+        // One folder per install: two running at once don't share files.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = toolchain.join(format!(".{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("{} {}: {e}", words.error_create, dir.display()))?;
@@ -750,6 +758,86 @@ pub fn install_maestro_into(target: &Path, log: &Log, words: &Words) -> Result<(
     Ok(())
 }
 
+// ── yt-dlp (for the external player) ───────────────────────────────────────
+
+/// The latest official yt-dlp binary into `<toolchain>/bin`, verified against
+/// that release's `SHA2-256SUMS`; nothing is downloaded when the app's copy
+/// is already that version. Never touches a yt-dlp installed elsewhere.
+pub fn install_ytdlp(log: &Log, words: &Words) -> Result<(), String> {
+    let toolchain = toolchain_dir().ok_or_else(|| words.no_data_dir.clone())?;
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let name =
+        ytdlp_asset(os, arch).ok_or_else(|| format!("yt-dlp {} {os}/{arch}.", words.has_no))?;
+    let release = latest_release(
+        YTDLP_REPO,
+        |_| vec![name.to_string(), YTDLP_SUMS.to_string()],
+        &format!("{} {YTDLP_REPO}", words.error_read),
+        words,
+    )?;
+    install_ytdlp_release(
+        &toolchain,
+        name,
+        &release,
+        |url, dest| download(url, dest, log, words),
+        |url| get_text(url, false, words),
+        log,
+        words,
+    )
+}
+
+/// [`install_ytdlp`] once the release is known; `fetch_file` downloads one
+/// asset (returning its sha256) and `fetch_sums` reads the published sums.
+fn install_ytdlp_release(
+    toolchain: &Path,
+    name: &str,
+    release: &Release,
+    fetch_file: impl FnOnce(&str, &Path) -> Result<String, String>,
+    fetch_sums: impl FnOnce(&str) -> Result<String, String>,
+    log: &Log,
+    words: &Words,
+) -> Result<(), String> {
+    // The setup checklist and Settings → Music each start installs: one at a
+    // time in the whole app, and the next one finds what the first placed.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let version = release.version.as_str();
+    let target = ytdlp_path(toolchain);
+    let bin = toolchain.join("bin");
+    if capture(&target, &["--version"]).is_some_and(|(ok, out)| {
+        ok && tool_version(PlayerTool::YtDlp, &out).as_deref() == Some(version)
+    }) {
+        log(format!(
+            "yt-dlp {version} {} {}.",
+            words.node_already_installed,
+            bin.display()
+        ));
+        return Ok(());
+    }
+    let asset = |wanted: &str| {
+        release
+            .assets
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, url)| url.clone())
+    };
+    let url = asset(name).ok_or_else(|| format!("yt-dlp {version} {} {name}.", words.has_no))?;
+    let sums = asset(YTDLP_SUMS)
+        .ok_or_else(|| format!("yt-dlp {version} {}", words.maestro_no_checksums))?;
+    let staging = Staging::new(toolchain, "yt-dlp-download", words)?;
+    let download_to = staging.0.join(name);
+    log(format!("{} yt-dlp {version}…", words.download_downloading));
+    let digest = fetch_file(&url, &download_to)?;
+    verify(name, &digest, &fetch_sums(&sums)?, words)?;
+    let exe = target.file_name().unwrap_or_default().to_string_lossy();
+    place_binary(toolchain, &download_to, &exe, words)?;
+    log(format!(
+        "yt-dlp {version} {} {}.",
+        words.installed_in,
+        bin.display()
+    ));
+    Ok(())
+}
+
 // ── uv (for gentle-stream) ─────────────────────────────────────────────────
 
 /// The uv that installs the music player: the version and checksums Gentle
@@ -923,6 +1011,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The checklist and Settings → Music can ask at once: the second install
+    /// waits for the first, so the file placed is the one that was verified.
+    #[test]
+    fn a_second_yt_dlp_install_waits_for_the_first() {
+        use sha2::{Digest as _, Sha256};
+        use std::sync::mpsc;
+        const BINARY: &[u8] = b"the verified yt-dlp";
+        let digest: String = Sha256::digest(BINARY)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let toolchain = std::env::temp_dir().join(format!("gs-ytdlp-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&toolchain);
+        let release = Release {
+            version: "2026.01.01".into(),
+            assets: vec![
+                ("yt-dlp_test".into(), "binary".into()),
+                (YTDLP_SUMS.into(), "sums".into()),
+            ],
+        };
+        let sums = format!("{digest}  yt-dlp_test\n");
+        let install = |write: &dyn Fn(&Path)| {
+            install_ytdlp_release(
+                &toolchain,
+                "yt-dlp_test",
+                &release,
+                |_, dest| {
+                    write(dest);
+                    Ok(digest.clone())
+                },
+                |_| Ok(sums.clone()),
+                &|_| {},
+                &Words::english(),
+            )
+        };
+        let (started, first_started) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let (entered, second_entered) = mpsc::channel();
+        let (early, results) = std::thread::scope(|scope| {
+            let install = &install;
+            let first = scope.spawn(move || {
+                install(&|dest| {
+                    // Half written while the second one asks.
+                    fs::write(dest, &BINARY[..4]).unwrap();
+                    started.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    fs::write(dest, BINARY).unwrap();
+                })
+            });
+            first_started.recv().unwrap();
+            let second = scope.spawn(move || {
+                install(&|dest| {
+                    entered.send(()).unwrap();
+                    fs::write(dest, BINARY).unwrap();
+                })
+            });
+            let early = second_entered
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok();
+            resume.send(()).unwrap();
+            (early, [first.join().unwrap(), second.join().unwrap()])
+        });
+        let placed = fs::read(ytdlp_path(&toolchain));
+        let _ = fs::remove_dir_all(&toolchain);
+        assert!(!early, "the second install ran during the first");
+        assert_eq!(results, [Ok(()), Ok(())]);
+        assert_eq!(placed.unwrap(), BINARY);
+    }
+
+    #[test]
+    fn two_staging_folders_of_one_kind_are_apart() {
+        let toolchain = std::env::temp_dir().join(format!("gs-staging-{}", std::process::id()));
+        let words = Words::english();
+        let first = Staging::new(&toolchain, "same", &words).unwrap();
+        fs::write(first.0.join("kept"), "x").unwrap();
+        let second = Staging::new(&toolchain, "same", &words).unwrap();
+        let apart = first.0 != second.0 && first.0.join("kept").exists();
+        drop((first, second));
+        let _ = fs::remove_dir_all(&toolchain);
+        assert!(apart);
+    }
+
     #[test]
     fn picks_the_newest_qualifying_node_22_lts() {
         let index = json!([
@@ -1043,6 +1213,13 @@ mod tests {
                 "https://github.com/Gentleman-Programming/engram/releases/download/v3.9.0/checksums.txt"
                     .to_string()
             )]
+        );
+        let ytdlp = release_at(YTDLP_REPO, "2026.01.01", &[YTDLP_SUMS.to_string()]);
+        assert_eq!(ytdlp.version, "2026.01.01");
+        assert!(
+            ytdlp.assets[0]
+                .1
+                .ends_with("/yt-dlp/yt-dlp/releases/download/2026.01.01/SHA2-256SUMS")
         );
         let maestro = release_at(MAESTRO_REPO, "cli-2.14.0", &["maestro.zip".to_string()]);
         assert_eq!(maestro.version, "cli-2.14.0");
