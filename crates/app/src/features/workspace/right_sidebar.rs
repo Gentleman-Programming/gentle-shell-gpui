@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shared::language;
+use gpui_kit::component::button::ButtonVariants as _;
 
 pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 
@@ -121,6 +122,46 @@ impl Workspace {
                     window,
                     cx,
                 ),
+                // A database of another folder, recorded for this workspace: the user
+                // closes it or opens another; it stays until one of them.
+                ProjectsEvent::AnotherDatabase(path) => {
+                    let (close, open) = (
+                        language::text(cx, "projects.another_database.close_current"),
+                        language::text(cx, "projects.another_database.open_new"),
+                    );
+                    let message = language::text(cx, "projects.another_database.message")
+                        .replace("{path}", &path.display().to_string());
+                    let title = language::text(cx, "projects.another_database.title");
+                    let note = Notification::warning(message)
+                        .title(title)
+                        .autohide(false)
+                        .action({
+                            let pane = pane.clone();
+                            move |_, _, cx| {
+                                let pane = pane.clone();
+                                gpui_kit::component::button::Button::new("projects-close-database")
+                                    .label(close.clone())
+                                    .on_click(cx.listener(move |note, _, window, cx| {
+                                        pane.update(cx, |pane, cx| pane.close_database(cx));
+                                        note.dismiss(window, cx);
+                                    }))
+                            }
+                        })
+                        .action({
+                            let pane = pane.clone();
+                            move |_, _, cx| {
+                                let pane = pane.clone();
+                                gpui_kit::component::button::Button::new("projects-open-database")
+                                    .primary()
+                                    .label(open.clone())
+                                    .on_click(cx.listener(move |note, _, window, cx| {
+                                        pane.update(cx, |pane, cx| pane.open_db(window, cx));
+                                        note.dismiss(window, cx);
+                                    }))
+                            }
+                        });
+                    window.push_notification(note, cx);
+                }
                 ProjectsEvent::Notes { id, view } => {
                     this.show_project_notes(*id, view.clone(), &pane, window, cx)
                 }
@@ -543,8 +584,15 @@ impl Workspace {
         let changed = self.sidebar_projects.as_ref().is_some_and(|(pane, ..)| {
             pane.update(cx, |pane, _| pane.on_another_machine(elsewhere))
         });
-        if changed && let Some(space) = self.space() {
-            self.reroot_projects(&space.root.clone(), cx);
+        if changed {
+            // The Notes dialog saves into the database the pane held when it
+            // opened; a tab of another machine takes that database away.
+            if matches!(self.overlay, Some((Overlay::ProjectNotes(_), _))) {
+                self.close_overlay(window, cx);
+            }
+            if let Some(space) = self.space() {
+                self.reroot_projects(&space.root.clone(), cx);
+            }
         }
         let Some((shown, history)) = self.sidebar_history.clone() else {
             return;
@@ -2044,7 +2092,9 @@ mod projects_dock_tests {
         assert_eq!(list_at(&pane, &mut cx), ["Beta"], "after a switch");
 
         // The shown workspace points at another folder.
-        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_root(alpha.clone(), cx)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.set_root(alpha.clone(), window, cx))
+        });
         cx.run_until_parked();
         assert_eq!(list_at(&pane, &mut cx), ["Alpha"], "after set_root");
 
@@ -2604,6 +2654,146 @@ mod projects_dock_tests {
         assert!(
             !notes_open(&fixture.workspace, &mut cx),
             "the dialog doesn't outlive its workspace"
+        );
+    }
+
+    /// Pointing the shown workspace at another folder closes the Notes dialog
+    /// too: node ids are local to each database, so a Save through the
+    /// re-rooted pane would replace another database's note under that id.
+    #[gpui_kit::test]
+    fn re_rooting_the_workspace_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        // Another folder with its own database, where the id of `backend`
+        // is another node's, with a note of its own.
+        let other = crate::TestDir::new();
+        let other_db = other
+            .0
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(other_db.parent().unwrap()).unwrap();
+        let store = Store::open(other_db.clone()).unwrap();
+        let one = store.add_project("One", None).unwrap();
+        let node = store.add_node(one, "x").unwrap();
+        assert_eq!(node, fixture.backend, "the same id, another node");
+        store.save_note(node, "kept", &[], &[]).unwrap();
+        drop(store);
+
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+        cx.update(|window, cx| {
+            fixture
+                .workspace
+                .update(cx, |ws, cx| ws.set_root(other.0.clone(), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive the database it was opened on"
+        );
+        assert_eq!(
+            Store::open(other_db).unwrap().note(node).unwrap().text,
+            "kept",
+            "nothing is saved into the other database"
+        );
+    }
+
+    /// A workspace whose recorded database is another folder's is told so,
+    /// once, when its pane opens that database.
+    #[gpui_kit::test]
+    fn a_recorded_database_of_another_folder_is_told_to_the_user(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = crate::TestDir::new();
+        let (root, other) = (
+            dir.0.clone(),
+            dir.0.join("elsewhere").join("project-tasks.db"),
+        );
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(other.clone()).unwrap();
+            store.add_project("Other", None).unwrap();
+        }
+        std::fs::create_dir_all(root.join(gentle_core::tasks_db_path::FOLDER)).unwrap();
+        std::fs::write(
+            root.join(gentle_core::tasks_db_path::FOLDER)
+                .join(gentle_core::tasks_db_path::FILE),
+            gentle_core::tasks_db_path::to_text(&other),
+        )
+        .unwrap();
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.run_until_parked();
+        let before = cx.update(|window, cx| window.notifications(cx).len());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].root = root.clone();
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        // The tell goes out when the pane is drawn.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            before + 1,
+            "the user is told about the other folder's database"
+        );
+        let pane = docked_pane(&workspace, &mut cx);
+        cx.update(|_, cx| pane.update(cx, |pane, cx| pane.close_database(cx)));
+        cx.run_until_parked();
+        assert!(
+            drawn(&mut cx, "projects-no-database").is_some(),
+            "closed in the docked pane: no database, and a way to open one"
+        );
+    }
+
+    /// A shown tab of another machine leaves the pane no database, so the
+    /// Notes dialog of the last list doesn't stay open over it: its Save
+    /// would have nowhere to go.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_tab_of_another_machine_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+
+        // A saved machine with a relay terminal shown as the focused tab.
+        let saved = crate::features::remote::SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio-notes".into(),
+        };
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (follower, _peer) =
+            crate::features::workspace::sidebars::machines::launcher_tests::relay_pair();
+        let (desktop, _shell) =
+            crate::features::workspace::sidebars::machines::launcher_tests::relay_pair();
+        let fingerprint = saved.fingerprint.clone();
+        cx.update(|window, cx| {
+            crate::features::remote::load(Some(dir.0.join("s")), Some(dir.0.join("r")), false, cx);
+            crate::features::remote::serve_machine(saved, follower, &hello, vec![], cx);
+            let terminal = crate::features::remote::RelayTerminal::for_test(desktop, "shell");
+            fixture.workspace.update(cx, |ws, cx| {
+                ws.show_relay_terminal(fingerprint, "studio".into(), terminal, None, window, cx);
+                ws.sync_docked(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fixture
+                .workspace
+                .read_with(&cx, |ws, cx| ws.focused_machine(cx)),
+            Some("SHA256:studio-notes".into()),
+            "the shown tab works on another machine"
+        );
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive the database it was opened on"
         );
     }
 

@@ -130,6 +130,21 @@ pub fn add_remote(toplevel: &Folder, name: &str, url: &str) -> Result<(), String
     run(toplevel, &["remote", "add", "--", name, url]).map(drop)
 }
 
+/// The URL of the repository's `origin`, else of its first
+/// remote, for telling whether two folders are copies of one project;
+/// `None` outside a repository or without remotes.
+pub fn remote_url(toplevel: &Folder) -> Option<String> {
+    let url = super::git(toplevel, &["remote", "get-url", "origin"]).or_else(|| {
+        let remotes = super::git(toplevel, &["remote"])?;
+        let first = remotes.lines().next()?.trim();
+        (!first.is_empty())
+            .then(|| super::git(toplevel, &["remote", "get-url", first]))
+            .flatten()
+    })?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
 /// Push one tag to `remote`.
 pub fn push_tag(toplevel: &Folder, remote: &str, tag: &str) -> Result<(), String> {
     run(toplevel, &["push", remote, &format!("refs/tags/{tag}")]).map(drop)

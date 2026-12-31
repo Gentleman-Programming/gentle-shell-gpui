@@ -365,13 +365,21 @@ impl Workspace {
     /// Point the shown workspace at another folder: the sidebar re-roots on
     /// [`WorkspaceEvent::RootChanged`] and new tabs open there. Open tabs
     /// keep their own folders.
-    pub(super) fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let Some(space) = self.space_mut() else {
+    pub(super) fn set_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.space() else {
             return;
         };
         if space.root == root || !root.is_dir() {
             return;
         }
+        // The Notes dialog saves into the database it was opened on, where the
+        // ids it holds mean their nodes: it doesn't survive another root.
+        if matches!(self.overlay, Some((Overlay::ProjectNotes(_), _))) {
+            self.close_overlay(window, cx);
+        }
+        let Some(space) = self.space_mut() else {
+            return;
+        };
         space.root = root.clone();
         cx.emit(WorkspaceEvent::RootChanged(root));
         self.schedule_save(cx);
@@ -478,7 +486,7 @@ impl Workspace {
         if let Some(agent) = agent {
             agent.update(cx, |agent, cx| agent.change_cwd(root.clone(), window, cx));
         }
-        self.set_root(root, cx);
+        self.set_root(root, window, cx);
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {

@@ -72,6 +72,9 @@ pub enum ProjectsEvent {
     /// Show the Notes dialog of the node `id` over the window: its owner
     /// hosts it and handles what it asks for.
     Notes { id: i64, view: Entity<NotesDialog> },
+    /// The pane opened `path`, a database recorded for the workspace but
+    /// not its own: its owner tells the user, who may close it.
+    AnotherDatabase(PathBuf),
 }
 
 /// A node row being dragged, to land on another row of its project; with
@@ -279,6 +282,14 @@ pub struct ProjectsView {
     /// (or recorded from one), not the workspace's own: an empty list then
     /// says the selected database holds nothing for this project.
     picked: bool,
+    /// The user closed the database ([`Self::close_database`]): nothing is
+    /// open nor blank until the pane is re-rooted. Without a store for
+    /// any other reason the pane is unavailable instead.
+    closed: bool,
+    /// The path of the open database, for the owner to show.
+    database: Option<PathBuf>,
+    /// A database of another folder just opened, not told to the owner yet.
+    another: Option<PathBuf>,
     /// The whole tree, read again from the store after every change.
     tree: Vec<Project>,
     /// The last read failed: the rows shown are the last good list, so a
@@ -323,6 +334,25 @@ impl ProjectsView {
     pub fn reroot(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
         let found = root.as_deref().map(store::resolve);
         let picked = matches!(&found, Some(found) if found.source == Source::Recorded);
+        // Created now, so it is recorded below.
+        let created = found
+            .as_ref()
+            .filter(|found| found.source == Source::Blank)
+            .map(|found| found.path.clone());
+        self.another = None;
+        if let Some(found) = found.as_ref()
+            && found.source == Source::Recorded
+            && root.as_deref().is_some_and(|root| {
+                found.path != store::local_db(root) && !store::same_project(&found.path, root)
+            })
+        {
+            // Kept to be told when the pane is drawn ([`Self::render`]): an
+            // event of its own construction reaches nobody, not even the
+            // owner mounting it.
+            self.another = Some(found.path.clone());
+        }
+        self.closed = false;
+        self.database = found.as_ref().map(|found| found.path.clone());
         self.store = match found {
             // The workspace has no database yet: its own, empty one is created
             // now, so every change lands in that file.
@@ -334,8 +364,21 @@ impl ProjectsView {
             Some(found) => Store::open(found.path).ok(),
             None => None,
         };
+        // The database the pane just created is the last known one, as one
+        // picked by hand is; a record that can't be written changes nothing,
+        // since the workspace's own database is found without it.
+        if let Some(created) = created
+            && self.store.is_some()
+            && let Some(root) = root.as_deref()
+        {
+            let _ = store::record(root, &created);
+        }
         self.root = root;
         self.picked = picked;
+        // A database that didn't open isn't shown as the one in use.
+        if self.store.is_none() {
+            self.database = None;
+        }
         // The list shown is the new store's or nothing: a row of the old one
         // must not stay to be acted on in the new database.
         self.reset_list();
@@ -366,6 +409,24 @@ impl ProjectsView {
         self.root.as_deref()
     }
 
+    /// The path shown in the footer as the database in use (tests).
+    #[cfg(test)]
+    pub fn database_path(&self) -> Option<&std::path::Path> {
+        self.database.as_deref()
+    }
+
+    /// Close the open database: nothing is open nor blank, so no change
+    /// lands anywhere, until the pane is re-rooted. Nothing is written.
+    pub fn close_database(&mut self, cx: &mut Context<Self>) {
+        self.store = None;
+        self.database = None;
+        self.closed = true;
+        self.editing = None;
+        self.drag_over = None;
+        self.reset_list();
+        cx.notify();
+    }
+
     /// The names of the main tasks listed (for tests of the workspace dock).
     #[cfg(test)]
     pub fn listed_projects(&self) -> Vec<String> {
@@ -381,6 +442,9 @@ impl ProjectsView {
             store,
             root: None,
             picked: false,
+            closed: false,
+            database: None,
+            another: None,
             tree: Vec::new(),
             unread: false,
             generation: 0,
@@ -888,6 +952,8 @@ impl ProjectsView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(store) = self.store.as_ref() else {
+            let reason = language::text(cx, "projects.notes.not_on_this_computer");
+            window.push_notification(Notification::error(reason), cx);
             return false;
         };
         if let Err(error) = store.save_note(id, &text, &images, &files) {
@@ -1079,7 +1145,16 @@ impl ProjectsView {
                 cx,
             );
         }
+        // Another project's database, as one recorded is on start-up: told
+        // when the pane is drawn, so the user can close it.
+        self.another = self
+            .root
+            .as_deref()
+            .filter(|root| path != store::local_db(root) && !store::same_project(&path, root))
+            .map(|_| path.clone());
         self.store = Some(store);
+        self.database = Some(path);
+        self.closed = false;
         self.picked = true;
         self.reset_list();
         self.reload(cx);
@@ -1395,6 +1470,51 @@ impl ProjectsView {
             .xsmall()
             .icon(Icon::new(icon))
             .tooltip(tooltip)
+    }
+
+    /// The path of the open database, where the Files panel shows its
+    /// branch: whole, however long, the footer growing to hold every line.
+    /// None with no database open.
+    fn render_footer(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let path = self.database.as_ref()?;
+        let text = language::text(cx, "projects.database_path")
+            .replace("{path}", &path.display().to_string());
+        Some(
+            h_flex()
+                .debug_selector(|| "projects-database-path".into())
+                .flex_none()
+                .items_start()
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .py_1p5()
+                .gap_1p5()
+                .rounded_lg()
+                .bg(ui::surface())
+                .text_xs()
+                .text_color(ui::muted())
+                .child(
+                    // line of a path that wraps, not above it.
+                    // line of a path that wraps, not above it.
+                    h_flex()
+                        .debug_selector(|| "projects-database-path-icon".into())
+                        .flex_none()
+                        .h(rems(1.))
+                        .mt(px(2.))
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Database)
+                                .xsmall()
+                                .text_color(ui::champagne()),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "projects-database-path-text".into())
+                        .min_w_0()
+                        .child(text),
+                ),
+        )
     }
 
     // ── Rendering ─────────────────────────────────────────────────────────
@@ -1727,6 +1847,33 @@ impl ProjectsView {
 
 impl Render for ProjectsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.another.take() {
+            cx.emit(ProjectsEvent::AnotherDatabase(path));
+        }
+        if self.closed {
+            return v_flex()
+                .debug_selector(|| "projects-no-database".into())
+                // A drawn element with the pane's focus, so the keyboard
+                // lands on it and not on nothing.
+                .track_focus(&self.focus)
+                .size_full()
+                .min_h_0()
+                .p_4()
+                .gap_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(Icon::new(IconName::Folder).small())
+                .child(language::text(cx, "projects.no_database"))
+                .child(
+                    ActionButton::new("projects-open-database")
+                        .debug_selector(|| "projects-open-database".into())
+                        .outline()
+                        .small()
+                        .label(language::text(cx, "projects.open_db"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_db(window, cx))),
+                )
+                .into_any_element();
+        }
         if self.store.is_none() {
             return v_flex()
                 .debug_selector(|| "projects-unavailable".into())
@@ -1798,6 +1945,7 @@ impl Render for ProjectsView {
             .relative()
             .child(header)
             .child(self.render_tree(cx))
+            .children(self.render_footer(cx))
             .into_any_element()
     }
 }
@@ -2930,7 +3078,7 @@ mod tests {
         let (view, cx) = rooted_seeded(cx);
         let example = bounds(cx, "projects-new-example").expect("Load example is drawn");
         let delete = bounds(cx, "projects-delete-all").expect("Delete all is drawn");
-        let open = bounds(cx, "projects-open-db").expect("Open project tasks db is drawn");
+        let open = bounds(cx, "projects-open-db").expect("Open tasks db is drawn");
         let new = bounds(cx, "projects-new-project").expect("New main task is drawn");
         assert!(
             example.right() <= delete.left(),
@@ -2966,7 +3114,7 @@ mod tests {
             assert!(!label.is_empty(), "{label:?} for {}", keys[i]);
             assert!(!labels[..i].contains(label), "{label:?} twice");
         }
-        assert_eq!(labels[2], "Open project tasks db");
+        assert_eq!(labels[2], "Open tasks db");
         assert_eq!(labels[3], "New main task");
     }
 
@@ -3122,15 +3270,42 @@ mod tests {
             [] as [String; 0],
             "the workspace's own empty database is shown"
         );
-        assert!(
-            !root
-                .join(gentle_core::tasks_db_path::FOLDER)
-                .join(gentle_core::tasks_db_path::FILE)
-                .exists(),
-            "nothing recorded for the workspace the pick didn't start in"
+        // The database the pane created for it is recorded; the pick is not.
+        assert_eq!(
+            recorded(&root),
+            Some(
+                root.join(gentle_core::tasks_db_path::FOLDER)
+                    .join(gentle_core::tasks_db_path::LOCAL_DB)
+            ),
+            "nothing of the pick recorded for the workspace it didn't start in"
         );
         clean();
         clean_first();
+    }
+
+    /// With no database to save into (the shown tab works on another
+    /// machine), Save says why and reports `false`: nothing is written and
+    /// the dialog stays open.
+    #[gpui::test]
+    fn saving_without_a_database_says_why(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(|cx| cx.new(|cx| ProjectsView::with_store(None, cx)));
+        let (_, cx) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
+        });
+        let before = cx.update(|window, cx| window.notifications(cx).len());
+        let saved = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.save_notes(1, "text".into(), vec![], vec![], window, cx)
+            })
+        });
+        assert!(!saved, "nothing to save into");
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            before + 1,
+            "the failed save says why"
+        );
     }
 
     /// Opening another database starts its list afresh: the expansion and
@@ -3345,6 +3520,283 @@ mod tests {
             move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
         });
         (view, cx)
+    }
+
+    /// A database recorded for the workspace but kept elsewhere is told to
+    /// the owner when the pane opens it; the workspace's own, recorded
+    /// or not, and a workspace without one are not.
+    #[gpui::test]
+    fn a_recorded_database_of_another_folder_is_announced(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("announced");
+        let elsewhere = root.join("elsewhere").join("project-tasks.db");
+        database(&elsewhere, "Other");
+        database(&super::store::local_db(&root), "Local");
+        let announced = Rc::new(std::cell::RefCell::new(Vec::new()));
+        // As the owner mounts it: told before the pane is drawn, so a tell
+        // of its first opening reaches who listens.
+        let open =
+            |root: &std::path::Path, cx: &mut TestAppContext| mounted(root, cx, &announced).0;
+
+        // Its own database, recorded or not: nothing to tell.
+        open(&root, cx);
+        super::store::record(&root, &super::store::local_db(&root)).unwrap();
+        open(&root, cx);
+        assert!(announced.borrow().is_empty(), "the workspace's own");
+
+        // Recorded elsewhere: told once per opening.
+        super::store::record(&root, &elsewhere).unwrap();
+        let view = open(&root, cx);
+        assert_eq!(*announced.borrow(), vec![elsewhere.clone()]);
+        drop(view);
+
+        // Another copy of the project, a repository of one remote: its
+        // database is the project's own, not told.
+        announced.borrow_mut().clear();
+        let (mine, copy) = (root.join("mine"), root.join("copy"));
+        for (dir, remote) in [
+            (&mine, "git@github.com:gentle/app.git"),
+            (&copy, "https://github.com/Gentle/app"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q"]);
+            git(dir, &["remote", "add", "origin", remote]);
+        }
+        let copy_db = super::store::local_db(&copy);
+        database(&copy_db, "Copy");
+        super::store::record(&mine, &copy_db).unwrap();
+        let view = open(&mine, cx);
+        assert!(
+            announced.borrow().is_empty(),
+            "another copy of the project: {announced:?}"
+        );
+        drop(view);
+
+        // Another remote, the same folder name would make: another project.
+        git(
+            &copy,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/Gentle/other",
+            ],
+        );
+        announced.borrow_mut().clear();
+        let _ = open(&mine, cx);
+        assert_eq!(*announced.borrow(), vec![copy_db], "another project");
+        clean();
+    }
+
+    /// Closing the database leaves none open, nor a blank one: the pane says
+    /// so with a way to open another, and a change asked of it lands nowhere.
+    #[gpui::test]
+    fn closing_the_database_leaves_none_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let view =
+            cx.update(|cx| cx.new(|cx| ProjectsView::with_store(Store::in_memory().ok(), cx)));
+        let (_, cx) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
+        });
+        assert!(bounds(cx, "projects-no-database").is_none());
+        assert!(bounds(cx, "projects-open-database").is_none());
+        cx.update(|_, cx| view.update(cx, |view, cx| view.close_database(cx)));
+        cx.run_until_parked();
+        assert!(
+            bounds(cx, "projects-no-database").is_some(),
+            "no database is open, and it isn't blank"
+        );
+        assert!(
+            bounds(cx, "projects-unavailable").is_none(),
+            "closed on purpose isn't unavailable"
+        );
+        assert!(
+            bounds(cx, "projects-database-path").is_none(),
+            "no path to show"
+        );
+        let saved = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let saved = view.save_notes(1, "note".into(), vec![], vec![], window, cx);
+                view.load_example(window, cx);
+                view.toggle(1, cx);
+                saved
+            })
+        });
+        assert!(!saved, "a note is saved nowhere");
+        assert_eq!(rows(&view, cx), [] as [String; 0], "nothing lands");
+        assert!(
+            bounds(cx, "projects-no-database").is_some(),
+            "and it stays closed"
+        );
+    }
+
+    /// The footer shows the whole path of the open database: a long one
+    /// wraps, the footer growing to hold it, as the Files panel's does for
+    /// its branch.
+    #[gpui::test]
+    fn the_footer_shows_the_whole_path_of_the_open_database(cx: &mut TestAppContext) {
+        let (base, clean) = scratch("footer");
+        let mut deep = base.clone();
+        for _ in 0..8 {
+            deep = deep.join("a-folder-with-a-long-name-0000000000");
+        }
+        database(&super::store::local_db(&deep), "Deep");
+        let (view, cx) = workspace_pane(&deep, cx);
+        let footer = bounds(cx, "projects-database-path").expect("the footer is drawn");
+        let shown = deep.display().to_string();
+        // The icon sits in a box one text line high, on the first line.
+        let icon = bounds(cx, "projects-database-path-icon").expect("the icon is drawn");
+        // ...centered on the first line of the text.
+        let text = bounds(cx, "projects-database-path-text").expect("the path is drawn");
+        // The letters sit below the middle of their line box (a descender
+        // takes the bottom of it): the icon follows them, 2 px down.
+        assert_eq!(icon.size.height, px(16.), "one line of text");
+        assert_eq!(
+            icon.origin.y,
+            text.origin.y + px(2.),
+            "the icon {icon:?} centered on the letters of the text {text:?}"
+        );
+        assert!(
+            footer.size.height > px(28.),
+            "a path of {} characters wraps: {footer:?}",
+            shown.chars().count()
+        );
+        assert!(
+            footer.origin.y + footer.size.height <= cx.update(|window, _| window.bounds().bottom()),
+            "and it stays inside the window: {footer:?}"
+        );
+        cx.update(|_, cx| view.update(cx, |view, cx| view.close_database(cx)));
+        cx.run_until_parked();
+        assert!(bounds(cx, "projects-database-path").is_none());
+        clean();
+    }
+
+    /// A workspace's database, created by the pane, is recorded at
+    /// once as the last known one.
+    #[gpui::test]
+    fn a_database_the_pane_creates_is_recorded(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("created");
+        let _ = workspace_pane(&root, cx);
+        assert_eq!(
+            recorded(&root),
+            Some(super::store::local_db(&root)),
+            "created and recorded"
+        );
+        clean();
+    }
+    /// The footer's path is the database in use: a pick with
+    /// Open tasks db replaces the one the pane opened with, and reopens a
+    /// closed pane.
+    #[gpui::test]
+    fn the_path_in_use_follows_a_database_picked_by_hand(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("in-use");
+        database(&super::store::local_db(&root), "Local");
+        let (view, cx) = workspace_pane(&root, cx);
+        let in_use = |view: &Entity<ProjectsView>, cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.database_path().map(|path| path.to_path_buf())
+            })
+        };
+        assert_eq!(in_use(&view, cx), Some(super::store::local_db(&root)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.close_database(cx)));
+        assert_eq!(in_use(&view, cx), None, "closed");
+        let copy = root.join("copies").join(root.file_name().unwrap());
+        let picked = copy
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        database(&picked, "Other");
+        pick(&view, picked.clone(), cx);
+        assert_eq!(
+            in_use(&view, cx),
+            Some(picked),
+            "the path in use is the one picked"
+        );
+        assert!(bounds(cx, "projects-database-path").is_some());
+        assert!(bounds(cx, "projects-no-database").is_none());
+        clean();
+    }
+
+    /// Run `git` in `dir`, failing the test when it fails.
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A pane mounted as the owner mounts it ("ProjectsView::new" over `root`,
+    /// listened to before its first draw), with what it tells about
+    /// another project's databases collected in `seen`.
+    fn mounted<'a>(
+        root: &std::path::Path,
+        cx: &'a mut TestAppContext,
+        seen: &Rc<std::cell::RefCell<Vec<PathBuf>>>,
+    ) -> (Entity<ProjectsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(|cx| {
+            let view = cx.new(|cx| ProjectsView::new(Some(root.to_path_buf()), cx));
+            let seen = seen.clone();
+            cx.subscribe(&view, move |_, event: &ProjectsEvent, _| {
+                if let ProjectsEvent::AnotherDatabase(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+            view
+        });
+        let (_, cx) = cx.add_window_view({
+            let view = view.clone();
+            move |window, cx| gpui_kit::base::Root::new(view.clone(), window, cx)
+        });
+        // The tell goes out when the pane is drawn.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// A database picked by hand that is another project's is told, as a
+    /// recorded one is on start-up, once; one of this project isn't.
+    #[gpui::test]
+    fn a_database_of_another_project_picked_by_hand_is_announced(cx: &mut TestAppContext) {
+        let (root, clean) = scratch("picked-another");
+        let announced = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (view, cx) = mounted(&root, cx, &announced);
+        let local = |folder: &std::path::Path| {
+            folder
+                .join(gentle_core::tasks_db_path::FOLDER)
+                .join(gentle_core::tasks_db_path::LOCAL_DB)
+        };
+
+        let copy = root.join("copies").join(root.file_name().unwrap());
+        database(&local(&copy), "Copy");
+        pick(&view, local(&copy), cx);
+        assert!(
+            announced.borrow().is_empty(),
+            "this project's: {announced:?}"
+        );
+
+        let elsewhere = local(&root.join("elsewhere"));
+        database(&elsewhere, "Elsewhere");
+        pick(&view, elsewhere.clone(), cx);
+        assert_eq!(
+            *announced.borrow(),
+            vec![elsewhere.clone()],
+            "another project's"
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(*announced.borrow(), vec![elsewhere], "told once");
+        clean();
     }
 
     /// A database with one main task, `name`.

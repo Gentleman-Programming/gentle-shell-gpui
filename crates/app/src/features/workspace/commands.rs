@@ -216,7 +216,7 @@ impl Workspace {
                 let index = self.workspace_index(&name)?;
                 let root = command_root(root)?;
                 if index == self.current {
-                    self.set_root(root.clone(), cx);
+                    self.set_root(root.clone(), window, cx);
                 } else {
                     self.spaces[index].root = root.clone();
                     self.schedule_save(cx);

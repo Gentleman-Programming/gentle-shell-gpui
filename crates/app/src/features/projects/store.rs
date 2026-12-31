@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use gentle_core::projects::{self, MAX_DEPTH, Node, Project};
@@ -849,6 +849,65 @@ pub fn resolve(root: &Path) -> Resolution {
     }
 }
 
+/// The folder of the project a database belongs to: the one its
+/// `.project-tasks` sits in, or the folder itself for a database kept
+/// loose in one.
+pub fn project_of(db: &Path) -> Option<&Path> {
+    let folder = db.parent()?;
+    match folder.file_name() {
+        Some(name) if name == tasks_db_path::FOLDER => folder.parent(),
+        _ => Some(folder),
+    }
+}
+
+/// Whether the database `db` is the project of the workspace `root`'s, as
+/// copies of one project are told apart on every machine: by their git
+/// remote, when both folders are repositories with one; else by the name
+/// of their folder.
+pub fn same_project(db: &Path, root: &Path) -> bool {
+    let Some(project) = project_of(db) else {
+        return false;
+    };
+    let remote = |folder: &Path| {
+        crate::features::git::ops::remote_url(&crate::features::git::Folder::here(
+            folder.to_path_buf(),
+        ))
+    };
+    match (remote(project), remote(root)) {
+        (Some(theirs), Some(ours)) => project_key(&theirs) == project_key(&ours),
+        _ => project.file_name() == root.file_name(),
+    }
+}
+
+/// A remote URL as the project it names, whatever its form (`https`,
+/// `ssh`, scp-like, a local path): `host/path`, the host in lower case and
+/// without its port or user, the path without a leading slash or a
+/// trailing `.git`; in lower case, as hosts that matter (GitHub, GitLab)
+/// tell repositories apart without regard to it.
+fn project_key(url: &str) -> String {
+    let url = url.trim().trim_end_matches("/");
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    fn without_user(authority: &str) -> &str {
+        authority
+            .rsplit_once("@")
+            .map_or(authority, |(_, host)| host)
+    }
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once("/").unwrap_or((rest, ""));
+        let host = without_user(authority);
+        (host.rsplit_once(":").map_or(host, |(host, _)| host), path)
+    } else if let Some((authority, path)) = url.split_once(":") {
+        (without_user(authority), path)
+    } else {
+        (url, "")
+    };
+    format!(
+        "{}/{}",
+        host.to_ascii_lowercase(),
+        path.trim_start_matches('/').to_ascii_lowercase()
+    )
+}
+
 /// Remember `db` as the database the workspace `root` last opened, in its
 /// `tasks-db-path.json` (written atomically; a failure says why). A path
 /// the file can't hold, so it wouldn't read back as `db`, is refused before
@@ -869,17 +928,122 @@ pub fn record(root: &Path, db: &Path) -> Result<(), String> {
         tasks_db_path::FILE,
         std::process::id()
     ));
-    let written = std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(&temp, text))
-        .and_then(|()| std::fs::rename(&temp, &file));
+    // Flushed before it takes the file's name: on a network share (SMB,
+    // NFS) a renamed file can be seen elsewhere before its content arrives,
+    // and a record that reads empty counts as none.
+    let written = std::fs::create_dir_all(&folder).and_then(|()| {
+        let mut out = std::fs::File::create(&temp)?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all().or_else(flushed_enough)?;
+        std::fs::rename(&temp, &file)
+    });
     written.map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         format!("{}: {error}", file.display())
     })
 }
 
+/// A flush the file system doesn't offer leaves nothing to wait for: a
+/// network share (SMB, NFS) answers ENOTSUP to the full flush macOS asks
+/// for, and the record is still written there, as before the flush. Any
+/// other failure stays one.
+fn flushed_enough(error: std::io::Error) -> std::io::Result<()> {
+    let unsupported = error.kind() == std::io::ErrorKind::Unsupported
+        || error.raw_os_error() == Some(libc_enotsup());
+    if unsupported { Ok(()) } else { Err(error) }
+}
+
+/// This platform's "operation not supported" errno.
+fn libc_enotsup() -> i32 {
+    if cfg!(target_os = "macos") { 45 } else { -1 }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Only an unsupported flush is tolerated.
+    #[test]
+    fn a_flush_the_file_system_does_not_offer_is_not_a_failure() {
+        assert!(flushed_enough(std::io::Error::from(std::io::ErrorKind::Unsupported)).is_ok());
+        if cfg!(target_os = "macos") {
+            let share = std::io::Error::from_raw_os_error(45);
+            assert!(flushed_enough(share).is_ok(), "what an SMB share answers");
+        }
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(flushed_enough(other).is_err());
+    }
+
+    /// One project, however its remote is written: another form of the same
+    /// URL, another copy of the repository.
+    #[test]
+    fn a_remote_is_the_same_project_however_it_is_written() {
+        for (a, b) in [
+            (
+                "https://github.com/Gentle/app",
+                "git@github.com:gentle/app.git",
+            ),
+            (
+                "https://GitHub.com/Gentle/app.git/",
+                "ssh://git@github.com:22/Gentle/app",
+            ),
+            ("git://code.org/x/y.git", "git@code.org:x/y"),
+        ] {
+            assert_eq!(project_key(a), project_key(b), "{a} and {b}");
+        }
+    }
+
+    #[test]
+    fn another_remote_is_another_project() {
+        let key = project_key("https://github.com/Gentle/app");
+        assert_ne!(key, project_key("https://github.com/Gentle/other"));
+        assert_ne!(key, project_key("https://gitlab.com/gentle/app"));
+    }
+
+    /// Copies of one project in two folders: told apart by their remote when
+    /// both have one, else by their folder's name.
+    #[test]
+    fn copies_of_a_project_are_known_by_their_remote_or_their_folder_name() {
+        let base = std::env::temp_dir().join(format!("gentle-kinship-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = |name: &str, remote: Option<&str>| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+            };
+            if let Some(remote) = remote {
+                git(&["init", "-q"]);
+                git(&["remote", "add", "origin", remote]);
+            }
+            dir
+        };
+        let db = |dir: &Path| {
+            dir.join(tasks_db_path::FOLDER)
+                .join(tasks_db_path::LOCAL_DB)
+        };
+        let mine = folder("mine", Some("git@github.com:gentle/app.git"));
+        let copy = folder("copy", Some("https://github.com/Gentle/app"));
+        assert!(same_project(&db(&copy), &mine), "one remote");
+
+        // The same folder name, another remote: another project.
+        let same_name = folder(
+            &format!("else{}mine", std::path::MAIN_SEPARATOR),
+            Some("https://github.com/Gentle/other"),
+        );
+        assert!(!same_project(&db(&same_name), &mine));
+
+        // Without a repository: the folder's name.
+        let plain = folder("plain", None);
+        let plain_copy = folder(&format!("copies{}plain", std::path::MAIN_SEPARATOR), None);
+        assert!(same_project(&db(&plain_copy), &plain));
+        assert!(!same_project(&db(&folder("other", None)), &plain));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use image::GenericImageView;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
