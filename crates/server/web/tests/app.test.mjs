@@ -7097,6 +7097,11 @@ test('leaving the conversation closes the desktop options popover and drops ever
   await classed(env.root, 'tune-btn')[0].fire('click', { detail: 0 });
   await settle();
   assert.ok(ofClass(env.appEl, 'opts-pop')[0], 'the popover is open');
+  const mach = byTag(env.root, 'BUTTON').find((b) => /^Machine: /.test(b.getAttribute('aria-label') || ''));
+  await mach.click();
+  assert.equal(mach.getAttribute('aria-expanded'), 'true', 'the bubble is open');
+  await classed(env.root, 'attach')[0].click();
+  assert.ok(ofClass(env.root, 'attach-menu')[0], 'the attach menu is open');
   const field = byTag(classed(env.root, 'composer')[0], 'TEXTAREA')[0];
   field.focus();
   field.value = '/';
@@ -7108,8 +7113,11 @@ test('leaving the conversation closes the desktop options popover and drops ever
   env.leaves.length = 0;
   view.leave();
   assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover closes');
+  assert.equal(mach.getAttribute('aria-expanded'), 'false', 'the bubble closes');
   assert.equal(ofClass(env.root, 'spop')[0].hidden, true, 'the slash list closes');
+  assert.deepEqual(ofClass(env.root, 'attach-menu').length, 0, 'the attach menu leaves');
   assert.deepEqual(live.map(([name]) => name), [], 'no document listener outlives the screen');
+  assert.equal(ofClass(env.appEl, 'mach-bubble').length, 0, 'the bubble leaves');
 });
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
 // contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
@@ -9585,7 +9593,8 @@ test('a copied image is pasted by its button, and what can’t be is said', asyn
   const copy = copied(t, ['text/html', 'image/png']);
   const { root, attached, error, submit, sent } = await filesOf(t);
   const press = async () => {
-    await buttonNamed(root, 'Paste a copied image').click();
+    await classed(classed(root, 'composer')[0], 'attach')[0].click();
+    await buttonNamed(ofClass(root, 'attach-menu')[0], 'Paste image').click();
     await settle();
   };
   await press();
@@ -9601,9 +9610,14 @@ test('a copied image is pasted by its button, and what can’t be is said', asyn
   assert.equal(attached().length, 0);
 });
 
-test('where the browser can’t read what was copied there is no paste button', async (t) => {
+test('where the browser can’t read what was copied the attach menu offers only files', async (t) => {
   const { root } = await filesOf(t);
   assert.equal(buttonNamed(root, 'Paste a copied image'), undefined);
+  await classed(classed(root, 'composer')[0], 'attach')[0].click();
+  const menu = ofClass(root, 'attach-menu')[0];
+  assert.ok(menu);
+  assert.deepEqual(byTag(menu, 'BUTTON').map(textOf), ['Choose files']);
+  assert.equal(buttonNamed(menu, 'Paste image'), undefined);
 });
 
 test('a message takes up to 15 MB of files: one past it is refused by name and the others stay', async (t) => {
@@ -11910,3 +11924,291 @@ test('aria-activedescendant follows the highlighted row with ↑↓ and leaves w
   assert.equal(field.getAttribute('aria-activedescendant'), null);
 });
 
+const T3_COMMANDS = [
+  { name: 'gamma', description: 'Third command', source: 'skill' },
+  { name: 'alpha', description: 'First command', source: 'prompt' },
+  { name: 'beta', description: 'Second command', source: 'prompt' },
+];
+const keybarOf = (root) => ofClass(root, 'keybar')[0];
+const composerField = (root) => byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+const barKey = (root, glyph) => byTag(keybarOf(root), 'BUTTON').find((b) => b.textContent.trim() === glyph);
+const barState = (root) => keybarOf(root).dataset.state ?? keybarOf(root).getAttribute('data-state');
+
+function t3Conversation(t, entry = {}, { working = false, messages = [] } = {}) {
+  const id = entry.id || 't3';
+  const session = { id, state: working ? 'working' : 'idle', title: 'Bar', cwd: '/work/x', ...entry };
+  const env = page(t, [studio([session])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: T3_COMMANDS } });
+      if (command.type === 'get_state') return answer({ success: true, data: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' } });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', id);
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages, state: { isStreaming: working }, questions: [] });
+  return { ...env, view, stream };
+}
+
+test('contextual keyboard bar: writing state A, insertions, caret moves and last-prompt recall', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-a' }, { messages: [{ role: 'user', content: 'last prompt I sent' }] });
+  await settled();
+  const { root } = env;
+  assert.ok(keybarOf(root));
+  assert.equal(keybarOf(root).getAttribute('role'), 'toolbar');
+  assert.equal(keybarOf(root).getAttribute('aria-label'), 'Keyboard shortcuts');
+  assert.equal(barState(root), 'A');
+  assert.deepEqual(byTag(keybarOf(root), 'BUTTON').map((b) => [b.textContent.trim(), b.getAttribute('aria-label')]), [
+    ['/', 'Insert a slash command'],
+    ['@', 'Mention a file'],
+    ['←', 'Move the cursor one character left'],
+    ['→', 'Move the cursor one character right'],
+    ['↺', 'Bring back the last prompt you sent'],
+  ]);
+  assert.match(rule('.keybar'), /display: none/);
+  assert.match(rule('html.keyboard .keybar'), /display: flex/);
+  assert.match(rule('html.tight .keybar'), /display: none/);
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*html\.keyboard \.keybar \{ display: none \}/);
+  let prevented = 0;
+  await barKey(root, '@').fire('pointerdown', { preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1);
+  const field = composerField(root);
+  field.value = 'ab';
+  field.selectionStart = field.selectionEnd = 1;
+  field.focus();
+  await barKey(root, '@').click();
+  assert.equal(field.value, 'a@b');
+  assert.equal(field.selectionStart, 2);
+  await barKey(root, '←').click();
+  assert.equal(field.selectionStart, 1);
+  await barKey(root, '→').click();
+  assert.equal(field.selectionStart, 2);
+  await barKey(root, '↺').click();
+  assert.equal(field.value, 'last prompt I sent');
+  assert.equal(field.selectionStart, 'last prompt I sent'.length);
+  assert.equal(document.activeElement, field, 'the composer keeps the keyboard');
+});
+
+test('contextual keyboard bar: ←/→ repeat after 350 ms, then every 60 ms', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const env = t3Conversation(t, { id: 'sbar-repeat' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'abc';
+  field.selectionStart = field.selectionEnd = 3;
+  field.focus();
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(349);
+  assert.equal(field.selectionStart, 3);
+  t.mock.timers.tick(61);
+  assert.equal(field.selectionStart, 3, 'the hold waits 350 ms, then a 60 ms beat');
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 2);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 1);
+  await barKey(env.root, '←').fire('pointerup');
+  t.mock.timers.tick(240);
+  assert.equal(field.selectionStart, 1, 'lifting stops the repeat');
+});
+
+test('the keybar hold stops when the bar swaps state mid-hold and when the screen is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const env = t3Conversation(t, { id: 'sbar-repeat-swap' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'abcdef';
+  field.selectionStart = field.selectionEnd = 6;
+  field.focus();
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(350);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 5, 'repeating while the key is held');
+  field.value = '/';
+  field.selectionStart = field.selectionEnd = 1;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(barState(env.root), 'C');
+  t.mock.timers.tick(240);
+  assert.equal(field.selectionStart, 1, 'the dropped key no longer moves the caret');
+  field.value = 'abcd';
+  field.selectionStart = field.selectionEnd = 4;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(barState(env.root), 'A');
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(350);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 3, 'repeating again');
+  env.leaves.length = 0;
+  env.view.leave();
+  t.mock.timers.tick(300);
+  assert.equal(field.selectionStart, 3, 'leaving stops the repeat');
+});
+
+test('contextual keyboard bar: state B adds esc in warning tone and sends the same stop as Send', async (t) => {
+  const sent = [];
+  const env = page(t, [studio([
+    { id: 'sbar-stop-button', state: 'working', title: 'Busy', cwd: '/work/x' },
+    { id: 'sbar-stop-bar', state: 'working', title: 'Busy', cwd: '/work/x' },
+  ])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  const open = (id) => {
+    const view = app.conversation('m', id);
+    env.leaves.push(() => view.leave());
+    const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+    return view;
+  };
+  open('sbar-stop-button');
+  await settled();
+  sent.length = 0;
+  await classed(env.root, 'act')[0].click();
+  await settled();
+  const buttonSent = sent.map((c) => c.type);
+
+  open('sbar-stop-bar');
+  await settled();
+  assert.equal(barState(env.root), 'B');
+  const keys = byTag(keybarOf(env.root), 'BUTTON');
+  assert.deepEqual(keys.map((b) => b.textContent.trim()), ['/', '@', '←', '→', '↺', 'esc']);
+  const esc = keys.at(-1);
+  assert.equal(esc.getAttribute('aria-label'), 'Interrupt the agent');
+  assert.equal(hasClass(esc, 'interrupt'), true);
+  assert.match(rule('.keybar-key.interrupt > span'), /color: var\(--warning\)/);
+  sent.length = 0;
+  await esc.click();
+  await settled();
+  assert.deepEqual(sent.map((c) => c.type), buttonSent);
+  assert.deepEqual(buttonSent, ['clear_queue', 'abort']);
+});
+
+test('contextual keyboard bar: state C drives the slash list move, complete and close', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-c' });
+  await settled();
+  const { root } = env;
+  const field = composerField(root);
+  await barKey(root, '/').click();
+  assert.equal(field.value, '/');
+  await settled();
+  const pop = ofClass(root, 'spop')[0];
+  assert.equal(pop.hidden, false, 'the slash panel opened');
+  assert.equal(barState(root), 'C');
+  assert.deepEqual(byTag(keybarOf(root), 'BUTTON').map((b) => [b.textContent.trim(), b.getAttribute('aria-label')]), [
+    ['↑', 'Previous command'],
+    ['↓', 'Next command'],
+    ['⇥', 'Complete the highlighted command'],
+    ['esc', 'Close the list'],
+  ]);
+  const selected = () => ofClass(root, 'spop-row').find((r) => hasClass(r, 'sel'));
+  assert.equal(selected().getAttribute('id'), 'spop-opt-0');
+  await barKey(root, '↓').click();
+  assert.equal(selected().getAttribute('id'), 'spop-opt-1');
+  await barKey(root, '↑').click();
+  assert.equal(selected().getAttribute('id'), 'spop-opt-0');
+  await barKey(root, '⇥').click();
+  assert.equal(field.value, '/reload ');
+  assert.equal(pop.hidden, true);
+  assert.equal(barState(root), 'A');
+  field.value = '';
+  field.selectionStart = field.selectionEnd = 0;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await barKey(root, '/').click();
+  assert.equal(pop.hidden, false);
+  await barKey(root, 'esc').click();
+  assert.equal(pop.hidden, true);
+  assert.equal(barState(root), 'A');
+});
+
+test('machine button: round header icon, label, disclosure bubble with This computer/Remote, and its close paths', async (t) => {
+  const env = t3Conversation(t, { id: 'smach' });
+  await settled();
+  const { root, appEl } = env;
+  const button = byTag(root, 'BUTTON').find((b) => /^Machine: /.test(b.getAttribute('aria-label') || ''));
+  assert.ok(button);
+  assert.equal(button.getAttribute('aria-label'), 'Machine: studio');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(button.getAttribute('aria-controls'), 'machine-bubble');
+  assert.equal(hasClass(button, 'mach-btn'), true);
+  assert.equal(ofClass(button, 'mach-face').length, 1);
+  assert.equal(button.hidden, false);
+  assert.ok(all(classed(root, 'convhead')[0]).includes(button));
+  assert.match(rule('.mach-btn'), /width: 44px; height: 44px/);
+  assert.match(rule('.mach-face'), /width: 32px; height: 32px/);
+  assert.match(rule('.mach-face'), /color: var\(--info\)/);
+  const bubble = ofClass(appEl, 'mach-bubble')[0];
+  assert.ok(bubble, 'the disclosure bubble lives beside the app');
+  assert.equal(bubble.getAttribute('id'), 'machine-bubble');
+  assert.match(textOf(bubble), /studio/);
+  assert.match(textOf(bubble), /This computer/);
+  await button.click();
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  assert.equal(hasClass(bubble, 'open'), true);
+  await button.click();
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(hasClass(bubble, 'open'), false);
+  await button.click();
+  await document.fire('pointerdown', { target: new Dom('div') });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  await button.click();
+  await document.fire('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(document.activeElement, button);
+  await button.click();
+  const tx = ofClass(root, 'tx')[0];
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700, scrollTop: 0 });
+  await tx.fire('scroll');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  globalThis.matchMedia = (query) => ({ matches: query === '(hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  await button.fire('pointerenter', { pointerType: 'mouse' });
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  await button.fire('pointerleave', { pointerType: 'mouse' });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  const remote = { ...studio([{ id: 'smach', state: 'idle', title: 'Bar', cwd: '/work/x' }]), id: 'm', name: 'vps', host: false, os: 'linux' };
+  app.state.machines = [remote];
+  env.view.machines();
+  assert.equal(button.getAttribute('aria-label'), 'Machine: vps');
+  assert.match(textOf(bubble), /vps/);
+  assert.match(textOf(bubble), /Remote/);
+  assert.doesNotMatch(textOf(bubble), /This computer/);
+});
+
+test('attach opens a compact Choose files / Paste image menu and keeps paste reachable on the phone', async (t) => {
+  copied(t, ['text/html', 'image/png']);
+  const { root, attached, submit, sent, picker } = await filesOf(t);
+  const composer = classed(root, 'composer')[0];
+  const attach = classed(composer, 'attach')[0];
+  assert.ok(attach);
+  assert.equal(ofClass(composer, 'attach').length, 1, 'one attach control in the row');
+  assert.equal(rule('.composer .ft > .attach + .attach'), '', 'the rule hiding paste is gone');
+  assert.equal(attach.getAttribute('aria-expanded'), 'false');
+  let picked = 0;
+  picker.addEventListener('click', () => { picked += 1; });
+  await attach.click();
+  const menu = ofClass(root, 'attach-menu')[0];
+  assert.ok(menu);
+  assert.equal(menu.getAttribute('role'), 'menu');
+  assert.deepEqual(byTag(menu, 'BUTTON').map(textOf), ['Choose files', 'Paste image']);
+  assert.equal(attach.getAttribute('aria-expanded'), 'true');
+  await buttonNamed(menu, 'Choose files').click();
+  assert.equal(picked, 1, 'Choose files opens the file picker');
+  assert.equal(ofClass(root, 'attach-menu').length, 0);
+  assert.equal(attach.getAttribute('aria-expanded'), 'false');
+  await attach.click();
+  await buttonNamed(ofClass(root, 'attach-menu')[0], 'Paste image').click();
+  await settle();
+  assert.equal(attached().length, 1);
+  assert.equal(ofClass(root, 'attach-menu').length, 0);
+  await submit('look');
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'look', images: [pic('image/png', btoa(''))] }]);
+});

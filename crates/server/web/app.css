@@ -433,6 +433,7 @@ h1:focus { outline: none }
 .workspace-menu small { display: block; color: var(--muted) }
 .workspace-menu button[aria-disabled=true] { color: var(--muted); cursor: not-allowed }
 .workspace-menu .workspace-danger:not([aria-disabled=true]) { color: var(--error) }
+.attach-menu { width: 12rem; z-index: 18 }
 .workspace-browser { display: grid; gap: var(--gap) }
 .workspace-browser > .small { justify-self: start }
 .workspace-browser-location { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap) }
@@ -593,6 +594,16 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .convhead h1 { flex: 0 1 auto; min-width: 0; font-size: var(--title-size); font-weight: 650; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .convhead .chip { flex: none }
 .convhead .more { margin-left: auto }
+.mach-btn { flex: none; width: 44px; height: 44px; margin: -11px -6px -11px -6px; display: grid; place-items: center; border-radius: 999px; transition: transform 100ms cubic-bezier(.2, .8, .2, 1) }
+.mach-btn:active { transform: scale(.94) }
+.mach-face { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 999px; background: var(--hover); border: 1px solid var(--edge); color: var(--info); transition: background-color 120ms ease-out }
+.mach-btn:active .mach-face { background: var(--raised) }
+.mach-face svg { width: 1rem; height: 1rem; display: block }
+.mach-bubble { position: fixed; z-index: 26; display: grid; gap: 1px; max-width: min(70vw, 16rem); padding: 7px 12px; background: var(--panel); border: 1px solid color-mix(in srgb, var(--fg) 18%, transparent); border-radius: var(--panel-radius); box-shadow: 0 1px 2px rgb(0 0 0 / 55%), 0 14px 36px rgb(0 0 0 / 62%); opacity: 0; visibility: hidden; transform: scale(.96); transform-origin: var(--mach-origin-x, 50%) 0; transition: opacity 100ms cubic-bezier(.2, .8, .2, 1), transform 100ms cubic-bezier(.2, .8, .2, 1), visibility 0s 100ms; pointer-events: none }
+.mach-bubble.open { opacity: 1; visibility: visible; transform: none; transition: opacity 150ms cubic-bezier(.2, .8, .2, 1), transform 150ms cubic-bezier(.2, .8, .2, 1), visibility 0s 0s; pointer-events: auto }
+.mach-bubble::before { content: ''; position: absolute; top: -5px; left: var(--mach-caret-x, 50%); width: 10px; height: 10px; margin-left: -5px; background: var(--panel); border-left: 1px solid color-mix(in srgb, var(--fg) 18%, transparent); border-top: 1px solid color-mix(in srgb, var(--fg) 18%, transparent); transform: rotate(45deg) }
+.mach-name { font-size: var(--body-size); font-weight: 550; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.mach-sub { font-size: .75rem; color: var(--muted) }
 .tx { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--inset); display: flex; flex-direction: column; gap: var(--gap); font-size: var(--body-size); -webkit-mask-image: linear-gradient(180deg, transparent, var(--panel) 24px); mask-image: linear-gradient(180deg, transparent, var(--panel) 24px) }
 .tx > :first-child { margin-top: auto }
 .earlier { flex: none; min-height: 44px; display: flex; flex-wrap: wrap; gap: var(--gap); align-items: center; justify-content: center; color: var(--muted) }
@@ -735,7 +746,21 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .box textarea:disabled { cursor: not-allowed }
 .box .ft { display: flex; align-items: center; padding: 0 8px 4px 0; min-width: 0 }
 .composer .ft > .attach:first-child { margin-left: -2px }
-.composer .ft > .attach + .attach { display: none }
+.keybar { display: none; flex: none; align-items: stretch; border-top: 1px solid var(--edge); background: var(--window); transition: opacity 120ms cubic-bezier(.2, .8, .2, 1) }
+html.keyboard .keybar { display: flex }
+@starting-style { html.keyboard .keybar { opacity: 0 } }
+html.tight .keybar { display: none }
+.keybar-key { flex: 1 1 0; min-width: 0; height: 44px; display: grid; place-items: center; color: var(--muted); font: 500 1.05rem/1 var(--mono); -webkit-tap-highlight-color: transparent }
+.keybar-key + .keybar-key { border-left: 1px solid var(--edge) }
+.keybar-key > span { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--small-radius); transition: transform 100ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease-out, color 120ms ease-out }
+.keybar-key.word > span { font-size: var(--tab-size) }
+.keybar-key.interrupt > span { color: var(--warning) }
+.keybar-key:active > span { background: var(--hover); color: var(--fg); transform: scale(.94) }
+@media (hover: hover) and (pointer: fine) {
+  html.keyboard .keybar { display: none }
+  .keybar-key:hover > span { background: var(--hover); color: var(--fg) }
+  .mach-btn:hover .mach-face { background: var(--raised) }
+}
 .act { width: 44px; height: 44px; border-radius: 999px; display: grid; place-items: center; flex: none; position: relative; background: none; color: var(--bg) }
 .act::before { content: ''; position: absolute; inset: 4px; border-radius: 999px; background: var(--petal); transition: background-color 140ms cubic-bezier(.2, .8, .2, 1) }
 .act:disabled, .act.idle { color: var(--muted) }
@@ -1222,4 +1247,8 @@ button.opts-row2:focus-visible { outline: 2px solid var(--petal); outline-offset
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important }
   .card.working::after, .card.need::after { opacity: .6 }
+}
+@media (prefers-reduced-motion: reduce) {
+  .keybar, .keybar-key > span { transition: none !important }
+  .mach-bubble, .mach-bubble.open { transition: opacity 100ms linear !important; transform: none !important }
 }

@@ -739,29 +739,27 @@ async function readImage(file) {
   return { type: 'image', mimeType: type, data: url.slice(url.indexOf(',') + 1), url };
 }
 
-// A button that takes the images copied on this device: a phone's keyboard
-// doesn't paste one in a field of text. `take` gets them, and `whom` they were
-// for as it was pressed; `say` why not.
-// None where the browser can't read what was copied.
+const canPasteImage = () => Boolean(globalThis.navigator?.clipboard?.read);
+async function pasteFromClipboard(take, say, whom) {
+  const to = whom?.();
+  say('');
+  let copied;
+  try {
+    copied = await globalThis.navigator.clipboard.read();
+  } catch {
+    return say(ui('paste_refused'));
+  }
+  const typed = copied.map((item) => [item, item.types.find((type) => IMAGE_TYPES.has(type))]).filter(([, type]) => type);
+  if (!typed.length) return say(ui('paste_none'));
+  try {
+    await take(await Promise.all(typed.map(([item, type]) => item.getType(type))), to);
+  } catch (error) {
+    say(error.message);
+  }
+}
 function pasteButton(take, say, whom) {
-  if (!globalThis.navigator?.clipboard?.read) return null;
-  return h('button', { class: 'attach', type: 'button', 'aria-label': ui('paste_image'), onclick: async () => {
-    const to = whom?.();
-    say('');
-    let copied;
-    try {
-      copied = await navigator.clipboard.read();
-    } catch {
-      return say(ui('paste_refused'));
-    }
-    const typed = copied.map((item) => [item, item.types.find((type) => IMAGE_TYPES.has(type))]).filter(([, type]) => type);
-    if (!typed.length) return say(ui('paste_none'));
-    try {
-      await take(await Promise.all(typed.map(([item, type]) => item.getType(type))), to);
-    } catch (error) {
-      say(error.message);
-    }
-  } }, icon('paste'));
+  if (!canPasteImage()) return null;
+  return h('button', { class: 'attach', type: 'button', 'aria-label': ui('paste_image'), onclick: () => pasteFromClipboard(take, say, whom) }, icon('paste'));
 }
 const pastedFiles = (event) => [...(event.clipboardData?.items || [])].filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
 
@@ -4872,7 +4870,35 @@ export function conversation(machineId, sessionId) {
   }
 
   const title = h('h1', { tabindex: '-1' });
-  const machineChip = h('span', { class: 'chip mac' });
+  const machineFace = h('span', { class: 'mach-face', 'aria-hidden': 'true' });
+  const machineButton = h('button', { class: 'mach-btn', type: 'button', 'aria-label': ui('machine_label', { name: '' }),
+    'aria-expanded': 'false', 'aria-controls': 'machine-bubble',
+    onclick: (event) => {
+      event?.preventDefault?.();
+      if (machineOpen()) closeMachineBubble();
+      else openMachineBubble();
+    },
+    onpointerenter: (event) => { if (event?.pointerType === 'mouse' && finePointer()) openMachineBubble(); },
+    onpointerleave: (event) => { if (event?.pointerType === 'mouse' && finePointer()) closeMachineBubble(); },
+  }, machineFace);
+  const machineBubble = h('div', { class: 'mach-bubble', id: 'machine-bubble' });
+  const machineOutside = (event) => {
+    if (!machineOpen()) return;
+    if (machineButton.contains?.(event.target) || machineBubble.contains?.(event.target)) return;
+    closeMachineBubble();
+  };
+  const machineKeys = (event) => {
+    if (event?.key !== 'Escape' || !machineOpen()) return;
+    event.preventDefault?.();
+    closeMachineBubble();
+    machineButton.focus?.();
+  };
+  const machineResize = () => closeMachineBubble();
+  const bubbleHost = document.body || document.querySelector?.('.app') || mount;
+  bubbleHost.append(machineBubble);
+  document.addEventListener('pointerdown', machineOutside);
+  document.addEventListener('keydown', machineKeys);
+  globalThis.window?.addEventListener?.('resize', machineResize);
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   // Above the first item while the host has earlier ones: that they load, or
   // why they didn't.
@@ -4900,7 +4926,10 @@ export function conversation(machineId, sessionId) {
     attach([...e.target.files]);
     e.target.value = '';
   } });
-  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'), onclick: () => picker.click() }, icon('clip'));
+  let attachPopup = null;
+  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'),
+    'aria-haspopup': 'menu', 'aria-expanded': 'false',
+    onclick: (event) => { event?.preventDefault?.(); openAttachMenu(); } }, icon('clip'));
   const thumbs = h('ul', { class: 'thumbs', 'aria-label': ui('attachments') });
   const todoBar = h('button', { class: 'todo-pill', type: 'button', hidden: true, onclick: showTodo });
   // One action: Send, or Stop while the agent works and nothing is typed.
@@ -4933,7 +4962,7 @@ export function conversation(machineId, sessionId) {
     } }, tuneIcon(), tuneDot);
   const sendError = h('p', { class: 'err', role: 'alert' });
   const box = h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
-    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), barRow, tuneButton, act));
+    h('div', { class: 'ft' }, attachButton, barRow, tuneButton, act));
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
@@ -5058,7 +5087,7 @@ export function conversation(machineId, sessionId) {
     slashMatches = rows;
     if (!rows.length) parts.push(h('p', { class: 'spop-empty' }, ui('commands_nothing', { q: view.query }), h('span', {}, ui('commands_try_fewer'))));
     slashList.replaceChildren(...parts);
-    slashList.querySelector('.spop-row.sel')?.scrollIntoView({ block: 'nearest' });
+    if (slashMatches.length) slashList.querySelector('.spop-row.sel')?.scrollIntoView?.({ block: 'nearest' });
     if (slashPop.hidden) return;
     if (slashMatches.length) input.setAttribute('aria-activedescendant', `spop-opt-${slashSelected}`);
     else input.removeAttribute('aria-activedescendant');
@@ -5085,6 +5114,7 @@ export function conversation(machineId, sessionId) {
     if (slashPop.hidden) {
       slashPop.hidden = false;
       input.setAttribute('aria-expanded', 'true');
+      drawKeybar();
     }
     drawSlashList(false);
   }
@@ -5095,6 +5125,7 @@ export function conversation(machineId, sessionId) {
     slashPop.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
+    drawKeybar();
   }
 
   function updateSlash() {
@@ -5119,10 +5150,9 @@ export function conversation(machineId, sessionId) {
 
   function completeSlash(item) {
     if (!item || !slashQuery) return;
-    const { start, end } = slashQuery;
-    input.value = input.value.slice(0, start) + item.insert + input.value.slice(end);
-    input.setSelectionRange(start + item.insert.length, start + item.insert.length);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const current = slashQuery;
+    const next = input.value.slice(0, current.start) + item.insert + input.value.slice(current.end);
+    setInputValue(next, current.start + item.insert.length);
     closeSlash();
     input.focus();
   }
@@ -5169,12 +5199,238 @@ export function conversation(machineId, sessionId) {
   globalThis.window?.addEventListener?.('resize', slashResize);
   globalThis.visualViewport?.addEventListener?.('resize', slashResize);
 
+  const slash = {
+    open() {
+      updateSlash();
+      return !slashPop.hidden;
+    },
+    close: closeSlash,
+    move: moveSlash,
+    complete: () => completeSlash(slashMatches[slashSelected]),
+    isOpen: () => !slashPop.hidden,
+    refresh: updateSlash,
+  };
+
+  const keybar = h('div', { class: 'keybar', role: 'toolbar', 'aria-label': ui('keys_label') });
+  let keyState = '';
+  const keyRepeats = new Set();
+  function stopKeyRepeats() {
+    for (const stop of [...keyRepeats]) stop();
+    keyRepeats.clear();
+  }
+
+  function setInputValue(value, caret) {
+    input.value = value;
+    input.setSelectionRange?.(caret, caret);
+    if (typeof input.dispatchEvent === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+    else {
+      grow();
+      drawAct();
+      updateSlash();
+    }
+  }
+  function insertText(text) {
+    const value = input.value;
+    const caret = input.selectionStart ?? value.length;
+    setInputValue(value.slice(0, caret) + text + value.slice(caret), caret + text.length);
+    input.focus();
+  }
+  function moveCaret(delta) {
+    const value = input.value;
+    const pos = Math.min(value.length, Math.max(0, (input.selectionStart ?? value.length) + delta));
+    input.focus();
+    input.setSelectionRange?.(pos, pos);
+  }
+  function recallLast() {
+    for (let i = c.items.length - 1; i >= 0; i -= 1) {
+      const item = c.items[i];
+      if (item?.kind !== 'user') continue;
+      const text = String(item.text || '').trim();
+      if (!text) continue;
+      setInputValue(text, text.length);
+      input.focus();
+      return;
+    }
+  }
+  const keybarWorking = () => isWorking() && !Boolean(c.ended) && !c.gone && meta().machine?.status !== 'unreachable';
+  function keybarRows(state) {
+    const writing = () => [
+      ['/', ui('key_slash'), () => insertText('/'), false, null],
+      ['@', ui('key_mention'), () => insertText('@'), false, null],
+      ['←', ui('key_left'), () => moveCaret(-1), false, 'repeat'],
+      ['→', ui('key_right'), () => moveCaret(1), false, 'repeat'],
+      ['↺', ui('key_recall'), recallLast, false, null],
+    ];
+    if (state === 'C') return [
+      ['↑', ui('key_up'), () => slash.move(-1), false, null],
+      ['↓', ui('key_down'), () => slash.move(1), false, null],
+      ['⇥', ui('key_complete'), () => slash.complete(), false, null],
+      ['esc', ui('key_close'), () => slash.close(), true, null],
+    ];
+    if (state === 'B') return [...writing(), ['esc', ui('key_interrupt'), () => stop(), true, 'interrupt']];
+    return writing();
+  }
+  function drawKeybar(force = false) {
+    const state = !slashPop.hidden ? 'C' : (keybarWorking() ? 'B' : 'A');
+    if (!force && state === keyState) return;
+    keyState = state;
+    stopKeyRepeats();
+    keybar.dataset.state = state;
+    keybar.setAttribute('data-state', state);
+    keybar.replaceChildren(...keybarRows(state).map(([glyph, label, action, word, kind]) => {
+      const key = h('button', { type: 'button', class: `keybar-key${word ? ' word' : ''}${kind === 'interrupt' ? ' interrupt' : ''}`, 'aria-label': label }, h('span', {}, glyph));
+      let delay = 0;
+      let rep = 0;
+      let repeated = false;
+      const stopRepeat = () => {
+        clearTimeout(delay);
+        clearInterval(rep);
+        delay = 0;
+        rep = 0;
+        keyRepeats.delete(stopRepeat);
+      };
+      key.addEventListener('pointerdown', (event) => {
+        event?.preventDefault?.();
+        if (kind !== 'repeat') return;
+        stopRepeat();
+        repeated = false;
+        keyRepeats.add(stopRepeat);
+        delay = setTimeout(() => {
+          repeated = true;
+          rep = setInterval(() => action(), 60);
+        }, 350);
+      });
+      if (kind === 'repeat') {
+        key.addEventListener('pointerup', stopRepeat);
+        key.addEventListener('pointercancel', stopRepeat);
+        key.addEventListener('pointerleave', stopRepeat);
+      }
+      key.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        stopRepeat();
+        if (!repeated) action();
+        repeated = false;
+      });
+      return key;
+    }));
+  }
+
+  function machineOpen() {
+    return machineButton.getAttribute('aria-expanded') === 'true';
+  }
+  function finePointer() {
+    return globalThis.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches === true;
+  }
+  function placeMachineBubble() {
+    const face = machineButton.querySelector?.('.mach-face') || machineButton;
+    const rect = face.getBoundingClientRect?.() || { left: 0, width: 0, bottom: 0 };
+    const winW = globalThis.window?.innerWidth || Math.max(390, (rect.left || 0) + (rect.width || 0) + 8);
+    const bw = machineBubble.offsetWidth || 148;
+    const cx = (rect.left || 0) + (rect.width || 0) / 2;
+    const left = Math.min(Math.max(8, cx - bw / 2), Math.max(8, winW - bw - 8));
+    machineBubble.style.left = `${Math.round(left)}px`;
+    machineBubble.style.top = `${Math.round((rect.bottom || 0) + 8)}px`;
+    const caret = `${Math.round(cx - left)}px`;
+    if (machineBubble.style.setProperty) {
+      machineBubble.style.setProperty('--mach-origin-x', caret);
+      machineBubble.style.setProperty('--mach-caret-x', caret);
+    } else {
+      machineBubble.style['--mach-origin-x'] = caret;
+      machineBubble.style['--mach-caret-x'] = caret;
+    }
+  }
+  function openMachineBubble() {
+    if (machineButton.hidden || machineOpen()) return;
+    placeMachineBubble();
+    machineBubble.classList.toggle('open', true);
+    machineButton.setAttribute('aria-expanded', 'true');
+  }
+  function closeMachineBubble() {
+    if (!machineOpen()) return;
+    machineBubble.classList.toggle('open', false);
+    machineButton.setAttribute('aria-expanded', 'false');
+  }
+
+  function placeAttachMenu(popup) {
+    const rect = attachButton.getBoundingClientRect?.() || {};
+    const width = popup.offsetWidth || 192;
+    const height = popup.offsetHeight || 96;
+    const winW = globalThis.window?.innerWidth || (rect.left || 0) + width + 16;
+    const winH = globalThis.window?.innerHeight || (rect.top || 0) + height + 16;
+    const left = Math.max(8, Math.min(rect.left || 0, winW - width - 8));
+    const below = winH - (rect.bottom || 0) - 8;
+    const flip = height > below && (rect.top || 0) - 8 > below;
+    popup.style.left = `${Math.round(left)}px`;
+    if (flip) popup.style.bottom = `${Math.round(winH - (rect.top || 0) + 6)}px`;
+    else popup.style.top = `${Math.round((rect.bottom || 0) + 6)}px`;
+  }
+  function attachMenuOutside(event) {
+    if (!attachPopup) return;
+    if (attachPopup.contains?.(event.target) || attachButton.contains?.(event.target)) return;
+    closeAttachMenu(false);
+  }
+  function attachMenuKeys(event) {
+    if (!attachPopup || event?.key !== 'Escape') return;
+    event.preventDefault?.();
+    closeAttachMenu(true);
+  }
+  function closeAttachMenu(restore = false) {
+    if (!attachPopup) return;
+    const popup = attachPopup;
+    attachPopup = null;
+    popup.remove();
+    attachButton.setAttribute('aria-expanded', 'false');
+    attachButton.removeAttribute?.('aria-controls');
+    document.removeEventListener('pointerdown', attachMenuOutside);
+    document.removeEventListener('keydown', attachMenuKeys, true);
+    if (restore) attachButton.focus?.();
+  }
+  function openAttachMenu() {
+    if (attachPopup) return closeAttachMenu();
+    if (attachButton.disabled) return;
+    const say = (why) => { sendError.textContent = why; };
+    const choices = [
+      { text: ui('attach_choose'), glyph: 'clip', run: () => picker.click() },
+      ...(canPasteImage() ? [{ text: ui('attach_paste'), glyph: 'paste', run: () => pasteFromClipboard(attach, say) }] : []),
+    ];
+    const popup = h('div', { id: 'attach-menu', class: 'workspace-menu attach-menu', role: 'menu', 'aria-label': ui('attach_files') });
+    const rows = choices.map(({ text, glyph, run }) => h('button', {
+      type: 'button', role: 'menuitem', tabindex: '-1', class: 'workspace-picker-item',
+      onclick: () => {
+        if (!popup.isConnected) return;
+        closeAttachMenu(false);
+        return run();
+      },
+    }, icon(glyph), h('span', {}, text)));
+    popup.append(...rows);
+    popup.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault?.();
+        closeAttachMenu(true);
+        return;
+      }
+      const at = rows.indexOf(document.activeElement);
+      const next = { ArrowDown: (at + 1) % rows.length, ArrowUp: (at + rows.length - 1) % rows.length, Home: 0, End: rows.length - 1 }[event.key];
+      if (typeof next !== 'number') return;
+      event.preventDefault?.();
+      rows[next].focus();
+    });
+    attachPopup = popup;
+    form.append(popup);
+    placeAttachMenu(popup);
+    document.addEventListener('pointerdown', attachMenuOutside);
+    document.addEventListener('keydown', attachMenuKeys, true);
+    attachButton.setAttribute('aria-expanded', 'true');
+    attachButton.setAttribute('aria-controls', 'attach-menu');
+    rows[0]?.focus?.();
+  }
+
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineButton), detailsButton),
     strip,
     h('main', {},
-      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, keybar, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -5354,6 +5610,7 @@ export function conversation(machineId, sessionId) {
     input.blur();
   });
   tx.addEventListener('scroll', () => {
+    closeMachineBubble();
     scrolledAt = Date.now();
     const noInput = !dragging && !touched;
     const settling = Date.now() - resizedAt < 500 && noInput;
@@ -5550,8 +5807,22 @@ export function conversation(machineId, sessionId) {
     title.textContent = name;
     title.title = name;
     document.title = `${name} · Gentle Shell`;
-    machineChip.hidden = !machine;
-    machineChip.replaceChildren(icon(osIcon(machine?.os), 'm'), machine?.name || '');
+    machineButton.hidden = !machine;
+    const machineName = machine?.name || '';
+    if (machineName) machineButton.setAttribute('aria-label', ui('machine_label', { name: machineName }));
+    const iconName = osIcon(machine?.os);
+    if (machineFace.dataset.icon !== iconName) {
+      machineFace.dataset.icon = iconName;
+      machineFace.replaceChildren(icon(iconName, 'm'));
+    }
+    const sub = machine?.host === true ? ui('machine_this') : ui('machine_remote');
+    const content = machineName ? [machineName, sub] : [];
+    const mark = JSON.stringify(content);
+    if (machineBubble.dataset.content !== mark) {
+      machineBubble.dataset.content = mark;
+      machineBubble.replaceChildren(...(machineName ? [h('span', { class: 'mach-name' }, machineName), h('span', { class: 'mach-sub' }, sub)] : []));
+    }
+    if (machineOpen()) placeMachineBubble();
   }
 
   // The reader's way out of a session that is over: a new one in its folder.
@@ -5648,6 +5919,7 @@ export function conversation(machineId, sessionId) {
     attachButton.disabled = over || off;
     input.placeholder = waits ? ui('composer_waits') : working ? 'Steer the agent…' : 'Message the agent…';
     drawAct();
+    drawKeybar();
     follow();
   }
 
@@ -7180,7 +7452,14 @@ export function conversation(machineId, sessionId) {
     leave() {
       left = true;
       closeSlash();
+      stopKeyRepeats();
       closeOptionsPopover(false);
+      closeAttachMenu(false);
+      closeMachineBubble();
+      machineBubble.remove();
+      document.removeEventListener('pointerdown', machineOutside);
+      document.removeEventListener('keydown', machineKeys);
+      globalThis.window?.removeEventListener?.('resize', machineResize);
       globalThis.window?.removeEventListener?.('resize', slashResize);
       globalThis.visualViewport?.removeEventListener?.('resize', slashResize);
       // Not the text on its way: it comes back only if it is refused.
