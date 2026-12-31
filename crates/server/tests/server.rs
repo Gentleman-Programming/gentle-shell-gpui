@@ -15716,7 +15716,7 @@ fn files_sent_to_a_session_on_its_way_elsewhere_outlive_an_open() {
 /// that opens the conversation, with another launch too, gets that session.
 #[test]
 fn a_session_held_by_a_sleeping_tab_is_given_not_ended() {
-    let scratch = Scratch::new("oneh");
+    let scratch = Scratch::new("oheld");
     let (tab, project, file) = conversation_project(&scratch);
     let session = opened_file(&tab, &project, &relay::Launch::default(), &file);
     attached(&tab, &session);
@@ -15762,7 +15762,7 @@ fn a_target_opened_while_the_leaving_agent_ends_waits_for_it() {
 /// The window of its close ends while an open puts it to sleep.
 #[test]
 fn a_close_window_that_ends_while_it_is_put_to_sleep_keeps_the_files() {
-    let scratch = Scratch::new("onew");
+    let scratch = Scratch::new("owork");
     std::fs::write(scratch.0.join("project/slow-stop"), "").unwrap();
     let (client, project, file) = conversation_project(&scratch);
     let session = opened_file(&client, &project, &relay::Launch::default(), &file);
