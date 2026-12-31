@@ -84,6 +84,22 @@ test('a message update before its start leaves a pending block for the gap', () 
   assert.deepEqual(c.items[0].blocks, [{ type: 'pending', text: '' }, { type: 'text', text: 'hi' }]);
 });
 
+test('an answer whose start came before the snapshot is shown once', () => {
+  const answer = (timestamp) => ({ role: 'assistant', timestamp, stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] });
+  const end = (timestamp) => ({ type: 'message_end', message: answer(timestamp) });
+  const said = (messages, records) => {
+    const { c, loadSnapshot, applyRecord } = transcriptModel();
+    loadSnapshot({ messages: [{ role: 'user', content: 'go' }, ...messages], state: { isStreaming: true } });
+    records.forEach(applyRecord);
+    return c.items.map((i) => (i.kind === 'assistant' ? [i.blocks[0].text, i.streaming] : i.kind));
+  };
+  const done = ['Done', false];
+  // Taken after its last update, and once Pi listed it but before its end.
+  assert.deepEqual(said([], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(9)]), ['user', done, done]);
+});
+
 const turn = [
   { role: 'user', content: 'go' },
   {
@@ -4370,6 +4386,193 @@ test('an ended session that did send its conversation keeps it above the card', 
   assert.ok(!classed(root, 'ended')[0].className.includes('error'));
 });
 
+test('a session whose server stopped is followed again once its machine is back, and says its turn was cut', async (t) => {
+  const listed = { id: 's5', state: 'working', title: 'Deploy', cwd: '/work/api' };
+  const { root, view, stream, sources } = conversationOf(t, listed);
+  const messages = [{ role: 'user', content: 'ship it' }];
+  stream.fire('snapshot', { messages, state: { isStreaming: true }, questions: [] });
+  await settle();
+  stream.fire('ended', { reason: 'the server stopped', lost: true });
+  await settle();
+  assert.equal(classed(root, 'ended')[0].hidden, true, 'not over: its server brings it back');
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.equal(view.streamDown(), true, 'the page says it is reconnecting');
+  const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+  const feeds = (machine) => {
+    app.state.machines = [machine];
+    view.machines();
+  };
+  // As the host lists one that worked when it was last seen.
+  feeds({ ...studio([{ ...listed, state: 'idle' }]), status: 'unreachable' });
+  assert.equal(classed(root, 'strip')[0].hidden, true, 'nothing of it works now');
+  assert.equal(following().length, 1, 'nothing to follow while it is away');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2);
+  following()[1].fire('snapshot', { messages, state: { isStreaming: false }, questions: [], interrupted: true });
+  await settle();
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.match(cutOf(root), /The last turn was interrupted: the server stopped/);
+  assert.equal(classed(root, 'ended')[0].hidden, true);
+  assert.equal(classed(root, 'composer')[0].hidden, false, 'and it can be written to');
+  feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
+  assert.equal(following().length, 2, 'followed once');
+});
+
+// The line that says the last turn was cut, or nothing.
+const cutOf = (root) => classed(root, 'cut').filter((el) => !el.hidden).map(textOf).join('');
+
+test('the interruption is said until the session runs again, whoever asked, and only of its conversation', async (t) => {
+  const { root, sources } = conversationOf(t, { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' });
+  const stream = sources.find((s) => s.url.startsWith('api/session'));
+  const snapshot = (interrupted) => stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], ...(interrupted && { interrupted }) });
+  const record = (type, more) => stream.fire('record', { type, ...more });
+  const steps = [
+    [() => snapshot(true), true],
+    // Attached again, or read again: still so, and said once.
+    [() => snapshot(true), true],
+    // None of these is a turn.
+    [() => record('compaction_start'), true],
+    [() => record('queue_update', { steering: [] }), true],
+    [() => record('agent_start'), false],
+    [() => record('message_start', { message: { role: 'user', content: 'go on' } }), false],
+    [() => record('agent_settled'), false],
+    [() => snapshot(false), false],
+    [() => snapshot(true), true],
+    // Another conversation (`/new`, `/resume`): the host says it has none.
+    [() => snapshot(false), false],
+  ];
+  for (const [i, [step, says]] of steps.entries()) {
+    step();
+    await settle();
+    assert.equal(/^The last turn was interrupted[^]*to go on\.$/.test(cutOf(root)), says, `step ${i}`);
+    assert.doesNotMatch(textOf(classed(root, 'tx')[0]), /interrupted/);
+  }
+});
+
+// The session's stream and the machines' list are separate connections: what
+// each says of a stop comes in any order, and the list may skip what passed.
+{
+  const listed = { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' };
+  const LISTS = {
+    before: () => studio([listed]), // the list that hasn't noticed the stop
+    away: () => studio([listed], { status: 'unreachable', sessionsKnown: false }),
+    unread: () => studio([], { sessionsKnown: false }),
+    back: () => studio([{ ...listed, interrupted: true }], { sessionsKnown: true }),
+    without: () => studio([], { sessionsKnown: true }),
+  };
+  const hears = [];
+  for (const last of ['back', 'without']) {
+    for (const passed of [[], ['away'], ['unread'], ['away', 'unread'], ['before', 'away', 'unread']]) {
+      for (let at = 0; at <= passed.length + 1; at += 1) hears.push([...passed, last].toSpliced(at, 0, 'lost'));
+    }
+  }
+  for (const heard of hears) {
+    for (const loaded of [true, false]) {
+      test(`a session lost with its server is followed again or said to be over: ${heard.join(', ')}${loaded ? '' : ', nothing shown yet'}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        let answered = 1;
+        // What the host answers each stream opened since: the server is back
+        // once the list says so, at the latest.
+        const answers = async (list) => {
+          for (; answered < following().length; answered += 1) {
+            const stream = following()[answered];
+            assert.equal(following()[answered - 1].readyState, EventSource.CLOSED, 'one stream at a time');
+            stream.fire('open');
+            if (list === 'back') stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+            else stream.fire('ended', list === 'without' ? { reason: 'there is no such session' } : { reason: 'the server stopped', lost: true });
+            await settle();
+          }
+        };
+        if (loaded) following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        await settle();
+        let list = 'before';
+        for (const step of heard) {
+          if (step === 'lost') following()[0].fire('ended', { reason: 'the server stopped', lost: true });
+          else {
+            list = step;
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+          await answers(list);
+        }
+        for (let i = 0; i < 20; i += 1) {
+          t.mock.timers.tick(1000);
+          await settle();
+          await answers(list);
+        }
+        const over = !classed(root, 'ended')[0].hidden || /This session isn’t there/.test(root.textContent);
+        assert.equal(over, list === 'without');
+        assert.equal(view.streamDown(), false, 'nothing is left reconnecting');
+        if (list === 'back') {
+          assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+          assert.match(cutOf(root), /The last turn was interrupted/);
+        }
+        assert.equal(following().at(-1).readyState, list === 'back' ? 1 : EventSource.CLOSED);
+      });
+    }
+  }
+
+  // Its machine goes away during a try, or just before or after that try is
+  // lost: the tries start over, whichever number it was.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (const heard of [['away', 'lost', 'back'], ['lost', 'away', 'back'], ['away', 'back', 'lost'], ['away', 'lost', 'unread', 'back']]) {
+      test(`a session is followed again when its machine goes away during try ${attempt}: ${heard.join(', ')}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        const lose = () => following().at(-1).fire('ended', { reason: 'the server stopped', lost: true });
+        const pass = async (seconds) => {
+          for (let i = 0; i < seconds; i += 1) {
+            t.mock.timers.tick(1000);
+            await settle();
+          }
+        };
+        following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        lose();
+        for (let n = 1; following().length <= attempt; n += 1) {
+          assert.ok(n < 60, 'tried again');
+          await pass(1);
+          if (following().length <= attempt && following().at(-1).readyState === 1) lose();
+        }
+        for (const step of heard) {
+          if (step === 'lost') lose();
+          else {
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+        }
+        await pass(20);
+        const stream = following().at(-1);
+        assert.equal(stream.readyState, 1, 'followed again');
+        stream.fire('open');
+        stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+        await settle();
+        assert.equal(classed(root, 'ended')[0].hidden, true);
+        assert.equal(view.streamDown(), false);
+        assert.match(cutOf(root), /The last turn was interrupted/);
+      });
+    }
+  }
+
+  test('a session its connected machine keeps losing is said to be over, with why', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { root, sources } = conversationOf(t, listed);
+    const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+    for (let i = 0; i < 120 && classed(root, 'ended')[0].hidden; i += 1) {
+      const stream = following().at(-1);
+      if (stream.readyState === 1) stream.fire('ended', { reason: 'studio did not send the session', lost: true });
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.equal(following().length, 6);
+    assert.match(textOf(classed(root, 'ended')[0]), /Studio did not send the session/);
+  });
+}
+
 test('the working strip’s live region holds only its words; the ticking clock sits outside it', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', since: Date.now() - 5000, cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
@@ -4676,6 +4879,30 @@ test('a reader scroll while restoration is clamped sets a new position', async (
   resize();
   assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
   t.mock.timers.tick(500);
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
+});
+
+test('a touch and then a resize in the same millisecond: the scroll that follows is not the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  size.box = 950;
+  resize();
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the restoration did not replace the saved position');
+});
+
+test('a resize and then a wheel in the same millisecond: the scroll that follows is the reader', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
   await tx.fire('wheel');
   tx.scrollTop = 5;
   await tx.fire('scroll');
@@ -7082,6 +7309,83 @@ test('the wait for a switched conversation ends when it is drawn, not when it ar
   assert.equal(await sends('once it is drawn'), true);
 });
 
+test('a conversation being resumed says so: in the sheet while it switches, then under the one it left', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  const row = () => byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt'));
+  const spins = () => [classed(row(), 'spin').length > 0, row().getAttribute('aria-busy')];
+  const pick = async () => {
+    row().click();
+    await settle();
+  };
+  await env.submit('/resume');
+  assert.deepEqual(spins(), [false, null]);
+  await pick();
+  assert.deepEqual(spins(), [true, 'true'], 'while it switches');
+  assert.match(env.transcript(), /the first talk/);
+  finish({ ok: true, data: { cancelled: true } });
+  await settle();
+  assert.deepEqual(spins(), [false, null], 'cancelled');
+  assert.match(env.transcript(), /the first talk/, 'it stays open');
+
+  await pick();
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  const tx = classed(env.root, 'tx')[0];
+  const waits = () => {
+    assert.match(textOf(tx), /^the first talk.*Loading the conversation…$/s);
+    assert.equal(classed(tx.childNodes.at(-1), 'spin').length, 1);
+  };
+  waits();
+  const shown = tx.childNodes.at(-1);
+  env.streams().at(-1).fire('record', { type: 'message_start', message: { role: 'user', content: 'left behind' } });
+  await settle();
+  waits();
+  assert.equal(tx.childNodes.at(-1), shown, 'it spins on');
+  await env.says('talk b');
+  assert.match(env.transcript(), /talk b/);
+  assert.doesNotMatch(env.transcript(), /Loading|the first talk/);
+});
+
+for (const [how, lose] of [
+  ['its machine stopped', (env) => env.streams().at(-1).fire('ended', { reason: 'the machine stopped' })],
+  ['its host no longer lists it', (env) => {
+    app.state.machines = [studio([])];
+    for (let i = 0; i < 9; i++) drop(env.streams().at(-1), 2);
+  }],
+]) {
+  test(`a resumed conversation that never comes stops loading: ${how}`, async (t) => {
+    const env = await slashOf(t, { desktop: switching });
+    await switched(env);
+    assert.match(env.transcript(), /Loading the conversation…/);
+    lose(env);
+    await settle();
+    assert.doesNotMatch(env.transcript(), /Loading/);
+    assert.match(env.transcript(), /the first talk/, 'what it last had');
+    assert.equal(classed(env.root, 'ended')[0].hidden, false);
+  });
+}
+
+test('a session that ends while it switches shows nothing loading once the switch is answered', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  assert.doesNotMatch(env.transcript(), /Loading/);
+  assert.match(env.transcript(), /the first talk/, 'what it last had');
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
 // The page's streams, with time in the test's hands.
 function streamsOf(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -9281,7 +9585,7 @@ test('Command center: subagents hang under their session as agents of their own,
   assert.deepEqual(c.reads, ['w']);
   const listed = () => classed(c.panel(), 'subagent').map(textOf);
   assert.equal(listed().length, 5);
-  assert.deepEqual(listed().slice(3), ['DocsTask dfinished', 'ScoutTask sstopped']);
+  assert.deepEqual(listed().slice(0, 2), ['ScoutTask sstopped', 'DocsTask dfinished']);
   // Another change of theirs is read again, though none of the shown changed.
   c.details.w = { subagents: all.slice(0, 4) };
   c.feed(boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 1, rev: 2 }) })]));
@@ -9462,7 +9766,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   c.details.rest = { subagents: all };
   await c.tap(c.row('rest'));
   const states = () => classed(c.panel(), 'subagent').map((one) => textOf(classed(one, 'center-state')[0]));
-  assert.deepEqual(states(), ['finished', 'finished', 'finished', 'finished', 'working']);
+  assert.deepEqual(states(), ['working', 'finished', 'finished', 'finished', 'finished']);
   // It rests, and the read of that is on its way, then it fails.
   const fetched = globalThis.fetch;
   let fail;
@@ -9475,7 +9779,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   globalThis.fetch = fetched;
   c.feed(working);
   await settled();
-  assert.equal(states().at(-1), 'working');
+  assert.equal(states()[0], 'working');
 });
 
 test('Command center: a chosen subagent at work is read again every 30 s, until it ends or is dropped, and not by a hidden page', async (t) => {
@@ -9516,7 +9820,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   const fetched = globalThis.fetch;
   const hang = () => { globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise(() => {}) : fetched(path, options)); };
   c.details['count/d'] = { subagent: { ...all[3], needs: 'nothing', said: 'The guide is ready' } };
-  await pick(3);
+  await pick(1);
   assert.match(textOf(c.panel()), /The guide is ready/);
   hang();
   c.feed(listed('working', 2));
@@ -9525,7 +9829,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   globalThis.fetch = fetched;
   await c.tap('Close');
   c.details['count/w4'] = { subagent: { ...all[4], needs: 'nothing', said: 'Half way' } };
-  await pick(4);
+  await pick(0);
   assert.match(textOf(c.panel()), /Half way/);
   hang();
   c.feed(listed('idle', 3));

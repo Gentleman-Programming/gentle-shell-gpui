@@ -656,6 +656,97 @@ fn the_last_thing_said_follows_the_conversation(cx: &mut TestAppContext) {
     assert_eq!(said(cx), None);
 }
 
+/// What the conversation points to follows it: the pages somebody named, not
+/// the ones a command printed, and the files it wrote once they are.
+#[gpui::test]
+fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let at = |cx: &mut VisualTestContext| {
+        let resources = view.read_with(cx, |view, _| view.points());
+        let at = resources.into_iter().map(|one| one.at);
+        at.collect::<Vec<_>>()
+    };
+    let message = |kind: &str, content: Value| json!({"type": kind, "message": {"role": "assistant", "content": content}});
+    let start = |id: &str, tool: &str, args: Value| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args});
+    let end = |id: &str, tool: &str, failed: bool| {
+        json!({"type": "tool_execution_end", "toolCallId": id, "toolName": tool, "isError": failed,
+        "result": {"content": [{"type": "text", "text": "https://printed.dev"}]}})
+    };
+    assert!(at(cx).is_empty());
+    events(
+        &view,
+        cx,
+        &[
+            start("w", "write", json!({"path": "src/a.rs"})),
+            start("b", "bash", json!({"command": "curl https://run.dev"})),
+            end("b", "bash", false),
+        ],
+    );
+    assert!(at(cx).is_empty(), "not written yet");
+    events(
+        &view,
+        cx,
+        &[
+            end("w", "write", false),
+            start("s", "edit", json!({"path": "./src/a.rs"})),
+            end("s", "edit", false),
+            start("e", "edit", json!({"path": "src/b.rs"})),
+            end("e", "edit", true),
+            message("message_start", json!([])),
+            message(
+                "message_end",
+                json!([{"type": "text", "text": "See https://one.dev and https://two.dev"}]),
+            ),
+        ],
+    );
+    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "./src/a.rs"]);
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        view.sync_view(cx);
+    });
+    assert!(at(cx).is_empty());
+}
+
+/// Its last notice follows the conversation: a message once it went or failed,
+/// what was answered since, and the user's next message, which begins another.
+#[gpui::test]
+fn the_notice_follows_the_conversation(cx: &mut TestAppContext) {
+    use gentle_core::notices::State::{Answered, Failed, Sent};
+    let (view, cx) = tab(cx);
+    let told = |cx: &mut VisualTestContext| {
+        let notice = view.read_with(cx, |view, _| view.notice());
+        let recipients = notice.into_iter().flat_map(|notice| notice.recipients);
+        let told = recipients.map(|one| (one.address.clone(), one.state()));
+        told.collect::<Vec<_>>()
+    };
+    let tool = "orchestrator_send_message";
+    let start = |to: &str| json!({"type": "tool_execution_start", "toolCallId": to, "toolName": tool, "args": {"recipient_session_id": to, "message": "Hi"}});
+    let end = |to: &str, details: Value| {
+        json!({"type": "tool_execution_end", "toolCallId": to, "toolName": tool, "isError": false,
+        "result": {"content": [{"type": "text", "text": "ok"}], "details": details}})
+    };
+    events(&view, cx, &[start("a"), start("b")]);
+    assert!(told(cx).is_empty(), "they are on their way");
+    let about = json!({"gentleAgents": {"recipientSessionId": "a", "message": "Hi"}});
+    let refused = json!({"error": "not accepted"});
+    events(&view, cx, &[end("b", refused), end("a", about.clone())]);
+    let went = [("a".to_owned(), Sent), ("b".to_owned(), Failed)];
+    assert_eq!(told(cx), went);
+    let answer = json!({"type": "message_end", "message": {"role": "custom",
+        "customType": "gentle-agents.orchestrator-message", "content": "Session message",
+        "details": {"gentleAgents": {"senderSessionId": "a", "message": "Yes"}}}});
+    let user = json!({"type": "message_start", "message": {"role": "user", "content": "Go on"}});
+    events(&view, cx, &[user, answer]);
+    assert_eq!(told(cx)[0], ("a".to_owned(), Answered));
+    events(&view, cx, &[start("c"), end("c", about)]);
+    assert_eq!(told(cx), [("a".to_owned(), Sent)]);
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        view.sync_view(cx);
+    });
+    assert!(told(cx).is_empty());
+}
+
 /// Reading it looks at one message, however long the conversation: a change
 /// the tab was not told of is not found by a search.
 #[gpui::test]
@@ -709,7 +800,7 @@ fn a_message_goes_as_the_composer_sends_it(cx: &mut TestAppContext) {
     assert_eq!(sent.len(), 3, "{sent:?}");
     assert_eq!(sent[0]["type"], "prompt");
     assert_eq!(sent[0]["message"], "go on");
-    assert_eq!(sent[0]["streamingBehavior"], Value::Null);
+    assert_eq!(sent[0]["streamingBehavior"], "steer", "if Pi is in a turn");
     assert_eq!(sent[1]["streamingBehavior"], "steer");
     assert_eq!(sent[1]["message"], "faster");
     assert_eq!(sent[2]["command"], "ls");
@@ -1080,9 +1171,20 @@ fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
         match stop {
             "failed" => assert_eq!(sent, ["prompt as steer: read"]),
             "sends the queued" => assert_eq!(sent, ["prompt: A", "prompt as steer: read"]),
-            "not begun" => assert_eq!(sent, ["prompt: first", "prompt: read"]),
-            _ => assert_eq!(sent, ["prompt: read"], "{stop}"),
+            "not begun" => {
+                assert_eq!(sent, ["prompt as steer: first", "prompt as steer: read"])
+            }
+            _ => assert_eq!(sent, ["prompt as steer: read"], "{stop}"),
         }
+        let starts = view.read_with(cx, |view, _| {
+            view.live.pending.as_ref().map(|it| it.text.clone())
+        });
+        let new_turn = match stop {
+            "failed" => None,
+            "sends the queued" => Some("A"),
+            _ => Some("read"),
+        };
+        assert_eq!(starts.as_deref(), new_turn, "{stop}");
         assert!(waits, "{stop}");
         assert_eq!(*told.borrow(), [(id, None)], "{stop}");
         assert!(!view.read_with(cx, |view, _| view.holds_message()));
@@ -1153,7 +1255,6 @@ fn a_message_waits_for_the_edit_of_a_queued_one(cx: &mut TestAppContext) {
         let sent = said_to(&backend);
         match end {
             "answered" => assert_eq!(sent, ["steer: B", "prompt as steer: read"]),
-            "stopped" => assert_eq!(sent, ["prompt: read"]),
             _ => assert_eq!(sent, ["prompt as steer: read"], "{end}"),
         }
         assert_eq!(*told.borrow(), [(id, None)], "{end}");

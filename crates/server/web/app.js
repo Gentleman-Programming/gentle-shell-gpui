@@ -244,6 +244,11 @@ function stream(url, handlers, onLink) {
   return {
     revive,
     reopen: open,
+    // Closed until `reopen`, or `revive` as the page comes back.
+    pause() {
+      clearTimeout(timer);
+      source?.close();
+    },
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -2277,6 +2282,7 @@ function stateMark(group, off) {
 
 function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
+  if (session.state === 'idle' && session.interrupted) return ui('session_interrupted');
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
   if (session.state === 'idle' && session.restored) return ui('session_restored');
@@ -3114,12 +3120,12 @@ export function center(was) {
     more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
       onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, crewMore(more))));
 
-  // `total` of them in the panel, `all` that were read: a few of a long list,
-  // the ones at work and then the last launched, and the rest when asked.
+  // `total` of them in the panel, `all` that were read, the last launched first:
+  // a few of a long list, the ones at work before, and the rest when asked.
   function crewPanel(x, all, total) {
     if (all.length <= CREW_MOST) return crewList(x, all, total - all.length);
     const active = ({ state }) => ['running', 'waiting'].includes(state);
-    const listed = [...all].reverse().sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
+    const listed = [...all].sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
     return h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, listed.slice(0, CREW_MOST),
       h('li', {}, h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(wholeCrew), 'data-key': 'agents-more', onclick: () => {
         wholeCrew = !wholeCrew;
@@ -3246,10 +3252,12 @@ export function center(was) {
     // What was read of them holds under the list it was read with: another one
     // says that they changed, or that their session rests or works again.
     const same = crew && details?.of?.crew === JSON.stringify(crew);
-    const all = (same && details.data?.subagents?.length && details.data.subagents) || crew?.shown;
+    // They are read as launched, and the list says the last ones first.
+    const crewRead = details?.data?.subagents && [...details.data.subagents].reverse();
+    const all = (same && crewRead?.length && crewRead) || crew?.shown;
     // The list says its state; of one it only counts, what was read does.
     const rests = session && !crew && details?.of?.crew === 'null' && ['idle', 'asleep', 'failed'].includes(said);
-    const ended = rests && details.data?.subagents;
+    const ended = rests && crewRead;
     const told = (crew || rests) && chosen.agent ? details?.data?.subagent : null;
     const entry = crew?.shown.find(({ id }) => id === chosen.agent);
     // One it only counts keeps what was read until it is read again, unless it
@@ -3318,7 +3326,7 @@ export function center(was) {
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
-    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
+    todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, session.interrupted, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
     const need = needing();
@@ -3526,6 +3534,7 @@ const AGENT_WAKE = '[System-generated Gentle Agents notification, not written by
 const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
 const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
+const LOST_TRIES = 5; // times a lost session is asked for again while its machine says it is connected
 
 function toolTitle(name) {
   if (TOOL_TITLES[name]) return TOOL_TITLES[name];
@@ -4018,8 +4027,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     items: [],
     tools: new Map(),
     streamIx: null,
+    loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
     working: false,
+    interrupted: false, // its server's stop cut the last turn, and it hasn't run since
     startedAt: null,
     loaded: false,
     start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
@@ -4054,6 +4065,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       touch(item);
     }
     c.streamIx = null;
+  }
+
+  // An answer being written, `blocks` so far: the records that follow go to it.
+  function startAnswer(blocks) {
+    push({ kind: 'assistant', id: sayId(), blocks, streaming: true, error: null });
+    c.streamIx = c.items.length - 1;
+    c.loadedAnswer = null;
   }
 
   function settleTools() {
@@ -4224,12 +4242,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
+    c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     for (const item of itemsOf(messages, streaming, 0)) {
       push(item);
       if (item.kind !== 'tool') continue;
       c.tools.set(item.id, item);
       noteTool(item);
     }
+    c.interrupted = Boolean(snap?.interrupted);
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -4276,6 +4296,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function applyRecord(r) {
     switch (r?.type) {
       case 'agent_start':
+        c.interrupted = false;
         c.working = true;
         if (c.startedAt == null) c.startedAt = Date.now();
         break;
@@ -4296,18 +4317,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
+          startAnswer(blocksOf(m.content));
         }
         break;
       }
       case 'message_update': {
         const update = r.assistantMessageEvent || {};
-        if (c.streamIx == null) {
-          // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
-        }
+        // Attached mid-message: the snapshot didn't hold it yet.
+        if (c.streamIx == null) startAnswer([]);
         const item = c.items[c.streamIx];
         const at = Number(update.contentIndex) || 0;
         // Blocks before this one that the stream hasn't described yet.
@@ -4335,7 +4352,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'custom') {
           if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-        } else if (m.role === 'assistant' && c.streamIx != null) {
+        } else if (m.role === 'assistant') {
+          // Pi adds the finished answer to its messages before it writes this
+          // record: a snapshot taken in between already holds it.
+          const loaded = c.loadedAnswer;
+          c.loadedAnswer = null;
+          if (loaded != null && loaded === m.timestamp) break;
+          if (c.streamIx == null) startAnswer([]);
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
           item.streaming = false;
@@ -4446,6 +4469,9 @@ export function conversation(machineId, sessionId) {
     sending: false,
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
+    lost: false, // why its server stopped sending it: `seek` looks for it
+    seeking: 0, // the timer of its next look
+    tries: 0, // looks since its machine was last away, or it last came
     replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
@@ -4490,6 +4516,7 @@ export function conversation(machineId, sessionId) {
   const earlier = h('div', { class: 'earlier' });
   earlier.dataset.mark = '';
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
+  const cut = h('p', { class: 'cut line warn', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
@@ -4536,9 +4563,12 @@ export function conversation(machineId, sessionId) {
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
-      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
-  tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // At the transcript's end while its conversation is on its way: the first
+  // one, or the one `/resume` chose.
+  const loading = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…');
+  tx.append(loading);
   // Where the reader left the transcript: at its end (c.stick) or `gap` px
   // above it, measured while it was `height` px tall and `width` px wide.
   // That px distance holds while only the box's height changes (the
@@ -4554,7 +4584,7 @@ export function conversation(machineId, sessionId) {
   let seen = 0; // its content's height when gap was last measured
   let pending = false; // gap was kept while the box was too tall to show it
   let resizedAt = -Infinity; // when the transcript's box last changed size
-  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let touched = true; // the reader put a finger, wheel or key on it, or lifted it, since that resize
   let dragging = false; // a finger or pointer is on it right now
   let scrolledAt = -Infinity; // when it last scrolled
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
@@ -4675,7 +4705,8 @@ export function conversation(machineId, sessionId) {
   // (to its very start, #1338), and reading that as the reader scrolling up
   // would stop it following its end. Such a scroll puts the transcript back.
   // A drag that began before the resize is still the reader's, and so is the
-  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // momentum after the finger lifts (the lift counts as touching it). Which
+  // came last is told by their order: both can share a millisecond. A finger's
   // drag lasts from touchstart to touchend: the browser cancels its pointer
   // (pointercancel) as soon as the native pan takes over, with the finger still
   // down, so pointer events only track a mouse or a pen.
@@ -4686,7 +4717,7 @@ export function conversation(machineId, sessionId) {
     if (dragPointer === null || e.pointerId !== dragPointer) return;
     dragPointer = null;
     dragging = false;
-    touchedAt = Date.now();
+    touched = true;
   };
   document.addEventListener('pointerup', release, true);
   document.addEventListener('pointercancel', release, true);
@@ -4695,7 +4726,7 @@ export function conversation(machineId, sessionId) {
     const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
     const pointer = name.startsWith('pointer');
     tx.addEventListener(name, (e) => {
-      touchedAt = Date.now();
+      touched = true;
       if (pointer && e?.pointerType === 'touch') return;
       if (down) {
         dragging = true;
@@ -4713,7 +4744,7 @@ export function conversation(machineId, sessionId) {
   });
   tx.addEventListener('scroll', () => {
     scrolledAt = Date.now();
-    const noInput = !dragging && touchedAt < resizedAt;
+    const noInput = !dragging && !touched;
     const settling = Date.now() - resizedAt < 500 && noInput;
     if (!boxed() || settling) return hold();
     // A late event at the clamped top is not a new reader position.
@@ -4730,6 +4761,7 @@ export function conversation(machineId, sessionId) {
   // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
     resizedAt = Date.now();
+    touched = false;
     hold();
     edge();
     nearTop();
@@ -4852,6 +4884,7 @@ export function conversation(machineId, sessionId) {
 
   function flush() {
     frame = 0;
+    if (c.gone) return; // what says so stays
     if (c.reset) {
       c.stick = true;
       const focused = focusedThought(tx);
@@ -4886,6 +4919,8 @@ export function conversation(machineId, sessionId) {
     c.dirty.clear();
     c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
+    if (!c.replaced) loading.remove();
+    else if (tx.children[tx.children.length - 1] !== loading) tx.insertBefore(loading, null);
     groupTools();
     drawChrome();
     nearTop();
@@ -4947,6 +4982,9 @@ export function conversation(machineId, sessionId) {
 
   function drawChrome() {
     if (left) return;
+    const says = c.interrupted && !c.gone ? ui('turn_interrupted') : '';
+    cut.hidden = !says;
+    if (cut.textContent !== says) cut.textContent = says;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
@@ -5291,11 +5329,14 @@ export function conversation(machineId, sessionId) {
     // Only a fresh snapshot shows the conversation the session has now, and
     // nothing is sent to it before it is drawn.
     const replaced = () => {
+      if (c.ended) return; // its stream is closed: no snapshot will come
       c.replaced = 'waiting';
+      c.stick = true;
+      schedule();
       live.reopen();
     };
 
-    async function choose(entry) {
+    async function choose(entry, button) {
       if (c.switching) return;
       problem.textContent = '';
       if (!entry.current) {
@@ -5304,6 +5345,9 @@ export function conversation(machineId, sessionId) {
           return;
         }
         c.switching = true;
+        const spin = icon('spin', 'spin');
+        button.append(spin);
+        button.setAttribute('aria-busy', 'true');
         drawChrome();
         try {
           const result = await ask('switch_session', { scope: 'project', id: entry.id });
@@ -5328,6 +5372,8 @@ export function conversation(machineId, sessionId) {
           return;
         } finally {
           c.switching = false;
+          spin.remove();
+          button.removeAttribute('aria-busy');
           drawChrome();
         }
       }
@@ -5338,7 +5384,7 @@ export function conversation(machineId, sessionId) {
 
     const row = (entry) => h('li', {}, h('button', {
       class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
-      onclick: () => choose(entry),
+      onclick: (e) => choose(entry, e.currentTarget),
     }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
       h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
         entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
@@ -5791,6 +5837,8 @@ export function conversation(machineId, sessionId) {
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        found();
+        c.tries = 0;
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -5809,15 +5857,24 @@ export function conversation(machineId, sessionId) {
       ended(data) {
         // The browser reconnects by itself if the restart then fails.
         if (c.reloading) return;
-        c.ended = data?.reason || true;
+        found();
         c.working = false;
-        c.replaced = null;
-        live.close();
-        c.linked = true;
+        if (data?.lost) {
+          // Its server stopped, and brings the session back when it returns.
+          c.lost = data.reason || true;
+          c.linked = false;
+          live.pause();
+          seek(true);
+        } else {
+          c.ended = data?.reason || true;
+          c.replaced = null;
+          live.close();
+          c.linked = true;
+        }
         showBanner();
         // The host may end a stream before any conversation came: nothing is
         // loading any more, the card above the composer says why.
-        if (!c.loaded) {
+        if (c.ended && !c.loaded) {
           c.loaded = true;
           c.reset = true;
         }
@@ -5833,18 +5890,63 @@ export function conversation(machineId, sessionId) {
     },
   );
 
-  // The host keeps refusing this session's stream and its machine, connected,
-  // doesn't list it: say so instead of loading forever.
+  // Not looking for a lost session any more.
+  function found() {
+    c.lost = false;
+    clearTimeout(c.seeking);
+    c.seeking = 0;
+  }
+
+  // What becomes of a lost session. The list and its stream come in any order,
+  // so each time either speaks it is decided from what both say now:
+  // - its machine isn't connected, or the list is old: wait for the list. The
+  //   tries start over, also while one is under way, and one said to be over
+  //   for having none left is looked for again;
+  // - it is, and lists the session: follow it, later if it was `just` lost, as
+  //   the list may not have noticed the stop yet; with no tries left, over;
+  // - it is, and has listed all it has without it: over (`checkGone`).
+  function seek(just = false) {
+    const { machine, session } = meta();
+    if (!state.linked || machine?.status !== 'connected') {
+      clearTimeout(c.seeking);
+      c.seeking = 0;
+      c.tries = 0;
+      if (c.lost && c.ended) {
+        c.ended = null;
+        c.linked = false;
+        showBanner();
+      }
+    } else if (c.lost && !c.ended && session && !c.seeking) {
+      const again = () => {
+        found();
+        c.tries++;
+        live.reopen();
+      };
+      if (c.tries >= LOST_TRIES) {
+        c.ended = c.lost;
+        c.replaced = null;
+        c.linked = true;
+      } else if (just) c.seeking = setTimeout(again, 1000 * 2 ** c.tries);
+      else again();
+    }
+    checkGone();
+  }
+
+  // Its machine, connected, doesn't list this session, which was lost or whose
+  // stream the host keeps refusing: say so instead of loading forever.
   function checkGone() {
-    if (c.gone || c.ended || c.refusals < GONE_AFTER || !state.linked || !state.machines) return;
+    if (c.gone || c.ended || !(c.lost || c.refusals >= GONE_AFTER) || !state.linked || !state.machines) return;
     const { machine, session } = meta();
     if (session || (machine && machine.status !== 'connected')) return;
+    if (c.lost && machine && !sessionsKnown(machine, false)) return;
+    found();
     live.close();
     c.linked = true;
     c.replaced = null;
     showBanner();
     if (c.loaded) {
       c.ended = true;
+      schedule();
     } else {
       c.gone = true;
       tx.replaceChildren(h('div', { class: 'empty' },
@@ -5866,6 +5968,7 @@ export function conversation(machineId, sessionId) {
   });
   return {
     machines() {
+      seek();
       drawChrome();
       checkGone();
     },
@@ -5880,6 +5983,7 @@ export function conversation(machineId, sessionId) {
       left = true;
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
+      found();
       live.close();
       stopTick();
       stopPoll();

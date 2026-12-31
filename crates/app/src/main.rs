@@ -38,7 +38,9 @@ impl Drop for TestDir {
 }
 
 fn main() {
-    // First, while this is the only thread: it may set `XAUTHORITY`.
+    // SAFETY: the first statement of `main`: no other thread runs yet.
+    unsafe { pi_rpc::drop_relative_path_entries() };
+    // Still the only thread: it may set `XAUTHORITY`.
     #[cfg(target_os = "linux")]
     platform::display::ensure_x11_authority();
     // Before anything can panic: a crash leaves its trace in `crash.log`,
@@ -124,6 +126,10 @@ fn main() {
     if platform::redirection_guard::restart_unguarded() {
         return;
     }
+    // Still the only thread: may set the Vulkan loader's variables, which
+    // GPUI reads when it opens the window. Only the app itself needs them.
+    #[cfg(target_os = "linux")]
+    let vulkan_note = platform::display::hide_vulkan_drivers_that_leave_the_window_empty();
     // Only one app per user: a second launch hands its request over and exits.
     let request = instance::OpenRequest {
         folder: folder.clone(),
@@ -148,6 +154,10 @@ fn main() {
         }
         instance::Role::Primary(requests) => requests,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(note) = vulkan_note {
+        eprintln!("{note}");
+    }
     // The login PATH the last launch read: the first agent starts on it
     // while the login shell runs again in the background.
     pi_rpc::set_login_path_file(shared::data_dir::app().map(|dir| dir.join("login-path.json")));
