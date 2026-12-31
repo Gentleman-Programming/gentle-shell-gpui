@@ -3,6 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT as BASE64;
+use flate2::read::GzDecoder;
 use gpui_kit::{Image, ImageFormat};
 use resvg::usvg::ImageKind as Embedded;
 use resvg::usvg::{ImageHrefResolver, Options, Tree};
@@ -17,8 +20,9 @@ pub(crate) enum Refused {
     NotAnImage,
     /// An SVG that refers to files on this computer.
     ReadsFiles,
-    /// A picture that decodes to more pixels than [`STILL_PIXELS`], or an
-    /// animation whose frames add up to more than [`ANIMATED_PIXELS`].
+    /// A picture that decodes to more pixels than [`STILL_PIXELS`], an
+    /// animation whose frames add up to more than [`ANIMATED_PIXELS`], or a
+    /// gzipped SVG that inflates past [`INFLATED_SVG_BYTES`].
     TooLarge,
 }
 
@@ -42,7 +46,7 @@ pub(crate) fn decode(bytes: Vec<u8>, kind: ImageKind) -> Result<Arc<Image>, Refu
                 }
             };
             let format = sniff(&bytes).ok_or(Refused::NotAnImage)?;
-            bound(&bytes, format)?;
+            bound_to(&bytes, format, ANIMATED_PIXELS)?;
             (format, bytes)
         }
     };
@@ -52,30 +56,111 @@ pub(crate) fn decode(bytes: Vec<u8>, kind: ImageKind) -> Result<Arc<Image>, Refu
 /// The most pixels one still picture decodes to: 64 megapixels, 256 MiB
 /// as RGBA.
 const STILL_PIXELS: u64 = 64 * 1024 * 1024;
-/// The most pixels an animation's frames add up to: 128 megapixels. GPUI
-/// keeps every frame it decodes.
+/// The most pixels an animation's frames (a GIF's or an animated WebP's)
+/// add up to: 128 megapixels. GPUI keeps every frame it decodes.
 const ANIMATED_PIXELS: u64 = 128 * 1024 * 1024;
+/// The most SVGs one inside another that are read. Each is inside its
+/// parent's text, so a chain of them costs what its size says, and nothing
+/// real goes this deep; past it the SVG is refused, not followed.
+const NESTED: usize = 16;
+/// The most bytes a gzipped SVG is inflated to before it is read: the size
+/// up to which the viewer shows a file (`[gentle_core::preview::FILE]`'s
+/// soft limit), so an SVG it shows gzipped inflates to no more than a
+/// plain one it shows.
+const INFLATED_SVG_BYTES: u64 = gentle_core::preview::FILE.soft;
+// The SVGs `inspect_xml` has read inside another one; the tests count.
+// Per thread: tests run in parallel, and each counts its own.
+#[cfg(test)]
+thread_local! {
+    static NESTED_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// `Refused::NotAnImage`, whatever went wrong reading it.
 fn not_an_image<E>(_: E) -> Refused {
     Refused::NotAnImage
 }
 
-/// What GPUI, rendering `svg`, would do that isn't allowed, found by parsing
-/// it with usvg, as GPUI does. Its renderer follows every image reference,
-/// so one to a file here refuses the SVG; a fragment, inline data or a web
-/// address (never fetched) reads nothing. It decodes an embedded picture at
-/// its full size, so each gets the raster budget, the way usvg classifies
-/// it; one that doesn't decode renders as nothing, which is no reason to
-/// hide the SVG around it. An SVG inside the SVG is checked the same way,
-/// its file references refused too, although usvg itself ignores them.
+/// What GPUI, rendering `svg`, would do that isn't allowed. Its renderer
+/// follows every image reference, so one to a file here refuses the SVG; a
+/// fragment, inline data or a web address (never fetched) reads nothing.
+/// References are read off the XML itself, every element's ([`inspect_xml`]):
+/// what the layout keeps decides what usvg resolves, and a group of text
+/// alone, having no size without a font, loses its filter and with it a
+/// `feImage`'s reference. A gzipped SVG is inflated here, to no more than
+/// [`INFLATED_SVG_BYTES`], before anything reads it. usvg then parses it, as
+/// GPUI does, for what its parse is needed: each embedded picture, which
+/// the renderer decodes at its full size and so gets the raster budget, the
+/// way usvg classifies it; one that doesn't decode renders as nothing, which
+/// is no reason to hide the SVG around it ([`parse_svg`]).
 fn check_svg(svg: &[u8]) -> Result<(), Refused> {
     let found = Mutex::new(None);
+    // A gzip SVG inflates here first, to no more than the cap, since usvg
+    // would read it whole; the bytes shown stay as they are.
+    let xml = if starts_gzip(svg) {
+        inflate(svg, INFLATED_SVG_BYTES)?
+    } else {
+        svg.to_vec()
+    };
+    inspect_xml(&xml, 0, &found);
     parse_svg(svg, &found).map_err(not_an_image)?;
     match found.into_inner().unwrap() {
         Some(refused) => Err(refused),
         None => Ok(()),
     }
+}
+
+/// Reads the references in the XML of `svg`, an SVG with `depth` SVGs
+/// around it, into `found`: one to a file here is noted; one to data is
+/// followed when usvg would take it for an SVG, gzipped or not, its payload
+/// read the same way one level down. Every payload is read here once, by this pass alone:
+/// usvg's own parse of a nested SVG forwards its children's data to
+/// [`parse_svg`]'s resolver, so reading them there again would read each
+/// level twice, and a chain of them 2^depth times.
+fn inspect_xml(svg: &[u8], depth: usize, found: &Mutex<Option<Refused>>) -> Option<()> {
+    let document = resvg::usvg::roxmltree::Document::parse(std::str::from_utf8(svg).ok()?).ok()?;
+    // Data that isn't an SVG is a picture's, for usvg to classify.
+    if document.root_element().tag_name().name() != "svg" {
+        return Some(());
+    }
+    #[cfg(test)]
+    if depth > 0 {
+        NESTED_READ.with(|read| read.set(read.get() + 1));
+    }
+    if depth >= NESTED {
+        note(found, Refused::ReadsFiles);
+        return Some(());
+    }
+    for node in document.descendants() {
+        let href = node
+            .attribute("href")
+            .or_else(|| node.attribute("xlink:href"));
+        let Some(data) = href.and_then(data_url) else {
+            if href.is_some_and(|href| !reads_nothing(href)) {
+                note(found, Refused::ReadsFiles);
+            }
+            continue;
+        };
+        if !data.may_be_svg() {
+            continue;
+        }
+        let Some(bytes) = data.bytes() else {
+            continue;
+        };
+        if starts_gzip(&bytes) {
+            // Inflated under the same cap. One past it is too large; one
+            // that doesn't inflate is a picture that renders as nothing.
+            match inflate(&bytes, INFLATED_SVG_BYTES) {
+                Ok(xml) => {
+                    inspect_xml(&xml, depth + 1, found);
+                }
+                Err(Refused::TooLarge) => note(found, Refused::TooLarge),
+                Err(_) => {}
+            }
+        } else {
+            inspect_xml(&bytes, depth + 1, found);
+        }
+    }
+    Some(())
 }
 
 /// Parses `svg` with resolvers that read nothing and note what they're
@@ -96,19 +181,16 @@ fn parse_svg(svg: &[u8], found: &Mutex<Option<Refused>>) -> Result<(), resvg::us
                 None
             }),
             resolve_data: Box::new(move |mime, data, options| {
-                let bytes = Arc::clone(&data);
                 let kind = classify(mime, data, options);
                 match &kind {
                     Some(JPEG(bytes)) => note_budget(found, bytes, ImageFormat::Jpeg),
                     Some(PNG(bytes)) => note_budget(found, bytes, ImageFormat::Png),
                     Some(GIF(bytes)) => note_budget(found, bytes, ImageFormat::Gif),
                     Some(WEBP(bytes)) => note_budget(found, bytes, ImageFormat::Webp),
-                    // Checked here too: usvg's own parse of it ignores file
-                    // references. One that doesn't parse renders as nothing.
-                    Some(Embedded::SVG(_)) => {
-                        parse_svg(&bytes, found).ok();
-                    }
-                    None => {}
+                    // A nested SVG's references were read by [`inspect_xml`],
+                    // and a raster inside it comes here through usvg's own
+                    // parse of it.
+                    Some(Embedded::SVG(_)) | None => {}
                 };
                 kind
             }),
@@ -118,9 +200,110 @@ fn parse_svg(svg: &[u8], found: &Mutex<Option<Refused>>) -> Result<(), resvg::us
     Tree::from_data(svg, &options).map(|_| ())
 }
 
+/// A reference to data, the `href` after `data:` split where its payload
+/// starts: `mime` is the media type, parameters dropped; `base64` says how
+/// the rest is written.
+struct DataUrl<'a> {
+    mime: &'a str,
+    base64: bool,
+    body: &'a str,
+}
+
+/// `href` as a reference to data, when it's one.
+fn data_url(href: &str) -> Option<DataUrl<'_>> {
+    let (head, body) = href.strip_prefix("data:")?.split_once(',')?;
+    let mut parameters = head.split(';');
+    let mime = parameters.next().unwrap_or_default();
+    Some(DataUrl {
+        mime,
+        base64: parameters
+            .next_back()
+            .is_some_and(|last| last.eq_ignore_ascii_case("base64")),
+        body,
+    })
+}
+
+impl DataUrl<'_> {
+    /// Whether usvg's resolver takes data named `mime` for an SVG: named
+    /// as one, or as text (a media type it can't read is `text/plain` to
+    /// it) when its bytes are no raster's. Anything else it classifies as a
+    /// picture, or shows nothing of.
+    fn may_be_svg(&self) -> bool {
+        self.mime.split_once('/').is_none_or(|(kind, subkind)| {
+            kind.is_empty()
+                || subkind.is_empty()
+                || self.mime.eq_ignore_ascii_case("image/svg+xml")
+                || self.mime.eq_ignore_ascii_case("text/plain")
+        })
+    }
+
+    /// The payload, as the renderer decodes it: whitespace and padding in
+    /// base64 are nothing to it, so they refuse nothing here. `None` when
+    /// there's no reading it: the renderer shows nothing for it.
+    fn bytes(&self) -> Option<Vec<u8>> {
+        if self.base64 {
+            let compact: String = self
+                .body
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            BASE64.decode(compact).ok()
+        } else {
+            Some(percent_decoded(self.body))
+        }
+    }
+}
+
+/// `text` with `%XX` as the byte XX, as a data URL writes one that isn't
+/// base64; anything else is its own bytes.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let text = text.as_bytes();
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'%') {
+        bytes.extend_from_slice(&rest[..at]);
+        let digits = rest[at + 1..]
+            .get(..2)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        let Some(byte) = digits else {
+            bytes.push(b'%');
+            rest = &rest[at + 1..];
+            continue;
+        };
+        bytes.push(byte);
+        rest = &rest[at + 3..];
+    }
+    bytes.extend_from_slice(rest);
+    bytes
+}
+
+/// Whether `bytes` are gzip, the way an `.svgz` is written.
+fn starts_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// What the gzip `bytes` inflate to, read no further than `cap` bytes: a
+/// byte more is [`Refused::TooLarge`], so a bomb costs the cap to refuse
+/// and never its size; a stream that doesn't inflate is
+/// [`Refused::NotAnImage`].
+fn inflate(bytes: &[u8], cap: u64) -> Result<Vec<u8>, Refused> {
+    use std::io::Read;
+
+    let mut inflated = Vec::new();
+    GzDecoder::new(bytes)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut inflated)
+        .map_err(not_an_image)?;
+    match inflated.len() as u64 > cap {
+        true => Err(Refused::TooLarge),
+        false => Ok(inflated),
+    }
+}
+
 /// Notes a picture past the budget ([`Refused::TooLarge`]).
 fn note_budget(found: &Mutex<Option<Refused>>, bytes: &[u8], format: ImageFormat) {
-    if bound(bytes, format) == Err(Refused::TooLarge) {
+    if bound_to(bytes, format, ANIMATED_PIXELS) == Err(Refused::TooLarge) {
         note(found, Refused::TooLarge);
     }
 }
@@ -133,36 +316,56 @@ fn note(found: &Mutex<Option<Refused>>, refused: Refused) {
     }
 }
 
-/// Whether a reference reads no file here: it stays in the document, or
-/// names a web page. Anything else is a path to the renderer.
+/// Whether a reference reads no file here: it stays in the document, is
+/// data of the document's own or names a web page. Anything else is a path
+/// to the renderer.
 fn reads_nothing(href: &str) -> bool {
-    ["#", "http://", "https://"]
+    ["#", "data:", "http://", "https://"]
         .iter()
         .any(|start| href.starts_with(start))
 }
 
 /// Whether `bytes` in `format` are a picture this shows: one that decodes,
+/// Whether `bytes` in `format` are a picture this shows: one that decodes,
 /// within the pixel budgets. The size is read from the header first, so a
-/// big one is refused before a pixel is decoded. Call it off the UI thread.
-fn bound(bytes: &[u8], format: ImageFormat) -> Result<(), Refused> {
+/// big one is refused before a pixel is decoded. An animation's frames may
+/// add up to `animated_pixels`. Call it off the UI thread.
+fn bound_to(bytes: &[u8], format: ImageFormat, animated_pixels: u64) -> Result<(), Refused> {
     header_within_budget(bytes)?;
     let canvas = canvas_of(bytes).unwrap_or_default();
-    if format == ImageFormat::Gif {
-        // Frames are decoded one at a time to count them; the count stops at
-        // the first frame past the budget.
-        use image::AnimationDecoder as _;
-        let animation = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
-            .map_err(not_an_image)?;
-        for (frames, frame) in animation.into_frames().enumerate() {
-            frame.map_err(not_an_image)?;
-            if too_many_pixels(canvas, frames as u64 + 1) {
-                return Err(Refused::TooLarge);
-            }
+    use image::AnimationDecoder as _;
+    // A GIF's frames are all canvas-sized, and the frames `image` yields
+    // from an animated WebP are composites of its canvas, whatever each
+    // frame's own rectangle: both are counted as `canvas` pixels each. They
+    // are decoded one at a time, and the count stops at the first frame
+    // past the budget, so a bomb costs the budget to refuse, never its
+    // frames. A still WebP is decoded whole, below.
+    let animation = match format {
+        ImageFormat::Gif => Some(
+            image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(not_an_image)?
+                .into_frames(),
+        ),
+        ImageFormat::Webp => {
+            let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(not_an_image)?;
+            decoder.has_animation().then(|| decoder.into_frames())
         }
-    } else {
-        image::load_from_memory(bytes).map_err(not_an_image)?;
+        _ => None,
+    };
+    match animation {
+        Some(frames) => frames.enumerate().try_for_each(|(frames, frame)| {
+            frame.map_err(not_an_image)?;
+            if canvas * (frames as u64 + 1) > animated_pixels {
+                Err(Refused::TooLarge)
+            } else {
+                Ok(())
+            }
+        }),
+        None => image::load_from_memory(bytes)
+            .map(|_| ())
+            .map_err(not_an_image),
     }
-    Ok(())
 }
 
 /// The size `bytes`' header declares, as a count of pixels; `None` for
@@ -199,12 +402,6 @@ fn too_many_pixels(canvas: u64, frames: u64) -> bool {
             STILL_PIXELS
         }
 }
-
-/// Base64, for the pictures the tests embed.
-#[cfg(test)]
-use base64::Engine as _;
-#[cfg(test)]
-use base64::engine::general_purpose::STANDARD as BASE64;
 
 #[cfg(test)]
 mod tests {
@@ -267,6 +464,58 @@ mod tests {
         bytes.into_inner()
     }
 
+    /// A RIFF chunk: its fourcc, `payload`'s size and `payload`, padded to
+    /// an even length.
+    fn riff_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = fourcc.to_vec();
+        chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    /// `value`, at most 24 bits, as the three bytes little-endian a WebP
+    /// header writes a size or an offset in.
+    fn three_bytes(value: u32) -> [u8; 3] {
+        let bytes = value.to_le_bytes();
+        [bytes[0], bytes[1], bytes[2]]
+    }
+
+    /// An animated WebP of `frames` 2×2 frames on a 2×2 canvas, written by
+    /// hand: `image`'s `WebPEncoder` writes still pictures only (lossless
+    /// VP8L). Each frame's data is the VP8L chunk of a still 2×2 picture
+    /// [`picture`] writes.
+    fn animated_webp(frames: usize) -> Vec<u8> {
+        let still = picture(image::ImageFormat::WebP);
+        let size = u32::from_le_bytes(still[16..20].try_into().unwrap()) as usize;
+        let lossless = &still[12..20 + size];
+
+        // The canvas: 2 × 2, and the animation flag.
+        let mut extended = vec![0x02, 0, 0, 0];
+        extended.extend_from_slice(&three_bytes(1));
+        extended.extend_from_slice(&three_bytes(1));
+        // The background color and the loop count (0: forever).
+        let mut bytes = riff_chunk(b"VP8X", &extended);
+        bytes.extend_from_slice(&riff_chunk(b"ANIM", &[0; 6]));
+        for _ in 0..frames {
+            // A frame at the canvas's corner, 2 × 2, shown for a millisecond.
+            let mut frame = vec![0; 6];
+            frame.extend_from_slice(&three_bytes(1));
+            frame.extend_from_slice(&three_bytes(1));
+            frame.extend_from_slice(&three_bytes(1));
+            frame.push(0);
+            frame.extend_from_slice(lossless);
+            bytes.extend_from_slice(&riff_chunk(b"ANMF", &frame));
+        }
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&((bytes.len() + 4) as u32).to_le_bytes());
+        file.extend_from_slice(b"WEBP");
+        file.extend_from_slice(&bytes);
+        file
+    }
+
     #[test]
     fn a_small_picture_decodes_whatever_its_format() {
         for written in [
@@ -284,6 +533,33 @@ mod tests {
         }
         let shown = decode(animated(3), ImageKind::Raster).expect("a small animation");
         assert_eq!(shown.format, ImageFormat::Gif);
+    }
+
+    /// An animated WebP's frames are counted against the animation's
+    /// budget, as a GIF's are: one past it is too large, a small one shows,
+    /// and one that doesn't decode is no image.
+    #[test]
+    fn an_animated_webp_is_counted_against_the_animation_budget() {
+        // A still WebP keeps its path.
+        assert!(decode(picture(image::ImageFormat::WebP), ImageKind::Raster).is_ok());
+        let shown = decode(animated_webp(3), ImageKind::Raster).expect("a small animation");
+        assert_eq!(shown.format, ImageFormat::Webp);
+
+        // Counted at a budget small enough to be quick: each frame here is
+        // 2 × 2, so three of them are 12 pixels and a fourth is past it.
+        let count = |file: &[u8]| bound_to(file, ImageFormat::Webp, 3 * 2 * 2);
+        assert_eq!(count(&animated_webp(3)), Ok(()));
+        assert_eq!(count(&animated_webp(4)), Err(Refused::TooLarge));
+        // The same count for a GIF.
+        assert_eq!(
+            bound_to(&animated(4), ImageFormat::Gif, 3 * 2 * 2),
+            Err(Refused::TooLarge)
+        );
+
+        // A frame cut short doesn't decode.
+        let mut cut = animated_webp(3);
+        cut.truncate(cut.len() - 10);
+        assert_eq!(decode(cut, ImageKind::Raster), Err(Refused::NotAnImage));
     }
 
     #[test]
@@ -451,6 +727,75 @@ mod tests {
         );
     }
 
+    /// An SVG whose text is `fill` repeated past what `cap` holds, gzipped:
+    /// small to keep, as a bomb is.
+    fn bomb(fill: char, cap: u64) -> Vec<u8> {
+        let spaces: String = std::iter::repeat_n(fill, cap as usize * 3).collect();
+        gzipped(&svg(&format!("<!--{spaces}-->")))
+    }
+
+    /// A gzip SVG is inflated here, to no more than the cap, before any
+    /// parse reads it: one past it is refused as too large, a stream that
+    /// doesn't decode as no image, and the bytes shown stay compressed.
+    #[test]
+    fn a_gzip_svg_inflating_past_the_cap_is_refused() {
+        // A bomb costs no more than the cap to read: a few times it is
+        // enough to prove it, at a cap small enough to be quick.
+        let small = bomb(' ', 64 * 1024);
+        assert!(small.len() < 1024);
+        assert_eq!(inflate(&small, 64 * 1024), Err(Refused::TooLarge));
+        // The cap itself is within it; one byte more isn't.
+        let edge = gzipped(&" ".repeat(64 * 1024));
+        assert_eq!(
+            inflate(&edge, 64 * 1024).map(|bytes| bytes.len()),
+            Ok(64 * 1024)
+        );
+        assert_eq!(inflate(&edge, 64 * 1024 - 1), Err(Refused::TooLarge));
+        assert!(inflate(&small, INFLATED_SVG_BYTES).is_ok());
+
+        // The same through the viewer, at the cap it uses.
+        let bomb = bomb(' ', INFLATED_SVG_BYTES);
+        assert!(bomb.len() < INFLATED_SVG_BYTES as usize / 100);
+        assert_eq!(shown(&bomb), Err(Refused::TooLarge));
+
+        // Within the cap, compressed previews load, as SVG still.
+        let small = gzipped(&svg("<path d='M0 0'/>"));
+        let image = shown(&small).expect("a compressed SVG");
+        assert_eq!(image.format, ImageFormat::Svg);
+        assert_eq!(image.bytes(), small.as_slice());
+    }
+
+    /// A gzip stream cut short inflates to nothing: no image.
+    #[test]
+    fn a_truncated_gzip_svg_is_no_image() {
+        let whole = bomb(' ', 64 * 1024);
+        let cut = &whole[..whole.len() / 2];
+        assert_eq!(inflate(cut, 1 << 20), Err(Refused::NotAnImage));
+        assert_eq!(shown(cut), Err(Refused::NotAnImage));
+    }
+
+    /// A nested SVG gzipped is inflated under the same cap and its
+    /// references read; one past the cap is too large, one that doesn't
+    /// decode is a picture that shows nothing.
+    #[test]
+    fn a_nested_svg_gzipped_is_checked_under_the_cap() {
+        assert!(shown(&chain(&gzipped(&svg("<path d='M0 0'/>")), 1)).is_ok());
+        assert_eq!(
+            shown(&chain(&gzipped(&svg("<image href='/dev/zero'/>")), 1)),
+            Err(Refused::ReadsFiles)
+        );
+        assert_eq!(
+            shown(&embedding("svg+xml", &bomb(' ', INFLATED_SVG_BYTES))),
+            Err(Refused::TooLarge)
+        );
+        // A file reference wins over a picture past the budget.
+        let both = svg(&format!(
+            "<image href='/dev/zero'/><image href='data:image/svg+xml;base64,{}'/>",
+            BASE64.encode(bomb(' ', INFLATED_SVG_BYTES))
+        ));
+        assert_eq!(shown(both.as_bytes()), Err(Refused::ReadsFiles));
+    }
+
     /// A picture inside an SVG is decoded by GPUI at its full size, so it
     /// gets the same pixel budget as a picture on its own.
     #[test]
@@ -547,5 +892,112 @@ mod tests {
             )),
             Err(Refused::ReadsFiles)
         );
+    }
+
+    /// An SVG with a viewport, a group of text alone and its filter, `units`
+    /// being the filter's primitive and subunits its ones: a filter is laid
+    /// out, so its references are found only if the group has a size.
+    fn with_text_filter(href: &str, units: &str, subunits: &str) -> Vec<u8> {
+        svg(&format!(
+            "<g filter='url(#f)'><text x='4' y='12'>hi</text></g>\
+             <filter id='f' {units}><feImage href='{href}' {subunits}/></filter>"
+        ))
+        .replace("<svg ", "<svg width='100' height='100' ")
+        .into_bytes()
+    }
+
+    /// A filter hangs on its group's box, and text alone has none without a
+    /// font: the parser drops the filter, with its reference, before it's
+    /// resolved. The reference is in the XML all the same.
+    #[test]
+    fn a_reference_the_layout_drops_is_still_found() {
+        for (units, subunits) in [
+            ("", ""),
+            (
+                "filterUnits='objectBoundingBox' primitiveUnits='userSpaceOnUse'",
+                "",
+            ),
+            (
+                "filterUnits='userSpaceOnUse' primitiveUnits='objectBoundingBox'",
+                "x='10%' y='10%' width='80%' height='80%'",
+            ),
+        ] {
+            assert_eq!(
+                shown(&with_text_filter("/dev/zero", units, subunits)),
+                Err(Refused::ReadsFiles),
+                "{units} {subunits}"
+            );
+        }
+        let fragment = shown(&with_text_filter("#a", "", "")).unwrap();
+        assert_eq!(fragment.bytes(), with_text_filter("#a", "", "").as_slice());
+    }
+
+    /// An SVG with `document` inside it `levels` times, each as a picture
+    /// named as SVG, the way one SVG embeds another.
+    fn chain(document: &[u8], levels: usize) -> Vec<u8> {
+        let mut document = document.to_vec();
+        for _ in 0..levels {
+            document = embedding("svg+xml", &document);
+        }
+        document
+    }
+
+    /// The SVGs read inside another one up to now, for the test that counts.
+    fn nested_read() -> usize {
+        NESTED_READ.with(|read| read.replace(0))
+    }
+
+    /// An SVG inside the SVG is read once, whatever it holds, as deep as
+    /// [`NESTED`]; a chain past that is refused, not followed.
+    #[test]
+    fn a_nested_svg_is_read_once_as_deep_as_the_cap() {
+        let file = svg("<image href='/dev/zero'/>");
+        assert_eq!(shown(&chain(file.as_bytes(), 3)), Err(Refused::ReadsFiles));
+        assert!(shown(&chain(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 3)).is_ok());
+        assert_eq!(
+            shown(&chain(
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                NESTED + 1
+            )),
+            Err(Refused::ReadsFiles)
+        );
+
+        // Twelve levels read as twelve, not as each level's children again.
+        nested_read();
+        let deep = chain(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 12);
+        assert!(shown(&deep).is_ok());
+        assert_eq!(nested_read(), 12);
+    }
+
+    /// A payload is read as the renderer reads it, inside an SVG that's
+    /// inside one too: a line break in its base64 hides no reference.
+    #[test]
+    fn a_nested_svg_with_a_line_break_is_read() {
+        let file = svg("<image href='/dev/zero'/>").into_bytes();
+        let encoded = BASE64.encode(&file);
+        let (head, tail) = encoded.split_at(encoded.len() / 2);
+        assert_eq!(
+            shown(&chain(
+                embedding_encoded("svg+xml", &format!("{head}\n{tail}")).as_slice(),
+                2
+            )),
+            Err(Refused::ReadsFiles)
+        );
+        let clean = svg("<path d='M0 0'/>");
+        assert!(shown(&chain(clean.as_bytes(), 2)).is_ok());
+    }
+
+    /// A nested gzip stream that decodes to nothing shows nothing, and
+    /// isn't a reason to hide the SVG around it.
+    #[test]
+    fn a_broken_nested_gzip_shows_nothing() {
+        let cut = &bomb(' ', 64 * 1024)[..20];
+        assert!(shown(&chain(cut, 1)).is_ok());
+        assert!(shown(&embedding("svg+xml", cut)).is_ok());
+        // Only an SVG's payload is read here: a picture that starts the
+        // same way, gzip or not, is usvg's to classify, and a broken one is
+        // no reason to hide the SVG around it.
+        let gzip = b"\x1f\x8b\x08\x00not really gzip";
+        assert!(shown(&embedding("image/png", gzip)).is_ok());
     }
 }
