@@ -495,7 +495,7 @@ impl UsageView {
         let session = self.session.as_ref().map(|session| session.read(cx));
         let signed_in = |agent| session.and_then(|it| it.signed_in_here(agent)) == Some(true);
         let untold = untold(cards, signed_in).into_iter();
-        let untold = untold.map(|agent| language::provider_name(cx, agent.provider()).into());
+        let untold = untold.map(|agent| language::provider_name(cx, agent.provider()));
         others.iter().cloned().chain(untold).collect()
     }
 
