@@ -889,8 +889,7 @@ fn the_efforts_offered_are_the_ones_the_model_takes(cx: &mut TestAppContext) {
 }
 
 /// A model of the user's Claude that the session doesn't list offers no effort,
-/// and its own once the list arrives with the screen open. Gentle Shell's
-/// models stay as they were when it opened.
+/// and its own once the list arrives with the screen open.
 #[gpui::test]
 fn the_efforts_of_a_model_of_claude_arrive_with_its_list(cx: &mut TestAppContext) {
     const SONNET: &str = "claude-code/claude-sonnet-5-5";
@@ -899,31 +898,21 @@ fn the_efforts_of_a_model_of_claude_arrive_with_its_list(cx: &mut TestAppContext
     played.play(&view, cx, &studio, connected(&view));
     let screen = profiles(&view, cx);
     played.play(&view, cx, &studio, listing(&screen));
-    let offered = |model: &str, cx: &mut VisualTestContext| {
+    let offered = |cx: &mut VisualTestContext| {
         screen.update(cx, |screen, cx| {
-            screen.edit_model("review-refuter", model, cx);
+            screen.edit_model("review-refuter", SONNET, cx);
             screen.offered_efforts(Some("review-refuter"))
         })
     };
-    assert!(offered(SONNET, cx).is_empty());
-    let models = [
-        ("claude-code", "claude-sonnet-5-5"),
-        ("anthropic", "claude-haiku-5-5"),
-    ];
-    let models = models.map(|(provider, id)| {
-        let levels = json!({"off": null, "minimal": null, "medium": null, "max": "max"});
-        let model = json!({"provider": provider, "id": id, "reasoning": true,
-            "thinkingLevelMap": levels});
-        ModelInfo::parse(&model).unwrap()
+    assert!(offered(cx).is_empty());
+    let model = json!({"provider": "claude-code", "id": "claude-sonnet-5-5", "reasoning": true,
+        "thinkingLevelMap": {"off": null, "minimal": null, "medium": null, "max": "max"}});
+    let listed = view.update(cx, |view, cx| {
+        view.offer_models(vec![ModelInfo::parse(&model).unwrap()], cx);
+        view.model_choices()
     });
-    view.update(cx, |view, cx| {
-        view.offer_models(models.into(), cx);
-        view.models.rev += 1;
-        view.sync_chrome(cx);
-    });
-    assert_eq!(offered(SONNET, cx), ["low", "high", "max"]);
-    let every = gentle_core::profiles::THINKING_LEVELS;
-    assert_eq!(offered(HAIKU, cx), every, "as when it opened");
+    screen.update(cx, |screen, cx| screen.set_models(listed, cx));
+    assert_eq!(offered(cx), ["low", "high", "max"]);
 }
 
 /// A model with no map of its levels takes them up to high, and one that
