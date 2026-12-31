@@ -1004,6 +1004,11 @@ impl Host {
             self.agent.set_effort(&nearest, reply, &mut self.link);
             return None;
         }
+        if level == "off" {
+            // The only one it offers: it has it already.
+            self.pi.effort_chosen(level, reply);
+            return None;
+        }
         let model = self.pi.model_info();
         let name = model["name"].as_str().unwrap_or_default();
         Some((reply, Err(format!("{name} has no {level} effort"))))

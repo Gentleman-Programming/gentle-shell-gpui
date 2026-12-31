@@ -1105,6 +1105,8 @@ fn the_model_and_effort_change_live() {
     assert_eq!(error, "Small 9 has no high effort");
     let levels = pi.get(json!({"type": "get_available_thinking_levels"}));
     assert_eq!(levels, json!({"levels": ["off"]}));
+    // The one it offers is taken, with nothing to ask claude.
+    pi.get(json!({"type": "set_thinking_level", "level": "off"}));
     assert_eq!(pi.refused(set("nope")), "Model 'nope' not found");
     pi.get(set("claude-big-9"));
 
