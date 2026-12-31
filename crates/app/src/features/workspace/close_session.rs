@@ -206,6 +206,7 @@ impl Workspace {
                     title: Some(at.title.clone()),
                     served: Some(at.session),
                     attach_only: false,
+                    agent: None,
                 }),
                 false => Slot::Remote(at),
             };

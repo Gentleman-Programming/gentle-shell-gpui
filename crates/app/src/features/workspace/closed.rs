@@ -473,6 +473,7 @@ mod tests {
                 title: None,
                 served: None,
                 attach_only: false,
+                agent: None,
             }),
             pinned: false,
             focused: 0,
@@ -594,6 +595,7 @@ mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -725,6 +727,7 @@ mod tests {
                 served: None,
                 attach_only: false,
                 title: None,
+                agent: None,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -853,6 +856,7 @@ mod tests {
             attach_only: false,
             session: None,
             title: None,
+            agent: None,
         }
     }
 

@@ -314,6 +314,10 @@ impl Workspace {
                 .and_then(|session| session.read(cx).named_title()),
             served: saved_served,
             attach_only,
+            agent: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).agent()),
         })
     }
 
@@ -535,6 +539,7 @@ mod tests {
             title: None,
             served: None,
             attach_only: false,
+            agent: None,
         }
     }
 
