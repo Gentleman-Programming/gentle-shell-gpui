@@ -684,7 +684,7 @@ function joined(texts) {
 }
 
 // Whether a subagent or a background process is still going.
-const isLiveAgent = (a) => /run|queue|start|active/i.test(String(a?.status || ''));
+const isLiveAgent = (a) => /run|queue|start|active|wait/i.test(String(a?.status || ''));
 const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');

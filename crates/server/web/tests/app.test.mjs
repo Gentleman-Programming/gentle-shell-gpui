@@ -10381,6 +10381,29 @@ for (const [what, subagents, tasks] of [
   });
 }
 
+test('a subagent that waits for a permission is at work, and can be cancelled', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({});
+    const { method, params } = JSON.parse(options.body);
+    asked.push([method, params]);
+    if (method === 'capabilities') return gentleShellSays();
+    return answer({ ok: true, success: true, data: method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'waiting' }, { id: 'a1', agent: 'worker', status: 'completed' }] } : {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  const chip = all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
+  assert.equal(textOf(chip), '1', 'the one at work');
+  await chip.click();
+  await settled();
+  const [cancel, ...others] = byTag(sheetBodyOf(env), 'BUTTON').filter((b) => textOf(b) === 'Cancel');
+  assert.deepEqual(others, []);
+  await cancel.click();
+  await settled();
+  assert.deepEqual(asked.filter(([method]) => method === 'cancel_subagent'), [['cancel_subagent', { id: 'a0' }]]);
+});
+
 test('a conversation’s subagents say their cost only when it is known', async (t) => {
   const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
   const agents = [['completed', null], ['running', 0], ['completed', 0], ['completed', 0.27]]
