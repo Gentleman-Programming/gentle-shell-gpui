@@ -256,7 +256,8 @@ fn with_told(mut told: Vec<ProviderCard>, mut cards: Vec<ProviderCard>) -> Vec<P
 fn untold(cards: &[ProviderCard], signed_in: impl Fn(Agent) -> bool) -> Vec<Agent> {
     let has_card = |agent: Agent| {
         cards.iter().any(|card| {
-            card.id == agent.provider() || agent == Agent::Claude && card.id == ANTHROPIC_PROVIDER
+            card.id == agent.provider()
+                || agent == Agent::Claude && same_subscription(&card.id, ANTHROPIC_PROVIDER)
         })
     };
     let agents = Agent::ALL.into_iter();
@@ -933,6 +934,13 @@ mod tests {
         assert!(untold(&told, |_| false).is_empty());
         assert_eq!(untold(&known(), both), [Agent::Antigravity]);
         assert_eq!(untold(&[], both), Agent::ALL);
+        // Gentle Shell can file Claude's plan under its bridge.
+        let bridge = usage_with(
+            serde_json::json!({"provider": "claude-bridge", "status": "ok",
+            "fetchedAt": NOW, "limits": []}),
+        );
+        let bridge = rpc_cards(&bridge.providers, &[], NOW);
+        assert_eq!(untold(&bridge, both), [Agent::Antigravity]);
         let cards = with_told(told, known());
         assert_eq!(ids(&cards), ["claude-code", "nan"]);
         let CardState::Ready(usage) = &cards[0].state else {
