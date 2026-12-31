@@ -217,19 +217,27 @@ fn cached_offset(
 }
 
 /// Asks the system for the local UTC offset; `None` when it cannot tell.
+/// Windows has no `date +%z`, so the Win32 time-zone API answers there
+/// (before it, Usage, History and plan limits counted days in UTC).
+#[cfg(windows)]
 fn probe_offset_secs() -> Option<i64> {
-    #[cfg(not(windows))]
-    {
-        let output = pi_rpc::command("date").arg("+%z").output();
-        if let Ok(output) = output {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let t = text.trim().as_bytes();
-            if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit)
-            {
-                let n = |i: usize| (t[i] - b'0') as i64;
-                let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
-                return Some(if t[0] == b'-' { -secs } else { secs });
-            }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    pi_rpc::utc_offset_secs(now.as_secs())
+}
+
+/// Asks the system for the local UTC offset; `None` when it cannot tell.
+#[cfg(not(windows))]
+fn probe_offset_secs() -> Option<i64> {
+    let output = pi_rpc::command("date").arg("+%z").output();
+    if let Ok(output) = output {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let t = text.trim().as_bytes();
+        if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit) {
+            let n = |i: usize| (t[i] - b'0') as i64;
+            let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
+            return Some(if t[0] == b'-' { -secs } else { secs });
         }
     }
     None

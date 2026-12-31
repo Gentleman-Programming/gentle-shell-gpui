@@ -13,6 +13,8 @@ pub mod harness;
 mod home;
 mod job;
 mod launch;
+#[cfg(windows)]
+mod local_time;
 mod login;
 mod process;
 mod record;
@@ -41,6 +43,8 @@ pub use launch::{
     retry_failed_login_path, set_extensions, set_extra_path, set_login_path_file,
     set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
+#[cfg(windows)]
+pub use local_time::utc_offset_secs;
 #[cfg(unix)]
 pub use process::foreground_cwd;
 pub use process::{process_cwd, redirection_guard};

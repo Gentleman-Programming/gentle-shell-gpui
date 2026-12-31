@@ -32,7 +32,8 @@ libc = "0.2"
 
 # Windows: the neutral folder children start in (the user's profile, read
 # from the shell rather than an environment variable a child may override),
-# and the Job Object that ends children with the app.
+# the Job Object that ends children with the app, and the machine's UTC
+# offset (`local_time.rs`), which has no C-library source there.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
