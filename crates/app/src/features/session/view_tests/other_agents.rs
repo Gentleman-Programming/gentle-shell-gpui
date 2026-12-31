@@ -934,23 +934,31 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
     }
 }
 
-/// The permission picker offers the modes that the tab's agent has: with no
-/// flag that never asks, Antigravity has no Super YOLO.
+/// A mode the tab's agent doesn't have shows in the picker, and neither a
+/// click nor Enter chooses it.
 #[gpui::test]
-fn the_permission_picker_offers_the_agents_modes(cx: &mut TestAppContext) {
-    for (agent, has_super) in [
-        (None, true),
-        (Some(Agent::Claude), true),
-        (Some(Agent::Antigravity), false),
+fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
+    for (agent, lacks) in [
+        (None, false),
+        (Some(Agent::Claude), false),
+        (Some(Agent::Antigravity), true),
     ] {
         let (view, cx) = run_by(agent, cx);
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| view.open_permission_picker(window, cx));
-        });
-        for mode in ["normal", "auto", "yolo"] {
-            assert!(drawn(cx, mode), "{agent:?}: {mode}");
-        }
-        assert_eq!(drawn(cx, "super-yolo"), has_super, "{agent:?}");
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+            });
+            for mode in ["normal", "auto", "yolo", "super-yolo"] {
+                assert!(drawn(cx, mode), "{agent:?}: {mode}");
+            }
+        };
+        open(cx);
+        // From the first one, up goes to the last.
+        cx.simulate_keystrokes("up enter");
+        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: Enter");
+        open(cx);
+        click(cx, "super-yolo");
+        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: click");
     }
 }
 
