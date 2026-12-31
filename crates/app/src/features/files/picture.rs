@@ -1,10 +1,9 @@
 //! The picture the viewer shows for an image file's bytes, and what it
 //! refuses to show.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT as BASE64;
 use flate2::read::GzDecoder;
 use gpui_kit::{Image, ImageFormat};
 use resvg::usvg::ImageKind as Embedded;
@@ -73,6 +72,8 @@ const INFLATED_SVG_BYTES: u64 = gentle_core::preview::FILE.soft;
 #[cfg(test)]
 thread_local! {
     static NESTED_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The calls of `parse_svg`; the tests count.
+    static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `Refused::NotAnImage`, whatever went wrong reading it.
@@ -83,17 +84,20 @@ fn not_an_image<E>(_: E) -> Refused {
 /// What GPUI, rendering `svg`, would do that isn't allowed. Its renderer
 /// follows every image reference, so one to a file here refuses the SVG; a
 /// fragment, inline data or a web address (never fetched) reads nothing.
-/// References are read off the XML itself, every element's ([`inspect_xml`]):
-/// what the layout keeps decides what usvg resolves, and a group of text
-/// alone, having no size without a font, loses its filter and with it a
+/// References are read off the XML itself, on `image` and `feImage` alone,
+/// the elements that load what they refer to ([`inspect_xml`]): what the
+/// layout keeps decides what usvg resolves, and a group of text alone,
+/// having no size without a font, loses its filter and with it a
 /// `feImage`'s reference. A gzipped SVG is inflated here, to no more than
 /// [`INFLATED_SVG_BYTES`], before anything reads it. usvg then parses it, as
 /// GPUI does, for what its parse is needed: each embedded picture, which
 /// the renderer decodes at its full size and so gets the raster budget, the
 /// way usvg classifies it; one that doesn't decode renders as nothing, which
-/// is no reason to hide the SVG around it ([`parse_svg`]).
+/// is no reason to hide the SVG around it ([`parse_svg`]). A nested SVG
+/// arrives there decoded, and is read the same way; and a refusal found
+/// before the parse stops there: nothing reads a payload after it.
 fn check_svg(svg: &[u8]) -> Result<(), Refused> {
-    let found = Mutex::new(None);
+    let found = Found::default();
     // A gzip SVG inflates here first, to no more than the cap, since usvg
     // would read it whole; the bytes shown stay as they are.
     let xml = if starts_gzip(svg) {
@@ -101,23 +105,46 @@ fn check_svg(svg: &[u8]) -> Result<(), Refused> {
     } else {
         svg.to_vec()
     };
-    inspect_xml(&xml, 0, &found);
+    inspect_xml(&xml, &found);
+    found.refused()?;
     parse_svg(svg, &found).map_err(not_an_image)?;
-    match found.into_inner().unwrap() {
-        Some(refused) => Err(refused),
-        None => Ok(()),
+    found.refused()
+}
+
+/// What the checks found and where they are: a refusal, a file reference
+/// over a picture past the budget; and how many SVGs are around the
+/// payload being read, since usvg's parse of a nested one calls back into
+/// [`parse_svg`]'s resolver while it runs.
+#[derive(Default)]
+struct Found {
+    refused: Mutex<Option<Refused>>,
+    depth: AtomicUsize,
+}
+
+impl Found {
+    /// The refusal found, if any.
+    fn refused(&self) -> Result<(), Refused> {
+        match *self.refused.lock().unwrap() {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
     }
 }
 
-/// Reads the references in the XML of `svg`, an SVG with `depth` SVGs
-/// around it, into `found`: one to a file here is noted; one to data is
-/// followed when usvg would take it for an SVG, gzipped or not, its payload
-/// read the same way one level down. Every payload is read here once, by this pass alone:
-/// usvg's own parse of a nested SVG forwards its children's data to
-/// [`parse_svg`]'s resolver, so reading them there again would read each
-/// level twice, and a chain of them 2^depth times.
-fn inspect_xml(svg: &[u8], depth: usize, found: &Mutex<Option<Refused>>) -> Option<()> {
-    let document = resvg::usvg::roxmltree::Document::parse(std::str::from_utf8(svg).ok()?).ok()?;
+/// Reads the references in the XML of `svg`, an SVG with `found.depth` SVGs
+/// around it, into `found`: one to a file here is noted. A data URL is left
+/// to usvg: it hands the payload, decoded, to [`parse_svg`]'s resolver, which
+/// reads it here a level down, so nothing is decoded twice.
+fn inspect_xml(svg: &[u8], found: &Found) -> Option<()> {
+    use resvg::usvg::roxmltree::{Document, ParsingOptions};
+
+    // As usvg parses it: a document with a DTD in it is an SVG.
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = Document::parse_with_options(std::str::from_utf8(svg).ok()?, options).ok()?;
+    let depth = found.depth.load(Ordering::Relaxed);
     // Data that isn't an SVG is a picture's, for usvg to classify.
     if document.root_element().tag_name().name() != "svg" {
         return Some(());
@@ -131,65 +158,68 @@ fn inspect_xml(svg: &[u8], depth: usize, found: &Mutex<Option<Refused>>) -> Opti
         return Some(());
     }
     for node in document.descendants() {
-        let href = node
-            .attribute("href")
-            .or_else(|| node.attribute("xlink:href"));
-        let Some(data) = href.and_then(data_url) else {
-            if href.is_some_and(|href| !reads_nothing(href)) {
-                note(found, Refused::ReadsFiles);
-            }
-            continue;
-        };
-        if !data.may_be_svg() {
+        // A hyperlink is drawn as a group: nothing loads it.
+        if !matches!(node.tag_name().name(), "image" | "feImage") {
             continue;
         }
-        let Some(bytes) = data.bytes() else {
-            continue;
-        };
-        if starts_gzip(&bytes) {
-            // Inflated under the same cap. One past it is too large; one
-            // that doesn't inflate is a picture that renders as nothing.
-            match inflate(&bytes, INFLATED_SVG_BYTES) {
-                Ok(xml) => {
-                    inspect_xml(&xml, depth + 1, found);
-                }
-                Err(Refused::TooLarge) => note(found, Refused::TooLarge),
-                Err(_) => {}
-            }
-        } else {
-            inspect_xml(&bytes, depth + 1, found);
+        if reference_of(node).is_some_and(|href| !reads_nothing(href)) {
+            note(found, Refused::ReadsFiles);
         }
     }
     Some(())
 }
 
+/// The reference `node` loads: its `href` with no namespace, or else its
+/// xlink one, whatever comes first in the document; any other namespace is
+/// no reference, to the renderer too. This is how usvg picks it.
+fn reference_of<'a>(node: resvg::usvg::roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    const XLINK: &str = "http://www.w3.org/1999/xlink";
+
+    let href = node
+        .attributes()
+        .find(|a| a.name() == "href" && a.namespace().is_none());
+    let href = href.or_else(|| {
+        node.attributes()
+            .find(|a| a.name() == "href" && a.namespace() == Some(XLINK))
+    })?;
+    Some(href.value())
+}
+
 /// Parses `svg` with resolvers that read nothing and note what they're
 /// asked for in `found`; `Err` when it doesn't parse. The tree isn't kept:
 /// GPUI renders the original bytes.
-fn parse_svg(svg: &[u8], found: &Mutex<Option<Refused>>) -> Result<(), resvg::usvg::Error> {
+fn parse_svg(svg: &[u8], found: &Found) -> Result<(), resvg::usvg::Error> {
     use Embedded::{GIF, JPEG, PNG, WEBP};
 
+    #[cfg(test)]
+    PARSED.with(|parsed| parsed.set(parsed.get() + 1));
     let classify = ImageHrefResolver::default_data_resolver();
     let options = Options {
         image_href_resolver: ImageHrefResolver {
             // The renderer looks any other string up as a path, relative to
-            // where it runs; here nothing is read.
+            // where it runs; here nothing is read. A nested SVG's aren't
+            // resolved as strings at all: its references were read by
+            // [`inspect_xml`], a level down.
             resolve_string: Box::new(move |href, _| {
                 if !reads_nothing(href) {
                     note(found, Refused::ReadsFiles);
                 }
                 None
             }),
-            resolve_data: Box::new(move |mime, data, options| {
+            resolve_data: Box::new(move |mime, data: Arc<Vec<u8>>, options| {
+                // One more SVG around what's read now, for as long as usvg
+                // is inside this payload.
+                found.depth.fetch_add(1, Ordering::Relaxed);
+                inspect_payload(mime, &data, found);
                 let kind = classify(mime, data, options);
+                found.depth.fetch_sub(1, Ordering::Relaxed);
                 match &kind {
                     Some(JPEG(bytes)) => note_budget(found, bytes, ImageFormat::Jpeg),
                     Some(PNG(bytes)) => note_budget(found, bytes, ImageFormat::Png),
                     Some(GIF(bytes)) => note_budget(found, bytes, ImageFormat::Gif),
                     Some(WEBP(bytes)) => note_budget(found, bytes, ImageFormat::Webp),
-                    // A nested SVG's references were read by [`inspect_xml`],
-                    // and a raster inside it comes here through usvg's own
-                    // parse of it.
+                    // A nested SVG was read by [`inspect_payload`]; one that
+                    // isn't an SVG or a picture shows nothing of.
                     Some(Embedded::SVG(_)) | None => {}
                 };
                 kind
@@ -200,82 +230,31 @@ fn parse_svg(svg: &[u8], found: &Mutex<Option<Refused>>) -> Result<(), resvg::us
     Tree::from_data(svg, &options).map(|_| ())
 }
 
-/// A reference to data, the `href` after `data:` split where its payload
-/// starts: `mime` is the media type, parameters dropped; `base64` says how
-/// the rest is written.
-struct DataUrl<'a> {
-    mime: &'a str,
-    base64: bool,
-    body: &'a str,
-}
-
-/// `href` as a reference to data, when it's one.
-fn data_url(href: &str) -> Option<DataUrl<'_>> {
-    let (head, body) = href.strip_prefix("data:")?.split_once(',')?;
-    let mut parameters = head.split(';');
-    let mime = parameters.next().unwrap_or_default();
-    Some(DataUrl {
-        mime,
-        base64: parameters
-            .next_back()
-            .is_some_and(|last| last.eq_ignore_ascii_case("base64")),
-        body,
-    })
-}
-
-impl DataUrl<'_> {
-    /// Whether usvg's resolver takes data named `mime` for an SVG: named
-    /// as one, or as text (a media type it can't read is `text/plain` to
-    /// it) when its bytes are no raster's. Anything else it classifies as a
-    /// picture, or shows nothing of.
-    fn may_be_svg(&self) -> bool {
-        self.mime.split_once('/').is_none_or(|(kind, subkind)| {
-            kind.is_empty()
-                || subkind.is_empty()
-                || self.mime.eq_ignore_ascii_case("image/svg+xml")
-                || self.mime.eq_ignore_ascii_case("text/plain")
-        })
-    }
-
-    /// The payload, as the renderer decodes it: whitespace and padding in
-    /// base64 are nothing to it, so they refuse nothing here. `None` when
-    /// there's no reading it: the renderer shows nothing for it.
-    fn bytes(&self) -> Option<Vec<u8>> {
-        if self.base64 {
-            let compact: String = self
-                .body
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            BASE64.decode(compact).ok()
-        } else {
-            Some(percent_decoded(self.body))
+/// Reads the payload of a data URL usvg hands over decoded, `mime` its
+/// media type, an SVG with `found.depth` SVGs around it: read before usvg
+/// classifies it, which would inflate a gzipped one whole. Gzipped, it's
+/// inflated under [`INFLATED_SVG_BYTES`] and read; one past the cap is too
+/// large, and one that doesn't inflate is a picture that renders as
+/// nothing. Else it's read when usvg would take it for an SVG ([`may_be_svg`]).
+fn inspect_payload(mime: &str, data: &[u8], found: &Found) {
+    if starts_gzip(data) {
+        match inflate(data, INFLATED_SVG_BYTES) {
+            Ok(xml) => {
+                inspect_xml(&xml, found);
+            }
+            Err(Refused::TooLarge) => note(found, Refused::TooLarge),
+            Err(_) => {}
         }
+    } else if may_be_svg(mime) {
+        inspect_xml(data, found);
     }
 }
 
-/// `text` with `%XX` as the byte XX, as a data URL writes one that isn't
-/// base64; anything else is its own bytes.
-fn percent_decoded(text: &str) -> Vec<u8> {
-    let text = text.as_bytes();
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.iter().position(|byte| *byte == b'%') {
-        bytes.extend_from_slice(&rest[..at]);
-        let digits = rest[at + 1..]
-            .get(..2)
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
-        let Some(byte) = digits else {
-            bytes.push(b'%');
-            rest = &rest[at + 1..];
-            continue;
-        };
-        bytes.push(byte);
-        rest = &rest[at + 3..];
-    }
-    bytes.extend_from_slice(rest);
-    bytes
+/// Whether usvg's resolver takes data named `mime` for an SVG: named as
+/// one, or as text (a media type it can't read is `text/plain` to it).
+/// Anything else it classifies as a picture, or shows nothing of.
+fn may_be_svg(mime: &str) -> bool {
+    mime.eq_ignore_ascii_case("image/svg+xml") || mime.eq_ignore_ascii_case("text/plain")
 }
 
 /// Whether `bytes` are gzip, the way an `.svgz` is written.
@@ -302,15 +281,15 @@ fn inflate(bytes: &[u8], cap: u64) -> Result<Vec<u8>, Refused> {
 }
 
 /// Notes a picture past the budget ([`Refused::TooLarge`]).
-fn note_budget(found: &Mutex<Option<Refused>>, bytes: &[u8], format: ImageFormat) {
+fn note_budget(found: &Found, bytes: &[u8], format: ImageFormat) {
     if bound_to(bytes, format, ANIMATED_PIXELS) == Err(Refused::TooLarge) {
         note(found, Refused::TooLarge);
     }
 }
 
 /// Notes what was found, a file reference over a picture past the budget.
-fn note(found: &Mutex<Option<Refused>>, refused: Refused) {
-    let mut found = found.lock().unwrap();
+fn note(found: &Found, refused: Refused) {
+    let mut found = found.refused.lock().unwrap();
     if refused == Refused::ReadsFiles || found.is_none() {
         *found = Some(refused);
     }
@@ -405,6 +384,9 @@ fn too_many_pixels(canvas: u64, frames: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT as BASE64;
+
     use super::*;
 
     /// A wrapper around `inner`, an SVG document.
@@ -996,8 +978,114 @@ mod tests {
         assert!(shown(&embedding("svg+xml", cut)).is_ok());
         // Only an SVG's payload is read here: a picture that starts the
         // same way, gzip or not, is usvg's to classify, and a broken one is
-        // no reason to hide the SVG around it.
+        // no reason to hide the SVG around it. The inflate finds nothing
+        // and moves on.
         let gzip = b"\x1f\x8b\x08\x00not really gzip";
         assert!(shown(&embedding("image/png", gzip)).is_ok());
+    }
+
+    /// The parses of the SVG up to now, for the test that counts.
+    fn parsed() -> usize {
+        PARSED.with(|parsed| parsed.replace(0))
+    }
+
+    /// An SVG with a picture of the media `mime` in its `href` as written,
+    /// `encoded` being what follows `base64,`.
+    fn with_payload(mime: &str, encoded: &str) -> Vec<u8> {
+        svg(&format!("<image href='data:{mime};base64,{encoded}'/>")).into_bytes()
+    }
+
+    /// A refusal found before the parse stops there: with a reference to a
+    /// file here, the parse doesn't run to read a nested payload, a gzip
+    /// bomb, at all; and one nested gzip bomb, past the cap, is too large
+    /// however clean the payload next to it is. The parse inflates nothing
+    /// uncapped: a nested gzip is read under the cap before usvg sees it.
+    #[test]
+    fn a_refusal_in_a_nested_payload_stops_before_the_parse() {
+        let clean = BASE64.encode(svg("<path d='M0 0'/>").as_bytes());
+        let bomb = BASE64.encode(bomb(' ', INFLATED_SVG_BYTES));
+        let nested = svg(&format!(
+            "<image href='data:image/svg+xml;base64,{clean}'/>\
+             <image href='data:image/svg+xml;base64,{bomb}'/>"
+        ));
+        assert_eq!(shown(nested.as_bytes()), Err(Refused::TooLarge));
+
+        parsed();
+        let file = svg(&format!(
+            "<image href='/dev/zero'/>\
+             <image href='data:image/svg+xml;base64,{bomb}'/>"
+        ));
+        assert_eq!(shown(file.as_bytes()), Err(Refused::ReadsFiles));
+        assert_eq!(parsed(), 0, "the SVG was parsed after a refusal");
+        // With nothing refused, it is parsed once.
+        assert!(shown(&chain(svg("<path d='M0 0'/>").as_bytes(), 1)).is_ok());
+        assert_eq!(parsed(), 1);
+    }
+
+    /// The XML is read with the parser's own options: a document with a
+    /// DTD in it parses, for usvg too, so its references are read. The one
+    /// to a file is inside another SVG, where usvg's own parse resolves no
+    /// string: this pass alone reads it.
+    #[test]
+    fn an_svg_with_a_dtd_is_read() {
+        let dtd = "<!DOCTYPE svg [<!ENTITY unused \"x\">]>";
+        let with = |inner: &str| format!("{dtd}{}", svg(inner)).into_bytes();
+        assert_eq!(
+            shown(&chain(&with("<image href='/etc/hosts'/>"), 1)),
+            Err(Refused::ReadsFiles)
+        );
+        assert!(shown(&with("<path d='M0 0'/>")).is_ok());
+    }
+
+    /// The reference read is the one usvg resolves: the `href` with no
+    /// namespace, else the xlink one; one in any other namespace is no
+    /// reference to the renderer. Each is inside another SVG, where only
+    /// this pass reads it: usvg's own parse of a nested one loads no string.
+    #[test]
+    fn the_reference_read_is_the_one_usvg_resolves() {
+        let nested = |inner: &str| chain(svg(inner).as_bytes(), 1);
+        let foreign = "xmlns:foo='urn:foo'";
+        assert_eq!(
+            shown(&nested(&format!(
+                "<image foo:href='#a' href='/dev/zero' {foreign}/>"
+            ))),
+            Err(Refused::ReadsFiles)
+        );
+        assert_eq!(
+            shown(&nested("<image xlink:href='#a' href='/dev/zero'/>")),
+            Err(Refused::ReadsFiles)
+        );
+        assert!(shown(&nested("<image href='#a' xlink:href='/dev/zero'/>")).is_ok());
+    }
+
+    /// Only `image` and `feImage` load what they refer to: a hyperlink on
+    /// any other element is no reference the renderer reads.
+    #[test]
+    fn only_an_image_loads_its_reference() {
+        assert!(shown(svg("<a href='details.html'><text>x</text></a>").as_bytes()).is_ok());
+        assert_eq!(
+            shown(svg("<image href='details.html'/>").as_bytes()),
+            Err(Refused::ReadsFiles)
+        );
+        assert_eq!(
+            shown(&with_text_filter("/etc/hosts", "", "")),
+            Err(Refused::ReadsFiles)
+        );
+    }
+
+    /// A data URL with a fragment appended is read as the renderer reads
+    /// it, the fragment dropped: its payload is checked like any other's.
+    #[test]
+    fn a_data_url_with_a_fragment_is_read() {
+        let bomb = BASE64.encode(bomb(' ', INFLATED_SVG_BYTES));
+        assert_eq!(
+            shown(&with_payload("image/svg+xml", &format!("{bomb}#x"))),
+            Err(Refused::TooLarge)
+        );
+        let file = BASE64.encode(svg("<image href='/dev/zero'/>").as_bytes());
+        assert_eq!(
+            shown(&with_payload("image/svg+xml", &format!("{file}#x"))),
+            Err(Refused::ReadsFiles)
+        );
     }
 }
