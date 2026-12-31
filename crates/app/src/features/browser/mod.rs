@@ -2105,6 +2105,21 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn remote_canvas_failure_never_offers_external_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (_, cx) = cx.add_window_view(|_, _| {
+            super::WebSurface::new(String::new(), None)
+                .private_canvas("https://example.com/__gentle/open?code=secret".into())
+        });
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(320.), gpui_kit::px(400.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("page-failure").is_some());
+        assert!(cx.debug_bounds("page-failure-open").is_none());
+        assert_eq!(cx.opened_url(), None);
+    }
+
     /// The reason a page can't show follows the interface language, though
     /// the page failed before it changed.
     #[gpui::test]

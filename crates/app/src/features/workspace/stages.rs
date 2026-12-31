@@ -536,7 +536,11 @@ impl Workspace {
         let panel = self.stages[index].panel.clone();
         // Its card can't show the page: it opens outside, and the card stays
         // in the tray. A blank card has only its address field to show.
-        if shown && external::window_on_wayland(cx) && !panel.read(cx).url().is_empty() {
+        if shown
+            && external::window_on_wayland(cx)
+            && panel.read(cx).remote_owner().is_none()
+            && !panel.read(cx).url().is_empty()
+        {
             let url = panel.read(cx).url().to_string();
             self.open_outside(url, false, cx);
             return;
@@ -3710,6 +3714,28 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
         ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    #[gpui::test]
+    fn on_wayland_remote_canvas_reveal_never_opens_outside(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        ws.update_in(&mut cx, |w, window, cx| {
+            let owner = cx.entity_id();
+            w.show_remote_canvas(
+                owner,
+                "https://example.com/__gentle/open?code=secret".into(),
+                true,
+                window,
+                cx,
+            );
+            let id = w.stages[0].id;
+            w.set_stage_shown(id, false, window, cx);
+            w.set_stage_shown(id, true, window, cx);
+            assert!(w.stages[0].shown);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
     }
 
     /// New page still asks for the address; the page opens outside and its

@@ -295,6 +295,15 @@ impl Workspace {
     ) {
         use crate::features::remote::{CanvasLinkError as Error, canvas_link};
         use crate::features::session::CanvasOpen;
+        if crate::features::browser::external::window_on_wayland(cx) {
+            if !refresh {
+                window.push_notification(
+                    Notification::info(language::text(cx, "browser.needs_x11")),
+                    cx,
+                );
+            }
+            return;
+        }
         let owner = session.entity_id();
         let has_card = self.has_remote_canvas(owner, cx);
         let Some((request, machine, port, path)) = session.update(cx, |s, _| {

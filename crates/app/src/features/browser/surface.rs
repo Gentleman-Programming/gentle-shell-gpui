@@ -675,7 +675,8 @@ impl Render for WebSurface {
         let note = self.failure_note(cx);
         // A page of its own also works outside the app; one the app serves
         // or scripts (an HTML panel, a device's viewer) doesn't.
-        let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
+        let outside = (!self.private_canvas && self.sandbox.is_none() && self.script.is_none())
+            .then(|| self.url.clone());
         let built = self.view.is_some();
         #[cfg(test)]
         let built = built || self.placements.is_some();

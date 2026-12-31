@@ -2553,6 +2553,21 @@ mod tests {
             }
             assert!(cx.debug_bounds("browser-address").is_none());
             let button = cx.debug_bounds("open-chat-canvas").unwrap();
+            cx.update(|_, cx| crate::features::browser::external::set_test_window_on_wayland(cx));
+            cx.simulate_click(button.center(), Default::default());
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                cx.run_until_parked();
+                while let Ok(message) = incoming.try_recv() {
+                    assert_ne!(
+                        message["type"], "page_link",
+                        "Wayland must not issue a private link"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)));
+            cx.update(|_, cx| crate::features::browser::external::init(cx));
             cx.simulate_click(button.center(), Default::default());
             let ask = loop {
                 let message = next_record(&mut cx, &relay);
