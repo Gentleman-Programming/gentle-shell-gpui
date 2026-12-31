@@ -1010,8 +1010,8 @@ impl Session {
     /// any: the question [`Self::current`]'s `Waiting` is waiting on.
     fn confirm_question(&self) -> Option<String> {
         self.questions
-            .iter()
-            .find(|(question, _)| matches!(question.method, UiMethod::Confirm { .. }))
+            .first()
+            .filter(|(question, _)| matches!(question.method, UiMethod::Confirm { .. }))
             .map(|(question, _)| question.id.clone())
     }
 
@@ -7688,13 +7688,12 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_confirm_behind_an_input_reannounces_the_list() {
-        // CodeRabbit 5073437000: `touched()` announced only on activity
-        // change. A Confirm added behind an Input leaves the session
-        // Waiting on the same first question, so activity and the first
-        // question are unchanged, yet the confirm binding is new and
-        // must be announced; answering it (still Waiting on the Input)
-        // must announce its removal too.
+    fn a_confirm_behind_an_input_does_not_bind_or_reannounce() {
+        // Review R3-001: only the FIRST pending question is the one the
+        // session waits on. A Confirm queued behind an active Input is
+        // neither advertised as `confirmQuestion` nor a change to
+        // announce; answering it while the Input stays active changes
+        // nothing either.
         fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
             Session {
                 id: id.into(),
@@ -7766,19 +7765,20 @@ mod tests {
         assert!(!state.refresh("s1"), "nothing changed since the last list");
         state.sessions[0].questions.push((confirm, 0));
         assert!(
-            state.refresh("s1"),
-            "a Confirm added behind an Input changed the binding"
+            !state.refresh("s1"),
+            "a Confirm behind the active Input is not the question waited on"
         );
         assert_eq!(
-            state.sessions()["sessions"][0]["confirmQuestion"],
-            json!("q1")
+            state.sessions()["sessions"][0].get("confirmQuestion"),
+            None,
+            "the queued Confirm is not bound while the Input is active"
         );
         state.sessions[0]
             .questions
             .retain(|(question, _)| question.id != "q1");
         assert!(
-            state.refresh("s1"),
-            "answering the Confirm while still waiting changed the binding"
+            !state.refresh("s1"),
+            "answering the queued Confirm while the Input stays active changes nothing"
         );
         assert_eq!(
             state.sessions()["sessions"][0].get("confirmQuestion"),
@@ -8925,9 +8925,10 @@ mod tests {
     fn verifier_probe_host_sessions_confirm_binding_edges() {
         // Pins the host-side binding edges (authored equivalent probe,
         // parent option B; verifier scratch unavailable):
-        // - a mixed input+confirm waiting session binds the FIRST
-        //   Confirm question id (an earlier Input is skipped, a later
-        //   Confirm is not bound);
+        // - a mixed input+confirm waiting session binds only when the
+        //   FIRST pending question is a Confirm: an Input first carries
+        //   its own `question` and no `confirmQuestion`, so a queued
+        //   Confirm behind it is never advertised as actionable;
         // - an input-only waiting session emits no confirmQuestion;
         // - an empty Confirm id is emitted verbatim as "" (current
         //   behavior, pinned honestly, not endorsed as valid).
@@ -9012,9 +9013,14 @@ mod tests {
         let sent = state.sessions();
         assert_eq!(sent["sessions"][0]["state"], json!("waiting"));
         assert_eq!(
-            sent["sessions"][0]["confirmQuestion"],
-            json!("q-mixed"),
-            "first Confirm binds; the earlier Input is skipped and the later Confirm is not bound"
+            sent["sessions"][0]["question"]["id"],
+            json!("in1"),
+            "the listed question is the active Input"
+        );
+        assert_eq!(
+            sent["sessions"][0].get("confirmQuestion"),
+            None,
+            "an Input first hides every queued Confirm from confirmQuestion"
         );
         assert_eq!(sent["sessions"][1]["state"], json!("waiting"));
         assert_eq!(
