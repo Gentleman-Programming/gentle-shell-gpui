@@ -56,6 +56,8 @@ pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+#[cfg(test)]
+pub(crate) use machines::set_this_machine;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
@@ -75,10 +77,10 @@ pub use machines::{
     serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
+#[cfg(all(test, unix))]
+pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
-#[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
@@ -371,6 +373,15 @@ pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
 }
 
+/// Whether the machine whose key is `fingerprint` is this computer, by any
+/// of its addresses.
+pub(crate) fn is_this_computer(fingerprint: &str, cx: &App) -> bool {
+    get(cx).is_some_and(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.any(|m| m.saved.fingerprint == fingerprint && m.is_this_computer())
+    })
+}
+
 /// Whether the machine whose key is `fingerprint` last listed session
 /// `session` as stopped, failing; like [`asleep`], also while it is out of
 /// reach.
@@ -512,6 +523,16 @@ impl Remote {
                 .list
                 .iter()
                 .any(|machine| machine.saved.fingerprint == fingerprint)
+    }
+
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines()
+            .iter()
+            .filter(|machine| !machine.is_this_computer())
     }
 
     /// Why the machine list could not be read or saved.
