@@ -2809,6 +2809,8 @@
   "phone.ui.push_event_failed_note": "Failures",
   "phone.ui.push_event_finished": "Finished",
   "phone.ui.push_event_finished_note": "A working session becomes idle",
+  "phone.ui.push_details": "Workspace and task",
+  "phone.ui.push_details_note": "Adds the workspace, current task and issue or PR reference",
   "phone.ui.stats_project": "{project} · {range}",
   "phone.ui.range_last": "last {range}",
   "phone.ui.range_all": "all time",

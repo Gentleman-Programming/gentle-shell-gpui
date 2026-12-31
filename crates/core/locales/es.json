@@ -2809,6 +2809,8 @@
   "phone.ui.push_event_failed_note": "Fallas",
   "phone.ui.push_event_finished": "Terminó",
   "phone.ui.push_event_finished_note": "Una sesión activa queda inactiva",
+  "phone.ui.push_details": "Espacio y tarea",
+  "phone.ui.push_details_note": "Agrega el espacio, la tarea actual y la referencia de issue o PR",
   "phone.ui.stats_project": "{project} · {range}",
   "phone.ui.range_last": "últimos {range}",
   "phone.ui.range_all": "todo el tiempo",

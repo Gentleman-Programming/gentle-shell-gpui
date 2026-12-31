@@ -116,7 +116,7 @@ use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
 
-mod workspaces;
+pub(crate) mod workspaces;
 
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
@@ -1387,7 +1387,7 @@ fn approve(hub: &Hub, request: &Request) -> Answer {
 }
 
 /// `GET /api/push?endpoint=…`: the key to subscribe with, and whether that
-/// subscription is kept and the events it chose.
+/// subscription is kept and the events and format it chose.
 fn push_state(auth: &Auth, request: &Request) -> Answer {
     let push = auth
         .push
@@ -1396,15 +1396,19 @@ fn push_state(auth: &Auth, request: &Request) -> Answer {
     let endpoint = request.query("endpoint");
     let subscribed = endpoint.is_some_and(|endpoint| push.store.has(endpoint));
     let events = endpoint.and_then(|endpoint| push.store.events(endpoint));
+    let details = endpoint.and_then(|endpoint| push.store.details(endpoint));
     Ok(json!({
         "key": push.vapid.public(),
         "subscribed": subscribed,
         "events": events.map(crate::push::Events::to_value),
+        "details": details,
     }))
 }
 
 /// `POST /api/push` `{subscribe: <PushSubscription>}`, `{unsubscribe:
-/// <endpoint>}`, `{test: <endpoint>}` or `{events: {endpoint, needsYou, failed, finished}}`.
+/// <endpoint>}`, `{test: <endpoint>}`, `{events: {endpoint, needsYou, failed,
+/// finished}}` or `{details: {endpoint, on}}`: the events and format the phone
+/// at `endpoint` alone receives.
 fn push_change(auth: &Auth, request: &Request) -> Answer {
     let push = auth
         .push
@@ -1465,7 +1469,31 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
         }
         return Ok(json!({"ok": true}));
     }
-    Err((400, "say subscribe, unsubscribe, test or events".into()))
+    if let Some(value) = body.get("details") {
+        let fields = value
+            .as_object()
+            .ok_or((400, "details must be a JSON object".to_string()))?;
+        let endpoint = fields
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .ok_or((400, "endpoint must be text".to_string()))?;
+        let on = fields
+            .get("on")
+            .and_then(Value::as_bool)
+            .ok_or((400, "on must be true or false".to_string()))?;
+        let kept = push
+            .store
+            .set_details(endpoint, on)
+            .map_err(|error| (500, format!("{error:#}")))?;
+        if !kept {
+            return Err((404, "this phone isn't subscribed".into()));
+        }
+        return Ok(json!({"ok": true}));
+    }
+    Err((
+        400,
+        "say subscribe, unsubscribe, test, events or details".into(),
+    ))
 }
 
 /// `POST /api/desktop`: one of [`DESKTOP_METHODS`] for a session, answered
@@ -2342,6 +2370,67 @@ mod tests {
             assert_eq!(push_change(&auth, &push_post(body)), Err((400, why.into())));
         }
         assert_eq!(push_state(&auth, &push_get(a)).unwrap()["events"], chosen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_push_route_keeps_the_detailed_format_choice_for_its_own_subscription() {
+        let dir = scratch("pushdetails");
+        let auth = push_auth(&dir);
+        let (a, b) = ("https://push.invalid/send/a", "https://push.invalid/send/b");
+        for endpoint in [a, b] {
+            auth.push
+                .as_ref()
+                .unwrap()
+                .store
+                .add(crate::push::Subscription {
+                    endpoint: endpoint.into(),
+                    p256dh: vec![4u8; 65],
+                    auth: vec![7u8; 16],
+                })
+                .unwrap();
+        }
+        let state = push_state(&auth, &push_get(a)).unwrap();
+        assert_eq!(
+            (&state["subscribed"], &state["details"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(
+            push_change(
+                &auth,
+                &push_post(json!({"details": {"endpoint": a, "on": true}}))
+            ),
+            Ok(json!({"ok": true}))
+        );
+        assert_eq!(push_state(&auth, &push_get(a)).unwrap()["details"], true);
+        assert_eq!(push_state(&auth, &push_get(b)).unwrap()["details"], false);
+        for (body, why) in [
+            (json!({"details": true}), "details must be a JSON object"),
+            (json!({"details": {"on": true}}), "endpoint must be text"),
+            (
+                json!({"details": {"endpoint": a}}),
+                "on must be true or false",
+            ),
+        ] {
+            assert_eq!(push_change(&auth, &push_post(body)), Err((400, why.into())));
+        }
+        assert_eq!(
+            push_change(
+                &auth,
+                &push_post(json!({"details": {"endpoint": b, "on": "yes"}}))
+            ),
+            Err((400, "on must be true or false".into()))
+        );
+        assert_eq!(
+            push_change(
+                &auth,
+                &push_post(
+                    json!({"details": {"endpoint": "https://push.invalid/send/other", "on": true}})
+                )
+            ),
+            Err((404, "this phone isn't subscribed".into()))
+        );
+        assert_eq!(push_state(&auth, &push_get(b)).unwrap()["details"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

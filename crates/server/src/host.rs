@@ -906,6 +906,8 @@ struct Session {
     unasked: bool,
     /// Selects the dedicated launch profile on restart, not session access.
     bot_id: Option<String>,
+    /// The bot assignment this session ran, when it is one.
+    assignment: Option<String>,
     /// The dialogs the agent waits on, oldest first, each with when it
     /// arrived (Unix ms).
     questions: Vec<(UiRequest, u64)>,
@@ -1029,6 +1031,17 @@ impl Session {
         }
         if let Some(model) = self.change.as_ref().and_then(Change::listed) {
             extras.insert("nextModel".into(), json!(model));
+        }
+        if self.named {
+            extras.insert("named".into(), json!(true));
+        }
+        if let Some(assignment) = &self.assignment {
+            if let Some(title) = prompt_title(&Value::String(assignment.clone())) {
+                extras.insert("task".into(), json!(title));
+            }
+            if let Some(reference) = crate::push::reference(assignment) {
+                extras.insert("reference".into(), json!(reference));
+            }
         }
         extras
     }
@@ -1485,6 +1498,7 @@ struct Start {
     launch: Option<Launch>,
     agent: Option<Agent>,
     bot_id: Option<String>,
+    assignment: Option<String>,
     resume: Option<String>,
     restored: bool,
     permissions: Permissions,
@@ -2002,6 +2016,7 @@ impl Server {
                     cwd,
                     launch: entry.launch.clone(),
                     agent: entry.agent,
+                    assignment: self.assignment_text(&entry),
                     bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
@@ -2050,6 +2065,7 @@ impl Server {
     /// its conversation ready and nothing of it running, until a client
     /// attaches to it or writes to it ([`Self::wake_locked`]).
     fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
+        let assignment = self.assignment_text(entry);
         let mut state = self.state.lock().unwrap();
         // A list from before `asleepSince`: a session sleeps once it has been
         // quiet for the idle timeout, so that long after its conversation was
@@ -2085,6 +2101,7 @@ impl Server {
             left: false,
             unasked: false,
             bot_id: entry.bot_id.clone(),
+            assignment,
             questions: Vec::new(),
             told: Told::default(),
             extras: Map::new(),
@@ -4867,6 +4884,7 @@ impl Server {
             launch,
             agent,
             bot_id: None,
+            assignment: None,
             resume,
             restored: false,
             permissions: Permissions::default(),
@@ -4915,6 +4933,19 @@ impl Server {
         let state = self.state.lock().unwrap();
         state.persist(&self.saved_path());
         Ok(id)
+    }
+
+    fn assignment_text(&self, entry: &Saved) -> Option<String> {
+        let bot_id = entry.bot_id.as_deref()?;
+        let path = assignments::history_path(&self.paths, bot_id).ok()?;
+        assignments::list(&path, bot_id)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find_map(|assignment| {
+                let run = assignments::run(&path, &assignment.id).ok()??;
+                (run.session_id.as_deref() == Some(entry.id.as_str())).then_some(assignment.text)
+            })
     }
 
     fn assignment_run(
@@ -5000,6 +5031,7 @@ impl Server {
                 launch: None,
                 agent: None,
                 bot_id: Some(bot_id.to_owned()),
+                assignment: Some(assignment.text.clone()),
                 resume: Some(file),
                 restored: false,
                 permissions: Permissions::default(),
@@ -5300,6 +5332,7 @@ impl Server {
                 left: false,
                 unasked: false,
                 bot_id: start.bot_id,
+                assignment: start.assignment,
                 questions: Vec::new(),
                 told: Told::default(),
                 extras: Map::new(),

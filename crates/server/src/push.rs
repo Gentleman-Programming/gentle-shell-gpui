@@ -24,6 +24,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as 
 use ring::{aead, agreement, hkdf};
 use serde_json::{Value, json};
 
+use gentle_core::command_center::one_line;
 use pi_rpc::remote::proxy::Identity;
 use pi_rpc::remote::relay::NotifyChannel;
 
@@ -41,6 +42,8 @@ const MAX_SUBSCRIPTIONS: usize = 16;
 
 /// The record size every message declares; one record holds it all.
 const RECORD_SIZE: u32 = 4096;
+const DETAIL_TITLE_CHARS: usize = 160;
+const DETAIL_PART_CHARS: usize = 60;
 
 /// One phone's subscription, as its browser's `PushSubscription` gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +286,7 @@ struct Kept {
 struct Entry {
     subscription: Subscription,
     events: Events,
+    details: bool,
 }
 
 impl Store {
@@ -311,9 +315,11 @@ impl Store {
                 }
                 let subscription = Subscription::parse(value).ok()?;
                 let events = Events::parse(value.get("events"));
+                let details = value["details"] == true;
                 Some(Entry {
                     subscription,
                     events,
+                    details,
                 })
             })
             .collect();
@@ -352,6 +358,16 @@ impl Store {
             .map(|e| e.events)
     }
 
+    pub fn details(&self, endpoint: &str) -> Option<bool> {
+        self.kept
+            .lock()
+            .unwrap()
+            .list
+            .iter()
+            .find(|e| e.subscription.endpoint == endpoint)
+            .map(|e| e.details)
+    }
+
     pub fn set_events(&self, endpoint: &str, events: Events) -> Result<bool> {
         let mut kept = self.kept.lock().unwrap();
         let Some(at) = kept
@@ -373,14 +389,35 @@ impl Store {
         Ok(true)
     }
 
-    fn hearing(&self, change: &Change) -> Vec<Subscription> {
+    pub fn set_details(&self, endpoint: &str, details: bool) -> Result<bool> {
+        let mut kept = self.kept.lock().unwrap();
+        let Some(at) = kept
+            .list
+            .iter()
+            .position(|e| e.subscription.endpoint == endpoint)
+        else {
+            return Ok(false);
+        };
+        let before = kept.list[at].details;
+        if before == details {
+            return Ok(true);
+        }
+        kept.list[at].details = details;
+        if let Err(error) = self.save(&kept) {
+            kept.list[at].details = before;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn hearing(&self, change: &Change) -> Vec<(Subscription, bool)> {
         self.kept
             .lock()
             .unwrap()
             .list
             .iter()
             .filter(|e| e.events.allows(change))
-            .map(|e| e.subscription.clone())
+            .map(|e| (e.subscription.clone(), e.details))
             .collect()
     }
 
@@ -392,17 +429,18 @@ impl Store {
         if kept.identity.as_ref() != from {
             return Ok(false);
         }
-        let events = kept
+        let (events, details) = kept
             .list
             .iter()
             .find(|e| e.subscription.endpoint == subscription.endpoint)
-            .map(|e| e.events)
+            .map(|e| (e.events, e.details))
             .unwrap_or_default();
         let list = &mut kept.list;
         list.retain(|e| e.subscription.endpoint != subscription.endpoint);
         list.push(Entry {
             subscription,
             events,
+            details,
         });
         let extra = list.len().saturating_sub(MAX_SUBSCRIPTIONS);
         list.drain(..extra);
@@ -466,6 +504,9 @@ impl Store {
             if entry.events != Events::default() {
                 value["events"] = entry.events.to_value();
             }
+            if entry.details {
+                value["details"] = json!(true);
+            }
             if kept.identity != Some(Identity::default()) {
                 value["identity"] = json!(kept.identity.as_ref().map(Identity::to_json));
             }
@@ -490,12 +531,24 @@ impl Change {
     }
 }
 
-/// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name).
-pub type States = std::collections::HashMap<(String, String), (String, String, String)>;
+/// The sessions' states in a `machines` list: (machine, session) → what alerts read.
+pub type States = std::collections::HashMap<(String, String), Seen>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub state: String,
+    pub title: String,
+    pub machine: String,
+    pub cwd: String,
+    pub task: Option<String>,
+    pub reference: Option<String>,
+    pub named: bool,
+}
 
 pub fn states(machines: &Value) -> States {
     let mut out = States::new();
+    let text =
+        |value: &Value| Some(value.as_str()?.trim().to_string()).filter(|text| !text.is_empty());
     for machine in machines.as_array().into_iter().flatten() {
         let (id, name) = (
             machine["id"].as_str().unwrap_or_default(),
@@ -506,13 +559,13 @@ pub fn states(machines: &Value) -> States {
             continue;
         }
         for session in machine["sessions"].as_array().into_iter().flatten() {
+            let cwd = session["cwd"].as_str().unwrap_or_default().to_string();
             let state = session["state"].as_str().unwrap_or_default();
             let title = session["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    let cwd = session["cwd"].as_str().unwrap_or_default();
                     cwd.rsplit(['/', '\\'])
                         .find(|p| !p.is_empty())
                         .unwrap_or("Session")
@@ -523,7 +576,15 @@ pub fn states(machines: &Value) -> States {
                     id.to_string(),
                     session["id"].as_str().unwrap_or_default().to_string(),
                 ),
-                (state.to_string(), title, name.to_string()),
+                Seen {
+                    state: state.to_string(),
+                    title,
+                    machine: name.to_string(),
+                    task: text(&session["todo"]["now"]).or_else(|| text(&session["task"])),
+                    reference: text(&session["reference"]),
+                    named: session["named"] == true,
+                    cwd,
+                },
             );
         }
     }
@@ -535,11 +596,11 @@ pub fn states(machines: &Value) -> States {
 /// working. A session first seen says nothing.
 pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change)> {
     let mut out = Vec::new();
-    for (key, (state, ..)) in after {
-        let Some((was, ..)) = before.get(key) else {
+    for (key, now) in after {
+        let Some(was) = before.get(key) else {
             continue;
         };
-        let change = match (was.as_str(), state.as_str()) {
+        let change = match (was.state.as_str(), now.state.as_str()) {
             (was, "waiting") if was != "waiting" => Change::NeedsYou,
             (was, "error") if was != "error" => Change::Failed,
             ("working", "idle") => Change::Finished,
@@ -549,6 +610,97 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// A literal `PR #N`, `pull request #N`, `issue #N` or `owner/repo#N` in `text`;
+/// never a bare `#N`.
+pub fn reference(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "#/._-".contains(c)))
+        .map(|token| token.trim_end_matches('.'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let part = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    for (at, token) in tokens.iter().enumerate() {
+        let words = &tokens[..at];
+        let issue = matches!(words, [.., "issue"]);
+        if let Some(number) = token.strip_prefix('#')
+            && digits(number)
+            && (issue || matches!(words, [.., "pr"] | [.., "pull", "request"]))
+        {
+            return Some(format!("{} #{number}", if issue { "Issue" } else { "PR" }));
+        }
+        if let Some((repo, number)) = token.rsplit_once('#')
+            && let Some((owner, name)) = repo.split_once('/')
+            && digits(number)
+            && part(owner)
+            && part(name)
+        {
+            return Some(format!("{owner}/{name}#{number}"));
+        }
+    }
+    None
+}
+
+pub fn workspace_label(saved: &[(String, String)], cwd: &str) -> String {
+    let key = gentle_core::paths::absolute_folder(cwd).unwrap_or_else(|| cwd.to_string());
+    let name = saved.iter().find_map(|(root, name)| {
+        let root = gentle_core::paths::absolute_folder(root).unwrap_or_else(|| root.clone());
+        (root == key).then(|| name.clone())
+    });
+    name.unwrap_or_else(|| gentle_core::paths::folder_name(&key).to_string())
+}
+
+/// `message` for a phone that opted into the workspace, task and reference title.
+pub fn detailed(
+    mut message: Value,
+    seen: &Seen,
+    saved: &[(String, String)],
+    change: &Change,
+) -> Value {
+    let part = |text: &str| one_line(text, DETAIL_PART_CHARS);
+    let workspace = part(&workspace_label(saved, &seen.cwd));
+    let reference = part(
+        &reference(&seen.title)
+            .or_else(|| seen.reference.clone())
+            .unwrap_or_default(),
+    );
+    let task = seen.task.as_deref().map(part).unwrap_or_default();
+    let name = if seen.named {
+        part(&seen.title)
+    } else {
+        String::new()
+    };
+    let fallback = if !seen.named && task.is_empty() {
+        part(&seen.title)
+    } else {
+        String::new()
+    };
+    let mut parts: Vec<String> = [workspace, reference, name, task, fallback]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    message["title"] = json!(one_line(&parts.join(" · "), DETAIL_TITLE_CHARS));
+    let state = match change {
+        Change::NeedsYou => "Needs you",
+        Change::Failed => "Stopped with an error",
+        Change::Finished => "Turn finished",
+    };
+    let machine = part(&seen.machine);
+    message["body"] = json!(if machine.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state} · {machine}")
+    });
+    message
 }
 
 /// The notification for `change` of a session: its title and state only.
@@ -606,12 +758,14 @@ impl Sender {
         })
     }
 
-    /// `message` to every phone that chose to hear of `change`; how many took it.
-    pub fn send_all(&self, message: &Value, change: &Change) -> usize {
-        let payload = message.to_string();
+    /// `message` to every phone that chose to hear of `change`, with `detailed` for the ones that
+    /// asked for it; how many took it.
+    pub fn send_all(&self, message: &Value, detailed: &Value, change: &Change) -> usize {
+        let (plain, detailed) = (message.to_string(), detailed.to_string());
         let urgent = change.urgent();
         let mut sent = 0;
-        for subscription in self.store.hearing(change) {
+        for (subscription, wants_details) in self.store.hearing(change) {
+            let payload = if wants_details { &detailed } else { &plain };
             match self.send(&subscription, payload.as_bytes(), urgent) {
                 Delivery::Delivered => sent += 1,
                 Delivery::Gone => {
@@ -699,16 +853,26 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 .ntfy
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
+            let saved = crate::web::workspaces::labels(&state);
             for (key, change) in found {
-                let (_, title, machine_name) = &after[&key];
+                let mut now = after[&key].clone();
+                now.task = now
+                    .task
+                    .or_else(|| before.get(&key).and_then(|was| was.task.clone()));
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)
                     .then(|| hub.confirm_question(&key.0, &key.1))
                     .flatten();
-                let message = message(&key, (title, machine_name), &change, question.as_deref());
+                let message = message(
+                    &key,
+                    (&now.title, &now.machine),
+                    &change,
+                    question.as_deref(),
+                );
+                let detailed = detailed(message.clone(), &now, &saved, &change);
                 crate::notify::fan_out(&targets, |channel| match channel {
                     NotifyChannel::Push => {
-                        sender.send_all(&message, &change);
+                        sender.send_all(&message, &detailed, &change);
                         Ok(())
                     }
                     NotifyChannel::Ntfy => match &channels.ntfy {
@@ -772,8 +936,13 @@ mod tests {
         );
         // Its title is its folder's name when it has none; title and state only.
         let after = at("waiting");
-        let (_, title, name) = &after[&key];
-        let message = message(&key, (title, name), &Change::NeedsYou, Some("q1"));
+        let seen = &after[&key];
+        let message = message(
+            &key,
+            (&seen.title, &seen.machine),
+            &Change::NeedsYou,
+            Some("q1"),
+        );
         assert_eq!(message["title"], "gentle-pi");
         assert_eq!(message["body"], "Needs you · mac");
         assert_eq!(
@@ -972,7 +1141,7 @@ mod tests {
         store
             .hearing(change)
             .into_iter()
-            .map(|subscription| subscription.endpoint)
+            .map(|(subscription, _)| subscription.endpoint)
             .collect()
     }
 
@@ -1086,5 +1255,208 @@ mod tests {
             assert_eq!(&other["question"], &Value::Null, "{change:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reference_needs_a_literal_issue_or_pr_form_and_never_guesses() {
+        assert_eq!(reference("Fixes PR #42").as_deref(), Some("PR #42"));
+        assert_eq!(reference("pull request #7 ready").as_deref(), Some("PR #7"));
+        assert_eq!(reference("issue #12").as_deref(), Some("Issue #12"));
+        assert_eq!(
+            reference("see owner/repo#42").as_deref(),
+            Some("owner/repo#42")
+        );
+        assert_eq!(
+            reference("issue #5 then PR #9").as_deref(),
+            Some("Issue #5")
+        );
+        for none in [
+            "#42",
+            "PR 42",
+            "review #42",
+            "PR #42abc",
+            "https://github.com/o/r/pull/42",
+            "",
+            "no refs",
+        ] {
+            assert_eq!(reference(none), None, "{none}");
+        }
+    }
+
+    fn seen_of(named: bool, title: &str, task: Option<&str>, reference: Option<&str>) -> Seen {
+        Seen {
+            state: "waiting".into(),
+            title: title.into(),
+            machine: "Example host".into(),
+            cwd: "/work/Example App".into(),
+            task: task.map(str::to_string),
+            reference: reference.map(str::to_string),
+            named,
+        }
+    }
+
+    #[test]
+    fn the_detailed_format_names_workspace_reference_task_and_keeps_state_and_actions() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = |change: &Change| message(&key, ("Fix the build", "mac"), change, Some("q1"));
+        let review = seen_of(
+            false,
+            "Fix the build",
+            Some("Review checkout"),
+            Some("PR #42"),
+        );
+        let out = detailed(base(&Change::NeedsYou), &review, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · PR #42 · Review checkout");
+        assert_eq!(out["body"], "Needs you · Example host");
+        assert_eq!(
+            (
+                &out["state"],
+                &out["machine"],
+                &out["session"],
+                &out["confirm"],
+                &out["question"]
+            ),
+            (
+                &json!("waiting"),
+                &json!("mac"),
+                &json!("s1"),
+                &json!(true),
+                &json!("q1")
+            )
+        );
+        let manual = seen_of(true, "Auth refactor", Some("Review checkout"), None);
+        let out = detailed(base(&Change::NeedsYou), &manual, &[], &Change::NeedsYou);
+        assert_eq!(
+            out["title"],
+            "Example App · Auth refactor · Review checkout"
+        );
+        let bare = Seen {
+            cwd: String::new(),
+            ..seen_of(false, "Fix the build", None, None)
+        };
+        let out = detailed(base(&Change::NeedsYou), &bare, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Fix the build");
+        let untitled = seen_of(false, "Example App", None, None);
+        let out = detailed(base(&Change::NeedsYou), &untitled, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App");
+    }
+
+    #[test]
+    fn a_finished_turn_is_not_a_successful_task_and_stale_references_clear() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = || message(&key, ("Review PR #42", "mac"), &Change::Finished, None);
+        let first = seen_of(false, "Review PR #42", Some("Review checkout"), None);
+        let out = detailed(base(), &first, &[], &Change::Finished);
+        assert_eq!(out["title"], "Example App · PR #42 · Review checkout");
+        assert_eq!(out["body"], "Turn finished · Example host");
+        assert_eq!(out["state"], "idle");
+        let second = Seen {
+            title: "Review auth".into(),
+            task: Some("Write tests".into()),
+            ..first
+        };
+        let out = detailed(base(), &second, &[], &Change::Finished);
+        assert_eq!(out["title"], "Example App · Write tests");
+    }
+
+    #[test]
+    fn the_detailed_format_clips_the_task_and_leaks_no_path_or_prompt() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = || message(&key, ("Fix", "mac"), &Change::Failed, None);
+        let long = format!("{}SECRET", "word ".repeat(500));
+        let seen = Seen {
+            state: "idle".into(),
+            title: "Fix".into(),
+            machine: "mac".into(),
+            cwd: "/Users/me/private/Example App".into(),
+            task: Some(long),
+            reference: None,
+            named: false,
+        };
+        let out = detailed(base(), &seen, &[], &Change::Failed);
+        let title = out["title"].as_str().unwrap();
+        assert!(title.chars().count() <= DETAIL_TITLE_CHARS + 1, "{title}");
+        assert!(out["body"].as_str().unwrap().chars().count() <= 200);
+        let text = out.to_string();
+        for leak in ["/Users/me", "SECRET"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_label_uses_the_saved_name_else_the_folder_name_only() {
+        let saved = vec![("/work/acme".to_string(), "Example App".to_string())];
+        assert_eq!(workspace_label(&saved, "/work/acme"), "Example App");
+        assert_eq!(workspace_label(&saved, "/work/acme/"), "Example App");
+        assert_eq!(workspace_label(&saved, "/work/other/repo"), "repo");
+        assert_eq!(workspace_label(&[], "C:\\work\\example-app"), "example-app");
+        assert_eq!(
+            workspace_label(&[], "/Users/me/private/example-app"),
+            "example-app"
+        );
+    }
+
+    #[test]
+    fn each_device_keeps_its_own_detailed_format_opt_in_across_a_restart() {
+        let dir = choices_dir("details");
+        let (a, b) = ("https://push.invalid/send/a", "https://push.invalid/send/b");
+        let store = Store::load(&dir);
+        store.add(phone_at(a)).unwrap();
+        store.add(phone_at(b)).unwrap();
+        assert_eq!(store.details(a), Some(false));
+        assert!(store.set_details(a, true).unwrap());
+        assert!(
+            !store
+                .set_details("https://push.invalid/send/none", true)
+                .unwrap()
+        );
+        let heard: Vec<(String, bool)> = store
+            .hearing(&Change::NeedsYou)
+            .into_iter()
+            .map(|(subscription, details)| (subscription.endpoint, details))
+            .collect();
+        assert_eq!(
+            heard,
+            [
+                ("https://push.invalid/send/a".to_string(), true),
+                ("https://push.invalid/send/b".to_string(), false),
+            ]
+        );
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("web-push.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved[0]["details"], json!(true));
+        assert!(saved[1].get("details").is_none(), "{saved}");
+        store.add(phone_at(a)).unwrap();
+        let loaded = Store::load(&dir);
+        assert_eq!(
+            (loaded.details(a), loaded.details(b)),
+            (Some(true), Some(false))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_machines_list_carries_manual_name_task_reference_and_folder() {
+        let machines = json!([{"id": "mac", "name": "mac", "status": "connected", "sessions": [
+            {"id": "s1", "title": "Manual PR #42", "cwd": "/work/example-app", "state": "working",
+             "named": true, "todo": {"done": 0, "doing": 1, "blocked": 0, "total": 1, "rev": 1, "now": "Review checkout"}},
+            {"id": "s2", "title": "Helper", "cwd": "/work/other", "state": "idle",
+             "task": "Fix issue #7", "reference": "Issue #7"},
+        ]}]);
+        let seen = states(&machines);
+        let s1 = &seen[&("mac".to_string(), "s1".to_string())];
+        assert_eq!(
+            (
+                s1.named,
+                s1.cwd.as_str(),
+                s1.task.as_deref(),
+                s1.reference.as_deref()
+            ),
+            (true, "/work/example-app", Some("Review checkout"), None)
+        );
+        let s2 = &seen[&("mac".to_string(), "s2".to_string())];
+        assert_eq!(s2.task.as_deref(), Some("Fix issue #7"));
+        assert_eq!(s2.reference.as_deref(), Some("Issue #7"));
     }
 }

@@ -8634,14 +8634,14 @@ async function openSettings(t, stored = {}, { host = HOST_THEME, themes = () => 
 const FIVE = PRESETS.map((theme) => theme.name);
 
 const PUSH_KEYS = ['push-needsYou', 'push-failed', 'push-finished'];
-async function openNotifications(t, { subscribed = true, events = {}, serverHasEvents = true, endpoint = 'https://push.invalid/device-1' } = {}) {
-  const state = { subscribed, events: { needsYou: true, failed: true, finished: true, ...events } };
+async function openNotifications(t, { subscribed = true, events = {}, details = false, serverHasEvents = true, endpoint = 'https://push.invalid/device-1' } = {}) {
+  const state = { subscribed, events: { needsYou: true, failed: true, finished: true, ...events }, details };
   const calls = [];
   const env = page(t, [studio([])], async (path, request) => {
     const url = new URL(path, 'https://phone.invalid/');
     if (url.pathname === '/api/push' && !request?.method) {
       calls.push(['GET', url.searchParams.get('endpoint')]);
-      const payload = { key: 'k', subscribed: state.subscribed };
+      const payload = { key: 'k', subscribed: state.subscribed, details: state.subscribed ? state.details : null };
       if (serverHasEvents) payload.events = state.subscribed ? { ...state.events } : null;
       return answer(payload);
     }
@@ -8649,6 +8649,7 @@ async function openNotifications(t, { subscribed = true, events = {}, serverHasE
       const body = JSON.parse(request.body);
       calls.push(['POST', body]);
       if (body.events) state.events = { needsYou: body.events.needsYou, failed: body.events.failed, finished: body.events.finished };
+      if (body.details) state.details = Boolean(body.details.on);
       return answer({ ok: true });
     }
     return answer({ ok: true });
@@ -8939,6 +8940,20 @@ test('Send a test still goes to this phone when every event choice is off', asyn
   const posts = env.calls.filter(([method]) => method === 'POST').map(([, body]) => body);
   assert.deepEqual(posts, [{ test: 'https://push.invalid/device-1' }]);
   assert.match(env.root.textContent, /The push service took it/);
+});
+
+test('Settings offers the opt-in workspace and task format for this device alone', async (t) => {
+  const env = await openNotifications(t);
+  assert.equal(env.named('push-details'), 'Workspace and task');
+  assert.equal(env.checked('push-details'), 'false');
+  await env.toggle('push-details').click();
+  const posts = env.calls.filter(([method]) => method === 'POST').map(([, body]) => body);
+  assert.deepEqual(posts, [{ details: { endpoint: 'https://push.invalid/device-1', on: true } }]);
+  assert.equal(env.checked('push-details'), 'true');
+  const saved = await openNotifications(t, { details: true });
+  assert.equal(saved.checked('push-details'), 'true');
+  const off = await openNotifications(t, { subscribed: false });
+  assert.equal(off.toggle('push-details'), undefined);
 });
 
 // ---------------------------------------------------------------------------

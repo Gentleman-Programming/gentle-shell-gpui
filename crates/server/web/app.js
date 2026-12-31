@@ -7909,6 +7909,10 @@ export function settingsScreen() {
       on ? eventRow('needsYou', 'bell', ui('push_event_needs_you'), ui('push_event_needs_you_note')) : null,
       on ? eventRow('failed', 'error', ui('push_event_failed'), ui('push_event_failed_note')) : null,
       on ? eventRow('finished', 'check', ui('push_event_finished'), ui('push_event_finished_note')) : null,
+      on ? h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(Boolean(st.details)), disabled: push.busy, 'data-key': 'push-details',
+        onclick: () => act(() => pushDetails(!st.details)) },
+      h('span', { class: 'ci' }, icon('folder')), h('b', {}, ui('push_details')), h('span', { class: 'd' }, ui('push_details_note')),
+      h('span', { class: `toggle${st.details ? ' on' : ''}`, 'aria-hidden': 'true' })) : null,
       on ? h('button', { class: 'btn sec small', type: 'button', disabled: push.busy, onclick: () => act(pushTest) }, 'Send a test') : null,
       push.note ? h('p', { class: 'hint', role: 'status' }, push.note) : null,
       push.error || st.error ? h('p', { class: 'err', role: 'alert' }, push.error || st.error) : null,
@@ -7964,6 +7968,7 @@ async function pushStatus() {
     key: info.key,
     subscribed: Boolean(subscription && info.subscribed),
     events: { ...ALL_PUSH_EVENTS, ...info.events },
+    details: Boolean(info.details),
   };
 }
 
@@ -8011,6 +8016,12 @@ async function pushTest() {
 async function pushEvents(events) {
   const { endpoint } = await pushSubscription();
   await request('api/push', { events: { endpoint, ...events } });
+  return '';
+}
+
+async function pushDetails(details) {
+  const subscription = await pushSubscription();
+  await request('api/push', { details: { endpoint: subscription.endpoint, on: Boolean(details) } });
   return '';
 }
 
