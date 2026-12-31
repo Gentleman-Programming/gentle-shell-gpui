@@ -236,6 +236,9 @@ pub struct GenUi {
     /// The item each surface's live card is drawn at: its latest
     /// `gentle_ui` tool item. Earlier items of the same id are superseded.
     homes: HashMap<usize, String>,
+    /// The items with a version of a surface that an earlier item has too: of
+    /// the ones no longer live, only the first keeps a row.
+    repeated: HashSet<usize>,
     /// Surfaces the agent closed, by the item that closed them.
     closed: HashSet<usize>,
     expanded: Option<String>,
@@ -296,7 +299,9 @@ impl GenUi {
         // Each id's latest version and live card, in conversation order.
         let mut latest: HashMap<String, Snapshot> = HashMap::new();
         let mut homes: HashMap<String, usize> = HashMap::new();
+        let mut seen = HashSet::new();
         self.closed.clear();
+        self.repeated.clear();
         for (ix, item) in items.iter().enumerate() {
             let (snapshot, args, inserted) = match item {
                 Item::Tool {
@@ -322,6 +327,9 @@ impl GenUi {
                         .map(str::to_string)
                 });
                 if let Some(id) = id {
+                    if !seen.insert(id.clone()) {
+                        self.repeated.insert(ix);
+                    }
                     homes.insert(id, ix);
                 }
             }
@@ -680,6 +688,7 @@ impl GenUi {
         }
         match self.render_home(ix, &title, cx) {
             Some(live) => live,
+            None if self.repeated.contains(&ix) => div().into_any_element(),
             None => view::superseded_row(&title, snapshot.map_or(0, |s| s.version), false, cx),
         }
     }

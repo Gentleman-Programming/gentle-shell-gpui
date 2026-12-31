@@ -119,6 +119,12 @@ impl Task {
         self.status = status;
         self.active_tool = None;
         self.ended = Some(now_ms());
+        // One it was stopped at says no end of its own.
+        for item in &mut self.items {
+            if item["running"] == true {
+                item["running"] = json!(false);
+            }
+        }
     }
 
     /// What the card of the call that started it links to.
