@@ -1529,7 +1529,7 @@ test('the one-row composer goes with the short layout, even pinch-zoomed, and ne
 });
 
 test('the one-row composer keeps the message and Send, hides the rest, and fits in 60 px', () => {
-  for (const hidden of ['html.tight .composer .attach', 'html.tight .composer .cbar', 'html.tight .composer .more', 'html.tight .composer .thumbs']) {
+  for (const hidden of ['html.tight .composer .attach', 'html.tight .composer .bar-row', 'html.tight .composer .tune-btn', 'html.tight .composer .thumbs']) {
     assert.match(rule(hidden), /^ ?display: none ?$/, hidden);
   }
   assert.match(rule('html.tight .composer .box'), /flex-direction: row/);
@@ -6295,6 +6295,24 @@ function listSheet(t, route) {
   return { ...env, view, stream };
 }
 const sheetBodyOf = (env) => ofClass(env.appEl, 'sheet-body')[0];
+const tuneOf = (root) => classed(root, 'tune-btn')[0];
+const optionRowOf = (root, name) => all(root).find((n) => n.getAttribute?.('data-opt') === name);
+const optionsSheetOf = (env) => ofClass(env.appEl, 'sheet-back')[0];
+async function openOptionsOf(env) {
+  await tuneOf(env.root).click();
+  await settle();
+  await settle();
+  return optionsSheetOf(env);
+}
+async function optionSnapshot(env, name) {
+  const sheet = await openOptionsOf(env);
+  const row = optionRowOf(sheet, name);
+  const out = { row, value: textOf(ofClass(row, 'ov')[0]), aria: row.getAttribute('aria-label'), warn: hasClass(row, 'warn') };
+  const close = buttonNamed(sheet, 'Close');
+  if (close) await close.click();
+  await settle();
+  return out;
+}
 const listRows = (body) => byTag(body, 'LI').filter((li) => all(li).some((n) => n.tagName === 'BUTTON'));
 const rowName = (li) => byTag(li, 'B')[0].textContent;
 const shownRows = (body) => listRows(body).filter((li) => !li.hidden).map(rowName);
@@ -6400,9 +6418,15 @@ async function modelPage(t, { on = {}, entry = {}, machine = {}, state = {} } = 
     await settled();
   };
   await says();
-  const chip = (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name));
+  const chip = () => ofClass(env.root, 'model-pill')[0];
+  const openOption = async (name) => {
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, name).click();
+    await settled();
+  };
   const times = (name) => asked.filter(([method]) => method === name).length;
-  return { ...env, view, stream, says, asked, chip, times,
+  return { ...env, view, stream, says, asked, chip, openOption, times,
+    profile: () => optionSnapshot(env, 'profiles'),
     composer: byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer'),
     problem: () => ofClass(env.root, 'err').map(textOf).join(''),
     body: () => sheetBodyOf(env),
@@ -6497,8 +6521,7 @@ test('a model that arrived isn’t one that waits', async (t) => {
 test('the profiles’ list of models names them too', async (t) => {
   const store = { status: 'ok', value: { active: 'work', profiles: { work: {} } } };
   const env = await modelPage(t, { on: { get_config: () => answer({ ok: true, data: store }) } });
-  await env.chip('Profiles').click();
-  await settled();
+  await env.openOption('profiles');
   await document.fire('keydown', { key: 'Escape' });
   await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
@@ -6617,7 +6640,8 @@ test('the efforts are asked again: another model has others', async (t) => {
   let levels = ['off', 'high'];
   const env = await modelPage(t, { state: { thinkingLevel: 'high' }, on: { get_available_thinking_levels: () => answer({ success: true, data: { levels } }) } });
   const offered = async () => {
-    await env.chip('Effort').click();
+    const options = await openOptionsOf(env);
+    await optionRowOf(options, 'effort').click();
     await settled();
     return byTag(env.body(), 'BUTTON').map(textOf);
   };
@@ -6658,7 +6682,7 @@ test('after a snapshot the permission mode and the profile are asked again, and 
   profile = 'work';
   await env.says();
   assert.match(await details(), /Permission modeyolo/, 'the one it really runs in');
-  assert.equal(textOf(env.chip('Profiles')), 'work');
+  assert.equal((await env.profile()).value, 'work');
   await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
   assert.match(await details(), /Permission modenormal/);
   assert.equal(env.times('set_permission_mode'), 0);
@@ -6680,10 +6704,10 @@ test('a snapshot that comes while the session is being read has it read again', 
 test('a profile chosen elsewhere shows on the chip, and its model is read', async (t) => {
   let profile = 'fable';
   const env = await modelPage(t, { on: { get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }), get_state: () => answer({ success: true, data: { model: nativeModels[profile === 'fable' ? 0 : 3] } }) } });
-  assert.equal(textOf(env.chip('Profiles')), 'fable');
+  assert.equal((await env.profile()).value, 'fable');
   profile = 'work';
   await env.hears(desktopEvent('profile_binding_changed'));
-  assert.equal(textOf(env.chip('Profiles')), 'work');
+  assert.equal((await env.profile()).value, 'work');
   await env.hears(desktopEvent('profile_applied'));
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
 });
@@ -6714,8 +6738,7 @@ test('a session on Claude or Antigravity reads its machine’s profiles itself, 
     apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
   } });
   app.state.machines[0].sessions.push({ id: 'near', cwd: '/work/x' });
-  await env.chip('Profiles').click();
-  await settled();
+  await env.openOption('profiles');
   await buttonNamed(env.body(), byTag(env.body(), 'BUTTON').find((b) => /^work/.test(textOf(b))).textContent).click();
   await settled();
   const [back] = ofClass(env.appEl, 'sheet-back');
@@ -6729,9 +6752,365 @@ test('a session on Claude or Antigravity reads its machine’s profiles itself, 
 
 test('a session that doesn’t read the profiles offers none, and no other one is asked', async (t) => {
   const env = await modelPage(t, { on: { capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile'] } }) } });
-  assert.equal(env.chip('Profiles'), undefined);
+  const sheet = await openOptionsOf(env);
+  assert.equal(optionRowOf(sheet, 'profiles'), undefined);
+  await document.fire('keydown', { key: 'Escape' });
 });
 
+function optionsEnv(t, opts = {}) {
+  const sent = opts.sent ?? [];
+  const desktop = opts.desktop ?? [];
+  const o = {
+    models: modelList,
+    levels: ['low', 'medium', 'high'],
+    agents: [{ id: 'a0', agent: 'worker', status: 'running' }],
+    jobs: [{ id: 'j1', label: 'tests', status: 'running' }, { id: 'j2', label: 'fmt', status: 'completed' }],
+    changes: { roots: [{ id: 'r', label: 'repo' }], files: [
+      { root: 'r', path: 'a.js', added: 5, deleted: 2 }, { root: 'r', path: 'b.js', added: 4, deleted: 3 },
+    ] },
+    binding: { kind: 'explicit', profile: 'current', origin: 'session' },
+    model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' },
+    thinking: 'medium',
+    percent: 17,
+    ...opts,
+  };
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/command' && request?.method === 'POST') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      if (command.type === 'get_available_models') return answer({ data: { models: o.models } });
+      if (command.type === 'get_available_thinking_levels') return answer({ data: { levels: o.levels } });
+      if (command.type === 'set_model') {
+        o.model = o.models.find((m) => m.provider === command.provider && m.id === command.modelId) || o.model;
+        return answer({ success: true, data: {} });
+      }
+      if (command.type === 'set_thinking_level') {
+        o.thinking = command.level;
+        return answer({ success: true, data: {} });
+      }
+      if (command.type === 'get_state') return answer({ data: { model: o.model, thinkingLevel: o.thinking } });
+      if (command.type === 'get_session_stats') {
+        return answer({ data: { contextUsage: { percent: o.percent, tokens: 123, contextWindow: 200000 }, tokens: {}, cost: 0.1, totalMessages: 2, toolCalls: 1 } });
+      }
+      return answer({ success: true, data: {} });
+    }
+    if (path === 'api/desktop') {
+      const body = JSON.parse(request.body);
+      desktop.push(body);
+      const { method } = body;
+      if (method === 'capabilities') return answer({ ok: true, data: { methods: ['get_permission_mode', 'list_subagents', 'list_jobs', 'get_changes', 'get_profile_binding', 'get_config'] } });
+      if (method === 'list_subagents') return answer({ ok: true, data: { agents: o.agents } });
+      if (method === 'list_jobs') return answer({ ok: true, data: { jobs: o.jobs } });
+      if (method === 'get_changes') return answer({ ok: true, data: o.changes });
+      if (method === 'get_profile_binding') return answer({ ok: true, data: o.binding });
+      if (method === 'get_config') {
+        return answer({ ok: true, data: { store: 'profiles', status: 'ok', value: {
+          active: 'fable', profiles: { fable: { orchestrator: { model: 'bridge/claude-opus-5-6' } }, work: {} },
+        } } });
+      }
+      if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
+      if (method === 'save_profile') return answer({ ok: true, data: { status: 'saved', notes: [] } });
+      return answer({ ok: true, data: {} });
+    }
+    if (path.startsWith('api/session-details?')) return answer({ subagents: [] });
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { model: o.model, thinkingLevel: o.thinking, isStreaming: false }, questions: [] });
+  return { ...env, sent, desktop, o };
+}
+
+test('composer control row: model pill, context gauge, tune button and Send replace the scrolling chips', async (t) => {
+  const env = optionsEnv(t, { agents: [], jobs: [], changes: { roots: [], files: [] } });
+  await settled();
+  const composer = classed(env.root, 'composer')[0];
+  assert.equal(ofClass(composer, 'cbar').length, 0, 'no scrolling bar of chips');
+  assert.equal(ofClass(composer, 'more').length, 0, 'no “+N”');
+  const row = ofClass(composer, 'bar-row')[0];
+  assert.deepEqual(ofClass(row, 'model-pill').length, 1);
+  assert.deepEqual(ofClass(row, 'gauge-btn').length, 1);
+  assert.equal(ofClass(composer, 'ft')[0].childNodes.filter((n) => n.tagName === 'BUTTON' && hasClass(n, 'attach')).length, 1, 'one attach');
+  assert.ok(ofClass(composer, 'tune-btn').length === 1);
+  assert.ok(ofClass(composer, 'act').length === 1);
+  const pill = ofClass(composer, 'model-pill')[0];
+  assert.equal(textOf(pill), 'Opus 5.5 · medium');
+  assert.equal(textOf(ofClass(pill, 'model-eff')[0]), '· medium');
+  assert.equal(pill.getAttribute('aria-label'), 'Model: Claude Opus 5.5, effort medium. Change it');
+  const gauge = ofClass(composer, 'gauge-btn')[0];
+  assert.equal(textOf(ofClass(gauge, 'num')[0]), '17%');
+  assert.equal(gauge.getAttribute('aria-label'), 'Context used: 17%. Session stats');
+  assert.equal(ofClass(gauge, 'bar').length, 1);
+  const tune = ofClass(composer, 'tune-btn')[0];
+  assert.equal(tune.getAttribute('aria-label'), 'Session options');
+  assert.equal(ofClass(tune, 'dot')[0].hidden, true, 'no dot when everything is default');
+  assert.match(rule('.model-eff'), /display: none/);
+  assert.match(css, /@media \(min-width: 22rem\) \{\s*\.model-eff \{ display: inline \}\s*\}/);
+  assert.match(rule('.gauge-btn .tr'), /color-mix\(in srgb, var\(--fg\) 42%, transparent\)/);
+  assert.match(rule('.gauge-btn .bar'), /stroke: var\(--petal\)/);
+  assert.match(rule('.model-pill > span.pill'), /height: 30px/);
+  const before = env.sent.length;
+  await pill.click();
+  await settle();
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Model');
+  assert.ok(env.sent.slice(before).some((c) => c.type === 'get_available_models'));
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  const beforeStats = env.sent.filter((c) => c.type === 'get_session_stats').length;
+  await gauge.click();
+  await settled();
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Session');
+  assert.equal(env.sent.filter((c) => c.type === 'get_session_stats').length, beforeStats + 1);
+});
+
+test('tune button marks non-default options and opens the inset-grouped sheet on touch', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  assert.equal(tune.getAttribute('aria-label'), 'Session options, 3 changed');
+  assert.equal(ofClass(tune, 'dot')[0].hidden, false);
+  tune.focus();
+  await tune.click();
+  await settled();
+  const back = optionsSheetOf(env);
+  assert.ok(back, 'touch opens the app sheet');
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  assert.equal(textOf(byTag(back, 'H2')[0]), 'Session options');
+  assert.deepEqual(ofClass(back, 'opts-seclabel').map(textOf), ['Agent', 'Session']);
+  assert.deepEqual(ofClass(back, 'opts-row').map((r) => textOf(ofClass(r, 'ol')[0])),
+    ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background processes', 'Changes']);
+  assert.equal(textOf(ofClass(optionRowOf(back, 'model'), 'ov')[0]), 'Claude Opus 5.5');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'effort'), 'ov')[0]), 'medium');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'context'), 'ov')[0]), '17%');
+  assert.equal(ofClass(optionRowOf(back, 'context'), 'opts-track').length, 1);
+  assert.equal(textOf(ofClass(optionRowOf(back, 'profiles'), 'ov')[0]), 'current');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'agents'), 'ov')[0]), '1');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'jobs'), 'ov')[0]), '1');
+  const changes = optionRowOf(back, 'changes');
+  assert.match(textOf(changes), /2 · \+9 −5/);
+  assert.equal(textOf(ofClass(changes, 'add')[0]), '+9');
+  assert.equal(textOf(ofClass(changes, 'del')[0]), '−5');
+  assert.equal(document.activeElement.tagName, 'H2', 'focus moves into the sheet');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  assert.equal(document.activeElement, tune, 'focus comes back to the tune button');
+  // Dragging the sheet down dismisses it.
+  await tune.click();
+  await settled();
+  const sheet = optionsSheetOf(env);
+  const header = byTag(sheet, 'HEADER')[0];
+  await header.fire('pointerdown', { clientY: 0, pointerId: 1 });
+  await header.fire('pointermove', { clientY: 300, pointerId: 1 });
+  await header.fire('pointerup', { clientY: 300, pointerId: 1 });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('each session option runs the same real requests the old chips did', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const openSheetNamed = async (name) => {
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, name).click();
+    await settled();
+    return ofClass(env.appEl, 'sheet-back')[0];
+  };
+  const close = async () => {
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    await settle();
+  };
+  const model = await openSheetNamed('model');
+  assert.equal(textOf(byTag(model, 'H2')[0]), 'Model');
+  assert.ok(env.sent.some((c) => c.type === 'get_available_models'));
+  await close();
+  const effort = await openSheetNamed('effort');
+  assert.equal(textOf(byTag(effort, 'H2')[0]), 'Effort');
+  assert.ok(env.sent.some((c) => c.type === 'get_available_thinking_levels'));
+  await buttonNamed(effort, 'high').click();
+  await settled();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'high' }]);
+  assert.equal(textOf(ofClass(env.root, 'model-eff')[0]), '· high');
+  const stats = await openSheetNamed('context');
+  assert.equal(textOf(byTag(stats, 'H2')[0]), 'Session');
+  assert.ok(env.sent.some((c) => c.type === 'get_session_stats'));
+  await close();
+  const profiles = await openSheetNamed('profiles');
+  assert.equal(textOf(byTag(profiles, 'H2')[0]), 'Profiles on studio');
+  assert.ok(env.desktop.some((d) => d.method === 'get_config' && d.params?.store === 'profiles'));
+  await close();
+  const agentsBefore = env.desktop.filter((d) => d.method === 'list_subagents').length;
+  const agents = await openSheetNamed('agents');
+  assert.equal(textOf(byTag(agents, 'H2')[0]), 'Subagents');
+  assert.ok(env.desktop.filter((d) => d.method === 'list_subagents').length > agentsBefore);
+  await close();
+  const jobsBefore = env.desktop.filter((d) => d.method === 'list_jobs').length;
+  const jobs = await openSheetNamed('jobs');
+  assert.equal(textOf(byTag(jobs, 'H2')[0]), 'Background processes');
+  assert.ok(env.desktop.filter((d) => d.method === 'list_jobs').length > jobsBefore);
+  await close();
+  const changesBefore = env.desktop.filter((d) => d.method === 'get_changes').length;
+  const changes = await openSheetNamed('changes');
+  assert.equal(textOf(byTag(changes, 'H2')[0]), 'Changes');
+  assert.ok(env.desktop.filter((d) => d.method === 'get_changes').length > changesBefore);
+});
+
+test('options are a bottom sheet on touch and the native V2 popover on desktop', async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? 'desktop' : 'touch', async (t) => {
+      globalThis.matchMedia = (query) => ({ matches: desktop && query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+      t.after(() => { delete globalThis.matchMedia; });
+      const env = optionsEnv(t);
+      await settled();
+      await tuneOf(env.root).click();
+      await settle();
+      if (!desktop) {
+        assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+        assert.equal(ofClass(env.appEl, 'sheet-back').length, 1);
+        return;
+      }
+      const pop = ofClass(env.appEl, 'opts-pop')[0];
+      assert.ok(pop);
+      assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'no sheet on desktop');
+      assert.equal(pop.getAttribute('role'), 'dialog');
+      assert.equal(pop.getAttribute('aria-modal'), 'false');
+      assert.equal(pop.getAttribute('aria-label'), 'Session options');
+      assert.deepEqual(ofClass(pop, 'opts-cap').map(textOf), ['Agent', 'Session']);
+      assert.deepEqual(ofClass(pop, 'opts-row2').filter((r) => r.getAttribute('data-opt')).map((r) => r.getAttribute('data-opt')),
+        ['model', 'effort', 'context', 'profiles', 'agents', 'jobs', 'changes']);
+      const seg = ofClass(pop, 'opts-seg')[0];
+      assert.equal(seg.getAttribute('role'), 'group');
+      assert.equal(seg.getAttribute('aria-label'), 'Effort');
+      assert.deepEqual(byTag(seg, 'BUTTON').map((b) => [textOf(b), b.getAttribute('aria-pressed')]),
+        [['low', 'false'], ['medium', 'true'], ['high', 'false']]);
+      assert.equal(ofClass(optionRowOf(pop, 'context'), 'opts-static').length, 1);
+      assert.equal(byTag(optionRowOf(pop, 'context'), 'BUTTON').length, 0, 'Context is info, no chevron action');
+      assert.match(rule('.opts-pop'), /width: min\(316px, calc\(100vw - 16px\)\)/);
+      assert.match(rule('.opts-pop'), /backdrop-filter: blur\(20px\) saturate\(140%\)/);
+      assert.match(css, /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\)/);
+      assert.match(rule('.opts-row2'), /height: 34px/);
+    });
+  }
+});
+
+test('desktop options: Effort segmented sends the thinking command and the Model submenu loads the real models', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.ok(pop);
+  assert.equal(document.activeElement, optionRowOf(pop, 'model'), 'keyboard opening focuses the first row');
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(pop.getAttribute('data-level'), '2');
+  assert.equal(ofClass(pop, 'level2').length, 1);
+  assert.ok(env.sent.some((c) => c.type === 'get_available_models'));
+  const gpt = all(pop).find((n) => hasClass(n, 'opts-model') && textOf(n).includes('GPT-5.2'));
+  assert.ok(gpt, 'the real model list is listed');
+  await gpt.click();
+  await settle();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }]);
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'picking a model closes the popover');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · medium');
+  await tune.click();
+  await settled();
+  const pop2 = ofClass(env.appEl, 'opts-pop')[0];
+  assert.equal(document.activeElement, pop2, 'mouse opening leaves the panel focused, no row ring');
+  const high = byTag(ofClass(pop2, 'opts-seg')[0], 'BUTTON').find((b) => textOf(b) === 'high');
+  await high.click();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'high' }]);
+  assert.equal(high.getAttribute('aria-pressed'), 'true');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · high');
+  optionRowOf(pop2, 'model').focus();
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(pop2.getAttribute('data-level'), '2');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(pop2.getAttribute('data-level'), '1', 'Esc in the submenu goes back one level');
+  assert.equal(document.activeElement, optionRowOf(pop2, 'model'));
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  assert.equal(document.activeElement, tune, 'Esc in level 1 restores focus to tune');
+});
+
+test('the in-place Model row exposes its submenu with aria-expanded and aria-controls, not aria-haspopup', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const row = optionRowOf(pop, 'model');
+  assert.equal(row.getAttribute('aria-haspopup'), null);
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+  const target = row.getAttribute('aria-controls');
+  assert.equal(target, 'opts-models');
+  const pane = all(pop).find((n) => n.getAttribute?.('id') === target);
+  assert.ok(pane);
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(row.getAttribute('aria-expanded'), 'true');
+  assert.equal(pop.getAttribute('data-level'), '2');
+  assert.ok(all(pane).some((n) => hasClass(n, 'opts-model')));
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+});
+
+test('leaving the conversation closes the desktop options popover and drops every document listener it added', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = page(t, [studio([{ id: 'sleave', state: 'idle', title: 'Opts', cwd: '/work/x' }])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: [] } });
+      if (command.type === 'get_state') return answer({ success: true, data: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' } });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      if (command.type === 'get_available_models') return answer({ success: true, data: { models: modelList } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const live = [];
+  const add = document.addEventListener;
+  const remove = document.removeEventListener;
+  document.addEventListener = (name, fn, opts) => { live.push([name, fn]); return add(name, fn, opts); };
+  document.removeEventListener = (name, fn, opts) => {
+    const at = live.findIndex(([n, f]) => n === name && f === fn);
+    if (at >= 0) live.splice(at, 1);
+    return remove(name, fn, opts);
+  };
+  const view = app.conversation('m', 'sleave');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  stream.fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  await settled();
+  await classed(env.root, 'tune-btn')[0].fire('click', { detail: 0 });
+  await settle();
+  assert.ok(ofClass(env.appEl, 'opts-pop')[0], 'the popover is open');
+  const field = byTag(classed(env.root, 'composer')[0], 'TEXTAREA')[0];
+  field.focus();
+  field.value = '/';
+  field.selectionStart = field.selectionEnd = 1;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(ofClass(env.root, 'spop')[0].hidden, false, 'the slash list is open');
+  assert.ok(live.length > 2, 'the popover and the composer listen on the document');
+  env.leaves.length = 0;
+  view.leave();
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover closes');
+  assert.equal(ofClass(env.root, 'spop')[0].hidden, true, 'the slash list closes');
+  assert.deepEqual(live.map(([name]) => name), [], 'no document listener outlives the screen');
+});
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
 // contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
 // it answers instead to a method, `asked` every request made of it.
@@ -6797,7 +7176,8 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
     await settle();
   };
   const open = async (...path) => {
-    await ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))).click();
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, 'profiles').click();
     await settle();
     await settle();
     for (const name of path) await tap(name);
@@ -6805,12 +7185,12 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
   // What a row of the sheet says under its name.
   const says = (name) => textOf(button(name) ?? listRows(body()).find((li) => rowName(li) === name)).replace(name, '').trim();
   return { ...env, shell, asked, enter, back, body, button, tap, open, says, title: () => textOf(byTag(back(), 'H2')[0]),
-    status: () => ofClass(back(), 'told').map(textOf).join(' '), chip: () => ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))) };
+    status: () => ofClass(back(), 'told').map(textOf).join(' '), profile: () => optionSnapshot(env, 'profiles') };
 }
 
 test('the profile chip and the list show the session’s profile, not the default, and name the machine', async (t) => {
   const phone = await profilesPage(t);
-  assert.equal(textOf(phone.chip()), 'fable');
+  assert.equal((await phone.profile()).value, 'fable');
   await phone.open();
   assert.equal(phone.title(), 'Profiles on studio');
   assert.deepEqual(shownRows(phone.body()).map((name) => name.replace(/ .*/, '')), ['fablesession', 'workdefault']);
@@ -6838,7 +7218,7 @@ test('a session with no profile known shows none, never the default', async (t) 
   for (const on of [{ get_profile_binding: () => refusedWith('unsupported_method') }, { get_profile_binding: () => answer({ ok: true, data: { kind: 'inherited', profile: null, origin: null } }) }]) {
     await t.test('page', async (t) => {
       const phone = await profilesPage(t, { on });
-      assert.equal(textOf(phone.chip()), 'Profile');
+      assert.equal((await phone.profile()).value, 'Profile');
     });
   }
 });
@@ -7092,17 +7472,18 @@ test('unsaved edits outlive the profile, the sheet and the conversation, and say
   assert.match(textOf(listRows(phone.body())[1]), /^workdefaultunsaved/);
   await phone.tap('Close');
   assert.equal(phone.back(), undefined);
-  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles. There are unsaved changes');
-  assert.ok(hasClass(phone.chip(), 'warn'));
+  const unsaved = await phone.profile();
+  assert.equal(unsaved.aria, 'Profiles. There are unsaved changes');
+  assert.ok(unsaved.warn);
   await phone.enter('s2');
-  assert.ok(hasClass(phone.chip(), 'warn'));
+  assert.ok((await phone.profile()).warn);
   await phone.open('workdefaultunsaved');
   assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
   assert.ok(phone.button('Save 1 change'));
   assert.equal(saves(phone.asked).length, 0);
   await phone.tap('Save 1 change');
   await phone.tap('Close');
-  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles');
+  assert.equal((await phone.profile()).warn, false, 'saved: no unsaved mark');
 });
 
 test('a profile that changed elsewhere isn’t overwritten: the edits go on top of the latest, saved only when asked', async (t) => {
@@ -7185,15 +7566,16 @@ test('saving the default says its confirmation is given on the computer, and nev
   assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
 });
 
-test('a profile is applied to the session only, and the chip follows', async (t) => {
+test('a profile is applied to the session only, and the options row follows', async (t) => {
   const phone = await profilesPage(t);
   await phone.open('workdefault', 'Use in this session');
   assert.deepEqual(asksOf(phone.asked, 'apply_profile'), [{ profile: 'work', mode: 'session' }]);
   assert.equal(phone.status(), 'Using “work” in this session on studio.');
-  assert.equal(textOf(phone.chip()), 'work');
   assert.match(textOf(phone.body()), /On studio · In this session · Default for new sessions/);
   assert.ok(phone.button('Apply to this session again'), 'a save doesn’t reach a session that has it');
   for (const other of ['Make default', 'Delete', 'Export', 'Import', 'New profile', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
+  await phone.tap('Close');
+  assert.equal((await phone.profile()).value, 'work');
 });
 
 test('an apply that didn’t happen, or may have, says so and isn’t tried again', async (t) => {
@@ -7209,7 +7591,8 @@ test('an apply that didn’t happen, or may have, says so and isn’t tried agai
       await phone.open('workdefault', 'Use in this session');
       assert.ok(phone.status().includes(said), `${phone.status()} says ${said}`);
       assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
-      assert.equal(textOf(phone.chip()), 'fable');
+      await phone.tap('Close');
+      assert.equal((await phone.profile()).value, 'fable');
     });
   }
 });
@@ -7453,7 +7836,8 @@ test('an apply that asks for a confirmation wasn’t done, and says what it asks
     'Switch accounts?', 'It bills another plan.', 'This session restarts.']);
   assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
   assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
-  assert.equal(textOf(phone.chip()), 'fable');
+  await phone.tap('Close');
+  assert.equal((await phone.profile()).value, 'fable');
 });
 
 test('leaving a profile while it is applied offers no second apply, and its outcome waits', async (t) => {
@@ -7602,9 +7986,9 @@ test('an apply that ends after its session was left and entered again reaches th
         phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
         await settled();
       };
-      const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
       await enter('s1');
-      await chip().click();
+      const sheet = await openOptionsOf(phone);
+      await optionRowOf(sheet, 'profiles').click();
       await settled();
       const press = async (name) => {
         byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
@@ -7614,10 +7998,10 @@ test('an apply that ends after its session was left and entered again reaches th
       await press('Use in this session');
       phone.go('#/');
       await enter(other ? 's2' : 's1');
-      assert.equal(textOf(chip()), 'fable');
+      assert.equal((await optionSnapshot(phone, 'profiles')).value, 'fable');
       apply.finish();
       await settled();
-      assert.equal(textOf(chip()), other ? 'fable' : 'work');
+      assert.equal((await optionSnapshot(phone, 'profiles')).value, other ? 'fable' : 'work');
     });
   }
 });
@@ -7647,17 +8031,17 @@ test('a profile read older than an apply doesn’t put the previous profile back
   phone.go('#/s/m/s1');
   phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
   await settled();
-  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
-  await chip().click();
+  const sheet = await openOptionsOf(phone);
+  await optionRowOf(sheet, 'profiles').click();
   await settled();
   for (const name of ['work', 'Use in this session']) {
     byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
     await settled();
   }
-  assert.equal(textOf(chip()), 'work');
+  assert.equal((await optionSnapshot(phone, 'profiles')).value, 'work');
   old.finish();
   await settled();
-  assert.equal(textOf(chip()), 'work');
+  assert.equal((await optionSnapshot(phone, 'profiles')).value, 'work');
 });
 
 test('a save that ends in another session of the machine clears its unsaved mark', async (t) => {
@@ -7681,10 +8065,10 @@ test('a save that ends in another session of the machine clears its unsaved mark
     phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
     await settled();
   };
-  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
   await enter('s1');
-  const saved = chip().getAttribute('aria-label');
-  await chip().click();
+  const saved = (await optionSnapshot(phone, 'profiles')).aria;
+  const sheet = await openOptionsOf(phone);
+  await optionRowOf(sheet, 'profiles').click();
   await settled();
   for (const name of ['fable', 'Controlled Engineering', 'Save 1 change']) {
     byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
@@ -7692,10 +8076,10 @@ test('a save that ends in another session of the machine clears its unsaved mark
   }
   phone.go('#/');
   await enter('s2');
-  assert.notEqual(chip().getAttribute('aria-label'), saved, 'still to be saved');
+  assert.notEqual((await optionSnapshot(phone, 'profiles')).aria, saved, 'still to be saved');
   save.finish();
   await settled();
-  assert.equal(chip().getAttribute('aria-label'), saved);
+  assert.equal((await optionSnapshot(phone, 'profiles')).aria, saved);
 });
 
 test('while searching or with a maker chosen the groups can’t be folded, and offer no toggle', async (t) => {
@@ -8344,7 +8728,7 @@ test('fields: 16 px so iOS does not zoom, and a border that keeps 3:1', () => {
 
 test('touch targets: every control a thumb presses is at least 44 px', () => {
   for (const [selector, property] of [['.iconbtn', 'height: 44px'], ['.back', 'min-height: 44px'], ['.btn', 'min-height: 44px'], ['.tool-line', 'min-height: 44px'],
-    ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
+    ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.tune-btn', 'height: 44px'], ['.gauge-btn', 'width: 44px; height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
     ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px'],
     ['.session-search input', 'min-height: 44px'], ['.space-row', 'min-height: 44px'], ['.workspace-agent', 'min-height: 44px'], ['.workspace-add', 'min-height: 44px'], ['.workspace-menu button', 'min-height: 44px'],
     ['.card.session-row', 'min-height: 52px']]) {
@@ -8957,8 +9341,7 @@ async function tapComposerAndModels(t, pointerType, expect) {
   for (const [name, target] of [
     ['Send', () => classed(composer, 'act')[0]],
     ['attach', () => byTag(classed(composer, 'attach')[0], 'SVG')[0]],
-    ['effort chip', () => pill('Effort: medium. Change it')],
-    ['model chip', () => pill('Model: Opus 5.5. Change it')],
+    ['model pill', () => pill('Model: Opus 5.5, effort medium. Change it')],
   ]) {
     field.focus();
     const tapped = await tap(target(), pointerType);
@@ -8966,7 +9349,7 @@ async function tapComposerAndModels(t, pointerType, expect) {
   }
   await settle();
   const body = () => sheetBodyOf(env);
-  assert.equal(countLine(body()), '5 models', 'the model chip opened its sheet');
+  assert.equal(countLine(body()), '5 models', 'the model pill opened its sheet');
   const search = searchField(body());
   search.focus();
   await typed(body, 'gem');
@@ -10297,7 +10680,8 @@ for (const [what, subagents, tasks] of [
     });
     env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
     await settled();
-    await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+    const options = await openOptionsOf(env);
+    await optionRowOf(options, 'agents').click();
     await settled();
     const rows = byTag(sheetBodyOf(env), 'LI');
     assert.deepEqual(rows.map((li) => classed(li, 'run-task').map(textOf)[0] ?? null), tasks);
@@ -10317,7 +10701,8 @@ test('a conversation’s subagents say their cost only when it is known', async 
   });
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'agents').click();
   await settled();
   const said = byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]);
   assert.deepEqual(said, ['1 turns', '1 turns', '1 turns · $0.000', '1 turns · $0.270']);
@@ -10332,7 +10717,8 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
       : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'agents').click();
   await settled();
   const stop = buttonNamed(sheetBodyOf(env), 'Cancel');
   assert.ok(stop);
@@ -10357,17 +10743,22 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
     if (body.method === 'cancel_subagent' || body.command?.type === 'prompt') asked.push(body.params || body.command);
     return answer({ ok: true, success: true, data: body.method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} });
   });
-  const chip = () => all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
-  const count = () => chip().getAttribute('aria-label');
+  const count = async () => {
+    const row = optionRowOf(await openOptionsOf(env), 'agents');
+    const said = row.getAttribute('aria-label');
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    return said;
+  };
   const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(running|completed|cancelled)/)?.slice(1).join(' '));
   const stops = () => all(sheetBodyOf(env)).filter((n) => n.tagName === 'BUTTON' && textOf(n) === 'Cancel');
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  assert.equal(count(), 'Subagents: 1');
+  assert.equal(await count(), 'Subagents: 1');
   env.stream.fire('record', runAgentsSay(['agent-1', 'running'], ['agent-2', 'completed']));
   await settled();
-  assert.equal(count(), 'Subagents: 3');
-  await chip().click();
+  assert.equal(await count(), 'Subagents: 3');
+  await optionRowOf(await openOptionsOf(env), 'agents').click();
   await settled();
   assert.deepEqual(rows(), ['worker running', 'reviewer running', 'reviewer completed']);
   assert.equal(stops().length, 2);
@@ -10383,7 +10774,7 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   // Another conversation has none.
   env.stream.fire('record', runAgentsSay());
   await settled();
-  assert.equal(count(), 'Subagents: 1');
+  assert.equal(await count(), 'Subagents: 1');
 });
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
@@ -11110,14 +11501,21 @@ async function agentScreen(t, { methods, on = {}, entry = {} }) {
     await settled();
   };
   await says();
-  const chips = () => ofClass(env.root, 'cbar')[0].childNodes.map((b) => b.getAttribute('aria-label').split(/[: ]/)[0]);
-  return { ...env, asked, opened, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
+  const labels = { model: 'Model', effort: 'Effort', context: 'Context', profiles: 'Profiles', agents: 'Subagents', jobs: 'Background', changes: 'Changes' };
+  const chips = async () => {
+    const sheet = await openOptionsOf(env);
+    const out = ofClass(sheet, 'opts-row').map((r) => labels[r.getAttribute('data-opt')]).filter(Boolean);
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    return out;
+  };
+  return { ...env, asked, opened, says, chips, chip: (name) => name === 'Model' ? ofClass(env.root, 'model-pill')[0] : undefined };
 }
 
 test('a session shows only what its agent announces, and is never asked for the rest', async (t) => {
   const env = await agentScreen(t, { methods: ['capabilities', 'get_snapshot', 'list_subagents', 'cancel_subagent'], entry: { agent: 'claude' } });
   assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
-  assert.deepEqual(env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
+  assert.deepEqual(await env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
   assert.deepEqual(env.asked.filter((name) => !name.startsWith('get_s')), ['capabilities', 'list_subagents']);
   // Without past conversations to list, `/resume` is a message like any other.
   const field = byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer');
@@ -11134,24 +11532,25 @@ test('Gentle Shell keeps every control, unnamed, and a lost announcement is aske
   const env = await agentScreen(t, { methods: () => (lost ? answer({ error: 'no answer' }, 502) : answer({ ok: true, data: { methods } })) });
   const every = ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background', 'Changes'];
   assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Gentle Shell/);
-  assert.deepEqual(env.chips(), every);
+  assert.deepEqual(await env.chips(), every);
   assert.ok(!env.asked.includes('list_jobs'), 'nothing it has not announced');
   lost = false;
   await env.says();
-  assert.deepEqual(env.chips(), every);
+  assert.deepEqual(await env.chips(), every);
   for (const method of methods.slice(0, 4)) assert.ok(env.asked.includes(method), method);
 });
 
 test('a control goes once its session says it doesn’t know the command, and stays after any other failure', async (t) => {
   const env = await agentScreen(t, { methods: [], on: { get_session_stats: 'Unknown command: get_session_stats', set_thinking_level: 'Unknown command: set_thinking_level', get_available_models: 'no network' } });
-  assert.deepEqual(env.chips(), ['Model', 'Effort']);
-  await env.chip('Effort').click();
+  assert.deepEqual(await env.chips(), ['Model', 'Effort']);
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'effort').click();
   await settled();
   await byTag(sheetBodyOf(env), 'BUTTON')[0].click();
   await settled();
   await env.chip('Model').click();
   await settled();
-  assert.deepEqual(env.chips(), ['Model']);
+  assert.deepEqual(await env.chips(), ['Model']);
 });
 
 test('Stats asks a session that announces the usage, and none that doesn’t', async (t) => {
