@@ -34,7 +34,7 @@ YouTube makes yt-dlp run JavaScript, and on its own yt-dlp only looks for [Deno]
 node docs/examples/external-player/player.mjs
 ```
 
-It prints `Listening on ws://127.0.0.1:8080/ws`. `--port <n>` changes the port and `--volume <0-100>` the starting volume (50). Ctrl+C stops it and its mpv.
+It prints `Listening on ws://127.0.0.1:8765/ws`. `--port <n>` changes the port and `--volume <0-100>` the starting volume (50). Ctrl+C stops it and its mpv.
 
 ## Set up ♪
 
@@ -43,7 +43,7 @@ In Configuration → Music:
 | Field | Value |
 | --- | --- |
 | Source | External player |
-| WebSocket address | `ws://127.0.0.1:8080/ws` (match `--port`) |
+| WebSocket address | `ws://127.0.0.1:8765/ws` (match `--port`) |
 | Token (optional) | empty: this player asks for none |
 | Start command (optional) | `node "<repository>/docs/examples/external-player/player.mjs"` |
 

@@ -12,7 +12,7 @@ import { parseArgs } from 'node:util';
 import { accept } from './websocket.mjs';
 
 const { values: options } = parseArgs({
-  options: { port: { type: 'string', default: '8080' }, volume: { type: 'string', default: '50' } },
+  options: { port: { type: 'string', default: '8765' }, volume: { type: 'string', default: '50' } },
 });
 const NAME = 'gentle-shell external-player example';
 // mpv.exe by name: on Windows a bare `mpv` finds the mpv.com wrapper first.

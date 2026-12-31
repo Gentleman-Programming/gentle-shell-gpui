@@ -3673,7 +3673,7 @@
   "music.external.problem.start_failed": "The start command didn't run:",
   "music.external.problem.refused": "The player refused the connection:",
   "music.external.problem.not_websocket": "The address must start with ws://",
-  "music.external.problem.invalid_address": "The address or its port isn't valid (for example ws://127.0.0.1:8080/ws).",
+  "music.external.problem.invalid_address": "The address or its port isn't valid (for example ws://127.0.0.1:8765/ws).",
   "music.external.problem.not_loopback": "Only a player on this computer can be used (localhost or a loopback IP).",
   "tower.starting": "Starting Gentle Tower…",
   "tower.building": "Building Gentle Tower (a few minutes, once)…",

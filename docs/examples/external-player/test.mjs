@@ -101,6 +101,17 @@ function check(state) {
   for (const [key, value] of Object.entries(state)) assert(fields[key]?.(value), `bad field ${key}: ${JSON.stringify(value)}`);
 }
 
+// Without --port it takes 8765: it listens there, says another program holds
+// it, or exits 0 because a player like this one already answers there.
+const unset = spawn(process.execPath, [here('player.mjs')], { env });
+const said = await new Promise((resolve) => {
+  unset.stdout.once('data', (data) => resolve(String(data)));
+  unset.stderr.once('data', (data) => resolve(String(data)));
+  unset.once('exit', (code) => setTimeout(resolve, 100, `exit ${code}`));
+});
+unset.kill();
+assert(['Listening on ws://127.0.0.1:8765/ws', 'Port 8765 is not available', 'exit 0'].some((start) => said.startsWith(start)), said);
+
 const player = start(0);
 player.stderr.pipe(process.stderr);
 let errors = '';

@@ -3673,7 +3673,7 @@
   "music.external.problem.start_failed": "El comando de arranque no se ejecutó:",
   "music.external.problem.refused": "El reproductor rechazó la conexión:",
   "music.external.problem.not_websocket": "La dirección debe empezar con ws://",
-  "music.external.problem.invalid_address": "La dirección o su puerto no son válidos (por ejemplo ws://127.0.0.1:8080/ws).",
+  "music.external.problem.invalid_address": "La dirección o su puerto no son válidos (por ejemplo ws://127.0.0.1:8765/ws).",
   "music.external.problem.not_loopback": "Solo se puede usar un reproductor de este equipo (localhost o una IP de bucle local).",
   "tower.starting": "Iniciando Gentle Tower…",
   "tower.building": "Compilando Gentle Tower (unos minutos, una sola vez)…",

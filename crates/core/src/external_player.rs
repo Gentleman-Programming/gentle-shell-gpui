@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use url::{Host, Url};
 
 /// Where the player listens unless told otherwise.
-pub const DEFAULT_URL: &str = "ws://127.0.0.1:8080/ws";
+pub const DEFAULT_URL: &str = "ws://127.0.0.1:8765/ws";
 /// Key of the app's `settings.json`.
 pub const SETTINGS_KEY: &str = "music";
 /// Past this many seconds, "previous" restarts the piece.
@@ -799,6 +799,21 @@ mod tests {
     }
 
     #[test]
+    fn the_player_is_at_port_8765_unless_saved_otherwise() {
+        assert_eq!(Settings::default().url, "ws://127.0.0.1:8765/ws");
+        assert_eq!(connect_url("", ""), Ok("ws://127.0.0.1:8765/ws".into()));
+    }
+
+    #[test]
+    fn a_saved_address_is_kept() {
+        let saved = json!({"source": "external", "url": "ws://127.0.0.1:8080/ws"});
+        assert_eq!(
+            Settings::from_json(Some(&saved)).url,
+            "ws://127.0.0.1:8080/ws"
+        );
+    }
+
+    #[test]
     fn settings_round_trip() {
         let settings = Settings {
             source: Source::External,
@@ -1150,7 +1165,7 @@ mod tests {
     fn a_token_goes_in_the_query_encoded() {
         assert_eq!(
             connect_url(DEFAULT_URL, "a b&c"),
-            Ok("ws://127.0.0.1:8080/ws?token=a+b%26c".into())
+            Ok("ws://127.0.0.1:8765/ws?token=a+b%26c".into())
         );
     }
 
