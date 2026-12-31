@@ -225,6 +225,8 @@ pub(super) struct SpaceEntry {
     pub index: usize,
     pub name: SharedString,
     pub mark: Mark,
+    /// Its folder, whole, for the mark that tells it beside the tab count.
+    pub root: SharedString,
     pub current: bool,
     pub activity: Activity,
     pub tabs: usize,
@@ -335,6 +337,7 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
+                root: space.root.display().to_string().into(),
                 current: self.workspace_selected(index),
                 activity: self.space_activity(space, cx),
                 tabs: space

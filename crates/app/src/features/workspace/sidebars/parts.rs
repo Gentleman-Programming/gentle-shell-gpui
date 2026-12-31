@@ -408,6 +408,7 @@ impl Workspace {
         let tip = space.tooltip(cx);
         let index = space.index;
         let name = space.name.clone();
+        let root = space.root.clone();
         let fold_label = language::text(cx, "workspace.sidebar.toggle_tabs").replace("{}", &name);
         let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
         h_flex()
@@ -501,6 +502,21 @@ impl Workspace {
                             )
                         }
                     })
+                    // Its folder, whole, for the pointer that rests on this mark.
+                    .child(
+                        h_flex()
+                            .id(("workspace-folders", index))
+                            .debug_selector(move || format!("workspace-folders-{index}"))
+                            .flex_none()
+                            .h_full()
+                            .px_0p5()
+                            .child(Icon::new(IconName::Info).xsmall().text_color(ui::faint()))
+                            .when(!self.popups_open(), |d| {
+                                d.tooltip(move |window, cx| {
+                                    Tooltip::new(root.clone()).build(window, cx)
+                                })
+                            }),
+                    )
                     .when_some(space.dot(cx), |d, (color, _)| {
                         d.child(
                             div()
