@@ -2295,6 +2295,7 @@ pub(in crate::features::session) mod desktop {
                     self.waiting = Some(Requested { mode, persist });
                     return Applied::default();
                 }
+                self.waiting = None;
                 let request = match session.issue_set_permission_mode(mode, persist) {
                     Ok(request) => request,
                     Err(error) => return self.failure(error),
@@ -5898,7 +5899,19 @@ mod tests {
         );
         assert!(permission.resume(&mut session).sends.is_empty(), "once");
 
+        // One that goes out at once leaves none behind.
+        session.abandon();
+        let asked = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        choose(&mut permission, &mut session, PermissionMode::Yolo);
+        let answer = desktop_widget(snapshot_lines(asked.request_id(), 1));
+        session.accept(&answer).unwrap();
+        let direct = choose(&mut permission, &mut session, PermissionMode::Normal);
+        assert_eq!(direct.sends.len(), 1);
+        session.abandon();
+        assert!(permission.resume(&mut session).sends.is_empty());
+
         // One that waits is for the agent it was chosen in.
+        let _ = session.issue(DesktopMethod::GetSnapshot);
         choose(&mut permission, &mut session, PermissionMode::SuperYolo);
         permission.reset(&mut session);
         permission.set_capabilities(permission_capabilities(&["set_permission_mode"], &[]));
