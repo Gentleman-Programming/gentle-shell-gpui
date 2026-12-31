@@ -296,15 +296,18 @@ fn one_stopped_has_no_tool_under_way() {
         let line = drawn.next_back().unwrap()["widgetLines"][0].to_owned();
         let line = line.as_str().unwrap().to_string();
         let activity = gentle_core::activity::parse(&[line]).unwrap();
-        let ThreadItem::Tool { running, .. } = activity.tasks[0].thread.items[0] else {
+        let ThreadItem::Tool {
+            running, is_error, ..
+        } = activity.tasks[0].thread.items[0]
+        else {
             panic!("{activity:?}");
         };
-        running
+        (running, is_error)
     };
-    assert!(under_way(&pi));
+    assert_eq!(under_way(&pi), (true, false));
     pi.desktop("cancel_subagent", json!({"id": id}));
     listed(&mut pi, |agents| are(agents, &["cancelled"]));
-    assert!(!under_way(&pi));
+    assert_eq!(under_way(&pi), (false, true), "it never finished");
 }
 
 #[test]

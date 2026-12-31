@@ -119,10 +119,11 @@ impl Task {
         self.status = status;
         self.active_tool = None;
         self.ended = Some(now_ms());
-        // One it was stopped at says no end of its own.
+        // One it was stopped at says no end of its own: it didn't go well.
         for item in &mut self.items {
             if item["running"] == true {
                 item["running"] = json!(false);
+                item["isError"] = json!(status != "completed");
             }
         }
     }
