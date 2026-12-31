@@ -53,11 +53,11 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
-pub(crate) use machines::AddMachineError;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 #[cfg(test)]
 pub(crate) use machines::set_this_machine;
+pub(crate) use machines::{AddMachineError, CanvasLinkError, canvas_link};
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,

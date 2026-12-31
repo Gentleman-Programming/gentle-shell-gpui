@@ -3151,6 +3151,27 @@ impl Render for SessionView {
                                 .when(todo_look == TodoStyle::Board && !surface_open, |d| {
                                     d.children(self.render_todo_board(rem_size, cx))
                                 })
+                                .when(self.remote_canvas_active() && !surface_open, |column| {
+                                    column.child(
+                                        h_flex().child(
+                                            ActionButton::new("open-chat-canvas")
+                                                .debug_selector(|| "open-chat-canvas".to_string())
+                                                .ghost()
+                                                .small()
+                                                .label(language::text(
+                                                    cx,
+                                                    "session.view.open_canvas",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.remote_canvas_active() {
+                                                        cx.emit(
+                                                            super::SessionEvent::OpenRemoteCanvas,
+                                                        );
+                                                    }
+                                                })),
+                                        ),
+                                    )
+                                })
                                 .children(self.render_path_menu(cx))
                                 .child(composer),
                         ),

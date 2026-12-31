@@ -56,6 +56,9 @@ fn shared_pump(cx: &App) -> Rc<Task<()>> {
 
 pub struct WebSurface {
     url: String,
+    /// A one-use target, moved into native view creation and never retained as an address.
+    private_target: Option<String>,
+    private_canvas: bool,
     /// Runs before the page's own scripts, on every load.
     script: Option<String>,
     /// Set for a page the app serves itself, locked down (see [`Sandbox`]).
@@ -126,6 +129,8 @@ impl WebSurface {
     pub fn new(url: String, script: Option<String>) -> Self {
         Self {
             url,
+            private_target: None,
+            private_canvas: false,
             script,
             sandbox: None,
             profile: Profile::Shared,
@@ -152,6 +157,23 @@ impl WebSurface {
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
         }
+    }
+
+    /// A canvas link is consumed only by its private native view.
+    pub(super) fn private_canvas(&self, link: String) -> Self {
+        let mut surface = Self::new("about:blank".into(), None);
+        surface.private_canvas = true;
+        surface.private_target = Some(link);
+        surface.profile = Profile::Private;
+        surface.live = true;
+        surface.covered = self.covered;
+        surface.escapes.clone_from(&self.escapes);
+        surface.popups.clone_from(&self.popups);
+        #[cfg(target_os = "macos")]
+        {
+            surface.pane_leader.clone_from(&self.pane_leader);
+        }
+        surface
     }
 
     /// Send what the page asks to open in a new window (`target="_blank"`,
@@ -242,7 +264,7 @@ impl WebSurface {
     /// view is built at [`PARKED`] size when none exists. Every agent
     /// operation starts here, so out of sight it restarts the parking time.
     pub fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hidden {
+        if self.hidden && !self.private_canvas {
             self.park(cx);
         }
         if self.view.is_some() || self.creating || self.failed.is_some() {
@@ -437,7 +459,9 @@ impl WebSurface {
             if let Some(view) = &mut self.view {
                 view.conceal();
             }
-            self.park(cx);
+            if !self.private_canvas {
+                self.park(cx);
+            }
         } else {
             self.view = None;
             self._pump = None;
@@ -526,12 +550,30 @@ impl WebSurface {
         };
         self.creating = true;
         let url = self.url.clone();
-        // A page no web view can parse opens blank; its address stays.
-        let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
+        // The one-time link never becomes the surface's address or enters
+        // loadable's diagnostic. A consumed link must never be replayed.
+        let private = self.private_canvas;
+        let private_error = crate::shared::language::text(cx, "canvas.open.open_failed");
+        let (page, canvas_origin) = if private {
+            let Some(link) = self.private_target.take() else {
+                self.creating = false;
+                return;
+            };
+            let Some(origin) = gentle_core::web::canvas_gateway_origin(&link) else {
+                self.creating = false;
+                self.failed = Some(private_error);
+                cx.notify();
+                return;
+            };
+            (link, Some(origin))
+        } else {
+            (loadable(&url).unwrap_or_else(|| "about:blank".into()), None)
+        };
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
+            canvas_origin,
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
         };
@@ -567,7 +609,8 @@ impl WebSurface {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
                             // The page moved on while the view was starting.
-                            if surface.url != url
+                            if !private
+                                && surface.url != url
                                 && let Some(page) = loadable(&surface.url)
                             {
                                 view.load_url(&page);
@@ -585,7 +628,9 @@ impl WebSurface {
                                 surface._pump = Some(shared_pump(cx));
                             }
                         }
-                        Err(error) => surface.failed = Some(error),
+                        Err(error) => {
+                            surface.failed = Some(if private { private_error } else { error });
+                        }
                     }
                     cx.notify();
                 });
@@ -630,7 +675,8 @@ impl Render for WebSurface {
         let note = self.failure_note(cx);
         // A page of its own also works outside the app; one the app serves
         // or scripts (an HTML panel, a device's viewer) doesn't.
-        let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
+        let outside = (!self.private_canvas && self.sandbox.is_none() && self.script.is_none())
+            .then(|| self.url.clone());
         let built = self.view.is_some();
         #[cfg(test)]
         let built = built || self.placements.is_some();

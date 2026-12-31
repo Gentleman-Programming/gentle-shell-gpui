@@ -657,6 +657,179 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn remote_canvas_action_requests_the_confirmed_page_and_follows_the_session(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut tab = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let at = crate::features::remote::SessionRef {
+            machine: "ssh://studio".into(),
+            machine_name: "studio".into(),
+            session: "7".into(),
+            title: "agent".into(),
+        };
+        let view = cx.new(|cx| {
+            let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
+            view.backend.started = true;
+            view
+        });
+        tab = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = tab.unwrap();
+    assert!(!drawn(cx, "open-chat-canvas"));
+    let seed_canvas = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, cx| {
+            let probe = view.desktop.ready(true);
+            let capabilities = response(
+                probe.sends[0].request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot", "get_design_canvas"],
+                    "events": ["design_canvas"]
+                }),
+            );
+            let snapshot = view.desktop.ui(&capabilities);
+            let id = snapshot.sends[0].request.request_id();
+            view.desktop.ui(&response(
+                id,
+                json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+            ));
+            let seed = view.desktop.design_seed();
+            let id = seed.sends[0].request.request_id();
+            view.desktop.design_apply(&response(
+                id,
+                json!({
+                    "running": true, "slug": "landing", "connectedClients": 1,
+                    "designs": [], "url": "http://127.0.0.1:4100/token/"
+                }),
+            ));
+            cx.notify();
+        });
+    };
+    seed_canvas(cx);
+    assert!(drawn(cx, "open-chat-canvas"));
+    let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+    let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+    let closed = stops.clone();
+    let seen = requests.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::OpenRemoteCanvas) {
+                seen.set(seen.get() + 1);
+            } else if matches!(
+                event,
+                super::SessionEvent::DesignCanvas(crate::features::browser::CanvasNotice::Stopped)
+            ) {
+                closed.set(closed.get() + 1);
+            }
+        })
+    });
+    click(cx, "open-chat-canvas");
+    assert_eq!(requests.get(), 1);
+    assert_eq!(warnings(cx), 0);
+    assert_eq!(cx.opened_url(), None);
+    let remote = view.update(cx, |view, cx| {
+        let remote = view.remote.take();
+        cx.notify();
+        remote
+    });
+    assert!(!drawn(cx, "open-chat-canvas"));
+    view.update(cx, |view, cx| {
+        view.remote = remote;
+        cx.notify();
+    });
+    assert!(drawn(cx, "open-chat-canvas"));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(
+                json!({"type": pi_rpc::remote::RECONNECTING}),
+            )],
+            window,
+            cx,
+        );
+    });
+    assert!(!drawn(cx, "open-chat-canvas"));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": pi_rpc::remote::SNAPSHOT, "messages": [],
+                "state": {"sessionName": "studio", "isStreaming": false}
+            }))],
+            window,
+            cx,
+        );
+        assert!(!view.reconnecting());
+    });
+    assert!(!drawn(cx, "open-chat-canvas"), "reconnect needs a new seed");
+    seed_canvas(cx);
+    assert!(drawn(cx, "open-chat-canvas"));
+    let before = stops.get();
+    // A resync can be the first indication of a missed stop.
+    view.update_in(cx, |view, window, cx| {
+        view.desktop.invalidate_canvas();
+        let seed = view.desktop.design_seed();
+        let stopped = response(
+            seed.sends[0].request.request_id(),
+            json!({"running":false, "slug":null, "connectedClients":0, "designs":[]}),
+        );
+        view.handle_batch([pi_rpc::Incoming::Ui(stopped)], window, cx);
+    });
+    assert!(!drawn(cx, "open-chat-canvas"));
+    assert_eq!(
+        stops.get(),
+        before + 1,
+        "a stopped seed closes the remote card"
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Ui(widget(json!({
+                "schema":SCHEMA, "kind":"event", "seq":2, "event":"design_canvas",
+                "data":{"transition":"open","running":true,"slug":"landing","connectedClients":1,
+                    "designs":[],"url":"http://127.0.0.1:4100/token/"}
+            })))],
+            window,
+            cx,
+        );
+    });
+    assert!(drawn(cx, "open-chat-canvas"));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(
+                json!({"type": pi_rpc::remote::AGENT_REPLACED}),
+            )],
+            window,
+            cx,
+        );
+    });
+    assert_eq!(
+        stops.get(),
+        before + 2,
+        "replacing the agent closes its card"
+    );
+    assert!(!drawn(cx, "open-chat-canvas"));
+    #[cfg(unix)]
+    {
+        seed_canvas(cx);
+        assert!(drawn(cx, "open-chat-canvas"));
+        let backend = Backend::start(&view, cx);
+        view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+        backend.settle(&view, cx, |read| read.iter().any(|c| c == "get_state"));
+        assert!(!drawn(cx, "open-chat-canvas"));
+        assert_eq!(
+            stops.get(),
+            before + 3,
+            "switching conversations releases the card"
+        );
+        backend.stop(&view, cx);
+    }
+}
+
 /// Answer the output read the slice owes now, as Gentle Shell would.
 fn answer(view: &Entity<SessionView>, cx: &mut VisualTestContext, data: Value) {
     view.update(cx, |view, cx| {

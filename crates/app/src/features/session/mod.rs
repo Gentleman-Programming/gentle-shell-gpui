@@ -95,6 +95,12 @@ const ESCAPE_SETTLE: std::time::Duration = std::time::Duration::from_millis(600)
 /// How much of the first prompt a tab shows while the session has no name.
 const TITLE_CHARS: usize = 48;
 
+/// Only a click made without a card may create one when the link arrives.
+pub(crate) enum CanvasOpen {
+    Create,
+    Reveal,
+}
+
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
@@ -169,6 +175,8 @@ pub enum SessionEvent {
     /// Gentle Design's canvas opened, refreshed or stopped: the window keeps
     /// it in its instance tray (or reloads the card already showing it).
     DesignCanvas(crate::features::browser::CanvasNotice),
+    /// A user click, not a notification or a URL supplied by an agent.
+    OpenRemoteCanvas,
     /// A shell tool is starting an emulator or simulator: the window follows
     /// that device in its instance tray, without opening a card.
     Device(gentle_core::devices::LaunchIntent),
@@ -287,6 +295,10 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// A later request, stop or lost attachment supersedes an outstanding link.
+    canvas_request: u64,
+    /// An explicit click survives replacement of the pending link by a refresh.
+    pub(crate) canvas_open_pending: Option<CanvasOpen>,
     /// The attachment whose snapshot the tab shows; `None` until one came.
     shown_attachment: Option<u64>,
     /// The conversation's messages were read since it last started over.
@@ -689,6 +701,8 @@ impl SessionView {
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            canvas_request: 0,
+            canvas_open_pending: None,
             shown_attachment: None,
             conversation_read: false,
             held: Vec::new(),
@@ -928,6 +942,25 @@ impl SessionView {
     /// Whether the tab follows another machine's session.
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    /// Only a confirmed canvas on another machine offers the remote action.
+    fn remote_canvas_active(&self) -> bool {
+        self.is_remote() && !self.reconnecting && self.desktop.canvas_page().is_some()
+    }
+
+    pub(crate) fn request_canvas_page(&mut self) -> Option<(u64, String, u16, String)> {
+        let at = self.remote.as_ref()?;
+        if self.reconnecting {
+            return None;
+        }
+        let (port, path) = self.desktop.canvas_page()?;
+        self.canvas_request += 1;
+        Some((self.canvas_request, at.machine.clone(), port, path))
+    }
+
+    pub(crate) fn current_canvas_request(&self, request: u64) -> bool {
+        self.canvas_request == request && self.remote_canvas_active()
     }
 
     /// The machine a remote tab's session runs on.

@@ -292,6 +292,12 @@ impl SessionView {
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
         if let Some(canvas) = applied.notice {
+            if self.is_remote() {
+                self.canvas_request += 1;
+                if matches!(canvas, crate::features::browser::CanvasNotice::Stopped) {
+                    self.canvas_open_pending = None;
+                }
+            }
             cx.emit(SessionEvent::DesignCanvas(canvas));
         }
     }
@@ -763,6 +769,16 @@ impl SessionView {
         self.apply_subscription(applied, cx);
     }
 
+    pub(super) fn close_remote_canvas(&mut self, cx: &mut Context<Self>) {
+        self.canvas_open_pending = None;
+        if self.is_remote() && self.desktop.has_canvas() {
+            self.canvas_request += 1;
+            cx.emit(SessionEvent::DesignCanvas(
+                crate::features::browser::CanvasNotice::Stopped,
+            ));
+        }
+    }
+
     /// Reset the Gentle Desktop channel when the conversation changes on the
     /// same backend (new/open session). It forgets the old session's pending
     /// request and event baseline (without rewinding request ids) and returns
@@ -772,7 +788,8 @@ impl SessionView {
     /// refreshed by the same re-probe. The subscription and design slices are
     /// reset with the channel; the design canvas re-seeds once behind the new
     /// probe.
-    pub(super) fn reset_desktop_channel(&mut self) {
+    pub(super) fn reset_desktop_channel(&mut self, cx: &mut Context<Self>) {
+        self.close_remote_canvas(cx);
         self.desktop.reset();
         self.voice_detach();
     }
@@ -1374,7 +1391,7 @@ impl SessionView {
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the
         // channel starts over, and the commands read below probe it (#1173).
-        self.reset_desktop_channel();
+        self.reset_desktop_channel(cx);
         self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
@@ -1897,7 +1914,7 @@ impl SessionView {
             then(this, switched, cx);
             if switched {
                 this.reset_conversation();
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
             }
         });

@@ -128,7 +128,10 @@ impl Workspace {
     fn stage_for(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
-            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .find(|stage| {
+                let panel = stage.panel.read(cx);
+                panel.remote_owner().is_none() && same_page(panel.url(), url)
+            })
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
@@ -138,8 +141,78 @@ impl Workspace {
         self.stages
             .iter()
             .filter(|stage| self.home.is_none() || stage.panel.read(cx).pane().is_none())
-            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .find(|stage| {
+                let panel = stage.panel.read(cx);
+                panel.remote_owner().is_none() && same_page(panel.url(), url)
+            })
             .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn hide_only_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        assert_eq!(self.stages.len(), 1);
+        self.set_stage_shown(self.stages[0].id, false, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn only_card_shown(&self) -> bool {
+        assert_eq!(self.stages.len(), 1);
+        self.stages[0].shown
+    }
+
+    pub(super) fn has_remote_canvas(&self, owner: EntityId, cx: &App) -> bool {
+        self.stages
+            .iter()
+            .any(|stage| stage.panel.read(cx).remote_owner() == Some(owner))
+    }
+
+    pub(super) fn show_remote_canvas(
+        &mut self,
+        owner: EntityId,
+        link: String,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(stage) = self
+            .stages
+            .iter()
+            .find(|stage| stage.panel.read(cx).remote_owner() == Some(owner))
+        {
+            let id = stage.id;
+            let hidden = !stage.shown && !reveal;
+            stage.panel.update(cx, |panel, cx| {
+                panel.refresh_remote_canvas(link, hidden, cx);
+                if hidden {
+                    // Redeem while the link is fresh, without raising the card.
+                    panel
+                        .surface()
+                        .update(cx, |surface, cx| surface.ensure_running(window, cx));
+                }
+            });
+            if reveal {
+                self.set_stage_shown(id, true, window, cx);
+            }
+        } else {
+            let panel = cx.new(|cx| BrowserPanel::remote_canvas(owner, link, cx));
+            self.add_stage(panel, None, true, window, cx);
+        }
+    }
+
+    pub(super) fn close_remote_canvas(
+        &mut self,
+        owner: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self
+            .stages
+            .iter()
+            .find(|stage| stage.panel.read(cx).remote_owner() == Some(owner))
+            .map(|stage| stage.id)
+        {
+            self.remove_stage(id, window, cx);
+        }
     }
 
     /// Show a page in its own card. `reveal` is false for pages an agent
@@ -463,7 +536,11 @@ impl Workspace {
         let panel = self.stages[index].panel.clone();
         // Its card can't show the page: it opens outside, and the card stays
         // in the tray. A blank card has only its address field to show.
-        if shown && external::window_on_wayland(cx) && !panel.read(cx).url().is_empty() {
+        if shown
+            && external::window_on_wayland(cx)
+            && panel.read(cx).remote_owner().is_none()
+            && !panel.read(cx).url().is_empty()
+        {
             let url = panel.read(cx).url().to_string();
             self.open_outside(url, false, cx);
             return;
@@ -776,10 +853,15 @@ impl Workspace {
         let tab = tab.trim();
         self.stages
             .iter()
-            .find(|stage| stage.panel.read(cx).name() == Some(tab))
+            .find(|stage| {
+                let panel = stage.panel.read(cx);
+                panel.remote_owner().is_none() && panel.name() == Some(tab)
+            })
             .or_else(|| {
                 let n: usize = tab.parse().ok()?;
-                self.stages.get(n.checked_sub(1)?)
+                self.stages
+                    .get(n.checked_sub(1)?)
+                    .filter(|stage| stage.panel.read(cx).remote_owner().is_none())
             })
             .map(|stage| (stage.id, stage.panel.clone()))
     }
@@ -799,6 +881,7 @@ impl Workspace {
     fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
         self.stages
             .iter()
+            .filter(|stage| stage.panel.read(cx).remote_owner().is_none())
             .map(|stage| {
                 let panel = stage.panel.read(cx);
                 serde_json::json!({
@@ -1860,6 +1943,57 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn remote_canvas_is_private_and_scoped_to_its_owner(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            let owner = workspace.entity_id();
+            let link = "https://example.com/__gentle/open?code=secret";
+            workspace.update(cx, |ws, cx| {
+                ws.show_remote_canvas(owner, link.into(), true, window, cx);
+                assert!(ws.has_remote_canvas(owner, cx));
+                assert_eq!(ws.stages.len(), 1);
+                let panel = ws.stages[0].panel.read(cx);
+                assert_eq!(panel.url(), "about:blank");
+                assert_eq!(panel.profile(cx), gentle_core::browser::Profile::Private);
+                assert!(!panel.title(cx).contains("secret"));
+                assert!(ws.stage_for("about:blank", cx).is_none());
+                assert!(ws.stage_in_sight("about:blank", cx).is_none());
+                assert!(ws.find_stage("1", cx).is_none());
+                assert!(ws.browser_tabs(cx).is_empty());
+                ws.open_web(CANVAS.into(), None, true, window, cx);
+                assert!(ws.find_stage("2", cx).is_some());
+                assert_eq!(ws.browser_tabs(cx)[0]["tab"], "2");
+                let old_surface = ws.stages[0].panel.read(cx).surface().entity_id();
+                ws.show_remote_canvas(
+                    owner,
+                    "https://example.com/__gentle/open?code=fresh".into(),
+                    false,
+                    window,
+                    cx,
+                );
+                assert_eq!(ws.stages.len(), 2);
+                assert_ne!(
+                    ws.stages[0].panel.read(cx).surface().entity_id(),
+                    old_surface
+                );
+                assert_eq!(ws.stages[0].panel.read(cx).url(), "about:blank");
+                let id = ws.stages[0].id;
+                ws.set_stage_shown(id, false, window, cx);
+                ws.show_remote_canvas(owner, link.into(), false, window, cx);
+                assert!(!ws.stages[0].shown, "refresh stays in the background");
+                ws.show_remote_canvas(owner, link.into(), true, window, cx);
+                assert!(
+                    ws.stages[0].shown,
+                    "an explicit click reveals the hidden card"
+                );
+                ws.close_remote_canvas(owner, window, cx);
+                assert!(!ws.has_remote_canvas(owner, cx));
+                assert_eq!(ws.stages.len(), 1);
+                assert_eq!(ws.stages[0].panel.read(cx).url(), CANVAS);
+            });
+        });
     }
 
     #[gpui::test]
@@ -3580,6 +3714,28 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
         ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    #[gpui::test]
+    fn on_wayland_remote_canvas_reveal_never_opens_outside(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        ws.update_in(&mut cx, |w, window, cx| {
+            let owner = cx.entity_id();
+            w.show_remote_canvas(
+                owner,
+                "https://example.com/__gentle/open?code=secret".into(),
+                true,
+                window,
+                cx,
+            );
+            let id = w.stages[0].id;
+            w.set_stage_shown(id, false, window, cx);
+            w.set_stage_shown(id, true, window, cx);
+            assert!(w.stages[0].shown);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
     }
 
     /// New page still asks for the address; the page opens outside and its

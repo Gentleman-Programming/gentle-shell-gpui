@@ -75,6 +75,65 @@ pub fn loopback_url(text: &str) -> Option<String> {
     .flatten()
 }
 
+/// Only a gateway's HTTPS redemption link may start a remote canvas.
+/// Check the host as a browser parses it (including abbreviated IPv4 forms).
+pub fn canvas_gateway_origin(link: &str) -> Option<String> {
+    let url = url::Url::parse(link).ok()?;
+    let host = url.domain()?.trim_end_matches('.');
+    let code = url.query()?.strip_prefix("code=")?;
+    if url.scheme() != "https"
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || url.path() != "/__gentle/open"
+        || url.fragment().is_some()
+        || code.len() != 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// Redirects and links in a private canvas must stay on the gateway that
+/// issued its link, even when the page itself tries to navigate elsewhere.
+pub fn canvas_navigation(origin: &str, destination: &str) -> bool {
+    url::Url::parse(destination)
+        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin)
+}
+
+/// The HTTP page served by a design canvas on its own machine. Only the
+/// port and request target travel to the gateway, never a network address.
+pub fn canvas_page(text: &str) -> Option<(u16, String)> {
+    if loopback_url(text).as_deref() != Some(text) {
+        return None;
+    }
+    let url = url::Url::parse(text).ok()?;
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path().starts_with("//")
+    {
+        return None;
+    }
+    let port = url.port_or_known_default().filter(|port| *port != 0)?;
+    Some((port, url[url::Position::BeforePath..].to_owned()))
+}
+
 /// Whether two URLs show the same page, so one browser card serves both: the
 /// same scheme, host and port (any letter case) and the same path, query and
 /// fragment, a trailing `/` aside.
@@ -109,7 +168,61 @@ pub fn loadable_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{http_url, loadable_url, loopback_url, same_page};
+    use super::{
+        canvas_gateway_origin, canvas_page, http_url, loadable_url, loopback_url, same_page,
+    };
+
+    #[test]
+    fn canvas_gateway_only_accepts_remote_https_links() {
+        let link = |host: &str| format!("https://{host}/__gentle/open?code={}", "a".repeat(64));
+        assert_eq!(
+            canvas_gateway_origin(&link("studio.example:8444")).as_deref(),
+            Some("https://studio.example:8444")
+        );
+        for host in [
+            "localhost",
+            "local.localhost.",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "[::1]",
+            "user@studio.example",
+        ] {
+            assert!(canvas_gateway_origin(&link(host)).is_none(), "{host}");
+        }
+    }
+
+    #[test]
+    fn private_canvas_navigation_stays_on_the_gateway() {
+        let origin = "https://studio.example:8444";
+        assert!(super::canvas_navigation(
+            origin,
+            "https://studio.example:8444/tok/d/page/"
+        ));
+        for destination in [
+            "https://studio.example/",
+            "https://studio.example.evil:8444/",
+            "http://127.0.0.1:4100/",
+            "https://studio.example:8444@localhost/",
+        ] {
+            assert!(!super::canvas_navigation(origin, destination));
+        }
+    }
+
+    #[test]
+    fn canvas_page_only_forwards_the_loopback_port_and_path() {
+        assert_eq!(
+            canvas_page("http://127.0.0.1:4100/tok/d/landing/"),
+            Some((4100, "/tok/d/landing/".into()))
+        );
+        for invalid in [
+            "http://localhost:4100@elsewhere.test/tok/",
+            "http://localhost:0/tok/",
+            "http://localhost:4100//elsewhere.test/",
+        ] {
+            assert!(canvas_page(invalid).is_none());
+        }
+    }
 
     #[test]
     fn a_web_view_only_gets_urls_it_can_parse() {

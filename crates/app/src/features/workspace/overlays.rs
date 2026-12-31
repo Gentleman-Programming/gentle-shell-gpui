@@ -2371,6 +2371,21 @@ mod tests {
             name: &str,
             hello: Value,
         ) -> (Entity<Workspace>, VisualTestContext, Scratch, String) {
+            let (workspace, cx, dir, fingerprint, _) = studio_with_peer(cx, name, hello);
+            (workspace, cx, dir, fingerprint)
+        }
+
+        fn studio_with_peer(
+            cx: &mut TestAppContext,
+            name: &str,
+            hello: Value,
+        ) -> (
+            Entity<Workspace>,
+            VisualTestContext,
+            Scratch,
+            String,
+            Connection,
+        ) {
             cx.executor().allow_parking();
             let dir = Scratch(
                 std::env::temp_dir().join(format!("gentle-sign-in-{name}-{}", std::process::id())),
@@ -2384,7 +2399,7 @@ mod tests {
                 port: 1,
                 fingerprint: "SHA256:studio".into(),
             };
-            let (follower, _follower_peer) = relay_pair();
+            let (follower, follower_peer) = relay_pair();
             let at = SessionRef {
                 machine: saved.fingerprint.clone(),
                 machine_name: saved.name.clone(),
@@ -2402,7 +2417,300 @@ mod tests {
                     ws.on_open_remote_session(&OpenSession(at), window, cx)
                 });
             });
-            (workspace, cx, dir, fingerprint)
+            (workspace, cx, dir, fingerprint, follower_peer)
+        }
+
+        #[gpui_kit::test]
+        fn closing_the_remote_session_releases_its_canvas(cx: &mut TestAppContext) {
+            let (workspace, mut cx, _dir, _) =
+                studio(cx, "canvas-owner", json!({"type":"hello", "version":1}));
+            let owner = cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let owner = ws.active_session().unwrap().entity_id();
+                    let link = format!("https://host/__gentle/open?code={}", "a".repeat(64));
+                    ws.show_remote_canvas(owner, link, true, window, cx);
+                    assert!(ws.has_remote_canvas(owner, cx));
+                    ws.close_pane_now(ws.focused_pane().unwrap(), window, cx);
+                    owner
+                })
+            });
+            cx.run_until_parked();
+            assert!(!workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)));
+        }
+
+        /// The canvas action crosses the real remote session and host relay:
+        /// only the host's one-time link opens a private card, and stop closes it.
+        #[gpui_kit::test]
+        fn remote_canvas_click_uses_host_link_and_stop_closes_card(cx: &mut TestAppContext) {
+            use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+
+            let hello = json!({"type":"hello", "version":1, "host":true});
+            let (workspace, mut cx, _dir, fingerprint, initial) =
+                studio_with_peer(cx, "remote-canvas", hello.clone());
+            // Reconnect only once the tab has actually attached to the first
+            // connection. Otherwise a late initial attach races the new reader.
+            let attach = next_record(&mut cx, &initial);
+            assert_eq!(attach["type"], "attach");
+            let owner = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap().entity_id());
+            let (desktop, relay) = relay_pair();
+            cx.update(|_, cx| remote::reconnect(&fingerprint, Some(desktop), &hello, cx));
+            let incoming = relay.incoming();
+            let canvas = |running: bool| {
+                json!({
+                    "running": running, "slug": if running { Some("landing") } else { None },
+                    "connectedClients": 1, "designs": [],
+                    "url": if running { Some("http://127.0.0.1:4100/tok-secret/d/landing/") } else { None }
+                })
+            };
+            let widget = |document: Value| {
+                wire::event(
+                    "s1",
+                    json!({
+                        "type":"extension_ui_request", "id":"w", "method":"setWidget",
+                        "widgetKey":WIDGET_KEY, "widgetLines":[document.to_string()]
+                    }),
+                )
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sent_event = false;
+            let mut received = Vec::new();
+            loop {
+                // The session stream coalesces redraws on GPUI's virtual
+                // clock; real time spent on the TCP peer cannot wake them.
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+                while let Ok(message) = incoming.try_recv() {
+                    received.push(message["type"].clone());
+                    match message["type"].as_str() {
+                        Some("list") => relay
+                            .send(&wire::sessions(&[SessionInfo::named("s1", "app")]))
+                            .unwrap(),
+                        Some("attach") => relay
+                            .send(&wire::snapshot("s1", json!([]), json!({}), vec![]))
+                            .unwrap(),
+                        Some("request") => {
+                            let id = message["id"].as_str().unwrap();
+                            let data = if message["command"]["type"] == "get_commands" {
+                                json!({"commands":[{"name":"gentle:desktop", "description":"Desktop", "source":"extension"}]})
+                            } else {
+                                json!({})
+                            };
+                            relay.send(&wire::response("s1", id, json!({
+                                "type":"response", "command":"x", "success":true, "data":data
+                            }))).unwrap();
+                        }
+                        Some("desktop") => {
+                            let id = message["id"].as_str().unwrap();
+                            let request: Value =
+                                serde_json::from_str(message["payload"].as_str().unwrap()).unwrap();
+                            let data = match request["method"].as_str() {
+                                Some("capabilities") => {
+                                    json!({"schema":SCHEMA, "command":PROMPT_COMMAND,
+                                    "widget":WIDGET_KEY, "methods":["capabilities", "get_snapshot", "get_design_canvas"],
+                                    "events":["design_canvas"]})
+                                }
+                                Some("get_snapshot") => {
+                                    json!({"schema":SCHEMA, "sequence":1, "state":{}})
+                                }
+                                Some("get_design_canvas") => canvas(true),
+                                _ => json!({}),
+                            };
+                            relay
+                                .send(&wire::response(
+                                    "s1",
+                                    id,
+                                    json!({
+                                        "type":"response", "command":"prompt", "success":true,
+                                        "data":{"disposition":"handled"}
+                                    }),
+                                ))
+                                .unwrap();
+                            relay
+                                .send(&widget(json!({"schema":SCHEMA, "kind":"response",
+                                "requestId":request["requestId"], "ok":true, "data":data})))
+                                .unwrap();
+                            if request["method"] == "get_design_canvas" {
+                                let mut state = canvas(true);
+                                state["transition"] = json!("open");
+                                relay
+                                    .send(&widget(json!({"schema":SCHEMA, "kind":"event", "seq":2,
+                                    "event":"design_canvas", "data":state})))
+                                    .unwrap();
+                                sent_event = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if sent_event && cx.debug_bounds("open-chat-canvas").is_some() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "remote canvas action did not appear (sent={sent_event}, records={received:?})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(cx.debug_bounds("browser-address").is_none());
+            let button = cx.debug_bounds("open-chat-canvas").unwrap();
+            cx.update(|_, cx| crate::features::browser::external::set_test_window_on_wayland(cx));
+            cx.simulate_click(button.center(), Default::default());
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                cx.run_until_parked();
+                while let Ok(message) = incoming.try_recv() {
+                    assert_ne!(
+                        message["type"], "page_link",
+                        "Wayland must not issue a private link"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)));
+            cx.update(|_, cx| crate::features::browser::external::init(cx));
+            cx.simulate_click(button.center(), Default::default());
+            let ask = loop {
+                let message = next_record(&mut cx, &relay);
+                if message["type"] == "page_link" {
+                    break message;
+                }
+            };
+            assert_eq!(ask["port"], 4100);
+            assert_eq!(ask["path"], "/tok-secret/d/landing/");
+            assert!(ask.get("machine").is_none());
+            let mut refreshed = canvas(true);
+            refreshed["slug"] = json!("pricing");
+            refreshed["url"] = json!("http://127.0.0.1:4100/tok-secret/d/pricing/");
+            refreshed["transition"] = json!("refresh");
+            relay
+                .send(&widget(json!({"schema":SCHEMA, "kind":"event", "seq":3,
+                "event":"design_canvas", "data":refreshed})))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let latest = loop {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+                if let Ok(message) = incoming.try_recv()
+                    && message["type"] == "page_link"
+                {
+                    break message;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "refreshed page link was not requested"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(latest["port"], 4100);
+            assert_eq!(latest["path"], "/tok-secret/d/pricing/");
+            assert_ne!(latest["id"], ask["id"]);
+            let old_link = format!("https://host/__gentle/open?code={}", "a".repeat(64));
+            relay
+                .send(&json!({"type":"page_link", "id":ask["id"], "url":old_link}))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+                assert!(!workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let link = format!("https://host/__gentle/open?code={}", "b".repeat(64));
+            relay
+                .send(&json!({"type":"page_link", "id":latest["id"], "url":link}))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "canvas card did not appear");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Superseding an explicit reopen must not turn it into a passive refresh.
+            let next_link = |cx: &mut VisualTestContext| loop {
+                let message = next_record(cx, &relay);
+                if message["type"] == "page_link" {
+                    break message;
+                }
+            };
+            let answer = |request: &Value, digit: &str| {
+                let url = format!("https://host/__gentle/open?code={}", digit.repeat(64));
+                relay
+                    .send(&json!({"type":"page_link","id":request["id"],"url":url}))
+                    .unwrap();
+            };
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.hide_only_card(window, cx)));
+            cx.run_until_parked();
+            assert!(!workspace.read_with(&cx, |ws, _| ws.only_card_shown()));
+            let button = cx.debug_bounds("open-chat-canvas").unwrap();
+            cx.simulate_click(button.center(), Default::default());
+            let reopen = next_link(&mut cx);
+            relay
+                .send(&widget(json!({"schema":SCHEMA, "kind":"event", "seq":4,
+                "event":"design_canvas", "data":refreshed})))
+                .unwrap();
+            let replacement = next_link(&mut cx);
+            assert_ne!(replacement["id"], reopen["id"]);
+            answer(&reopen, "c");
+            answer(&replacement, "d");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !workspace.read_with(&cx, |ws, _| ws.only_card_shown()) {
+                cx.run_until_parked();
+                assert!(
+                    Instant::now() < deadline,
+                    "refresh lost the explicit reopen"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // Closing the card wins over an outstanding reopen.
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.hide_only_card(window, cx)));
+            cx.run_until_parked();
+            let button = cx.debug_bounds("open-chat-canvas").unwrap();
+            cx.simulate_click(button.center(), Default::default());
+            let cancelled = next_link(&mut cx);
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.close_remote_canvas(owner, window, cx))
+            });
+            answer(&cancelled, "e");
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                cx.run_until_parked();
+                assert!(!workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let button = cx.debug_bounds("open-chat-canvas").unwrap();
+            cx.simulate_click(button.center(), Default::default());
+            answer(&next_link(&mut cx), "f");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)) {
+                cx.run_until_parked();
+                assert!(
+                    Instant::now() < deadline,
+                    "fresh click did not recreate the card"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut stopped = canvas(false);
+            stopped["transition"] = json!("stop");
+            relay
+                .send(&widget(json!({"schema":SCHEMA, "kind":"event", "seq":5,
+                "event":"design_canvas", "data":stopped})))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if !workspace.read_with(&cx, |ws, cx| ws.has_remote_canvas(owner, cx)) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "stopped canvas card remained open"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         /// The Sign in screen shown, when it is.

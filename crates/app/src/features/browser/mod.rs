@@ -125,6 +125,7 @@ type Escapes = async_channel::Sender<()>;
 
 /// What a page tells its browser card, when the card listens.
 struct Relays {
+    canvas_origin: Option<String>,
     popups: Option<Popups>,
     escapes: Option<Escapes>,
 }
@@ -208,6 +209,11 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 /// denies them), and Esc the page didn't use. Any page could post that
 /// message itself; all it can do is restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
+    let builder = match relays.canvas_origin {
+        Some(origin) => builder
+            .with_navigation_handler(move |url| gentle_core::web::canvas_navigation(&origin, &url)),
+        None => builder,
+    };
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -584,6 +590,7 @@ struct AddressField {
 
 pub struct BrowserPanel {
     url: String,
+    remote_owner: Option<EntityId>,
     address_field: Option<AddressField>,
     /// The header's address, while the user types another one over it.
     editing: Option<AddressField>,
@@ -710,6 +717,7 @@ impl BrowserPanel {
         });
         Self {
             url,
+            remote_owner: None,
             label,
             name: None,
             driven: false,
@@ -736,6 +744,33 @@ impl BrowserPanel {
             _escapes: escaped,
             _popups: popped,
         }
+    }
+
+    /// A remote canvas never exposes its one-time link as a browser address.
+    pub(crate) fn remote_canvas(owner: EntityId, link: String, cx: &mut Context<Self>) -> Self {
+        let label = language::text(cx, "workspace.browser.design_canvas");
+        let mut panel = Self::new("about:blank".into(), Some(label), cx);
+        panel.remote_owner = Some(owner);
+        panel.refresh_remote_canvas(link, false, cx);
+        panel
+    }
+
+    pub(crate) fn remote_owner(&self) -> Option<EntityId> {
+        self.remote_owner
+    }
+
+    pub(crate) fn refresh_remote_canvas(
+        &mut self,
+        link: String,
+        hidden: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let surface = cx.new(|cx| self.surface.read(cx).private_canvas(link));
+        if hidden {
+            surface.update(cx, |surface, cx| surface.hide(cx));
+        }
+        self.surface = surface;
+        cx.notify();
     }
 
     /// A user-requested card starts beside the chat, independently of the
@@ -960,7 +995,11 @@ impl BrowserPanel {
     /// Turn the header's address into a field holding the whole URL,
     /// selected, to copy it or type another page over it.
     fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.driven || self.address_field.is_some() || self.editing.is_some() {
+        if self.remote_owner.is_some()
+            || self.driven
+            || self.address_field.is_some()
+            || self.editing.is_some()
+        {
             return;
         }
         let url = self.url.clone();
@@ -1017,7 +1056,7 @@ impl BrowserPanel {
     /// Follow the page's own navigation (an agent's link), for the header
     /// and for a view built later (a parked page started again).
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
-        if self.url != url {
+        if self.remote_owner.is_none() && self.url != url {
             self.surface
                 .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
@@ -1028,7 +1067,7 @@ impl BrowserPanel {
     /// Load what the page opened in a new window in its place; the header
     /// (and what Copy copies) follows it, unless the page can't load.
     fn follow_popup(&mut self, url: String, cx: &mut Context<Self>) {
-        if gentle_core::web::loadable_url(&url).is_none() {
+        if self.remote_owner.is_some() || gentle_core::web::loadable_url(&url).is_none() {
             return;
         }
         self.surface
@@ -1045,13 +1084,13 @@ impl BrowserPanel {
     /// Whether the card is showing Gentle Design's canvas (so a canvas
     /// `Stopped` notice may close it) rather than a generic web app.
     pub fn is_design(&self) -> bool {
-        self.label.is_some()
+        self.label.is_some() && self.remote_owner.is_none()
     }
 
     /// Show `url`, or reload when it is already showing (the canvas was
     /// refreshed). A URL the page can't load leaves the card as it was.
     pub fn navigate(&mut self, url: String, label: Option<String>, cx: &mut Context<Self>) {
-        if gentle_core::web::loadable_url(&url).is_none() {
+        if self.remote_owner.is_some() || gentle_core::web::loadable_url(&url).is_none() {
             return;
         }
         self.surface
@@ -1281,7 +1320,7 @@ impl BrowserPanel {
             .to_string();
         let url = self.url.clone();
         let copied_url = self.url.clone();
-        let editable = !self.driven && self.address_field.is_none();
+        let editable = self.remote_owner.is_none() && !self.driven && self.address_field.is_none();
         let maximized = self.card.maximized();
         let zoomed = maximized || self.pane_zoomed;
         let id = cx.entity_id().as_u64();
@@ -1431,7 +1470,7 @@ impl BrowserPanel {
                     .child(
                         ActionButton::new("browser-profile")
                             .aria_expanded(self.choosing.is_some())
-                            .disabled(self.address_field.is_some())
+                            .disabled(self.address_field.is_some() || self.remote_owner.is_some())
                             .secondary()
                             .xsmall()
                             .icon(Icon::new(IconName::User))
@@ -1450,7 +1489,7 @@ impl BrowserPanel {
                     )
                     .child(
                         ActionButton::new("browser-reload")
-                            .disabled(self.address_field.is_some())
+                            .disabled(self.address_field.is_some() || self.remote_owner.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::RotateCw))
@@ -1461,7 +1500,7 @@ impl BrowserPanel {
                     )
                     .child(
                         ActionButton::new("browser-copy-url")
-                            .disabled(self.address_field.is_some())
+                            .disabled(self.address_field.is_some() || self.remote_owner.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Copy))
@@ -1474,7 +1513,7 @@ impl BrowserPanel {
                     )
                     .child(
                         ActionButton::new("browser-clear-data")
-                            .disabled(self.address_field.is_some())
+                            .disabled(self.address_field.is_some() || self.remote_owner.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Trash))
@@ -1490,7 +1529,7 @@ impl BrowserPanel {
                     )
                     .child(
                         ActionButton::new("browser-external")
-                            .disabled(self.address_field.is_some())
+                            .disabled(self.address_field.is_some() || self.remote_owner.is_some())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUpRight))
@@ -2064,6 +2103,21 @@ mod tests {
                 assert_eq!(cx.opened_url().as_deref(), Some(url));
             }
         }
+    }
+
+    #[gpui::test]
+    fn remote_canvas_failure_never_offers_external_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (_, cx) = cx.add_window_view(|_, _| {
+            super::WebSurface::new(String::new(), None)
+                .private_canvas("https://example.com/__gentle/open?code=secret".into())
+        });
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(320.), gpui_kit::px(400.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("page-failure").is_some());
+        assert!(cx.debug_bounds("page-failure-open").is_none());
+        assert_eq!(cx.opened_url(), None);
     }
 
     /// The reason a page can't show follows the interface language, though

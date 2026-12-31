@@ -686,6 +686,139 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn canvas_link_matches_host_reply_and_rejects_bad_urls(cx: &mut TestAppContext) {
+        let code = "a".repeat(64);
+        let good = format!("https://host/__gentle/open?code={code}");
+        let scratch = Scratch::new("canvas-link");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        cx.update(|cx| cx.global_mut::<Remote>().machines.host = Some(home.fingerprint.clone()));
+        let reply = cx
+            .update(|cx| super::super::super::canvas_link(&home.fingerprint, 5173, "/docs", cx))
+            .unwrap();
+        let ask = sent(&requests, "page_link").unwrap();
+        assert_eq!(ask["port"], 5173);
+        assert_eq!(ask["path"], "/docs");
+        assert!(ask.get("machine").is_none());
+        answer(
+            &home,
+            json!({"type":"page_link", "id":"wrong", "url":good}),
+            cx,
+        );
+        assert!(reply.try_recv().is_err());
+        answer(
+            &home,
+            json!({"type":"page_link", "id":ask["id"], "url":good}),
+            cx,
+        );
+        assert_eq!(reply.try_recv().unwrap().unwrap(), good);
+        let reply = cx
+            .update(|cx| super::super::super::canvas_link(&home.fingerprint, 5173, "/", cx))
+            .unwrap();
+        let ask = sent(&requests, "page_link").unwrap();
+        answer(
+            &home,
+            json!({"type":"page_link", "id":ask["id"], "url":"https://host/not-gateway?code=secret"}),
+            cx,
+        );
+        assert!(reply.try_recv().unwrap().is_err());
+        let reply = cx
+            .update(|cx| super::super::super::canvas_link(&home.fingerprint, 5173, "/", cx))
+            .unwrap();
+        let ask = sent(&requests, "page_link").unwrap();
+        answer(
+            &home,
+            json!({"type":"page_link", "id":ask["id"], "url":format!("https://bad_host/__gentle/open?code={code}")}),
+            cx,
+        );
+        assert!(reply.try_recv().unwrap().is_err());
+        let reply = cx
+            .update(|cx| super::super::super::canvas_link(&home.fingerprint, 5173, "/", cx))
+            .unwrap();
+        let ask = sent(&requests, "page_link").unwrap();
+        cx.update(|cx| cx.global_mut::<Remote>().machines.host = Some("changed".into()));
+        answer(
+            &home,
+            json!({"type":"page_link", "id":ask["id"], "url":good}),
+            cx,
+        );
+        assert_eq!(
+            reply.try_recv().unwrap().unwrap_err(),
+            super::super::super::CanvasLinkError::HostChanged
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_silent_canvas_host_does_not_leave_the_user_waiting(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("canvas-silent");
+        start(&scratch, cx);
+        let (home, requests) = server("home", "linux", cx);
+        cx.update(|cx| cx.global_mut::<Remote>().machines.host = Some(home.fingerprint.clone()));
+        let reply = cx
+            .update(|cx| super::super::super::canvas_link(&home.fingerprint, 4100, "/", cx))
+            .unwrap();
+        let ask = sent(&requests, "page_link").unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(90));
+        cx.run_until_parked();
+        assert!(reply.is_closed());
+        answer(
+            &home,
+            json!({"type":"page_link","id":ask["id"],"url":"https://host/"}),
+            cx,
+        );
+        assert!(reply.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn canvas_link_routes_only_listed_machines_and_current_capabilities(cx: &mut TestAppContext) {
+        use super::super::super::CanvasLinkError as Error;
+        let scratch = Scratch::new("canvas-routing");
+        start(&scratch, cx);
+        let (home, _) = server("home", "linux", cx);
+        let (far, _) = server("far", "linux", cx);
+        let ask = |target: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| super::super::super::canvas_link(target, 3000, "/", cx))
+        };
+        assert_eq!(ask(&home.fingerprint, cx).unwrap_err(), Error::NoHost);
+        cx.update(|cx| cx.global_mut::<Remote>().machines.host = Some(home.fingerprint.clone()));
+        assert_eq!(ask("this", cx).unwrap_err(), Error::UnknownMachine);
+        assert_eq!(
+            ask(remote_machines::THIS_MACHINE, cx).unwrap_err(),
+            Error::UnknownMachine
+        );
+        assert_eq!(ask("missing", cx).unwrap_err(), Error::UnknownMachine);
+        assert_eq!(ask(&far.fingerprint, cx).unwrap_err(), Error::Unsupported);
+        let (connection, requests) = recorded();
+        let hello = json!({"type":"hello", "version":1, "linkMachines":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                &home.fingerprint,
+                Some(connection),
+                &hello,
+                cx,
+            )
+        });
+        let reply = ask(&far.fingerprint, cx).unwrap();
+        let request = sent(&requests, "page_link").unwrap();
+        assert_eq!(request["machine"], far.fingerprint);
+        answer(
+            &home,
+            json!({"type":"error", "id":request["id"], "reason":"out-of-reach", "message":"secret"}),
+            cx,
+        );
+        assert_eq!(reply.try_recv().unwrap().unwrap_err(), Error::OutOfReach);
+        let reply = ask(&far.fingerprint, cx).unwrap();
+        sent(&requests, "page_link").unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(&home.fingerprint, None, &hello, cx)
+        });
+        assert!(reply.is_closed());
+        assert_eq!(ask(&home.fingerprint, cx).unwrap_err(), Error::Disconnected);
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_preserves_legacy_promotion_and_transfer(cx: &mut TestAppContext) {
         let scratch = Scratch::new("machines-make-host");
         start(&scratch, cx);
