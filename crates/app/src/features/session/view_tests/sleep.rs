@@ -415,6 +415,36 @@ fn a_mode_chosen_behind_another_request_goes_next(cx: &mut TestAppContext) {
     assert!(!said.contains("permission mode"), "{said}");
 }
 
+/// The agent is replaced (another one's model was chosen) while a mode waits:
+/// it isn't the new one's, and the tab says that it wasn't applied.
+#[gpui_kit::test]
+fn a_mode_that_waits_as_the_agent_is_replaced_is_told(cx: &mut TestAppContext) {
+    use gentle_core::gentle_state::PermissionMode;
+
+    for snapshot in [true, false] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        view.update_in(cx, |view, window, cx| {
+            let _ = view.config_get(ConfigStore::Models, cx);
+            view.choose_mode(PermissionMode::Normal, window, cx);
+        });
+        played.settle(&view, cx);
+        match snapshot {
+            true => session_attached(&played),
+            false => {
+                let replaced = json!({"type": pi_rpc::remote::AGENT_REPLACED});
+                played.session.deliver(&wire::event(SESSION, replaced));
+            }
+        }
+        played.settle_answering(&view, cx, true);
+        let said = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
+        let told = "try the permission change again in a moment";
+        assert_eq!(said.matches(told).count(), 1, "{snapshot}: {said}");
+        let asked = played.desktop();
+        let asked = asked.iter().map(|asked| &asked["method"]);
+        assert!(!asked.clone().any(|method| method == "set_permission_mode"));
+    }
+}
+
 #[gpui_kit::test]
 fn hibernation_wake_disconnect_adds_no_error_notice(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;

@@ -2426,15 +2426,22 @@ pub(in crate::features::session) mod desktop {
 
             /// The backend was replaced or exited: nothing it said or numbered
             /// applies. Request ids keep advancing, so a late answer can never
-            /// match a new request.
-            pub(in crate::features::session) fn reset(&mut self, session: &mut DesktopSession) {
+            /// match a new request. A mode that waited is reported: it was
+            /// never sent.
+            pub(in crate::features::session) fn reset(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
                 session.reset();
                 self.capabilities = None;
                 self.confirmed = Confirmed::default();
                 self.requested = None;
-                self.waiting = None;
                 self.generation += 1;
                 self.seeded = false;
+                Applied {
+                    report: self.waiting.take().map(|_| Report::NotReady),
+                    ..Applied::default()
+                }
             }
 
             /// Whether the peer offers `method`. Without capabilities nothing
@@ -5913,7 +5920,8 @@ mod tests {
         // One that waits is for the agent it was chosen in.
         let _ = session.issue(DesktopMethod::GetSnapshot);
         choose(&mut permission, &mut session, PermissionMode::SuperYolo);
-        permission.reset(&mut session);
+        let dropped = permission.reset(&mut session);
+        assert_eq!(dropped.report, Some(PermissionReport::NotReady));
         permission.set_capabilities(permission_capabilities(&["set_permission_mode"], &[]));
         assert!(permission.resume(&mut session).sends.is_empty());
     }
