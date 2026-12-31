@@ -6735,7 +6735,8 @@ export function botsOverview(root, texts) {
               !list.assignments.every((item) => queuedFor(item, bot.id))) throw new Error();
           const last = list.assignments.at(-1);
           // The list doesn't wait for a start: read again when one sent here ends.
-          const starting = last && starts.get(JSON.stringify([machine.id, bot.id, last.id]));
+          const start = last && JSON.stringify([machine.id, bot.id, last.id]);
+          const starting = starts.get(start) ?? startingBots.get(start);
           if (starting) starting.then(() => { if (current()) read(machine); });
           return { ...bot, last, run: last && list.runs?.[last.id] };
         } catch {
