@@ -266,6 +266,12 @@ impl OnboardingView {
         self.install_all(cx);
     }
 
+    /// Every later look finds what `probe` returns, not this computer.
+    #[cfg(test)]
+    pub(crate) fn fake_looks(&mut self, probe: impl Fn() -> Probe + Send + Sync + 'static) {
+        self.test_probe = Some(Arc::new(probe));
+    }
+
     /// Look at the machine again.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
