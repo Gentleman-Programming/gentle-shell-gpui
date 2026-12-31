@@ -3175,6 +3175,11 @@ mod tests {
             "nothing of the old expansion and selection carries over: {:?}",
             view.read_with(cx, |view, _| (view.expanded.clone(), view.selected))
         );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected),
+            None,
+            "nothing stays selected across databases"
+        );
         clean_other();
         clean_first();
     }

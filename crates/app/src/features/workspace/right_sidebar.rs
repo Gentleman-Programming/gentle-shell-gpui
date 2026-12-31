@@ -2336,8 +2336,8 @@ mod projects_dock_tests {
     #[gpui_kit::test]
     fn dragging_the_dialog_s_resize_grip_in_the_workspace_resizes_it(cx: &mut TestAppContext) {
         use gpui_kit::{Modifiers, MouseButton, point, px};
-        let dir = scratch("grip");
-        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
         open_notes(fixture.backend, &mut cx);
         let before = settled(&mut cx, "projects-notes-panel")
             .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
@@ -2381,8 +2381,8 @@ mod projects_dock_tests {
     #[gpui_kit::test]
     fn a_reopened_dialog_opens_at_the_default_size_and_place(cx: &mut TestAppContext) {
         use gpui_kit::{Modifiers, MouseButton, point, px};
-        let dir = scratch("default");
-        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
         open_notes(fixture.backend, &mut cx);
         let first = settled(&mut cx, "projects-notes-panel")
             .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
@@ -2583,8 +2583,8 @@ mod projects_dock_tests {
     /// the list it was opened on, which the next workspace doesn't have.
     #[gpui_kit::test]
     fn switching_workspaces_closes_the_notes_dialog(cx: &mut TestAppContext) {
-        let dir = scratch("switch");
-        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
         open_notes(fixture.backend, &mut cx);
         assert!(notes_open(&fixture.workspace, &mut cx));
         cx.update(|_, cx| {
@@ -2611,8 +2611,8 @@ mod projects_dock_tests {
     /// centred in it, as the workspace's modal (S4).
     #[gpui_kit::test]
     fn the_notes_dialog_opens_centred_over_the_whole_window(cx: &mut TestAppContext) {
-        let dir = scratch("centred");
-        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
         let selector: &'static str =
             Box::leak(format!("projects-notes-chip-{}", fixture.backend).into_boxed_str());
         assert!(drawn(&mut cx, "projects-notes").is_none(), "closed before");
@@ -2664,7 +2664,6 @@ mod projects_dock_tests {
                 && panel.bottom() <= window.height,
             "the panel {panel:?} sits inside the window {window:?}"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Save stores the note's text and closes the dialog; reopening shows
