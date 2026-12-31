@@ -688,9 +688,19 @@ impl GenUi {
         }
         match self.render_home(ix, &title, cx) {
             Some(live) => live,
-            None if self.repeated.contains(&ix) => div().into_any_element(),
+            None if self.hides(ix, item) => div().into_any_element(),
             None => view::superseded_row(&title, snapshot.map_or(0, |s| s.version), false, cx),
         }
+    }
+
+    /// Whether item `ix` is an older version that shows nothing: the first
+    /// one already says that the surface is below.
+    pub fn hides(&self, ix: usize, item: &Item) -> bool {
+        let done = ToolStatus::Done;
+        matches!(item, Item::Tool { status, .. } if *status == done)
+            && self.repeated.contains(&ix)
+            && !self.homes.contains_key(&ix)
+            && !self.closed.contains(&ix)
     }
 
     /// The live surface whose card is drawn at item `ix`, or where it went
