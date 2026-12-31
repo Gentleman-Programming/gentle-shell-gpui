@@ -2067,6 +2067,11 @@ mod projects_dock_tests {
     /// written under the OS temp directory and shown by that path.
     #[gpui_kit::test]
     fn an_image_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
         cx.update(|window, cx| {
@@ -2113,6 +2118,11 @@ mod projects_dock_tests {
     /// name, with its text.
     #[gpui_kit::test]
     fn a_file_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         const TEXT: &[u8] = b"one\ntwo\n";
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
         cx.update(|window, cx| {
@@ -2762,6 +2772,11 @@ mod projects_dock_tests {
     /// pane, as the pane's own event does.
     #[gpui_kit::test]
     fn an_image_asked_by_the_dialog_reaches_the_workspace(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A real PNG: the dialog decodes what it pastes, so a bare header
         // would be skipped.
         let mut cursor = std::io::Cursor::new(Vec::new());
