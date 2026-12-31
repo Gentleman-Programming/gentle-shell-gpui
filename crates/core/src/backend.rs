@@ -340,10 +340,7 @@ const LOGIN_SHELL: &str = r#"s="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "
 /// An rc file that auto-attaches to the terminal (tmux, zellij or herdr),
 /// whether it finds it through `/dev/tty` or `[ -t 0 ]`, would never answer.
 pub fn path_probe() -> Vec<String> {
-    let vars = format!(
-        r#"for v in {}; do if x=$(printenv "$v"); then printf "{VAR_START}%s=%s{VAR_END}" "$v" "$x"; fi; done"#,
-        LOGIN_VARS.join(" ")
-    );
+    let vars = login_vars_script();
     let shell = format!(
         r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"; /bin/sh -c "$GENTLE_LOGIN_VARS"' </dev/null"#
     );
@@ -351,6 +348,15 @@ pub fn path_probe() -> Vec<String> {
         "{LOGIN_SHELL}; export GENTLE_LOGIN_VARS='{vars}'; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
     );
     vec!["sh".to_string(), "-c".to_string(), script]
+}
+
+/// The `sh` script that prints the exported [`LOGIN_VARS`] for
+/// [`parse_login_vars`]. It holds no single quote.
+pub fn login_vars_script() -> String {
+    format!(
+        r#"for v in {}; do if x=$(printenv "$v"); then printf "{VAR_START}%s=%s{VAR_END}" "$v" "$x"; fi; done"#,
+        LOGIN_VARS.join(" ")
+    )
 }
 
 /// Whether `path`, as WSL prints it, is a Windows file reached through its
@@ -385,7 +391,7 @@ pub fn parse_path_probe(out: &str) -> Option<String> {
     })
 }
 
-/// The [`LOGIN_VARS`] [`path_probe`] printed that have a value. A proxy's
+/// The [`LOGIN_VARS`] [`login_vars_script`] printed that have a value. A proxy's
 /// may hold a password: never log them.
 pub fn parse_login_vars(out: &str) -> Vec<(&'static str, String)> {
     out.split(VAR_START)

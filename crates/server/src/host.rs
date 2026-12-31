@@ -4693,6 +4693,15 @@ impl Server {
         Self::apply_agent_env(&mut spec.env, launch, running_in_wsl(), |key| {
             std::env::var_os(key)
         });
+        // What this server's own environment sets, in either case, stays.
+        spec.env.extend(
+            pi_rpc::login_vars()
+                .into_iter()
+                .filter(|(name, _)| {
+                    !std::env::vars_os().any(|(own, _)| own.eq_ignore_ascii_case(name))
+                })
+                .map(|(name, value)| (name.into(), value.into())),
+        );
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -5918,6 +5927,17 @@ fn running_in_wsl() -> bool {
                 .join(name)
                 .exists()
         })
+}
+
+/// In WSL, start agents with the proxy and certificate variables the user's
+/// login shell exports, as the app does for one it starts in a distro
+/// ([`gentle_core::backend::LOGIN_VARS`]): systemd starts this server without
+/// them. What `run` does before serving; elsewhere nothing changes.
+pub fn use_login_vars_in_wsl() {
+    if running_in_wsl() {
+        use gentle_core::backend::{login_vars_script, parse_login_vars};
+        pi_rpc::read_login_vars(login_vars_script(), parse_login_vars);
+    }
 }
 
 #[cfg(test)]
