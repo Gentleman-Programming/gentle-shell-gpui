@@ -368,7 +368,7 @@ pub fn remote_home(choice: &Backend) -> Option<String> {
 /// folder (`install -l`, `upgrade`): [`pi_rpc::LaunchSpec::launcher_command`]
 /// runs them. Blocking, like [`launch_spec`].
 pub fn shell_spec(cwd: &Path) -> Result<pi_rpc::LaunchSpec> {
-    launch_spec(&for_tab(cwd), cwd, &[], &[])
+    commands_spec(&for_tab(cwd), cwd, may_have_wsl_distros)
 }
 
 /// `gentle-shell` where new agent tabs run, for commands about the
@@ -380,8 +380,25 @@ pub fn home_shell_spec() -> Result<pi_rpc::LaunchSpec> {
         Backend::Local => {
             pi_rpc::resolve_backend(&dirs::home_dir().unwrap_or_else(std::env::temp_dir))
         }
-        choice => launch_spec(&choice, Path::new("/"), &[], &[]),
+        choice => commands_spec(&choice, Path::new("/"), may_have_wsl_distros),
     }
+}
+
+/// [`launch_spec`] for `gentle-shell`'s own commands, which screens run
+/// without being asked to (`--version`): an error in WSL when
+/// `may_have_distros` says there is none, so they don't start `wsl.exe`.
+fn commands_spec(
+    choice: &Backend,
+    cwd: &Path,
+    may_have_distros: impl FnOnce() -> bool,
+) -> Result<pi_rpc::LaunchSpec> {
+    if matches!(choice, Backend::Wsl { .. }) && !may_have_distros() {
+        return Err(anyhow!(
+            "{} isn't available: WSL has no distros.",
+            choice.label()
+        ));
+    }
+    launch_spec(choice, cwd, &[], &[])
 }
 
 /// A folder work runs in: one on this computer, run where its agents run
@@ -743,7 +760,7 @@ pub fn installed_shell_version(choice: &Backend, cwd: &Path) -> Option<String> {
             SHELLS.forget_one(choice);
         }
     }
-    let spec = launch_spec(choice, cwd, &[], &[]).ok()?;
+    let spec = commands_spec(choice, cwd, may_have_wsl_distros).ok()?;
     shell_version(choice, &spec)
 }
 
@@ -781,6 +798,9 @@ fn login_path(choice: &Backend) -> Option<String> {
 /// Run `argv` on `choice` from its root folder, within [`PROBE_TIMEOUT`]:
 /// whether it succeeded, and its output.
 fn run_in(choice: &Backend, argv: &[String]) -> Option<(bool, String)> {
+    if matches!(choice, Backend::Wsl { .. }) && !may_have_wsl_distros() {
+        return None;
+    }
     let mut launch = choice.launch("/")?;
     launch.extend(argv.iter().cloned());
     let (program, args) = launch.split_first()?;
@@ -810,7 +830,7 @@ pub fn has_gentle_shell(choice: &Backend) -> bool {
 /// This computer's WSL distros (`wsl.exe --list --verbose`); empty without
 /// WSL, and anywhere but Windows.
 pub fn wsl_distros() -> Vec<Distro> {
-    if !cfg!(windows) {
+    if !cfg!(windows) || !may_have_wsl_distros() {
         return Vec::new();
     }
     let mut command = pi_rpc::command("wsl.exe");
@@ -824,6 +844,37 @@ pub fn wsl_distros() -> Vec<Distro> {
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| backend::parse_distros(&out))
         .unwrap_or_default()
+}
+
+/// Whether `wsl.exe` may find a distro, asked before listing or probing them
+/// (not before starting work in a chosen one): without WSL it is a stub that
+/// opens WSL's installer. A yes is kept once a distro is seen, or in doubt
+/// after waiting `LIMIT` for `reg.exe`, so a hung one isn't waited for again.
+fn may_have_wsl_distros() -> bool {
+    const LIMIT: Duration = Duration::from_secs(5);
+    static MAY: AtomicBool = AtomicBool::new(false);
+    if !cfg!(windows) || MAY.load(Ordering::Relaxed) {
+        return true;
+    }
+    // From `System32`, as `pi-rpc` runs it to read PATH.
+    let reg = std::env::var_os("SystemRoot").map_or_else(
+        || PathBuf::from("reg.exe"),
+        |root| PathBuf::from(root).join("System32").join("reg.exe"),
+    );
+    let asked = Instant::now();
+    let found = backend::has_distros(|key| {
+        let mut command = pi_rpc::command(&reg);
+        command.args(["query", key]);
+        command.stdin(std::process::Stdio::null());
+        command.stderr(std::process::Stdio::null());
+        let (ok, out) = pi_rpc::output_within(&mut command, LIMIT)?;
+        ok.then_some(out)
+    });
+    // Only a yes is written: another thread may have just found one.
+    if found.unwrap_or(asked.elapsed() >= LIMIT) {
+        MAY.store(true, Ordering::Relaxed);
+    }
+    found != Some(false)
 }
 
 /// A per-backend cache of a probe asked once ([`login_path`], [`own_shell`]).
@@ -987,6 +1038,24 @@ mod tests {
             homes_there(&command, None, Some("/home/ana/.pi/agent")).map(|homes| homes.agent),
             Some("/home/ana/.pi/agent".into())
         );
+    }
+
+    #[test]
+    fn commands_are_not_run_in_wsl_without_a_distro() {
+        let root = Path::new("/");
+        let wsl = Backend::Wsl {
+            distro: "commands-spec-test".into(),
+        };
+        let error = commands_spec(&wsl, root, || false).map(|_| ()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{} isn't available: WSL has no distros.", wsl.label())
+        );
+        let command = Backend::Command {
+            prefix: vec!["commands-spec-test".into()],
+        };
+        let spec = commands_spec(&command, root, || panic!("only WSL is asked about"));
+        assert_eq!(spec.unwrap().program, Path::new("commands-spec-test"));
     }
 
     #[test]
