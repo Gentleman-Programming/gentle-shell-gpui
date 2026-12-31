@@ -399,6 +399,26 @@ fn another_model_keeps_the_effort_the_user_chose() {
 }
 
 #[test]
+fn an_effort_for_a_model_without_them_is_said() {
+    let folder = with_agy();
+    let notes = |effort: &str| {
+        let mut pi = folder.start_with(&["--model", "solo", "--effort", effort]);
+        pi.get(json!({"type": "get_available_models"}));
+        let shown = pi.all("extension_ui_request").into_iter();
+        let shown = shown.filter(|it| it["method"] == "notify");
+        shown
+            .map(|it| (it["notifyType"].clone(), it["message"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let said = (json!("warning"), json!("The solo has no high effort"));
+    assert_eq!(notes("high"), [said]);
+    // It is what the model has.
+    assert_eq!(notes("off"), []);
+    let set = folder.sent("session/set_config_option");
+    assert!(set.iter().all(|it| it["configId"] != "thought_level"));
+}
+
+#[test]
 fn the_permission_mode_changes_live() {
     let folder = with_agy();
     folder.script(

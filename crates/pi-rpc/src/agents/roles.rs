@@ -48,8 +48,9 @@ impl Role {
         self.has(&["edit", "write"])
     }
 
-    pub fn runs_commands(&self) -> bool {
-        self.has(&["bash", "bash_background", "powershell"])
+    /// It has both.
+    pub fn edits_and_writes(&self) -> bool {
+        self.has(&["edit"]) && self.has(&["write"])
     }
 
     fn has(&self, any: &[&str]) -> bool {

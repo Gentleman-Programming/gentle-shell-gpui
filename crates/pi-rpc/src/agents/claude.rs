@@ -131,8 +131,8 @@ impl Claude {
         }
     }
 
-    /// Whether it answers by itself for a role in `super-yolo`: claude would
-    /// give it every tool of its MCP servers there, so it runs where it asks.
+    /// Whether a role in `super-yolo` runs where claude asks, for us to answer:
+    /// it would give it every tool of its MCP servers there.
     fn answers_itself(&self) -> bool {
         self.options.is_super_yolo_role() && roles::has_some_mcp(&self.options.role_tools)
     }
@@ -267,16 +267,18 @@ impl Claude {
             allow(link, id, &input, &[]);
             return;
         }
-        if !self.options.allows(name, tool) {
+        let memory = tool.strip_prefix("mcp__");
+        let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
+        if !self.options.allows(name, tool, memory.is_some()) {
             deny(link, id, "Your role doesn't have this tool.");
             return;
         }
-        if self.answers_itself() {
+        // Also where it runs without asking: a rule of the project's, what
+        // claude guards or a policy can make it ask.
+        if self.options.is_super_yolo_role() {
             allow(link, id, &input, &[]);
             return;
         }
-        let memory = tool.strip_prefix("mcp__");
-        let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
         // `--strict-mcp-config`: no other server can have that name.
         if self.options.mcp_config.is_some() && memory.is_some_and(|tool| is_memory(tool, &input)) {
             allow(link, id, &input, &[]);

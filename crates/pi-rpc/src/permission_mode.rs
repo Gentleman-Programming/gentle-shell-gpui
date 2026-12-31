@@ -25,7 +25,9 @@ pub fn save_default_mode(config: &Path, mode: PermissionMode) -> std::io::Result
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(&temp, &target)
+    std::fs::rename(&temp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 /// The user's default, as Gentle Shell reads it: none in a file that isn't

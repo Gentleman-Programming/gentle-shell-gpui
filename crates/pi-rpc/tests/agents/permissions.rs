@@ -133,6 +133,19 @@ fn a_default_mode_that_cannot_be_saved_still_changes_the_session() {
     assert_eq!(mode["data"]["mode"], "yolo");
 }
 
+#[test]
+fn a_default_mode_that_cannot_be_saved_leaves_no_file_behind() {
+    let folder = with_agy();
+    let config = folder.dir.join("gentle-ai");
+    // A folder where its file would be.
+    std::fs::create_dir_all(config.join("permission-mode.json")).unwrap();
+    let mode = gentle_core::gentle_state::PermissionMode::Yolo;
+    assert!(pi_rpc::save_default_mode(&config, mode).is_err());
+    let left = std::fs::read_dir(&config).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["permission-mode.json"]);
+}
+
 /// Gentle Shell takes such a file for none too.
 #[test]
 fn a_default_mode_that_cannot_be_read_is_normal() {

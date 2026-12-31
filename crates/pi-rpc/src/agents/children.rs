@@ -1101,11 +1101,12 @@ fn starting_mode<'a>(role: &Role, mode: &'a str) -> &'a str {
         // Its control doesn't work in one that another program started, so the
         // extension asks for all but the changes in the folder.
         "auto" if matches!(role.runner, Runner::GentleShell) => "yolo",
-        // It can't be kept from its tools that edit, which wouldn't ask.
-        "auto" | "yolo" if is_agy && !role.writes() => "normal",
-        // Nor would its commands.
-        "auto" if is_agy && !role.runs_commands() => "yolo",
-        // Nor the other tools of the MCP servers it has.
+        // It can't be kept from either of its tools that change files, which
+        // wouldn't ask.
+        "auto" | "yolo" if is_agy && !role.edits_and_writes() => "normal",
+        // Nor from any other, those of the servers it finds by itself too.
+        "auto" if is_agy && role.tools.is_some() => "yolo",
+        // Nor from the other tools of the MCP servers it has.
         "auto" if is_claude && roles::has_some_mcp(&role.tools) => "yolo",
         mode => mode,
     }

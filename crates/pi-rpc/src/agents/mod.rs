@@ -191,8 +191,8 @@ impl Options {
     }
 
     /// Whether its role may use the tool that Pi names `name` and the agent
-    /// `raw`.
-    fn allows(&self, name: &str, raw: &str) -> bool {
+    /// `raw`; `is_engrams`: it is of the user's memory, by its server.
+    fn allows(&self, name: &str, raw: &str, is_engrams: bool) -> bool {
         let Some(tools) = &self.role_tools else {
             // An agent that `run_agent` started starts no other.
             return self.role_prompt.is_none() || name != tools::RUN;
@@ -206,7 +206,8 @@ impl Options {
                 let rest = raw.strip_prefix(given);
                 rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
             }
-            tool => tool == name && (!of_server || tool.starts_with("mem_")),
+            tool if tool.starts_with("mem_") => tool == name && is_engrams,
+            tool => tool == name && !of_server,
         })
     }
 

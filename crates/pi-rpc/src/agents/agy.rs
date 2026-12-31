@@ -461,10 +461,10 @@ impl Agy {
         self.configured(&result["configOptions"], pi);
         let log = &pi.log;
         // For the one claude has and agy doesn't, the nearest that asks: what
-        // a role may not do has to be asked.
+        // a role may not do has to be asked, and that one asks for no change.
         let edits = ["edit", "write"]
             .iter()
-            .any(|it| self.options.allows(it, it));
+            .all(|it| self.options.allows(it, it, false));
         let nearest = if edits { "accept-edits" } else { "default" };
         let mode = agy_mode(pi.starting_mode()).unwrap_or(nearest);
         let chosen = [
@@ -487,6 +487,11 @@ impl Agy {
             if option == "thought_level" {
                 // The model may have others, or none.
                 let Some(nearest) = pi.nearest_effort(&value) else {
+                    if value != "off" {
+                        let model = pi.model_info();
+                        let name = model["name"].as_str().unwrap_or_default();
+                        pi.warn(&format!("{name} has no {value} effort"));
+                    }
                     continue;
                 };
                 value = nearest;
@@ -812,23 +817,24 @@ impl Agy {
                 {
                     return respond(link, &id, choose(yes));
                 }
-                if !self
-                    .options
-                    .allows(name, call["name"].as_str().unwrap_or_default())
-                {
+                let raw = call["name"].as_str().unwrap_or_default();
+                let is_engrams = tools::of_engram(call).is_some();
+                if !self.options.allows(name, raw, is_engrams) {
                     let no = of_kind("reject_once").map(choose);
                     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
                     return respond(link, &id, no.unwrap_or(cancelled));
                 }
+                // Settings of the project, or the user's own that agy loads as
+                // such, could have a server of the same name.
+                let is_known = !tools::is_of_a_server(call) || !project::loads_settings(&self.cwd);
                 if self.options.is_super_yolo_role()
+                    && is_known
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));
                 }
-                // Settings of the project, or the user's own that agy loads as
-                // such, could have a server of that name.
                 if tools::is_memory(call)
-                    && !project::loads_settings(&self.cwd)
+                    && is_known
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));
@@ -919,7 +925,7 @@ impl Agent for Agy {
         if let Some(file) = &self.options.role_prompt {
             let role = std::fs::read_to_string(file);
             let mut role = role.with_context(|| format!("Couldn't read {}", file.display()))?;
-            if !self.options.allows("bash", "run_command") {
+            if !self.options.allows("bash", "run_command", false) {
                 role += &format!("\n\n{NO_COMMANDS}");
             }
             self.role = Some(role);
