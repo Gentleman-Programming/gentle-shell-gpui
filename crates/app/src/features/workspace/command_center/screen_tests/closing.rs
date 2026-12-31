@@ -54,7 +54,7 @@ impl Home {
 
     /// The question is answered by `answer`, and gone.
     #[track_caller]
-    fn answered(&mut self, answer: impl FnOnce(&mut Self)) {
+    pub(super) fn answered(&mut self, answer: impl FnOnce(&mut Self)) {
         assert!(self.asking());
         answer(self);
         let executor = self.cx.executor();
@@ -206,6 +206,7 @@ fn one_of_an_unbuilt_split_waits_until_it_is_loaded(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: None,
+                agent: None,
             }))
         };
         let layout = PaneTree::Split {
