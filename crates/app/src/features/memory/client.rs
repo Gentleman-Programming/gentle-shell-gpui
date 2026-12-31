@@ -44,7 +44,7 @@ fn base_url() -> String {
 /// machine's says which machine it was.
 fn get(folder: &Folder, read: &EngramRead, words: &Words) -> Result<Value, String> {
     let Some(machine) = folder.machine() else {
-        let (status, body) = here(read, words)?;
+        let (status, body) = here(folder, read, words)?;
         return answer(status, body, words);
     };
     let answered = machine.engram(read)?;
@@ -61,11 +61,11 @@ fn stopped(error: &ureq::Error) -> bool {
 }
 
 /// This computer's Engram's status and JSON body for `read`, unless it is
-/// another user's. When agents run in a backend, the Engram that answers may
+/// another user's. When `folder`'s agents run in a backend, the Engram that answers may
 /// be the backend's, which `engram` here doesn't know.
-fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
+fn here(folder: &Folder, read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
     let health = || ask("/health", None, words).map(|(_, body)| body);
-    if crate::features::backend::saved() == Backend::Local
+    if crate::features::backend::for_tab(folder) == Backend::Local
         && pi_rpc::engram::is_another_users(health)?
     {
         return Err(words.another_user.clone());
@@ -294,7 +294,7 @@ pub(super) mod tests {
 
     /// The Engram on this computer's port is read unless it is known to be
     /// another user's (its `/health` names another `instance_id` than
-    /// `engram instance-id`, run once): of that one nothing shows, and nothing
+    /// `engram instance-id`, kept once it answers): of that one nothing shows, and nothing
     /// but `/health` is asked, without the token. `ENGRAM_URL`, or agents that
     /// run in a backend, make it the one to read whoever's it is.
     #[cfg(unix)]
@@ -307,6 +307,8 @@ pub(super) mod tests {
         const TEST: &str = "features::memory::client::tests::another_users_engram_shows_nothing_and_is_asked_nothing_else";
         const THEIRS: &str = "GENTLE_TEST_ENGRAM_THEIRS";
         const BACKEND: &str = "GENTLE_TEST_ENGRAM_BACKEND";
+        const SHARE: &str = "GENTLE_TEST_ENGRAM_SHARE";
+        const FAILS_FIRST: &str = "GENTLE_TEST_ENGRAM_FAILS_FIRST";
         if std::env::var_os(CHILD).is_some() {
             if std::env::var_os(BACKEND).is_some() {
                 let distro = Backend::Wsl {
@@ -314,10 +316,19 @@ pub(super) mod tests {
                 };
                 crate::features::backend::save(&distro).unwrap();
             }
-            let (folder, words) = (Folder::here(std::env::temp_dir()), words());
+            let folder = if std::env::var_os(SHARE).is_some() {
+                r"\\wsl.localhost\Ubuntu\home\me\shop".into()
+            } else {
+                std::env::temp_dir()
+            };
+            let (folder, words) = (Folder::here(folder), words());
+            let shop = Ok(Some("shop".to_string()));
+            if std::env::var_os(FAILS_FIRST).is_some() {
+                assert_eq!(super::current_project(&folder, &words), shop);
+            }
             let project = super::current_project(&folder, &words);
             if std::env::var_os(THEIRS).is_none() {
-                assert_eq!(project, Ok(Some("shop".to_string())));
+                assert_eq!(project, shop);
                 assert_eq!(super::projects(&folder, &words), Ok(Vec::new()));
                 return;
             }
@@ -335,6 +346,7 @@ pub(super) mod tests {
         const SAME: &str = r#"{"instance_id":"0123456789abcdef0123456789abcdef"}"#;
         const OTHER: &str = r#"{"instance_id":"fedcba9876543210fedcba9876543210"}"#;
         let old = "echo 'unknown command: instance-id'; exit 1";
+        let busy = format!("[ -e \"$0.busy\" ] || {{ touch \"$0.busy\"; exit 1; }}\n{OWN}");
         // What `engram instance-id` does, what `/health` says, what else is
         // set, whether it is another user's and whether `/health` is asked.
         for (own, health, set, theirs, checked) in [
@@ -344,6 +356,8 @@ pub(super) mod tests {
             (old, OTHER, "", false, false),
             (OWN, OTHER, "ENGRAM_URL", false, false),
             (OWN, OTHER, BACKEND, false, false),
+            (OWN, OTHER, SHARE, false, false),
+            (&busy, OTHER, FAILS_FIRST, true, true),
         ] {
             let case = format!("{own}, {health}, {set}");
             let home = crate::TestDir::new();
@@ -380,11 +394,19 @@ pub(super) mod tests {
                 .iter()
                 .partition(|(first, _)| first.starts_with("GET /health "));
             assert_eq!(!health.is_empty(), checked, "{case}: {heard:?}");
-            assert_eq!(reads.is_empty(), theirs, "{case}: {heard:?}");
+            let unknown = set == FAILS_FIRST;
+            assert_eq!(reads.is_empty(), theirs && !unknown, "{case}: {heard:?}");
+            assert!(!unknown || reads.len() == 1, "{case}: {heard:?}");
             assert!(health.iter().all(|(_, token)| token.is_none()), "{case}");
             let runs = std::fs::read_to_string(home.0.join("engram.runs")).unwrap_or_default();
-            let once = if set.is_empty() { "instance-id\n" } else { "" };
-            assert_eq!(runs, once, "{case}");
+            // Kept once known; asked again while it isn't.
+            let times = match set {
+                "" if own == old => 2,
+                "" => 1,
+                _ if unknown => 2,
+                _ => 0,
+            };
+            assert_eq!(runs, "instance-id\n".repeat(times), "{case}");
         }
     }
 

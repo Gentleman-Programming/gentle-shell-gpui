@@ -4824,7 +4824,7 @@ fn engram_reads_ignore_proxy_variables() {
 
 /// The Engram on this machine's port is read unless it is known to be
 /// another user's (its `/health` names another `instance_id` than `engram
-/// instance-id`, run once): of that one nothing is sent, and nothing but
+/// instance-id`, kept once it answers): of that one nothing is sent, and nothing but
 /// `/health` is asked, without the token. `ENGRAM_URL` is read whoever's it
 /// is.
 #[test]
@@ -4898,7 +4898,13 @@ fn another_users_engram_is_not_read() {
         let heard: Vec<_> = heard.try_iter().collect();
         assert_eq!(heard, [each.clone(), each].concat(), "{own}, {health}");
         let runs = std::fs::read_to_string(scratch.0.join("engram.runs")).unwrap_or_default();
-        assert_eq!(runs, if url { "" } else { "instance-id\n" }, "{own}");
+        // Kept once known; asked again while it isn't.
+        let times = match (url, checked) {
+            (true, _) => 0,
+            (_, true) => 1,
+            _ => 2,
+        };
+        assert_eq!(runs, "instance-id\n".repeat(times), "{own}");
     }
 }
 

@@ -16,8 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Whether the Engram on this computer's port is known to be another user's:
 /// the `instance_id` of its `/health`, whose JSON `health` asks for, isn't
 /// this user's. Not when either can't be known, nor with `ENGRAM_URL` set:
-/// the user chose that server. Blocks: `health`, and the first time `engram
-/// instance-id`.
+/// the user chose that server. Blocks: `health`, and `engram instance-id`
+/// until it answers once.
 pub fn is_another_users<E>(health: impl FnOnce() -> Result<Option<Value>, E>) -> Result<bool, E> {
     if std::env::var("ENGRAM_URL").is_ok_and(|url| !url.trim().is_empty()) {
         return Ok(false);
@@ -30,26 +30,28 @@ pub fn is_another_users<E>(health: impl FnOnce() -> Result<Option<Value>, E>) ->
     Ok(answering.is_some_and(|id| id != own))
 }
 
-/// What `engram instance-id` prints, run once per program: reads made
-/// meanwhile wait for it.
+/// What `engram instance-id` prints, asked until it answers and then kept:
+/// reads made meanwhile wait for it.
 fn own_id() -> Option<String> {
-    static KNOWN: Mutex<BTreeMap<PathBuf, Option<String>>> = Mutex::new(BTreeMap::new());
+    static KNOWN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
     let program = std::env::var_os("ENGRAM_BIN")
         .filter(|program| !program.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::find_program("engram"))?;
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let id = known.entry(program).or_insert_with_key(|program| {
-        let mut command = crate::command(program);
-        command
-            .arg("instance-id")
-            .env("PATH", crate::child_path())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        crate::output_within(&mut command, TIMEOUT)
-            .filter(|(ok, _)| *ok)
-            .map(|(_, id)| id.trim().to_string())
-            .filter(|id| !id.is_empty())
-    });
-    id.clone()
+    if let Some(id) = known.get(&program) {
+        return Some(id.clone());
+    }
+    let mut command = crate::command(&program);
+    command
+        .arg("instance-id")
+        .env("PATH", crate::child_path())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let id = crate::output_within(&mut command, TIMEOUT)
+        .filter(|(ok, _)| *ok)
+        .map(|(_, id)| id.trim().to_string())
+        .filter(|id| !id.is_empty())?;
+    known.insert(program, id.clone());
+    Some(id)
 }
