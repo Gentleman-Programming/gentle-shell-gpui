@@ -1,0 +1,10 @@
+{
+  "api": 0,
+  "id": "runaway",
+  "name": { "en": "Runaway (disables itself)", "es": "Desbocada (se desactiva sola)" },
+  "version": "0.1.0",
+  "description": {
+    "en": "Loops forever in a timer on purpose, to show the supervisor disabling it. The window never freezes.",
+    "es": "Se queda en un bucle infinito a propósito, para mostrar cómo el supervisor la desactiva. La ventana nunca se congela."
+  }
+}
