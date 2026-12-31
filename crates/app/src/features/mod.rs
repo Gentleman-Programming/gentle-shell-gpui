@@ -38,4 +38,6 @@ pub mod usage;
 pub mod welcome;
 pub mod workspace;
 pub mod workspaces;
+
+/// Kept in its own group so the sorted list above stays free for other branches' modules.
 pub mod projects;
