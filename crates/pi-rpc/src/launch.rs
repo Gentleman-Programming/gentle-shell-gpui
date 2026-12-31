@@ -2307,8 +2307,20 @@ fn login_source() -> String {
     #[cfg(not(windows))]
     std::env::var("SHELL")
         .ok()
-        .or_else(|| account_shell()?.into_os_string().into_string().ok())
+        .or_else(|| {
+            let shell = account_shell().filter(|shell| gives_login_path(shell))?;
+            shell.into_os_string().into_string().ok()
+        })
         .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Whether `shell` can be asked its login PATH as [`login_shell_path`] does:
+/// csh and tcsh take `-l` only alone.
+#[cfg(unix)]
+fn gives_login_path(shell: &Path) -> bool {
+    !shell
+        .file_name()
+        .is_some_and(|name| name == "csh" || name == "tcsh")
 }
 
 /// The shell the password database gives this account, for a process started
@@ -2342,12 +2354,15 @@ pub fn account_shell() -> Option<PathBuf> {
     is_login_shell(&shell).then_some(shell)
 }
 
-/// Whether `shell` is an absolute path to a program that is there and isn't
+/// Whether `shell` is an absolute path to a program that can run and isn't
 /// one that refuses logins, as service accounts have (`nologin`, `false`).
 #[cfg(unix)]
 fn is_login_shell(shell: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
     shell.is_absolute()
-        && shell.exists()
+        && std::fs::metadata(shell)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
         && !shell
             .file_name()
             .is_some_and(|name| name == "nologin" || name == "false")
@@ -2514,22 +2529,34 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
-    fn an_account_shell_is_absolute_there_and_accepts_logins() {
+    fn an_account_shell_is_absolute_runs_and_accepts_logins() {
         let dir = std::env::temp_dir().join(format!("pi-rpc-account-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["fish", "nologin", "false"] {
-            std::fs::write(dir.join(name), "").unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::write(dir.join("text"), "").unwrap();
         let accepted = |shell: PathBuf| is_login_shell(&shell);
         let found = [
             accepted(dir.join("fish")),
             accepted("fish".into()),
             accepted(dir.join("gone")),
+            accepted(dir.join("text")),
+            accepted(dir.clone()),
             accepted(dir.join("nologin")),
             accepted(dir.join("false")),
         ];
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found, [true, false, false, false, false]);
+        assert_eq!(found, [true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn csh_is_not_asked_its_login_path() {
+        let asked =
+            ["/bin/bash", "/bin/csh", "/bin/tcsh"].map(|shell| gives_login_path(shell.as_ref()));
+        assert_eq!(asked, [true, false, false]);
     }
 
     /// In a copy of this program: the environment is shared by every test.
@@ -2537,7 +2564,9 @@ mod tests {
     fn without_shell_the_login_path_is_read_from_the_accounts() {
         const CHILD: &str = "PI_RPC_TEST_ACCOUNT_SHELL";
         if std::env::var_os(CHILD).is_some() {
-            let account = account_shell().unwrap_or_else(|| "/bin/sh".into());
+            let account = account_shell()
+                .filter(|shell| gives_login_path(shell))
+                .unwrap_or_else(|| "/bin/sh".into());
             assert_eq!(PathBuf::from(login_source()), account);
             return;
         }
