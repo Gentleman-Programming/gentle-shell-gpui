@@ -527,7 +527,7 @@ mod tests {
     }
 
     /// A served pane's machine is saved and read back; a record saved
-    /// before panes had one reads with none (its folder's backend tells).
+    /// before panes had one reads with none (this machine's).
     #[test]
     fn a_served_pane_s_machine_is_saved_and_older_records_have_none() {
         let saved = SavedPane {

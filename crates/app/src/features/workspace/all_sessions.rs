@@ -568,7 +568,7 @@ pub(super) mod tests {
     use crate::features::remote::{self, SavedMachine};
     use crate::features::session::InertTestBackend;
 
-    fn pair() -> (Connection, Connection) {
+    pub(in super::super) fn pair() -> (Connection, Connection) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         (
             Connection::plain(Stream::Unix(ours), "server".into()).unwrap(),
@@ -963,6 +963,10 @@ pub(super) mod tests {
             let mut found = ws.all_sessions(cx).0.into_iter();
             let found = found.find(|e| e.key == SessionKey::Pane(pane)).unwrap();
             assert_eq!((found.machine, found.workspace.name), (None, "B".into()));
+            // Its tab lists there in the sidebar too: Machines has no distros.
+            assert_eq!(ws.tab_machine(&ws.tab().unwrap().state, cx), None);
+            assert_eq!(ws.sidebar_tabs(1, cx).len(), ws.spaces[1].tabs.len());
+            assert_eq!(ws.selected_machine, None);
         });
     }
 
