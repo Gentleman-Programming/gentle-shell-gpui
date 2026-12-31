@@ -15,11 +15,11 @@ use shortcuts::command;
 use crate::features::workspace::{
     ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
     ActivateTab7, ActivateTab8, ActivateTab9, ClosePane, CloseTab, FocusChanges, FocusComposer,
-    FocusFiles, FocusNextPane, FocusPrevPane, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3,
-    GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9,
-    NewCanvasTab, NewTab, NewTerminalTab, NextAgent, NextTab, NextWorkspace, PrevAgent, PrevTab,
-    PrevWorkspace, Quit, ReopenClosed, SplitDown, SplitRight, TilePane, ToggleCompactSidebar,
-    ToggleSidebar, Workspace,
+    FocusFiles, FocusNextPane, FocusPrevPane, FocusProjects, GoToWorkspace1, GoToWorkspace2,
+    GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8,
+    GoToWorkspace9, NewCanvasTab, NewTab, NewTerminalTab, NextAgent, NextTab, NextWorkspace,
+    PrevAgent, PrevTab, PrevWorkspace, Quit, ReopenClosed, SplitDown, SplitRight, TilePane,
+    ToggleCompactSidebar, ToggleSidebar, Workspace,
 };
 use crate::features::workspace::{
     ExitPaneMode, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, ResizePaneDown,
@@ -724,6 +724,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
     ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
     ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),
+    ("Navigation", "Focus Projects", command("cmd-shift-j", "ctrl-shift-j"), FocusProjects, None),
     ("Navigation", "Quit application", command("cmd-q", "ctrl-q"), Quit, None),
     ("Navigation", "Close overlay", "escape", workspace::CloseOverlay, Some("GentleWorkspace")),
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
@@ -1660,6 +1661,7 @@ mod tests {
         use crate::features::workspace::{
             ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
             ActivateTab7, ActivateTab8, ActivateTab9, FocusChanges, FocusComposer, FocusFiles,
+            FocusProjects,
         };
 
         // Bind only the direct chords; no window is needed for a Keymap.
@@ -1675,6 +1677,7 @@ mod tests {
             KeyBinding::new("cmd-9", ActivateTab9, None),
             KeyBinding::new("cmd-l", FocusComposer, None),
             KeyBinding::new("cmd-shift-b", FocusFiles, None),
+            KeyBinding::new("cmd-shift-j", FocusProjects, None),
             KeyBinding::new("cmd-shift-g", FocusChanges, None),
         ];
         let map = Keymap::new(bindings.to_vec());
@@ -1700,6 +1703,7 @@ mod tests {
             ("cmd-9", ActivateTab9.name()),
             ("cmd-l", FocusComposer.name()),
             ("cmd-shift-b", FocusFiles.name()),
+            ("cmd-shift-j", FocusProjects.name()),
             ("cmd-shift-g", FocusChanges.name()),
         ] {
             assert_eq!(resolve(keys, &map), action, "{keys}");

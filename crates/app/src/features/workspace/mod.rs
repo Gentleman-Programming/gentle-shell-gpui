@@ -167,6 +167,7 @@ actions!(
         FocusComposer,
         FocusFiles,
         FocusChanges,
+        FocusProjects,
         FocusPaneLeft,
         FocusPaneRight,
         FocusPaneUp,

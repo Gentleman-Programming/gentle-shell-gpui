@@ -339,6 +339,17 @@ impl Workspace {
         cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
     }
 
+    /// Project Tasks through its shortcut, as the rail and the palette
+    /// show it: the dock's tool, shown.
+    pub(super) fn on_focus_projects(
+        &mut self,
+        _: &FocusProjects,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_right_tool(LayoutTool::Projects, window, cx);
+    }
+
     pub(super) fn on_focus_changes(
         &mut self,
         _: &FocusChanges,
