@@ -72,8 +72,10 @@
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
 //! - `GET /api/enroll?deviceId=<id>`: whether that device is enrolled,
-//!   `{"enrolled":…,"codeRequired":…}`; one that isn't is told a code is
-//!   required.
+//!   `{"enrolled":…,"codeRequired":…}`; behind the owner's own proxy one
+//!   that isn't is told a code is required, behind `tailscale serve` none
+//!   is: the owner's Tailscale identity is what lets a phone in there, and
+//!   the Desktop has no code to give.
 //! - `POST /api/enroll` `{deviceId,code,name?}`: enroll that device with a
 //!   one-time code the owner made on this machine ([`Enroll`]); a wrong,
 //!   used or expired code enrolls nothing and says so.
@@ -1047,7 +1049,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/theme") => theme(hub, &request),
         ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
         ("GET", "/api/themes") => Ok(crate::theme::presets()),
-        ("GET", "/api/enroll") => enrollment(&auth.enroll, &request),
+        ("GET", "/api/enroll") => enrollment(&auth.enroll, &auth.proxy, &request),
         ("POST", "/api/enroll") => enroll_device(&auth.enroll, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
@@ -1596,8 +1598,11 @@ fn approve(hub: &Hub, request: &Request) -> Answer {
 }
 
 /// `GET /api/enroll?deviceId=<id>`: whether that device is enrolled; one
-/// that isn't is told a code is required ([`Enroll`]).
-fn enrollment(enroll: &Enroll, request: &Request) -> Answer {
+/// that isn't is told a code is required behind the owner's own proxy
+/// ([`Enroll`]). Behind `tailscale serve` no code is required: the owner's
+/// Tailscale identity is what lets a phone in there, and the Desktop has
+/// no code to give, so a phone is not asked for one it could never enter.
+fn enrollment(enroll: &Enroll, proxy: &WebProxy, request: &Request) -> Answer {
     let device = device_id(
         request
             .query("deviceId")
@@ -1607,7 +1612,8 @@ fn enrollment(enroll: &Enroll, request: &Request) -> Answer {
         Ok(devices) => devices.iter().any(|enrolled| enrolled.device_id == device),
         Err(why) => return Err((500, why)),
     };
-    Ok(json!({"enrolled": enrolled, "codeRequired": !enrolled}))
+    let code_required = proxy.identity_header.is_some() && !enrolled;
+    Ok(json!({"enrolled": enrolled, "codeRequired": code_required}))
 }
 
 /// `POST /api/enroll` `{deviceId,code,name?}`: enroll that device with the
@@ -2700,6 +2706,7 @@ mod tests {
             Enroll::new(&dir).devices().unwrap(),
             enroll.devices().unwrap()
         );
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
@@ -2712,6 +2719,54 @@ mod tests {
         assert_eq!(
             enroll.revoke("d1"),
             Err("no device is enrolled with that id".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_code_is_required_only_behind_the_owner_own_proxy() {
+        let dir = scratch("coderequired");
+        let enroll = Enroll::new(&dir);
+        let ask = |proxy: &WebProxy| {
+            let request = Request {
+                method: "GET".into(),
+                path: "/api/enroll".into(),
+                query: HashMap::from([("deviceId".to_string(), "d1".to_string())]),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            enrollment(&enroll, proxy, &request)
+        };
+        // Behind tailscale serve there is no identity header: the owner's
+        // Tailscale identity is what lets a phone in, and the Desktop has
+        // no code to give there, so no code is required of the phone,
+        // enrolled or not.
+        let behind_serve = WebProxy::default();
+        assert_eq!(
+            ask(&behind_serve),
+            Ok(json!({"enrolled": false, "codeRequired": false})),
+            "behind tailscale serve a phone is not asked for a code"
+        );
+        // Behind the owner's own proxy one that isn't enrolled is told a
+        // code is required; one that is, is not.
+        let behind_proxy = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        assert_eq!(
+            ask(&behind_proxy),
+            Ok(json!({"enrolled": false, "codeRequired": true}))
+        );
+        let pending = enroll.make().unwrap();
+        enroll.redeem(&pending.code, enrolled("d1", None)).unwrap();
+        assert_eq!(
+            ask(&behind_proxy),
+            Ok(json!({"enrolled": true, "codeRequired": false}))
+        );
+        assert_eq!(
+            ask(&behind_serve),
+            Ok(json!({"enrolled": true, "codeRequired": false}))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

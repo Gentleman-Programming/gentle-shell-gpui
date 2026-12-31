@@ -1,8 +1,9 @@
 //! Phone enrollment end to end, over the two surfaces it lives on: the
 //! Desktop's `enroll` messages on the relay protocol, and the phone web
 //! client's `/api/enroll` on phone access's HTTP. A one-time code made on
-//! the Desktop enrolls a phone; a revoked device is refused afterwards,
-//! with its push subscriptions gone.
+//! the Desktop enrolls a phone; a revoked device loses its record and its
+//! push subscriptions, and behind the owner's own proxy is asked for a new
+//! code afterwards (behind tailscale serve none is asked).
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -204,11 +205,12 @@ fn serving(name: &str) -> (Scratch, Connection, u16, String) {
     serving_with(name, &["--web-local"])
 }
 
-/// The whole enrollment flow: a code made on the Desktop, the phone
-/// entering it, the device kept enrolled, and a revoked device refused
-/// afterwards.
+/// The whole enrollment flow behind tailscale serve: a code made on the
+/// Desktop still enrolls the phone that enters it (enrollment is additive,
+/// and no code is asked of a phone there), the device is kept enrolled,
+/// and a revoked device is no longer enrolled afterwards.
 #[test]
-fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_refused() {
+fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_no_longer_enrolled() {
     let (scratch, client, port, prefix) = serving("enroll");
     let here = (port, prefix.as_str());
     let ask = |device: &str| {
@@ -222,10 +224,11 @@ fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_refused() {
     };
     let enter = |body: Value| http(here, "POST", "/api/enroll", None, Some(&body));
 
-    // A device that never enrolled is told a code is required.
+    // Behind tailscale serve a device that never enrolled is not told a
+    // code is required: the owner's Tailscale identity is what lets it in.
     assert_eq!(
         ask("d1"),
-        (200, json!({"enrolled": false, "codeRequired": true}))
+        (200, json!({"enrolled": false, "codeRequired": false}))
     );
 
     // The Desktop makes a code: six digits, valid ten minutes.
@@ -254,7 +257,7 @@ fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_refused() {
     );
     assert_eq!(
         ask("d1"),
-        (200, json!({"enrolled": false, "codeRequired": true}))
+        (200, json!({"enrolled": false, "codeRequired": false}))
     );
 
     // The right one enrolls it, with the name it gives.
@@ -290,7 +293,7 @@ fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_refused() {
     );
     assert_eq!(
         ask("d2"),
-        (200, json!({"enrolled": false, "codeRequired": true}))
+        (200, json!({"enrolled": false, "codeRequired": false}))
     );
 
     // Making another replaces the pending one…
@@ -340,10 +343,11 @@ fn a_phone_enrolls_with_a_one_time_code_and_a_revoked_device_is_refused() {
         .map(|device| device["deviceId"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["d2"]);
-    // …and d1 is refused afterwards, asking for a new code.
+    // …and d1 is no longer enrolled; behind tailscale serve it is not
+    // asked for a code.
     assert_eq!(
         ask("d1"),
-        (200, json!({"enrolled": false, "codeRequired": true}))
+        (200, json!({"enrolled": false, "codeRequired": false}))
     );
     // The record is gone from the state file too.
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -439,10 +443,10 @@ fn revoking_a_device_drops_its_push_subscriptions_and_leaves_the_others() {
         .collect();
     assert_eq!(endpoints, ["https://push.invalid/send/2"]);
 
-    // And the device is refused afterwards.
+    // And the device is no longer enrolled.
     assert_eq!(
         http(here, "GET", "/api/enroll?deviceId=d1", None, None),
-        (200, json!({"enrolled": false, "codeRequired": true}))
+        (200, json!({"enrolled": false, "codeRequired": false}))
     );
 }
 
@@ -490,6 +494,49 @@ fn an_unadmitted_request_is_not_told_of_enrollment_and_enrolls_nothing() {
     );
     assert_eq!(
         http(here, "GET", "/api/enroll?deviceId=d1", None, None),
+        (200, json!({"enrolled": true, "codeRequired": false}))
+    );
+}
+
+/// A code is asked of the phones of the owner's own proxy only: behind
+/// `tailscale serve` the owner's Tailscale identity is what lets a phone
+/// in, and the Desktop has no code block there, so a phone is not asked
+/// for a code, enrolled or not. Behind the proxy one that isn't enrolled
+/// is told a code is required
+/// ([`the_whole_enrollment_flow_behind_the_owner_own_proxy`]).
+#[test]
+fn a_code_is_asked_only_behind_the_owner_own_proxy() {
+    let (_scratch, client, port, prefix) = serving("enrollmode");
+    let here = (port, prefix.as_str());
+
+    // Behind tailscale serve (--web-local serves this machine's own
+    // requests, as tailscale serve's reach the host): one that never
+    // enrolled is not told a code is required.
+    assert_eq!(
+        http(here, "GET", "/api/enroll?deviceId=m1", None, None),
+        (200, json!({"enrolled": false, "codeRequired": false}))
+    );
+
+    // A code the Desktop made still enrolls one: enrollment stays additive.
+    client
+        .send(&json!({"type": "enroll", "make": true}))
+        .unwrap();
+    let code = next(&client, "enroll")["pending"]["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        http(
+            here,
+            "POST",
+            "/api/enroll",
+            None,
+            Some(&json!({"deviceId": "m1", "code": code}))
+        ),
+        (200, json!({"ok": true}))
+    );
+    assert_eq!(
+        http(here, "GET", "/api/enroll?deviceId=m1", None, None),
         (200, json!({"enrolled": true, "codeRequired": false}))
     );
 }
