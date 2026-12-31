@@ -29,6 +29,10 @@ pub struct ProviderInfo {
     pub base_url: Option<String>,
     pub configured: bool,
     pub source: Option<String>,
+    /// Signed in with an account, not through an API key or the environment;
+    /// `false` from another machine's older helper, which doesn't say.
+    #[serde(rename = "accountSignIn", default)]
+    pub account_sign_in: bool,
     pub oauth: Option<OAuthInfo>,
     #[serde(rename = "apiKey")]
     pub api_key: Option<ApiKeyInfo>,

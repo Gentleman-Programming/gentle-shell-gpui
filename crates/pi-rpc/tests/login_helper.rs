@@ -360,6 +360,36 @@ fn published_providers_are_registered_and_listed() {
 }
 
 // ---------------------------------------------------------------------------
+// Signed in with an account, or configured some other way
+// ---------------------------------------------------------------------------
+
+/// Pi's `source` is `stored` for an account and for an API key alike; its
+/// `isUsingOAuth` tells them apart. A runtime without it says no account.
+#[test]
+fn the_list_says_whether_a_provider_is_signed_in_with_an_account() {
+    let Some(scratch) = Scratch::new("account") else {
+        return;
+    };
+    let unset = "return { configured: false, source: null };";
+    let stored = "return { configured: true, source: \"stored\" };";
+    let method = |account: bool| Some(format!("\tisUsingOAuth() {{ return {account}; }}\n"));
+    for (status, method, expected) in [
+        (stored, method(true), true),
+        (stored, method(false), false),
+        (stored, None, false),
+        (unset, method(false), false),
+    ] {
+        let pi = write_pi(&scratch, method);
+        let index = pi.join("dist/index.js");
+        let source = std::fs::read_to_string(&index).unwrap();
+        std::fs::write(&index, source.replace(unset, status)).unwrap();
+        let mut helper = Helper::spawn(&scratch, &pi, None);
+        helper.ready();
+        assert_eq!(helper.providers()[0]["accountSignIn"], expected, "{status}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The optional step failing in every way: exactly today's behaviour
 // ---------------------------------------------------------------------------
 

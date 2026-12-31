@@ -34,6 +34,8 @@ function providers() {
 				baseUrl: p.baseUrl ?? null,
 				configured: Boolean(status.configured),
 				source: status.source ?? null,
+				// `source` is "stored" for an account and for an API key alike.
+				accountSignIn: Boolean(status.configured && runtime.isUsingOAuth?.(p.id)),
 				oauth: p.auth?.oauth
 					? { label: p.auth.oauth.loginLabel ?? p.auth.oauth.name ?? "Sign in with an account", subscription: Boolean(p.auth.oauth.isSubscription) }
 					: null,

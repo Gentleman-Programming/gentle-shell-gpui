@@ -179,7 +179,11 @@ impl ProvidersView {
                             ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))
                                 .small()
                                 .icon(Icon::new(IconName::LogIn))
-                                .label(language::text(cx, "providers.sign_in"))
+                                .label(if provider.account_sign_in {
+                                    language::text(cx, "providers.row.relog")
+                                } else {
+                                    language::text(cx, "providers.sign_in")
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin(&p, true, window, cx)
                                 })),
@@ -231,5 +235,85 @@ impl ProvidersView {
             SharedString::from(format!("provider-{}-{index}", provider.id)),
             row,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use pi_rpc::ProviderInfo;
+    use serde_json::{Value, json};
+
+    use super::super::{Mode, ProvidersView};
+
+    /// A provider that takes an account or an API key, as the helper lists it
+    /// with `auth` on top.
+    fn provider(id: &str, auth: Value) -> ProviderInfo {
+        let mut record = json!({
+            "id": id,
+            "name": id,
+            "baseUrl": null,
+            "configured": false,
+            "source": null,
+            "oauth": {"label": "Account", "subscription": true},
+            "apiKey": {"interactive": true},
+        });
+        let auth = auth.as_object().unwrap().clone();
+        record.as_object_mut().unwrap().extend(auth);
+        serde_json::from_value(record).unwrap()
+    }
+
+    /// Only a provider signed in with an account says Relog. One that isn't
+    /// signed in, or works through an API key or the environment, would sign
+    /// in with an account for the first time: Sign in, as with a helper that
+    /// doesn't say which it is. The other two buttons stay as they are.
+    #[gpui::test]
+    fn only_a_provider_signed_in_with_an_account_offers_relog(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ProvidersView::blank(Mode::Manage, window, cx);
+            let stored = |account: bool| json!({"configured": true, "source": "stored", "accountSignIn": account});
+            view.providers = vec![
+                provider("account", stored(true)),
+                provider("none", json!({"accountSignIn": false})),
+                provider("key", stored(false)),
+                provider(
+                    "env",
+                    json!({"configured": true, "source": "environment", "accountSignIn": false}),
+                ),
+                provider("older", json!({"configured": true, "source": "stored"})),
+            ];
+            view
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree: Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        let label = |id: &str| {
+            let element = format!("Name(\"{id}\")");
+            tree["nodes"]
+                .as_object()
+                .and_then(|nodes| nodes.values().find(|node| node["element_id"] == *element))
+                .map(|node| node["aria"]["label"].clone())
+        };
+        let account_buttons = ["account", "none", "key", "env", "older"]
+            .map(|id| (id, label(&format!("oauth-{id}")).unwrap_or_default()));
+        assert_eq!(
+            account_buttons,
+            [
+                ("account", json!("Relog")),
+                ("none", json!("Sign in")),
+                ("key", json!("Sign in")),
+                ("env", json!("Sign in")),
+                ("older", json!("Sign in")),
+            ]
+        );
+        assert_eq!(label("key-account"), Some(json!("API key")));
+        assert_eq!(label("logout-account"), Some(json!("Sign out")));
     }
 }
