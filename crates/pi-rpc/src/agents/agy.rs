@@ -59,6 +59,8 @@ enum Asked {
     /// The plan's limits, which nobody sees asked.
     Limits,
     Model(Reply),
+    /// The effort the user had chosen, for the model just set with this.
+    SameEffort(Reply),
     Effort {
         level: String,
         reply: Reply,
@@ -363,10 +365,25 @@ impl Agy {
             Asked::Model(reply) => match result {
                 Ok(result) => {
                     self.configured(&result["configOptions"], pi);
-                    pi.model_chosen(reply);
+                    // agy goes back to the one each model begins with.
+                    let level = pi.log.chosen_effort.as_deref();
+                    let level = level.and_then(|level| pi.nearest_effort(level));
+                    match level.filter(|level| self.current("thought_level") != Some(level)) {
+                        Some(level) => {
+                            self.set(link, "thought_level", &level, Asked::SameEffort(reply));
+                        }
+                        None => pi.model_chosen(reply),
+                    }
                 }
                 Err(error) => pi.reply(reply, Err(error)),
             },
+            Asked::SameEffort(reply) => {
+                match result {
+                    Ok(result) => self.configured(&result["configOptions"], pi),
+                    Err(error) => pi.warn(&error),
+                }
+                pi.model_chosen(reply);
+            }
             Asked::Effort { level, reply } => match result {
                 Ok(_) => pi.effort_chosen(&level, reply),
                 Err(error) => pi.reply(reply, Err(error)),
@@ -443,8 +460,13 @@ impl Agy {
         self.variants = variants.map(String::from).collect();
         self.configured(&result["configOptions"], pi);
         let log = &pi.log;
-        // For the one claude has and agy doesn't, the nearest that asks.
-        let mode = agy_mode(pi.starting_mode()).unwrap_or("accept-edits");
+        // For the one claude has and agy doesn't, the nearest that asks: what
+        // a role may not do has to be asked.
+        let edits = ["edit", "write"]
+            .iter()
+            .any(|it| self.options.allows(it, it));
+        let nearest = if edits { "accept-edits" } else { "default" };
+        let mode = agy_mode(pi.starting_mode()).unwrap_or(nearest);
         let chosen = [
             ("model", log.chosen_model.clone()),
             ("thought_level", log.chosen_effort.clone()),
@@ -461,13 +483,15 @@ impl Agy {
     /// Sets the next thing that isn't as this session had it. One at a time:
     /// the efforts there are depend on the model.
     fn set_up(&mut self, pi: &mut Pi, link: &mut Link) {
-        while let Some((option, value)) = self.setup.pop_front() {
-            // The model may have others, or none.
-            let mut models = pi.models.iter();
-            let model = models.find(|model| Some(&model.id) == pi.model.as_ref());
-            let is_offered = option != "thought_level"
-                || model.is_some_and(|model| model.efforts.contains(&value));
-            if is_offered && self.current(option) != Some(&value) {
+        while let Some((option, mut value)) = self.setup.pop_front() {
+            if option == "thought_level" {
+                // The model may have others, or none.
+                let Some(nearest) = pi.nearest_effort(&value) else {
+                    continue;
+                };
+                value = nearest;
+            }
+            if self.current(option) != Some(&value) {
                 self.set(link, option, &value, Asked::Setup);
                 return;
             }
@@ -796,6 +820,11 @@ impl Agy {
                     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
                     return respond(link, &id, no.unwrap_or(cancelled));
                 }
+                if self.options.is_super_yolo_role()
+                    && let Some(yes) = of_kind("allow_once")
+                {
+                    return respond(link, &id, choose(yes));
+                }
                 // Settings of the project, or the user's own that agy loads as
                 // such, could have a server of that name.
                 if tools::is_memory(call)
@@ -1014,6 +1043,7 @@ impl Agent for Agy {
     fn left(&mut self, pi: &mut Pi) {
         for (_, asked) in self.asked.drain() {
             if let Asked::Model(reply)
+            | Asked::SameEffort(reply)
             | Asked::Effort { reply, .. }
             | Asked::Mode { reply, .. }
             | Asked::Compact(reply) = asked

@@ -1007,44 +1007,46 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
     );
 }
 
-/// The mode of claude's `--permission-mode` for `role` when the session is in
-/// `mode`.
-#[test]
-fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_asks_until_super_yolo() {
-    let child = Folder::of("claude");
-    child.script(0, &answers("Hi"));
-    let folder = session("claude", &[&child]);
-    // Claude has whole servers: only a question keeps it from their other tools.
-    role(&folder, "looker", "tools: read, mcp__git__status");
-    // It says yes to every mode.
+/// A session's claude that says yes to `times` changes of mode.
+fn takes_modes(folder: &Folder, times: usize) {
     let mut steps = Vec::new();
-    for n in 0..3 {
+    for n in 0..times {
         let name = format!("s{n}");
         steps.push(claude::want_control("set_permission_mode", &name));
         steps.push(claude::say_ok(&name, json!({})));
     }
     folder.script(1, &steps);
+}
+
+/// Claude has whole MCP servers: only our answer keeps a role from their other
+/// tools, so a role with a list that has some never starts where claude
+/// wouldn't ask us.
+#[test]
+fn it_starts_in_the_sessions_mode_whether_it_writes_or_not() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(&folder, "looker", "tools: read, mcp__git__status");
+    role(&folder, "keeper", "tools: read, edit, mem_save");
+    takes_modes(&folder, 3);
     let mut pi = folder.start_with(&["--wait-ms", LONG]);
     let mut mcp = Mcp::of(&folder, &mut pi);
     let mut start = 0;
-    for (mode, theirs) in [
-        ("normal", "default"),
-        ("auto", "auto"),
-        ("yolo", "acceptEdits"),
-        ("super-yolo", "bypassPermissions"),
+    for (mode, theirs, asked) in [
+        ("normal", "default", "default"),
+        ("auto", "auto", "acceptEdits"),
+        ("yolo", "acceptEdits", "acceptEdits"),
+        ("super-yolo", "bypassPermissions", "default"),
     ] {
         if mode != "normal" {
             let answer = pi.desktop("set_permission_mode", json!({"mode": mode}));
             assert_eq!(answer["ok"], true, "{answer}");
         }
-        let reads = match mode {
-            "super-yolo" => theirs,
-            _ => "default",
-        };
         for (role, expected, tools) in [
             ("worker", theirs, "Read,Edit,Write,Bash"),
-            ("explorer", reads, "Read,Grep,Bash"),
-            ("looker", "default", "Read"),
+            ("explorer", theirs, "Read,Grep,Bash"),
+            ("looker", asked, "Read"),
+            ("keeper", asked, "Read,Edit"),
         ] {
             start += 1;
             mcp.run("run_agent", task(role, "x"));
@@ -1061,18 +1063,72 @@ fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_asks_until_super_yol
 }
 
 #[test]
-fn antigravity_starts_in_the_nearest_mode_that_asks() {
+fn in_super_yolo_claude_is_answered_by_the_tools_of_the_role() {
+    let child = Folder::of("claude");
+    let tools = [
+        ("mcp__git__status", "allow"),
+        ("mcp__git__push", "deny"),
+        // A server's tool isn't the role's own of that name.
+        ("mcp__git__read", "deny"),
+        ("Write", "deny"),
+    ];
+    let scripts = tools.iter().map(|(tool, _)| *tool);
+    for (at, tool) in scripts.chain(["mcp__git__status"]).enumerate() {
+        let mut steps = Vec::new();
+        asks(&mut steps, tool, json!({"file_path": "/a"}));
+        child.script(at + 1, &steps);
+    }
+    let mut steps = Vec::new();
+    let questions = json!({"questions": [{"question": "Which?", "header": "W",
+        "multiSelect": false, "options": [{"label": "A"}, {"label": "B"}]}]});
+    asks(&mut steps, "AskUserQuestion", questions);
+    child.script(6, &steps);
+    let folder = session("claude", &[&child]);
+    role(&folder, "looker", "tools: read, mcp__git__status");
+    takes_modes(&folder, 3);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let mode = |pi: &mut Translator, mode: &str| {
+        let answer = pi.desktop("set_permission_mode", json!({"mode": mode}));
+        assert_eq!(answer["ok"], true, "{answer}");
+    };
+    mode(&mut pi, "super-yolo");
+    for (tool, expected) in tools {
+        let (said, _) = mcp.run("run_agent", task("looker", "x"));
+        assert!(
+            said.ends_with(&format!("finished.\n\n{expected}")),
+            "{tool}: {said}"
+        );
+    }
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+    // One that starts once the session is lowered asks again.
+    mode(&mut pi, "normal");
+    let a = mcp.call("run_agent", task("looker", "x"));
+    let asked = question(&mut pi);
+    answer(&mut pi, &asked, "Deny");
+    assert!(mcp.result(a).0.ends_with("deny"));
+    // What claude asks the user is the user's to answer.
+    mode(&mut pi, "super-yolo");
+    let b = mcp.call("run_agent", task("looker", "x"));
+    let asked = question(&mut pi);
+    assert!(
+        asked["title"].as_str().unwrap().contains("Which?"),
+        "{asked}"
+    );
+    answer(&mut pi, &asked, "A");
+    assert!(mcp.result(b).0.ends_with("allow"));
+}
+
+/// It has no option for the tools, so one that can't edit never starts where
+/// it would without asking us.
+#[test]
+fn antigravity_starts_in_the_nearest_mode_that_keeps_the_roles_tools() {
     let child = with_agy();
     child.script(0, &agy::answers("Hi"));
     let folder = session("claude", &[&child]);
     role(&folder, "editor", "tools: read, edit");
     role(&folder, "shell", "tools: edit, powershell");
-    let mut steps = Vec::new();
-    for name in ["s0", "s1"] {
-        steps.push(claude::want_control("set_permission_mode", name));
-        steps.push(claude::say_ok(name, json!({})));
-    }
-    folder.script(1, &steps);
+    takes_modes(&folder, 3);
     let (root, _) = harness(&folder);
     let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
     let mut mcp = Mcp::of(&folder, &mut pi);
@@ -1085,17 +1141,93 @@ fn antigravity_starts_in_the_nearest_mode_that_asks() {
         let set = set.into_iter().filter(|set| set["configId"] == "mode");
         set.map(|mut set| set["value"].take()).collect::<Vec<_>>()
     };
+    // The stand-in is in `default` already: then nothing is set.
+    let stays: [&str; 0] = [];
     pi.desktop("set_permission_mode", json!({"mode": "auto"}));
     assert_eq!(modes(&mut mcp, "worker"), ["auto"]);
     assert_eq!(modes(&mut mcp, "shell"), ["auto"]);
     // It has no commands, and in `auto` agy wouldn't ask for them.
     assert_eq!(modes(&mut mcp, "editor"), ["accept-edits"]);
+    assert_eq!(modes(&mut mcp, "explorer"), stays);
+    for mode in ["yolo", "super-yolo"] {
+        pi.desktop("set_permission_mode", json!({"mode": mode}));
+        assert_eq!(modes(&mut mcp, "worker"), ["accept-edits"], "{mode}");
+        assert_eq!(modes(&mut mcp, "explorer"), stays, "{mode}");
+    }
+}
+
+#[test]
+fn in_super_yolo_antigravity_is_answered_by_the_tools_of_the_role() {
+    let child = with_agy();
+    let run = json!({"toolCallId": "t1", "name": "run_command", "kind": "execute",
+        "rawInput": {"CommandLine": "touch a", "Cwd": "/elsewhere"}});
+    let write = json!({"toolCallId": "t2", "name": "write_file", "kind": "edit",
+        "rawInput": {"Path": "/a", "Content": "x"}});
+    // A server's tool isn't the role's own of that name.
+    let server = json!({"toolCallId": "t3", "name": "call_mcp_tool", "kind": "other",
+        "rawInput": {"ServerName": "x", "ToolName": "bash", "Arguments": {}}});
+    let mut steps = vec![agy::want_prompt("p")];
+    for (id, call) in [("r1", &run), ("r2", &write), ("r3", &server)] {
+        steps.push(
+            json!({"say": {"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()}}}),
+        );
+        steps.push(json!({"want": {"id": id}}));
+    }
+    steps.extend([agy::said("Done"), agy::done("p", "end_turn")]);
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    takes_modes(&folder, 2);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    assert_eq!(modes(&mut mcp, "worker"), ["accept-edits"]);
-    assert!(
-        modes(&mut mcp, "explorer").is_empty(),
-        "it stays where it asks"
-    );
+    let ask = json!({"role": "explorer", "task": "x", "provider": "antigravity"});
+    let (said, _) = mcp.run("run_agent", ask.clone());
+    assert!(said.ends_with("finished.\n\nDone"), "{said}");
+    for (id, option) in [("r1", "allow"), ("r2", "deny"), ("r3", "deny")] {
+        let outcome = json!({"outcome": "selected", "optionId": option});
+        let given = child.reply_to(id);
+        assert_eq!(given["result"], json!({"outcome": outcome}), "{id}");
+    }
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+    // One that starts once the session is lowered asks again.
+    pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    let a = mcp.call("run_agent", ask);
+    let asked = question(&mut pi);
+    answer(&mut pi, &asked, "Deny");
+    assert!(mcp.result(a).0.ends_with("Done"));
+}
+
+/// The nearest that each has, as the profiles show it: the next one up, else
+/// down.
+#[test]
+fn an_effort_its_program_doesnt_have_is_the_nearest() {
+    let (claude, agy) = (Folder::of("claude"), with_agy());
+    claude.script(0, &answers("Hi"));
+    agy.script(0, &agy::answers("Hi"));
+    let folder = session("claude", &[&claude, &agy]);
+    role(&folder, "calm", "thinking: off\ntools: read");
+    role(&folder, "eager", "thinking: max\ntools: read");
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    mcp.run("run_agent", task("calm", "x"));
+    assert_eq!(after(&args(&claude, 1), "--effort"), Some("low"));
+    for (role, expected) in [("calm", "low"), ("eager", "xhigh")] {
+        let before = agy.sent("session/set_config_option").len();
+        let ask = json!({"role": role, "task": "x", "provider": "antigravity",
+            "model": "gemini-big"});
+        let (said, failed) = mcp.run("run_agent", ask);
+        assert!(!failed, "{said}");
+        let set = agy.sent("session/set_config_option").split_off(before);
+        let set = set.iter().find(|set| set["configId"] == "thought_level");
+        assert_eq!(
+            set.map(|set| &set["value"]),
+            Some(&json!(expected)),
+            "{role}"
+        );
+    }
 }
 
 /// Seen in agy 1.5.17: after a no it ends its turn without a word.
@@ -1311,9 +1443,9 @@ fn any_other_provider_runs_in_gentle_shell() {
         assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
         assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
     }
-    // One that can't write asks for its commands.
+    // One that can't write too, still with only its tools.
     let (env, asks) = run(&mut mcp, &mut pi, "explorer");
-    assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
+    assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
     assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
     // But where nothing does, and with no other tool.
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));

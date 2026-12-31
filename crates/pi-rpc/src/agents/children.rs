@@ -343,7 +343,7 @@ impl Children {
 
     /// `run_agent`. The agent takes the session's permission mode as it starts,
     /// and keeps it: lowering the session's later doesn't lower that of the
-    /// ones at work.
+    /// ones at work, only of those that wait for their turn or come after.
     fn run(&mut self, call: Call, args: &Value, now: Instant, pi: &mut Pi, server: &mut Server) {
         let given = |key: &str| {
             let value = args[key].as_str().map(str::trim);
@@ -675,15 +675,10 @@ impl Children {
         args.push(sessions);
         args.extend(["--role-prompt".into(), prompt]);
         args.extend(["--permission-mode".into(), mode.into()]);
-        let effort = role.effort.as_deref();
-        let effort = match effort {
-            Some(level) if agent.kind == claude::SPEC.kind => claude::effort(level),
-            effort => effort,
-        };
         let tools = role.tools.as_ref().map(|tools| tools.join(","));
         for (name, value) in [
             ("--model", role.model.as_deref()),
-            ("--effort", effort),
+            ("--effort", role.effort.as_deref()),
             ("--role-tools", tools.as_deref()),
         ] {
             if let Some(value) = value {
@@ -1095,31 +1090,23 @@ impl Children {
 }
 
 /// The permission mode `role` starts in when its session is in `mode`: the
-/// same, as long as it gives the role nothing it doesn't have. One that can't
-/// change files could do it with a command, so its commands ask, but in
-/// `super-yolo`, where the user wants no questions.
+/// same, whether it writes or not, unless its program would then use tools the
+/// role doesn't have without asking us, who refuse them: the nearest that asks.
+/// In `super-yolo` the translators answer by themselves where that can happen
+/// ([`Options::is_super_yolo_role`]).
 fn starting_mode<'a>(role: &Role, mode: &'a str) -> &'a str {
-    let is_agy = matches!(role.runner, Runner::Agent(spec) if spec.kind == agy::SPEC.kind);
-    if !role.writes() {
-        let keeps_its_tools = match role.runner {
-            // It has whole MCP servers, and only our answer to its questions
-            // keeps it from their other tools.
-            Runner::Agent(spec) => spec.kind == claude::SPEC.kind && !roles::has_mcp(&role.tools),
-            Runner::GentleShell => true,
-        };
-        return match mode {
-            "super-yolo" if keeps_its_tools => mode,
-            _ => "normal",
-        };
-    }
+    let runs_in = |kind| matches!(role.runner, Runner::Agent(spec) if spec.kind == kind);
+    let (is_claude, is_agy) = (runs_in(claude::SPEC.kind), runs_in(agy::SPEC.kind));
     match mode {
-        // It has none: the nearest that still asks.
-        "super-yolo" if is_agy => "yolo",
         // Its control doesn't work in one that another program started, so the
         // extension asks for all but the changes in the folder.
         "auto" if matches!(role.runner, Runner::GentleShell) => "yolo",
-        // It would run commands without asking us, who refuse them.
+        // It can't be kept from its tools that edit, which wouldn't ask.
+        "auto" | "yolo" if is_agy && !role.writes() => "normal",
+        // Nor would its commands.
         "auto" if is_agy && !role.runs_commands() => "yolo",
+        // Nor the other tools of the MCP servers it has.
+        "auto" if is_claude && roles::has_some_mcp(&role.tools) => "yolo",
         mode => mode,
     }
 }

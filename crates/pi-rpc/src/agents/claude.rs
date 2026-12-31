@@ -131,6 +131,12 @@ impl Claude {
         }
     }
 
+    /// Whether it answers by itself for a role in `super-yolo`: claude would
+    /// give it every tool of its MCP servers there, so it runs where it asks.
+    fn answers_itself(&self) -> bool {
+        self.options.is_super_yolo_role() && roles::has_some_mcp(&self.options.role_tools)
+    }
+
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
         self.next_ask += 1;
         let id = format!("gs-{}", self.next_ask);
@@ -263,6 +269,10 @@ impl Claude {
         }
         if !self.options.allows(name, tool) {
             deny(link, id, "Your role doesn't have this tool.");
+            return;
+        }
+        if self.answers_itself() {
+            allow(link, id, &input, &[]);
             return;
         }
         let memory = tool.strip_prefix("mcp__");
@@ -713,7 +723,11 @@ impl Agent for Claude {
         // Only makes the mode available: the user picks it, or not.
         command.arg("--allow-dangerously-skip-permissions");
         // Always told: a project's settings could start it in a freer one.
-        command.args(["--permission-mode", claude_mode(pi.starting_mode())]);
+        let mode = match self.answers_itself() {
+            true => "normal",
+            false => pi.starting_mode(),
+        };
+        command.args(["--permission-mode", claude_mode(mode)]);
         // `-p` asks nobody whether to trust the project: we did.
         if self.options.project_settings {
             command.args(["--setting-sources", "project,local"]);
@@ -776,8 +790,8 @@ impl Agent for Claude {
         if let Some(model) = &pi.log.chosen_model {
             command.args(["--model", model]);
         }
-        if let Some(effort) = &pi.log.chosen_effort {
-            command.args(["--effort", effort]);
+        if let Some(level) = &pi.log.chosen_effort {
+            command.args(["--effort", effort(level)]);
         }
         if options.models {
             command.arg("--no-session-persistence");
@@ -971,7 +985,7 @@ pub(super) fn reviewer(
     command.arg("--no-session-persistence");
     command.args(["--setting-sources", "", "--strict-mcp-config"]);
     command.args(["--system-prompt", system, "--model", model]);
-    if let Some(level) = level.and_then(effort) {
+    if let Some(level) = level.map(effort) {
         command.args(["--effort", level]);
     }
     started_by_us(&mut command);
@@ -980,12 +994,12 @@ pub(super) fn reviewer(
     command
 }
 
-/// Claude's effort for one of Gentle Shell's: it has neither of the lowest.
-pub(super) fn effort(level: &str) -> Option<&str> {
+/// Claude's effort for one of Gentle Shell's: it has neither of the lowest, and
+/// takes one that its model doesn't have for the nearest below.
+fn effort(level: &str) -> &str {
     match level {
-        "off" => None,
-        "minimal" => Some("low"),
-        level => Some(level),
+        "off" | "minimal" => "low",
+        level => level,
     }
 }
 

@@ -1089,6 +1089,8 @@ fn the_model_and_effort_change_live() {
             say_ok("m", json!({"model": "claude-big-9"})),
             want_control("apply_flag_settings", "e"),
             say_ok("e", json!({})),
+            want_control("apply_flag_settings", "f"),
+            say_ok("f", json!({})),
         ],
     );
     let mut pi = folder.start();
@@ -1099,13 +1101,20 @@ fn the_model_and_effort_change_live() {
     let state = pi.get(json!({"type": "get_state"}));
     assert_eq!(state["model"]["id"], "claude-small-9");
     assert_eq!(state["thinkingLevel"], "off", "this one has no effort");
+    let error = pi.refused(json!({"type": "set_thinking_level", "level": "high"}));
+    assert_eq!(error, "Small 9 has no high effort");
     let levels = pi.get(json!({"type": "get_available_thinking_levels"}));
     assert_eq!(levels, json!({"levels": ["off"]}));
     assert_eq!(pi.refused(set("nope")), "Model 'nope' not found");
     pi.get(set("claude-big-9"));
 
     let level = |level: &str| json!({"type": "set_thinking_level", "level": level});
-    assert_eq!(pi.refused(level("medium")), "Big 9 has no medium effort");
+    // One it doesn't have is the nearest, as in Gentle Shell.
+    pi.get(level("medium"));
+    assert_eq!(
+        pi.get(json!({"type": "get_state"}))["thinkingLevel"],
+        "high"
+    );
     pi.get(level("max"));
     assert_eq!(
         pi.all("thinking_level_changed").last().unwrap()["level"],
@@ -1115,7 +1124,7 @@ fn the_model_and_effort_change_live() {
     let sent = folder.received();
     let sent = sent
         .iter()
-        .find(|l| l["request"]["subtype"] == "apply_flag_settings");
+        .rfind(|l| l["request"]["subtype"] == "apply_flag_settings");
     assert_eq!(
         sent.unwrap()["request"]["settings"],
         json!({"effortLevel": "max"})

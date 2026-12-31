@@ -197,6 +197,8 @@ impl Options {
             // An agent that `run_agent` started starts no other.
             return self.role_prompt.is_none() || name != tools::RUN;
         };
+        // A server's can have the name of one of the agent's own.
+        let of_server = raw.starts_with("mcp_") || raw == "call_mcp_tool";
         tools.iter().any(|tool| match tool.as_str() {
             "mcp" => raw.contains("mcp"),
             // One of a server, or all of its.
@@ -204,8 +206,15 @@ impl Options {
                 let rest = raw.strip_prefix(given);
                 rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
             }
-            tool => tool == name,
+            tool => tool == name && (!of_server || tool.starts_with("mem_")),
         })
+    }
+
+    /// Whether it is a role of a `super-yolo` session, by the mode it was
+    /// started with: where the agent can't be left without asking, we answer
+    /// for the user.
+    fn is_super_yolo_role(&self) -> bool {
+        self.role_prompt.is_some() && self.mode.as_deref() == Some("super-yolo")
     }
 
     /// Sets one of the options that aren't a path.

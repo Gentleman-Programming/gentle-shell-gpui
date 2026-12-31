@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
+use gentle_core::profiles::{clamp_level, thinking_levels};
 use serde_json::{Value, json};
 
 use super::grants::Grants;
@@ -406,6 +407,13 @@ impl Pi {
     pub fn thinking_level(&self) -> &str {
         let chosen = self.log.chosen_effort.as_deref();
         self.effort.as_deref().or(chosen).unwrap_or("off")
+    }
+
+    /// The effort of the current model for `level`: that one, or the nearest it
+    /// has. None when it has no efforts.
+    pub fn nearest_effort(&self, level: &str) -> Option<String> {
+        let levels = thinking_levels(&self.model_info());
+        (levels != ["off"]).then(|| clamp_level(level, &levels))
     }
 
     /// The effort changed.

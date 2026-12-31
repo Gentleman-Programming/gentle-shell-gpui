@@ -379,6 +379,25 @@ fn the_model_and_effort_change_live() {
     );
 }
 
+/// It goes back to what each model begins with, but the user chose one.
+#[test]
+fn another_model_keeps_the_effort_the_user_chose() {
+    let folder = with_agy();
+    let mut pi = folder.start();
+    let set = |id: &str| json!({"type": "set_model", "provider": "antigravity", "modelId": id});
+    let level = |pi: &mut Translator| pi.get(json!({"type": "get_state"}))["thinkingLevel"].take();
+    pi.get(json!({"type": "set_thinking_level", "level": "xhigh"}));
+    for (model, expected) in [
+        // The nearest of its own, and none when it has none.
+        ("claude-small", "low"),
+        ("solo", "off"),
+        ("gemini-big", "xhigh"),
+    ] {
+        assert_eq!(pi.get(set(model))["id"], model);
+        assert_eq!(level(&mut pi), expected, "{model}");
+    }
+}
+
 #[test]
 fn the_permission_mode_changes_live() {
     let folder = with_agy();

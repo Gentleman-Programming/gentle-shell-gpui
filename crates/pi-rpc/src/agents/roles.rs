@@ -65,6 +65,12 @@ pub(super) fn has_mcp(tools: &Tools) -> bool {
     tools.as_ref().is_none_or(|names| names.iter().any(is_mcp))
 }
 
+/// Whether `tools` are a list with some of an MCP server's: its program is
+/// given the whole server.
+pub(super) fn has_some_mcp(tools: &Tools) -> bool {
+    tools.is_some() && has_mcp(tools)
+}
+
 /// A model as a profile names it, and the provider that serves it.
 #[derive(Clone, Default)]
 pub(super) struct Choice {

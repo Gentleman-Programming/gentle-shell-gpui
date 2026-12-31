@@ -989,13 +989,22 @@ impl Host {
         }
     }
 
-    /// Its answer, when the model there is doesn't take that one.
-    fn set_effort(&mut self, level: &str, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
-        let model = self.pi.model_info();
-        if thinking_levels(&model).contains(&level) {
-            self.agent.set_effort(level, reply, &mut self.link);
+    /// Sets the effort nearest to `level` that the model there is has. The
+    /// answer, when it has none.
+    fn set_effort(
+        &mut self,
+        level: &str,
+        mut reply: Reply,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        if let Some(nearest) = self.pi.nearest_effort(level) {
+            if let Reply::Profile { set, .. } = &mut reply {
+                // The one it will say.
+                *set = Some(nearest.clone());
+            }
+            self.agent.set_effort(&nearest, reply, &mut self.link);
             return None;
         }
+        let model = self.pi.model_info();
         let name = model["name"].as_str().unwrap_or_default();
         Some((reply, Err(format!("{name} has no {level} effort"))))
     }
