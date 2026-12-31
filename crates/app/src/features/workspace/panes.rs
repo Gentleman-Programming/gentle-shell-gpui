@@ -2275,7 +2275,7 @@ impl Workspace {
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
-/// their server (this machine's, or the WSL distro's their folder runs in)
+/// their server (this machine's, or the WSL distro's they were saved on)
 /// as a built tab's would (`SessionView::close_agent`), once that server
 /// is connected when it isn't yet.
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
@@ -2296,13 +2296,11 @@ pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
 }
 
 /// The key of the machine whose server runs a saved pane's served agent:
-/// the one it was saved with, else (a record saved before panes kept it)
-/// the one its folder's backend serves on, this machine's or a WSL
-/// distro's.
+/// the one it was saved with, else this machine, whose server ran them all
+/// before panes kept it.
 pub(super) fn saved_owner(pane: &SavedPane) -> String {
-    pane.machine.clone().unwrap_or_else(|| {
-        crate::features::session::served_on(&crate::features::backend::for_tab(&pane.cwd))
-    })
+    let here = gentle_core::remote_machines::THIS_MACHINE;
+    pane.machine.clone().unwrap_or_else(|| here.into())
 }
 
 #[cfg(test)]

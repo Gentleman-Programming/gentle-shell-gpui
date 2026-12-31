@@ -43,8 +43,8 @@ pub struct SavedPane {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
     /// The machine whose server runs `served` (this machine's or a WSL
-    /// distro's key). Records saved before it had none: their folder's
-    /// backend tells.
+    /// distro's key). Records saved before it had none: they are this
+    /// machine's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
