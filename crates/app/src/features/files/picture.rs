@@ -1,25 +1,14 @@
 //! The picture the viewer shows for an image file's bytes, and what it
 //! refuses to show.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::{Image, ImageFormat};
-use regex::Regex;
+use resvg::usvg::ImageKind as Embedded;
+use resvg::usvg::{ImageHrefResolver, Options, Tree};
 
 use super::ImageKind;
 use crate::features::session::attachments::{sniff, to_png};
-
-/// How many data SVGs deep their references are still checked.
-const NESTED: usize = 4;
-/// The first bytes of a gzip stream, which GPUI decompresses before parsing.
-const GZIP: &[u8] = &[0x1f, 0x8b];
-
-/// An attribute `href` or `xlink:href` with its quoted value.
-static HREF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("a valid pattern")
-});
 
 /// Why an image file's bytes aren't shown.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,19 +23,16 @@ pub(crate) enum Refused {
 }
 
 /// The bytes of an image file of its name's `kind` as GPUI shows them. SVG is
-/// taken as it is, by its name alone, unless it refers to files here or holds
-/// a picture past the budget ([`find_in_svg`]); a format GPUI takes is kept;
-/// BMP, TIFF and ICO become PNG, as an attachment's BMP and TIFF do.
+/// taken as it is, by its name alone, unless it doesn't parse, refers to
+/// files here or holds a picture past the budget ([`check_svg`]); a format
+/// GPUI takes is kept; BMP, TIFF and ICO become PNG, as an attachment's BMP
+/// and TIFF do. Call it off the UI thread.
 pub(crate) fn decode(bytes: Vec<u8>, kind: ImageKind) -> Result<Arc<Image>, Refused> {
     let (format, bytes) = match kind {
-        ImageKind::Svg => match find_in_svg(&bytes, NESTED) {
-            Found::Nothing => (ImageFormat::Svg, bytes),
-            Found::TooLarge => return Err(Refused::TooLarge),
-            // Compressed: not the text its name says, and its references can't
-            // be checked in these bytes.
-            Found::ReadsFiles if bytes.starts_with(GZIP) => return Err(Refused::NotAnImage),
-            Found::ReadsFiles => return Err(Refused::ReadsFiles),
-        },
+        ImageKind::Svg => {
+            check_svg(&bytes)?;
+            (ImageFormat::Svg, bytes)
+        }
         ImageKind::Raster | ImageKind::Ico => {
             let bytes = match sniff(&bytes) {
                 Some(_) => bytes,
@@ -73,6 +59,86 @@ const ANIMATED_PIXELS: u64 = 128 * 1024 * 1024;
 /// `Refused::NotAnImage`, whatever went wrong reading it.
 fn not_an_image<E>(_: E) -> Refused {
     Refused::NotAnImage
+}
+
+/// What GPUI, rendering `svg`, would do that isn't allowed, found by parsing
+/// it with usvg, as GPUI does. Its renderer follows every image reference,
+/// so one to a file here refuses the SVG; a fragment, inline data or a web
+/// address (never fetched) reads nothing. It decodes an embedded picture at
+/// its full size, so each gets the raster budget, the way usvg classifies
+/// it; one that doesn't decode renders as nothing, which is no reason to
+/// hide the SVG around it. An SVG inside the SVG is checked the same way,
+/// its file references refused too, although usvg itself ignores them.
+fn check_svg(svg: &[u8]) -> Result<(), Refused> {
+    let found = Mutex::new(None);
+    parse_svg(svg, &found).map_err(not_an_image)?;
+    match found.into_inner().unwrap() {
+        Some(refused) => Err(refused),
+        None => Ok(()),
+    }
+}
+
+/// Parses `svg` with resolvers that read nothing and note what they're
+/// asked for in `found`; `Err` when it doesn't parse. The tree isn't kept:
+/// GPUI renders the original bytes.
+fn parse_svg(svg: &[u8], found: &Mutex<Option<Refused>>) -> Result<(), resvg::usvg::Error> {
+    use Embedded::{GIF, JPEG, PNG, WEBP};
+
+    let classify = ImageHrefResolver::default_data_resolver();
+    let options = Options {
+        image_href_resolver: ImageHrefResolver {
+            // The renderer looks any other string up as a path, relative to
+            // where it runs; here nothing is read.
+            resolve_string: Box::new(move |href, _| {
+                if !reads_nothing(href) {
+                    note(found, Refused::ReadsFiles);
+                }
+                None
+            }),
+            resolve_data: Box::new(move |mime, data, options| {
+                let bytes = Arc::clone(&data);
+                let kind = classify(mime, data, options);
+                match &kind {
+                    Some(JPEG(bytes)) => note_budget(found, bytes, ImageFormat::Jpeg),
+                    Some(PNG(bytes)) => note_budget(found, bytes, ImageFormat::Png),
+                    Some(GIF(bytes)) => note_budget(found, bytes, ImageFormat::Gif),
+                    Some(WEBP(bytes)) => note_budget(found, bytes, ImageFormat::Webp),
+                    // Checked here too: usvg's own parse of it ignores file
+                    // references. One that doesn't parse renders as nothing.
+                    Some(Embedded::SVG(_)) => {
+                        parse_svg(&bytes, found).ok();
+                    }
+                    None => {}
+                };
+                kind
+            }),
+        },
+        ..Options::default()
+    };
+    Tree::from_data(svg, &options).map(|_| ())
+}
+
+/// Notes a picture past the budget ([`Refused::TooLarge`]).
+fn note_budget(found: &Mutex<Option<Refused>>, bytes: &[u8], format: ImageFormat) {
+    if bound(bytes, format) == Err(Refused::TooLarge) {
+        note(found, Refused::TooLarge);
+    }
+}
+
+/// Notes what was found, a file reference over a picture past the budget.
+fn note(found: &Mutex<Option<Refused>>, refused: Refused) {
+    let mut found = found.lock().unwrap();
+    if refused == Refused::ReadsFiles || found.is_none() {
+        *found = Some(refused);
+    }
+}
+
+/// Whether a reference reads no file here: it stays in the document, or
+/// names a web page. Anything else is a path to the renderer.
+fn reads_nothing(href: &str) -> bool {
+    ["#", "http://", "https://"]
+        .iter()
+        .any(|start| href.starts_with(start))
 }
 
 /// Whether `bytes` in `format` are a picture this shows: one that decodes,
@@ -134,103 +200,11 @@ fn too_many_pixels(canvas: u64, frames: u64) -> bool {
         }
 }
 
-/// What looking inside an SVG finds.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Found {
-    /// Nothing that reads a file here or decodes past the budget.
-    Nothing,
-    /// A reference to a file on this computer.
-    ReadsFiles,
-    /// A picture past [`STILL_PIXELS`].
-    TooLarge,
-}
-
-/// What GPUI, rendering `svg`, would do that isn't allowed. Its renderer
-/// follows every image reference, so only a fragment, inline data or a web
-/// address (never fetched) reads nothing here. It decodes an embedded
-/// picture at its full size, so each gets the raster budget. An SVG inside
-/// the SVG counts too, as deep as [`NESTED`]; one this can't look into does.
-fn find_in_svg(svg: &[u8], nested: usize) -> Found {
-    if svg.starts_with(GZIP) {
-        // GPUI decompresses it before parsing: its references can't be
-        // checked in these bytes.
-        return Found::ReadsFiles;
-    }
-    let text = String::from_utf8_lossy(svg);
-    for captures in HREF.captures_iter(&text) {
-        let value = captures
-            .get(1)
-            .or_else(|| captures.get(2))
-            .map(|value| value.as_str().trim())
-            .unwrap_or_default();
-        let verdict = match value.strip_prefix("data:") {
-            Some(data) => embedded(data, nested),
-            None if reads_nothing(value) => Found::Nothing,
-            None => Found::ReadsFiles,
-        };
-        if verdict != Found::Nothing {
-            return verdict;
-        }
-    }
-    Found::Nothing
-}
-
-/// What an inline `data:` image does: an SVG inside is looked into (only
-/// base64 is unwrapped; any other encoding could hide a reference), a
-/// picture gets the raster budget. A broken one renders as nothing, which
-/// is no reason to hide the SVG around it.
-fn embedded(data: &str, nested: usize) -> Found {
-    let Some((kind, encoded)) = data.split_once(',') else {
-        return Found::ReadsFiles;
-    };
-    let Some(kind) = kind.strip_suffix(";base64") else {
-        return Found::ReadsFiles;
-    };
-    let Ok(bytes) = BASE64.decode(encoded.trim()) else {
-        return Found::ReadsFiles;
-    };
-    let Some(subtype) = kind.strip_prefix("image/") else {
-        return Found::Nothing;
-    };
-    if subtype == "svg+xml" {
-        if nested <= 1 {
-            return Found::ReadsFiles;
-        }
-        return find_in_svg(&bytes, nested - 1);
-    }
-    let Some(format) = ["png", "jpeg", "gif", "webp"]
-        .iter()
-        .find(|name| **name == subtype)
-        .map(|name| match *name {
-            "png" => ImageFormat::Png,
-            "jpeg" => ImageFormat::Jpeg,
-            "gif" => ImageFormat::Gif,
-            _ => ImageFormat::Webp,
-        })
-    else {
-        return Found::Nothing;
-    };
-    match bound(&bytes, format) {
-        Err(Refused::TooLarge) => Found::TooLarge,
-        _ => Found::Nothing,
-    }
-}
-
-/// Whether GPUI, rendering `svg`, would read a file on this computer
-/// ([`Found::ReadsFiles`]).
+/// Base64, for the pictures the tests embed.
 #[cfg(test)]
-pub(crate) fn svg_reads_here(svg: &[u8]) -> bool {
-    find_in_svg(svg, NESTED) == Found::ReadsFiles
-}
-
-/// Whether a reference reads no file here: it stays in the document, is
-/// inline, or names a web page. Anything else is a path, possibly written
-/// with XML entities.
-fn reads_nothing(value: &str) -> bool {
-    (["#", "http://", "https://"])
-        .iter()
-        .any(|start| value.starts_with(start))
-}
+use base64::Engine as _;
+#[cfg(test)]
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 #[cfg(test)]
 mod tests {
@@ -243,57 +217,9 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_reference_to_a_file_here_is_found_however_it_is_written() {
-        let hidden = svg("<image href='/etc/hosts'/>");
-        let nested = svg(&format!(
-            "<image href='data:image/svg+xml;base64,{}'/>",
-            BASE64.encode(hidden.as_bytes())
-        ));
-        for name in [
-            "logo.png",
-            "../secrets.png",
-            "file:///etc/hosts",
-            "/dev/zero",
-            "\\\\host\\share\\x.png",
-            "//host/share/x.png",
-            "&#x2F;etc&#x2F;hosts",
-            "DATA:IMAGE/SVG+XML,<svg xmlns='http://www.w3.org/2000/svg'/>",
-        ] {
-            assert!(
-                svg_reads_here(svg(&format!("<image href='{name}'/>")).as_bytes()),
-                "{name}"
-            );
-        }
-        assert!(svg_reads_here(
-            svg("<image xlink:href = 'a.png'/>").as_bytes()
-        ));
-        assert!(svg_reads_here(svg("<image HREF=\"a.png\"/>").as_bytes()));
-        assert!(svg_reads_here(nested.as_bytes()));
-    }
-
-    #[test]
-    fn references_that_read_nothing_here_pass() {
-        for name in [
-            "#a",
-            "data:image/png;base64,AAAA",
-            "https://example.com/a.png",
-            "http://example.com",
-        ] {
-            assert!(
-                !svg_reads_here(svg(&format!("<image href='{name}'/>")).as_bytes()),
-                "{name}"
-            );
-        }
-        assert!(!svg_reads_here(
-            svg("<use href='#a'/><a href='https://example.com/'><text>x</text></a>").as_bytes()
-        ));
-        let clean = svg("<path d='M0 0'/>");
-        let nested = svg(&format!(
-            "<image href='data:image/svg+xml;base64,{BASE64}'/>",
-            BASE64 = BASE64.encode(clean.as_bytes())
-        ));
-        assert!(!svg_reads_here(nested.as_bytes()));
+    /// The SVG `svg` as the viewer shows it, or why it doesn't.
+    fn shown(svg: &[u8]) -> Result<Arc<Image>, Refused> {
+        decode(svg.to_vec(), ImageKind::Svg)
     }
 
     /// A 2×2 picture in `format`, as the `image` crate writes it.
@@ -390,58 +316,81 @@ mod tests {
         assert!(too_many_pixels(4096 * 4096, 9));
     }
 
-    /// A gzip stream's first bytes: what a tool writes before an SVG's text.
-    fn gzipped(rest: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0x1f, 0x8b, 0x08, 0];
-        bytes.extend_from_slice(rest);
-        bytes
-    }
-
-    /// An SVG with `bytes` embedded as a `mime` picture.
-    fn embedding(mime: &str, bytes: &[u8]) -> Vec<u8> {
-        svg(&format!(
-            "<image href='data:image/{mime};base64,{}'/>",
-            BASE64.encode(bytes)
-        ))
-        .into_bytes()
-    }
-
-    /// GPUI decompresses a gzip SVG before parsing it, so its references
-    /// can't be checked in the file's bytes: it isn't shown, at any depth.
     #[test]
-    fn a_gzip_svg_is_not_shown() {
-        let gzip = gzipped(svg("<image href='/dev/zero'/>").as_bytes());
+    fn a_reference_to_a_file_here_is_found_however_it_is_written() {
+        for name in [
+            "logo.png",
+            "../secrets.png",
+            "file:///etc/hosts",
+            "/dev/zero",
+            "\\\\host\\share\\x.png",
+            "//host/share/x.png",
+            "&#x2F;etc&#x2F;hosts",
+        ] {
+            assert_eq!(
+                shown(svg(&format!("<image href='{name}'/>")).as_bytes()),
+                Err(Refused::ReadsFiles),
+                "{name}"
+            );
+        }
         assert_eq!(
-            decode(gzip.clone(), ImageKind::Svg),
-            Err(Refused::NotAnImage)
+            shown(svg("<image xlink:href = 'a.png'/>").as_bytes()),
+            Err(Refused::ReadsFiles)
         );
+        // XML is case-sensitive: `HREF` is no reference, to the renderer too.
+        assert!(shown(svg("<image HREF=\"a.png\"/>").as_bytes()).is_ok());
+    }
+
+    /// A decoy that only looks like a reference must not hide the one after
+    /// it: the parser finds references, where a pattern over the text can
+    /// pair the decoy's quote with a later one.
+    #[test]
+    fn a_decoy_reference_does_not_hide_a_real_one() {
+        for decoy in [r##"<text>href="#</text>"##, r##"<!-- href="# -->"##] {
+            let document = svg(&format!(
+                r#"{decoy}<image href='/dev/zero'/><tspan font-size="12"/>"#
+            ));
+            assert_eq!(
+                shown(document.as_bytes()),
+                Err(Refused::ReadsFiles),
+                "{decoy}"
+            );
+        }
+    }
+
+    #[test]
+    fn references_that_read_nothing_here_pass() {
+        for name in [
+            "#a",
+            "data:image/png;base64,AAAA",
+            "https://example.com/a.png",
+            "http://example.com",
+        ] {
+            assert!(
+                shown(svg(&format!("<image href='{name}'/>")).as_bytes()).is_ok(),
+                "{name}"
+            );
+        }
+        // Not base64: percent-encoded.
+        assert!(shown(
+            svg(
+                r#"<image href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"/>"#
+            )
+            .as_bytes()
+        )
+        .is_ok());
+        assert!(
+            shown(
+                svg("<use href='#a'/><a href='https://example.com/'><text>x</text></a>").as_bytes()
+            )
+            .is_ok()
+        );
+        let clean = svg("<path d='M0 0'/>");
         let nested = svg(&format!(
             "<image href='data:image/svg+xml;base64,{}'/>",
-            BASE64.encode(&gzip)
+            BASE64.encode(clean.as_bytes())
         ));
-        assert!(
-            svg_reads_here(nested.as_bytes()),
-            "not looked inside either"
-        );
-    }
-
-    /// A picture inside an SVG is decoded by GPUI at its full size, so it
-    /// gets the same pixel budget as a picture on its own.
-    #[test]
-    fn a_raster_inside_an_svg_is_within_the_pixel_budget() {
-        assert_eq!(
-            decode(
-                embedding("jpeg", &jpeg_saying(20_000, 4_000)),
-                ImageKind::Svg
-            ),
-            Err(Refused::TooLarge)
-        );
-        let small = embedding("png", &picture(image::ImageFormat::Png));
-        assert!(decode(small, ImageKind::Svg).is_ok());
-        // A broken embedded picture renders as nothing; that's no reason to
-        // hide the whole SVG.
-        let broken = embedding("png", b"\x89PNG\r\n\x1a\n");
-        assert!(decode(broken, ImageKind::Svg).is_ok());
+        assert!(shown(nested.as_bytes()).is_ok());
     }
 
     /// A BMP whose header says `width` × `height`; its pixels aren't read,
@@ -464,15 +413,139 @@ mod tests {
         assert!(decode(bmp_saying(2, 2), ImageKind::Raster).is_ok());
     }
 
+    /// `text`, gzipped as a tool writes an `.svgz`.
+    fn gzipped(text: &str) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// An SVG with `bytes` embedded as a picture of the media `mime`.
+    fn embedding(mime: &str, bytes: &[u8]) -> Vec<u8> {
+        embedding_encoded(mime, &BASE64.encode(bytes))
+    }
+
+    /// An SVG with `encoded`, the base64 of a picture, embedded as a
+    /// picture of the media `kind`.
+    fn embedding_encoded(kind: &str, encoded: &str) -> Vec<u8> {
+        svg(&format!("<image href='data:{kind};base64,{encoded}'/>")).into_bytes()
+    }
+
+    /// A gzip SVG is decompressed and checked like any other, nested too:
+    /// one that refers to a file here isn't shown.
     #[test]
-    fn a_nested_svg_past_the_limit_is_not_shown() {
-        let mut document = svg("<path d='M0 0'/>");
-        for _ in 0..NESTED {
+    fn a_gzip_svg_is_checked_like_any_other() {
+        assert_eq!(
+            shown(&gzipped(&svg("<image href='/dev/zero'/>"))),
+            Err(Refused::ReadsFiles)
+        );
+        assert!(shown(&gzipped(&svg("<path d='M0 0'/>"))).is_ok());
+        assert_eq!(
+            shown(&embedding(
+                "svg+xml",
+                &gzipped(&svg("<image href='/dev/zero'/>"))
+            )),
+            Err(Refused::ReadsFiles)
+        );
+    }
+
+    /// A picture inside an SVG is decoded by GPUI at its full size, so it
+    /// gets the same pixel budget as a picture on its own.
+    #[test]
+    fn a_raster_inside_an_svg_is_within_the_pixel_budget() {
+        assert_eq!(
+            shown(&embedding("jpeg", &jpeg_saying(20_000, 4_000))),
+            Err(Refused::TooLarge)
+        );
+        let small = embedding("png", &picture(image::ImageFormat::Png));
+        assert!(shown(&small).is_ok());
+        // A broken embedded picture renders as nothing; that's no reason to
+        // hide the whole SVG.
+        let broken = embedding("png", b"\x89PNG\r\n\x1a\n");
+        assert!(shown(&broken).is_ok());
+    }
+
+    /// The parser classifies an embedded picture itself, by the media type
+    /// it's given (parameters dropped) and by the bytes when it's `text`;
+    /// each way of naming it gets the same checks.
+    #[test]
+    fn an_embedded_picture_is_checked_whatever_its_media_type() {
+        let big = jpeg_saying(20_000, 4_000);
+        assert_eq!(shown(&embedding("jpg", &big)), Err(Refused::TooLarge));
+        assert_eq!(
+            shown(&embedding("text/plain", &big)),
+            Err(Refused::TooLarge)
+        );
+        let nested = embedding("jpeg", &big);
+        assert_eq!(
+            shown(&embedding("svg+xml;charset=utf-8", &nested)),
+            Err(Refused::TooLarge)
+        );
+    }
+
+    /// A payload is decoded as the renderer decodes it, not stricter: a line
+    /// break or no padding doesn't turn a picture into a refusal.
+    #[test]
+    fn an_embedded_picture_is_decoded_as_the_renderer_decodes_it() {
+        for written in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let encoded = BASE64.encode(picture(written));
+            let (head, tail) = encoded.split_at(encoded.len() / 2);
+            assert!(
+                shown(&embedding_encoded("png", &format!("{head}\n{tail}"))).is_ok(),
+                "{written:?} with a line break"
+            );
+        }
+        let padded: Vec<String> = [image::ImageFormat::Png, image::ImageFormat::Jpeg]
+            .iter()
+            .map(|format| BASE64.encode(picture(*format)))
+            .filter(|encoded| encoded.ends_with('='))
+            .collect();
+        assert!(!padded.is_empty(), "no format writes padding");
+        for encoded in padded {
+            assert!(
+                shown(&embedding_encoded(
+                    "text/plain",
+                    encoded.trim_end_matches('=')
+                ))
+                .is_ok(),
+                "{encoded}"
+            );
+        }
+        let big = BASE64.encode(jpeg_saying(20_000, 4_000));
+        let (head, tail) = big.split_at(big.len() / 2);
+        assert_eq!(
+            shown(&embedding_encoded("png", &format!("{head}\n{tail}"))),
+            Err(Refused::TooLarge)
+        );
+    }
+
+    /// Text is parsed without a font database: no glyph is found, nothing is
+    /// refused.
+    #[test]
+    fn text_is_not_a_reason_to_refuse() {
+        assert!(shown(svg("<text x='4' y='12' font-family='serif'>hi</text>").as_bytes()).is_ok());
+    }
+
+    /// An SVG inside the SVG doesn't get its file references past the
+    /// check, at any depth, nor named as plain text.
+    #[test]
+    fn a_nested_svg_is_checked_too() {
+        let mut document = svg("<image href='/dev/zero'/>");
+        for _ in 0..5 {
             document = svg(&format!(
                 "<image href='data:image/svg+xml;base64,{}'/>",
                 BASE64.encode(document.as_bytes())
             ));
         }
-        assert!(svg_reads_here(document.as_bytes()));
+        assert_eq!(shown(document.as_bytes()), Err(Refused::ReadsFiles));
+        assert_eq!(
+            shown(&embedding(
+                "text/plain",
+                svg("<image href='/dev/zero'/>").as_bytes()
+            )),
+            Err(Refused::ReadsFiles)
+        );
     }
 }
