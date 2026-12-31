@@ -11,6 +11,7 @@ use crate::features::session::SessionView;
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::gentle_state::PermissionMode;
+use pi_rpc::remote::relay::Agent;
 
 impl SessionView {
     pub(crate) fn open_permission_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -32,6 +33,15 @@ impl SessionView {
             .or(self.mode)
     }
 
+    /// The modes the tab's agent has. Antigravity never stops asking for some
+    /// things, unless it starts with a flag, so it has no Super YOLO.
+    fn modes(&self) -> Vec<PermissionMode> {
+        let some = self.agent == Some(Agent::Antigravity);
+        let all = PermissionMode::ALL.into_iter();
+        all.filter(|mode| !some || *mode != PermissionMode::SuperYolo)
+            .collect()
+    }
+
     pub(super) fn render_mode_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The chip is this session's mode. Picking one switches it now over
         // Desktop RPC; on a Shell without it the backend restarts on the same
@@ -39,6 +49,7 @@ impl SessionView {
         // until then.
         let current = self.mode;
         let default = self.mode_to_be();
+        let modes = self.modes();
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
         let folder_edits = self.permission.confirmed().folder_edits;
         let (icon, color) = if folder_edits && current == Some(PermissionMode::Normal) {
@@ -106,80 +117,75 @@ impl SessionView {
             .appearance(false)
             .content(move |_, window, cx| {
                 // ↑/↓ from the mode in force, Enter picks it, as a click.
-                let start = PermissionMode::ALL
+                let start = modes
                     .iter()
                     .position(|mode| default == Some(*mode))
                     .unwrap_or(0);
                 let keys = ui::PopoverKeys::new("mode-keys", start, window, cx);
                 let cursor = keys.cursor(cx);
-                let rows = PermissionMode::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mode)| {
-                        let (icon, color) = mode_style(Some(mode));
-                        let weak = weak.clone();
-                        let is_current = default == Some(mode);
-                        h_flex()
-                            .id(("mode", i))
-                            .role(Role::ListBoxOption)
-                            .aria_label(language::text(cx, mode.label_key()))
-                            .aria_selected(is_current)
-                            // The keyboard's row, apart from the mode in force.
-                            .when(i == cursor, |this| this.aria_active_descendant())
-                            .relative()
-                            .w_full()
-                            .gap_3()
-                            .px_2()
-                            .py_2()
-                            .rounded(rems(ui::ISLAND_ROW / 16.))
-                            .cursor_pointer()
-                            .on_hover(keys.hover(i))
-                            .when(i == cursor, |this| this.bg(ui::surface_hover()))
-                            .child(
-                                div()
-                                    .size(rems(28. / 16.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_lg()
-                                    .bg(color.opacity(0.12))
-                                    .child(Icon::new(icon).small().text_color(color)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(rems(13. / 16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ui::fg())
-                                            .child(language::text(cx, mode.label_key())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(rems(12. / 16.))
-                                            .text_color(ui::muted())
-                                            .child(language::text(cx, mode.description_key())),
-                                    ),
-                            )
-                            .when(is_current, |this| {
-                                this.child(
-                                    Icon::new(IconName::Check)
-                                        .small()
-                                        .text_color(ui::accent_icon()),
+                let rows = modes.iter().copied().enumerate().map(|(i, mode)| {
+                    let (icon, color) = mode_style(Some(mode));
+                    let weak = weak.clone();
+                    let is_current = default == Some(mode);
+                    h_flex()
+                        .id(("mode", i))
+                        .debug_selector(move || mode.id().into())
+                        .role(Role::ListBoxOption)
+                        .aria_label(language::text(cx, mode.label_key()))
+                        .aria_selected(is_current)
+                        // The keyboard's row, apart from the mode in force.
+                        .when(i == cursor, |this| this.aria_active_descendant())
+                        .relative()
+                        .w_full()
+                        .gap_3()
+                        .px_2()
+                        .py_2()
+                        .rounded(rems(ui::ISLAND_ROW / 16.))
+                        .cursor_pointer()
+                        .on_hover(keys.hover(i))
+                        .when(i == cursor, |this| this.bg(ui::surface_hover()))
+                        .child(
+                            div()
+                                .size(rems(28. / 16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_lg()
+                                .bg(color.opacity(0.12))
+                                .child(Icon::new(icon).small().text_color(color)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(rems(13. / 16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg())
+                                        .child(language::text(cx, mode.label_key())),
                                 )
-                            })
-                            .on_click(cx.listener(
-                                move |state: &mut PopoverState, _, window, cx| {
-                                    state.dismiss(window, cx);
-                                    let _ = weak
-                                        .update(cx, |this, cx| this.choose_mode(mode, window, cx));
-                                },
-                            ))
-                            .test_support()
-                    });
+                                .child(
+                                    div()
+                                        .text_size(rems(12. / 16.))
+                                        .text_color(ui::muted())
+                                        .child(language::text(cx, mode.description_key())),
+                                ),
+                        )
+                        .when(is_current, |this| {
+                            this.child(
+                                Icon::new(IconName::Check)
+                                    .small()
+                                    .text_color(ui::accent_icon()),
+                            )
+                        })
+                        .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                            state.dismiss(window, cx);
+                            let _ = weak.update(cx, |this, cx| this.choose_mode(mode, window, cx));
+                        }))
+                        .test_support()
+                });
                 // The list holds the keys' focus: a node with a role, so the
                 // highlighted row can claim it (`aria_active_descendant`).
                 let content = v_flex()
@@ -242,16 +248,12 @@ impl SessionView {
                                 None => language::text(cx, "session.permissions.applies_now"),
                             }),
                     );
-                let pick = weak.clone();
-                let content = keys.list(
-                    content,
-                    PermissionMode::ALL.len(),
-                    move |i, state, window, cx| {
-                        state.dismiss(window, cx);
-                        let mode = PermissionMode::ALL[i];
-                        let _ = pick.update(cx, |this, cx| this.choose_mode(mode, window, cx));
-                    },
-                );
+                let (pick, modes) = (weak.clone(), modes.clone());
+                let content = keys.list(content, modes.len(), move |i, state, window, cx| {
+                    state.dismiss(window, cx);
+                    let mode = modes[i];
+                    let _ = pick.update(cx, |this, cx| this.choose_mode(mode, window, cx));
+                });
                 ui::island(cx)
                     .w_full()
                     .child(ui::popover_in(

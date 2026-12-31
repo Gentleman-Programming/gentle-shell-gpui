@@ -934,6 +934,26 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
     }
 }
 
+/// The permission picker offers the modes that the tab's agent has: with no
+/// flag that never asks, Antigravity has no Super YOLO.
+#[gpui::test]
+fn the_permission_picker_offers_the_agents_modes(cx: &mut TestAppContext) {
+    for (agent, has_super) in [
+        (None, true),
+        (Some(Agent::Claude), true),
+        (Some(Agent::Antigravity), false),
+    ] {
+        let (view, cx) = run_by(agent, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+        });
+        for mode in ["normal", "auto", "yolo"] {
+            assert!(drawn(cx, mode), "{agent:?}: {mode}");
+        }
+        assert_eq!(drawn(cx, "super-yolo"), has_super, "{agent:?}");
+    }
+}
+
 /// S3: the permission picker says what Normal asks in each agent, whole at
 /// every size and in the longest language.
 #[gpui::test]
