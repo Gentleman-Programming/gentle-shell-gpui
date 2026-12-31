@@ -332,7 +332,11 @@ fn engram_version(bin: &Path) -> Option<[u64; 3]> {
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    probe.current_dir("/");
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Let output_within stop a wrapper's children at the deadline too.
+        probe.current_dir("/").process_group(0);
+    }
     #[cfg(windows)]
     probe.current_dir(neutral_dir()?);
     let (true, output) = output_within(&mut probe, Duration::from_secs(1))? else {
@@ -1986,7 +1990,7 @@ pub fn output_within(
         match exited {
             Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
             None if Instant::now() >= deadline => {
-                // A child leading its own process group (the login shell)
+                // A child leading its own process group (login shell or Engram probe)
                 // takes what it started with it, or one that inherited stdout
                 // would outlive the run.
                 #[cfg(unix)]
@@ -2678,7 +2682,26 @@ mod tests {
             .process_group(0);
         let out = output_within(&mut command, Duration::from_millis(500));
         assert_eq!(out, None);
-        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        assert_child_gone(&pid_file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_version_kills_the_wrappers_child_on_timeout() {
+        let dir = login_dir("engram-timeout");
+        let wrapper = fake_shell(
+            &dir,
+            r#"echo 'engram 3.8.0'; sleep 6 & echo $! > "$0.pid"; wait"#,
+        );
+        assert_eq!(engram_version(Path::new(&wrapper)), None);
+        assert_child_gone(&dir.join("shell.pid"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn assert_child_gone(pid_file: &Path) {
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file)
             .unwrap()
             .trim()
             .parse()
@@ -2692,7 +2715,6 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
