@@ -1152,7 +1152,7 @@ fn the_permission_mode_changes_live() {
     );
     assert_eq!(
         answer["data"],
-        json!({"mode": "yolo", "default_mode": "normal", "persisted": false, "changed": true})
+        json!({"mode": "yolo", "default_mode": "yolo", "persisted": true, "changed": true})
     );
     let part = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
     let changed = desktop_payload(&pi.until(part.clone()));

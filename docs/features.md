@@ -606,7 +606,7 @@ Never for short answers, small edits or when you want text only; an open surface
 
 ### Agents of other providers — Your Claude and Antigravity as roles of Gentle Shell
 
-A role of your profile can run in your own Claude or Antigravity, whatever model the orchestrator has, and the other way round. A Gentle Shell orchestrator gets `run_agent`, `wait_agent` and `cancel_agent` for it, and one that it gives to Gentle Shell's own `subagent_run` is sent there instead. They use your programs and sign-ins, in the folder of the tab and with its permission mode, and what needs your approval is asked in the tab. Only one agent that writes works in a folder at a time, those of your other tabs included.
+A role of your profile can run in your own Claude or Antigravity, whatever model the orchestrator has, and the other way round. A Gentle Shell orchestrator gets `run_agent`, `wait_agent` and `cancel_agent` for it, and one that it gives to Gentle Shell's own `subagent_run` is sent there instead. They use your programs and sign-ins, in the folder of the tab and with its permission mode, and what needs your approval is asked in the tab. A role that can't edit files asks as in Normal, also in Auto and YOLO. In Super YOLO it asks nothing and still has only its own tools, except in Antigravity, or in Claude when it has MCP tools: there it goes on asking. Only one agent that writes works in a folder at a time, those of your other tabs included.
 
 You see them beside Gentle Shell's own subagents, with **Stop**, in the tab, the Command center and the phone. To choose them, open a role in Profiles: their models are listed as any other provider's. **All agents** sets them for every one; with Antigravity's, the reviews keep their model, and it says so. With Claude's, a review of Gentle Shell runs in your own Claude, with no tools, settings, hooks or MCP servers and without saving a session. Not in WSL, a container or a virtual machine. If they can't start, the tab works as before and the tool says why.
 
@@ -652,7 +652,7 @@ A profile Gentle Shell binds to a Claude account in `claude-profile-accounts.jso
 
 ### Permissions — Normal, Auto, YOLO or Super YOLO
 
-Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
+Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default, also from a Claude or Antigravity tab), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
 
 A mode keeps its name when you change models, but **Normal** doesn't ask for the same in each agent. The picker says so too:
 

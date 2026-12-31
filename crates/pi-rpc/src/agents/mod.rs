@@ -454,8 +454,9 @@ trait Agent {
 
     fn set_effort(&mut self, level: &str, reply: Reply, link: &mut Link);
 
-    /// `mode` in Gentle Shell's names (`normal`, `auto`, `yolo`, `super-yolo`).
-    fn set_mode(&mut self, mode: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
+    /// `mode` in Gentle Shell's names (`normal`, `auto`, `yolo`, `super-yolo`);
+    /// with `persist`, also for new sessions.
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, pi: &mut Pi, link: &mut Link);
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
 

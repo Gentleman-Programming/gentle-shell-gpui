@@ -263,6 +263,8 @@ A server may put an idle session to sleep (Hibernation, below): no agent of its 
 
 The picker's selection is the consent. When the backend's `capabilities` advertise `set_permission_mode`, the app sends `set_permission_mode` with `persist: true` over the Gentle Desktop RPC channel and switches the live session without writing `permission-mode.json` or restarting. The server's answer is the truth: `changed: false` is a no-op, a `persist_error` is live success plus a "default not saved" warning, and a timeout/transport/server failure reverts and reports. Events move the confirmed state only for the exact `permission_mode_changed` name that the capabilities `emits`; a sequence gap resyncs once through the channel's `get_snapshot`. The event's `source` is `desktop` (after a `set_permission_mode`) or, on Gentle Shell `main`, `external` (`/gentle:mode`, `/gentle:yolo` or the owner revoking YOLO, debounced); both move the confirmed state the same way.
 
+A Claude or Antigravity session answers the same way: with `persist: true` its translator saves the mode in `permission-mode.json` once the agent took it, and a failed save is a `persist_error` with Gentle Shell's code, `default_unchanged`. Its `default_mode` is read from that file each time. The server tells a session its mode without `persist`, so the nearest one that Antigravity runs in never becomes the default.
+
 Three cases keep the legacy path (save `permission-mode.json` and restart the backend on the same conversation, exactly once):
 
 - Pi lists no `gentle:desktop` command (a Shell without Desktop RPC: `Permission::without_desktop`);
@@ -833,7 +835,7 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | `<agent>/themes/*.json` | User | R | `shared/themes.rs` |
 | `<data>/gentle-shell-gpui/themes/` (`*.json`, `*.gentletheme`, scene `*.js`, shader `*.wgsl`, images; written by the app: `GUIDE.md`, `scene-error.txt`, `examples/` (the shipped example themes, scenes and shaders, for agents to read) and `previews/<stem>.png` / `.txt` (each scene theme drawn offscreen), `.grid.png` (a picture with its coordinate grid and effect regions) and `.effects.png` (its effects in motion)) | App, the user and their agents | R/W | `shared/themes.rs`, `shared/backdrop/` (`preview.rs`), `devices/instructions.rs` (`GUIDE.md`, `examples/`) |
 | `<config>/profiles.json`, `<config>/models.json`, `<config>/profile-fallbacks.json` | Gentle AI | R/W (over RPC: the `profiles`, `models`, `profile_fallbacks` stores; Make default still writes `profiles.json` and `models.json` directly) | `profiles/files.rs`, `profiles/env.rs` |
-| `<config>/permission-mode.json` (2 keys, 0600, atomic write) | Gentle AI | R/W (read once as the picker's placeholder default; the source and the write path only on a Shell without Desktop RPC's permission methods) | `shared/gentle_state.rs` |
+| `<config>/permission-mode.json` (2 keys, 0600, atomic write) | Gentle AI | R/W (read once as the picker's placeholder default; the source and the write path only on a Shell without Desktop RPC's permission methods; read and written by the Claude and Antigravity sessions) | `shared/gentle_state.rs`, `pi_rpc::permission_mode` |
 | `<config>/notifications.json` | Gentle AI | R/W (Configuration reads and writes it as the `notifications` store when the active tab's Shell serves it; the file is the fallback; playback and each alert's Test button always read the file the app plays from) | `features/alerts/policy.rs`, `settings/shell_config.rs`, `settings/notifications.rs` |
 | `<config>/background-subagents.json`, `<cwd>/.pi/gentle-ai/background-subagents.json` | Gentle AI | R (Configuration reads the policy with `get_background_subagents` and changes it with `set_background_subagents` when the active tab's Shell advertises them; otherwise it reads the files and changes them via the shell command) | `settings/background.rs` |
 | `<config>/banner.json` | Gentle AI | R (Configuration reads the `banner` store when the active tab's Shell serves it; the session hero always reads the file) | `shared/banner.rs`, `settings/snapshot.rs` |
@@ -843,7 +845,7 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | `*.jsonl` sessions | Pi | R | `sessions/`, `usage/stats.rs` |
 | `~/.cache/gentle-stream/FluidR3_GM.sf2` | gentle-stream (`setup-samples`) | R (exists?) | `setup/music.rs` |
 
-`<agent>` and `<config>` are `pi_rpc::resolve_homes()`. When writing a Gentle Shell file, its exact schema is respected (e.g. `permission-mode.json` rejects extra keys) and it is written atomically (temp file + `rename`), as `shared/gentle_state.rs` and `profiles/files.rs` do.
+`<agent>` and `<config>` are `pi_rpc::resolve_homes()`. When writing a Gentle Shell file, its exact schema is respected (e.g. `permission-mode.json` rejects extra keys) and it is written atomically (temp file + `rename`), as `pi_rpc::permission_mode` and `profiles/files.rs` do.
 
 ## Other integrations
 

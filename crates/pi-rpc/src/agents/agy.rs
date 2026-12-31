@@ -65,6 +65,8 @@ enum Asked {
     },
     Mode {
         mode: String,
+        /// Also for new sessions.
+        persist: bool,
         reply: Reply,
     },
 }
@@ -369,8 +371,12 @@ impl Agy {
                 Ok(_) => pi.effort_chosen(&level, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
-            Asked::Mode { mode, reply } => match result {
-                Ok(_) => pi.mode_chosen(&mode, reply),
+            Asked::Mode {
+                mode,
+                persist,
+                reply,
+            } => match result {
+                Ok(_) => pi.mode_chosen(&mode, persist, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
         }
@@ -985,14 +991,19 @@ impl Agent for Agy {
         self.set(link, "thought_level", level, asked);
     }
 
-    fn set_mode(&mut self, mode: &str, reply: Reply, pi: &mut Pi, link: &mut Link) {
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, pi: &mut Pi, link: &mut Link) {
         let Some(theirs) = agy_mode(mode) else {
             let error = "Antigravity always asks for some things: use yolo or auto";
             pi.reply(reply, Err(error.into()));
             return;
         };
         let mode = mode.into();
-        self.set(link, "mode", theirs, Asked::Mode { mode, reply });
+        let asked = Asked::Mode {
+            mode,
+            persist,
+            reply,
+        };
+        self.set(link, "mode", theirs, asked);
     }
 
     fn stop_subagent(&mut self, _: &str, reply: Reply, pi: &mut Pi, _: &mut Link) {

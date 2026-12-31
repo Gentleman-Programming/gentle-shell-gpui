@@ -1010,10 +1010,12 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
 /// The mode of claude's `--permission-mode` for `role` when the session is in
 /// `mode`.
 #[test]
-fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_always_asks() {
+fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_asks_until_super_yolo() {
     let child = Folder::of("claude");
     child.script(0, &answers("Hi"));
     let folder = session("claude", &[&child]);
+    // Claude has whole servers: only a question keeps it from their other tools.
+    role(&folder, "looker", "tools: read, mcp__git__status");
     // It says yes to every mode.
     let mut steps = Vec::new();
     for n in 0..3 {
@@ -1035,12 +1037,25 @@ fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_always_asks() {
             let answer = pi.desktop("set_permission_mode", json!({"mode": mode}));
             assert_eq!(answer["ok"], true, "{answer}");
         }
-        for (role, expected) in [("worker", theirs), ("explorer", "default")] {
+        let reads = match mode {
+            "super-yolo" => theirs,
+            _ => "default",
+        };
+        for (role, expected, tools) in [
+            ("worker", theirs, "Read,Edit,Write,Bash"),
+            ("explorer", reads, "Read,Grep,Bash"),
+            ("looker", "default", "Read"),
+        ] {
             start += 1;
             mcp.run("run_agent", task(role, "x"));
             let got = args(&child, start);
             let given = after(&got, "--permission-mode");
             assert_eq!(given, Some(expected), "{role} in {mode}");
+            // Its limits are the same in any mode.
+            assert_eq!(after(&got, "--tools"), Some(tools));
+            let agents = after(&got, "--disallowedTools");
+            assert_eq!(agents, Some("Agent,Task,Workflow"));
+            assert!(got.iter().any(|arg| arg == "--strict-mcp-config"));
         }
     }
 }
@@ -1296,16 +1311,19 @@ fn any_other_provider_runs_in_gentle_shell() {
         assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
         assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
     }
+    // One that can't write asks for its commands.
+    let (env, asks) = run(&mut mcp, &mut pi, "explorer");
+    assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
+    assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+    // But where nothing does, and with no other tool.
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    let (env, asks) = run(&mut mcp, &mut pi, "worker");
-    assert!(!asks && env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
-    // One that can't write asks for its commands there too.
-    for role in ["explorer", "nothing"] {
+    for role in ["worker", "explorer", "nothing"] {
         let (env, asks) = run(&mut mcp, &mut pi, role);
-        assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
-        assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+        assert!(!asks && env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
     }
     let got = args(&shell, 6);
+    assert_eq!(after(&got, "--tools"), Some("read,grep,bash"));
+    let got = args(&shell, 7);
     assert!(got.contains(&"--no-tools".to_string()), "{got:?}");
 }
 

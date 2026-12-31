@@ -1096,11 +1096,21 @@ impl Children {
 
 /// The permission mode `role` starts in when its session is in `mode`: the
 /// same, as long as it gives the role nothing it doesn't have. One that can't
-/// change files could do it with a command, so its commands always ask.
+/// change files could do it with a command, so its commands ask, but in
+/// `super-yolo`, where the user wants no questions.
 fn starting_mode<'a>(role: &Role, mode: &'a str) -> &'a str {
     let is_agy = matches!(role.runner, Runner::Agent(spec) if spec.kind == agy::SPEC.kind);
     if !role.writes() {
-        return "normal";
+        let keeps_its_tools = match role.runner {
+            // It has whole MCP servers, and only our answer to its questions
+            // keeps it from their other tools.
+            Runner::Agent(spec) => spec.kind == claude::SPEC.kind && !roles::has_mcp(&role.tools),
+            Runner::GentleShell => true,
+        };
+        return match mode {
+            "super-yolo" if keeps_its_tools => mode,
+            _ => "normal",
+        };
     }
     match mode {
         // It has none: the nearest that still asks.

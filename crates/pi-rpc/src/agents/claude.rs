@@ -48,6 +48,8 @@ enum Asked {
     },
     Mode {
         mode: String,
+        /// Also for new sessions.
+        persist: bool,
         reply: Reply,
     },
     Interrupt,
@@ -195,8 +197,12 @@ impl Claude {
                 Ok(_) => pi.effort_chosen(&level, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
-            Asked::Mode { mode, reply } => match result {
-                Ok(_) => pi.mode_chosen(&mode, reply),
+            Asked::Mode {
+                mode,
+                persist,
+                reply,
+            } => match result {
+                Ok(_) => pi.mode_chosen(&mode, persist, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
             Asked::Interrupt => {
@@ -869,10 +875,15 @@ impl Agent for Claude {
         self.ask(link, request, Asked::Effort { level, reply });
     }
 
-    fn set_mode(&mut self, mode: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, _: &mut Pi, link: &mut Link) {
         let request = json!({"subtype": "set_permission_mode", "mode": claude_mode(mode)});
         let mode = mode.into();
-        self.ask(link, request, Asked::Mode { mode, reply });
+        let asked = Asked::Mode {
+            mode,
+            persist,
+            reply,
+        };
+        self.ask(link, request, asked);
     }
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
