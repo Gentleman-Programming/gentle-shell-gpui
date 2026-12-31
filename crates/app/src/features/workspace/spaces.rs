@@ -40,9 +40,10 @@ impl Workspace {
     /// What a launch shows once the saved workspaces are restored: the one
     /// rooted at `folder` (the command-line argument, created when new),
     /// else the one shown last; `prompt` opens in a new agent tab there.
-    /// With neither a saved workspace nor a folder none is created: the
-    /// explorer opens to choose one (a prompt opens in the launch folder,
-    /// which becomes the first workspace).
+    /// With neither, the Command center shows and no tab is opened, so no
+    /// agent starts. With neither a saved workspace nor a folder none is
+    /// created: the Command center asks for one once it is needed (a prompt
+    /// opens in the launch folder, which becomes the first workspace).
     pub(super) fn show_launch(
         &mut self,
         folder: Option<PathBuf>,
@@ -50,18 +51,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if folder.is_none() && prompt.is_none() {
+            self.show_command_center(window, cx);
+        }
         let target = match folder {
             Some(folder) => match self.spaces.iter().position(|s| s.root == folder) {
                 Some(index) => index,
                 None => self.push_space(None, folder),
             },
             None if self.spaces.is_empty() => {
-                match prompt {
-                    Some(prompt) => {
-                        let root = self.root();
-                        self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-                    }
-                    None => self.open_explorer(window, cx),
+                if let Some(prompt) = prompt {
+                    let root = self.root();
+                    self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
                 }
                 return;
             }
@@ -71,7 +72,7 @@ impl Workspace {
         if let Some(prompt) = prompt {
             let root = self.spaces[target].root.clone();
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-        } else {
+        } else if self.home.is_none() {
             let active = self.spaces[target].active;
             self.activate(active, window, cx);
         }
@@ -88,25 +89,33 @@ impl Workspace {
         );
     }
 
-    /// The recent folders that still exist, most recent first. One gone from
-    /// disk stays remembered (an unplugged drive may come back).
-    pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
-        self.recent_folders
-            .iter()
-            .filter(|folder| folder.is_dir())
-            .cloned()
-            .collect()
+    /// The user removed `folder` from the recent folders: it isn't offered
+    /// again until it is opened or closed as a workspace. `folder` is the
+    /// stored entry and is matched as is: canonicalizing it could pick a
+    /// different entry (a symlink to another remembered folder).
+    pub(super) fn forget_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        gentle_core::workspaces::forget_folder(&mut self.recent_folders, folder);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// The recent folders that still exist, most recent first, checked off
+    /// the UI thread. One gone from disk stays remembered (an unplugged drive
+    /// may come back).
+    pub(super) fn recent_folders(&self, cx: &App) -> Task<Vec<PathBuf>> {
+        let remembered = self.recent_folders.clone();
+        cx.background_executor()
+            .spawn(async move { workspaces::existing_folders(remembered) })
     }
 
     /// [`Self::recent_folders`] without those a workspace is open at: the
     /// palette lists the open workspaces already.
-    pub(super) fn recent_folders_without_workspace(&self) -> Vec<PathBuf> {
-        self.recent_folders()
-            .into_iter()
-            .filter(|folder| {
-                workspaces::find_root(self.spaces.iter().map(|s| &s.root), folder).is_none()
-            })
-            .collect()
+    pub(super) fn recent_folders_without_workspace(&self, cx: &App) -> Task<Vec<PathBuf>> {
+        let remembered = self.recent_folders.clone();
+        let roots = self.spaces.iter().map(|space| space.root.clone()).collect();
+        cx.background_executor().spawn(async move {
+            workspaces::without_workspace(workspaces::existing_folders(remembered), roots)
+        })
     }
 
     /// A click on a workspace's row: switch to it; when it is the shown one
@@ -134,6 +143,7 @@ impl Workspace {
             .rposition(|tab| self.tab_machine(&tab.state, cx).is_none());
         match local {
             Some(local) if shown_remote => self.activate(local, window, cx),
+            _ if self.home.is_some() => self.switch_workspace(index, window, cx),
             _ => self.focus_active(window, cx),
         }
         self.selected_machine = None;
@@ -156,6 +166,7 @@ impl Workspace {
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
         self.current = index;
+        self.home = None;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
             self.activate(active, window, cx);
@@ -167,13 +178,68 @@ impl Workspace {
             // It is the selection now, not a machine.
             self.selected_machine = None;
         }
-        self.spaces[index].last_active = workspaces::now();
-        self.remember_folder(self.spaces[index].root.clone());
+        self.record_workspace_visit(index);
         if changed {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    fn record_workspace_visit(&mut self, index: usize) {
+        self.spaces[index].last_active = workspaces::now();
+        self.remember_folder(self.spaces[index].root.clone());
+    }
+
+    /// Select for a guarded create. Persist the live snapshot on the UI thread
+    /// before changing focus, notifying observers, or touching tabs. The
+    /// atomic store leaves the old catalog on disk if the save fails.
+    pub(super) fn save_workspace_selection(
+        &mut self,
+        index: usize,
+        appended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let previous = self.current;
+        let last_active = self.spaces[index].last_active;
+        let recent_folders = self.recent_folders.clone();
+        self.current = index;
+        self.record_workspace_visit(index);
+        if let Err(error) = workspaces::save(&self.snapshot(cx)) {
+            self.current = previous;
+            self.recent_folders = recent_folders;
+            if appended {
+                self.spaces.pop();
+            } else {
+                self.spaces[index].last_active = last_active;
+            }
+            return Err(error);
+        }
+
+        self.close_popups(window, cx);
+        self.clear_tab_selection(cx);
+        self.selected_machine = None;
+        self.home = None;
+        self.dismiss_floating_terminal(cx);
+        // A native tab activation can start a restored agent or terminal.
+        // Leave those tabs dormant until the Desktop user opens one.
+        if appended
+            && self.spaces.len() == 1
+            && matches!(self.overlay, Some((Overlay::Explorer(_), _)))
+        {
+            self.close_overlay(window, cx);
+        } else if self.overlay.is_none()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx)
+        {
+            self.focus_active(window, cx);
+        }
+        if appended || index != previous {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        cx.notify();
+        Ok(())
     }
 
     /// Next / previous workspace in sidebar order, wrapping around; with
@@ -238,6 +304,34 @@ impl Workspace {
         self.switch_workspace(index, window, cx);
         if first {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+    }
+
+    /// A new empty workspace at `root`, behind what is shown: its place.
+    pub(super) fn add_workspace(
+        &mut self,
+        name: Option<String>,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let index = self.push_space(name, root);
+        self.record_workspace_visit(index);
+        // The first one is the shown one, as in `create_workspace`.
+        if self.spaces.len() == 1 {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        index
+    }
+
+    /// The place of the workspace rooted at `folder`, created empty when
+    /// there's none: [`Self::show_folder`], without showing it.
+    pub(super) fn workspace_at(&mut self, folder: PathBuf, cx: &mut Context<Self>) -> usize {
+        let folder = workspaces::root_key(folder);
+        match workspaces::find_root(self.spaces.iter().map(|s| &s.root), &folder) {
+            Some(index) => index,
+            None => self.add_workspace(None, folder, cx),
         }
     }
 
@@ -383,18 +477,29 @@ impl Workspace {
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        self.replace_workspace_name(index, &name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Rename the workspace with this id, if it is still open.
+    pub(super) fn rename_workspace_by_id(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
+        if let Some(index) = self.spaces.iter().position(|space| space.id == id) {
+            self.rename_workspace(index, name, cx);
+        }
+    }
+
+    pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
-        let name = workspaces::unique_name(others, &name);
-        if let Some(space) = self.spaces.get_mut(index) {
-            space.name = name;
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        let name = workspaces::unique_name(others, name);
+        self.spaces
+            .get_mut(index)
+            .map(|space| std::mem::replace(&mut space.name, name))
     }
 
     pub(super) fn confirm_delete_workspace(
@@ -455,13 +560,25 @@ impl Workspace {
         }
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
+        let mut others = self.spaces.iter().enumerate();
+        if others.all(|(i, space)| i == index || space.tabs.is_empty()) && self.home.is_none() {
+            // Nothing is left to switch to.
+            self.show_command_center(window, cx);
+        }
         if index == self.current {
             let next = self.previous_workspace(index).unwrap_or(0);
-            self.switch_workspace(next, window, cx);
+            if self.home.is_some() {
+                // Removing opens nothing: the Command center stays.
+                self.current = next;
+                cx.emit(WorkspaceEvent::RootChanged(self.spaces[next].root.clone()));
+            } else {
+                self.switch_workspace(next, window, cx);
+            }
         }
         let space = self.spaces.remove(index);
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
+        self.tab_list.forget_group(space.id);
         for tab in space.tabs {
             for pane in tab.leaves() {
                 // An agent a server runs is left running there, detached,
@@ -605,11 +722,12 @@ mod tests {
 
     use gpui_kit::{Entity, TestAppContext, WindowHandle};
 
+    use super::super::render::tests::drawn_workspaces;
     use super::super::tab_panel::tests::with_workspace;
     use super::{
-        ExplorerEvent, NewTab, NewTerminalTab, NextAgent, NextWorkspace, Overlay, PaneKind,
-        PaneTree, PrevAgent, PrevWorkspace, SavedPane, SavedTab, Space, Tab, TabState, Workspace,
-        WorkspaceEvent, workspaces,
+        ExplorerEvent, NewTab, NewTerminalTab, NextAgent, NextWorkspace, OpenWorkspaces, Overlay,
+        PaneKind, PaneTree, PrevAgent, PrevWorkspace, SavedPane, SavedTab, Space, Tab, TabState,
+        Workspace, WorkspaceEvent, workspaces,
     };
 
     /// A folder of its own under the system temp dir, removed when dropped.
@@ -633,19 +751,28 @@ mod tests {
         }
     }
 
+    /// The recent folders the switcher offers, checked right here.
+    fn offered(ws: &Workspace) -> Vec<PathBuf> {
+        let roots = ws.spaces.iter().map(|space| space.root.clone()).collect();
+        workspaces::without_workspace(
+            workspaces::existing_folders(ws.recent_folders.clone()),
+            roots,
+        )
+    }
+
     fn explorer_open(ws: &Workspace) -> bool {
         matches!(ws.overlay, Some((Overlay::Explorer(_), _)))
     }
 
-    /// No saved workspace and no folder: none is created, the explorer
-    /// opens on the launch folder, and the empty list is what gets saved,
-    /// so the next launch opens the explorer again.
+    /// No saved workspace and no folder: none is created, no folder is asked
+    /// for over the Command center, and the empty list is what gets saved.
     #[gpui::test]
-    fn a_launch_without_workspaces_opens_the_explorer(cx: &mut TestAppContext) {
+    fn a_launch_without_workspaces_asks_for_no_folder(cx: &mut TestAppContext) {
         with_workspace(cx, Vec::new(), 0, |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
             assert!(ws.spaces.is_empty(), "no workspace is created");
-            assert!(explorer_open(ws), "the explorer opens");
+            assert!(ws.home.is_some());
+            assert!(ws.overlay.is_none(), "nothing opens over it");
             assert_eq!(ws.active_cwd(cx), crate::cli::default_cwd());
             assert_eq!(ws.root(), crate::cli::default_cwd());
             assert!(ws.tab().is_none());
@@ -654,14 +781,12 @@ mod tests {
         });
     }
 
-    /// Closing the explorer leaves the empty state; a new tab there has no
-    /// folder, so the explorer opens again and nothing is created.
+    /// A new tab in the empty state has no folder, so the explorer opens and
+    /// nothing is created.
     #[gpui::test]
     fn without_a_workspace_a_new_tab_asks_for_a_folder(cx: &mut TestAppContext) {
         with_workspace(cx, Vec::new(), 0, |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
-            ws.close_overlay(window, cx);
-            assert!(ws.overlay.is_none());
             assert!(ws.spaces.is_empty());
             ws.on_new_tab(&NewTab, window, cx);
             assert!(explorer_open(ws), "⌘T opens the explorer");
@@ -683,6 +808,7 @@ mod tests {
         let out = captured.clone();
         with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
+            ws.open_explorer(window, cx);
             let handle = window.window_handle().downcast().unwrap();
             *out.borrow_mut() = Some((cx.entity(), handle));
         });
@@ -815,16 +941,117 @@ mod tests {
             ws.delete_workspace(0, window, cx);
             let remembered = vec![a.clone(), c.clone(), b.clone()];
             assert_eq!(ws.snapshot(cx).recent_folders, remembered);
-            assert_eq!(ws.recent_folders(), remembered);
-            assert_eq!(
-                ws.recent_folders_without_workspace(),
-                std::slice::from_ref(&a)
-            );
+            assert_eq!(offered(ws), std::slice::from_ref(&a));
 
             std::fs::remove_dir(&b).unwrap();
-            assert_eq!(ws.recent_folders(), [a.clone(), c.clone()]);
+            assert_eq!(
+                workspaces::existing_folders(ws.recent_folders.clone()),
+                [a.clone(), c.clone()]
+            );
             assert_eq!(ws.snapshot(cx).recent_folders, remembered);
         });
+    }
+
+    /// Issue #1816: a sleeping disk, a stopped WSL distro or a network share
+    /// takes seconds to answer, so opening the switcher asks the disk nothing
+    /// about the recent folders or the workspaces' roots. What changes right
+    /// after it opens is therefore what it shows.
+    #[gpui::test]
+    fn the_switcher_opens_before_the_recent_folders_are_checked(cx: &mut TestAppContext) {
+        let (kept, gone, open) = (
+            Folder::new("late-kept"),
+            Folder::new("late-gone"),
+            Folder::new("late-open"),
+        );
+        // `open` reached another way, once `inner` exists.
+        let inner = open.0.join("inner");
+        let spaces = vec![Space::new("A".into(), inner.join(".."))];
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1200., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.recent_folders = vec![gone.0.clone(), kept.0.clone(), open.0.clone()];
+                ws.on_open_workspaces(&OpenWorkspaces, window, cx);
+            });
+            std::fs::remove_dir(&gone.0).unwrap();
+            std::fs::create_dir(&inner).unwrap();
+        });
+        cx.run_until_parked();
+        let listed = ws.read_with(&cx, |ws, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                panic!("the switcher opens");
+            };
+            view.read(cx).listed_folders()
+        });
+        std::fs::remove_dir(&inner).unwrap();
+        assert_eq!(listed, std::slice::from_ref(&kept.0));
+    }
+
+    /// The same for the folder explorer, which lists them on top.
+    #[gpui::test]
+    fn the_explorer_opens_before_the_recent_folders_are_checked(cx: &mut TestAppContext) {
+        let (root, kept, gone) = (
+            Folder::new("late-root"),
+            Folder::new("late-shown"),
+            Folder::new("late-missing"),
+        );
+        let spaces = vec![Space::new("A".into(), root.0.clone())];
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1200., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.recent_folders = vec![gone.0.clone(), kept.0.clone()];
+                ws.open_explorer(window, cx);
+            });
+            std::fs::remove_dir(&gone.0).unwrap();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("explorer-recent-0").is_some());
+        assert!(cx.debug_bounds("explorer-recent-1").is_none());
+    }
+
+    /// Issue #1075: a recent folder the user removes is gone from the list
+    /// and from what is saved, until it is opened as a workspace again.
+    #[gpui::test]
+    fn a_removed_recent_folder_is_forgotten(cx: &mut TestAppContext) {
+        let (fa, fb) = (Folder::new("forget-a"), Folder::new("forget-b"));
+        let (a, b) = (fa.0.clone(), fb.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a.clone()),
+            Space::new("B".into(), b.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(offered(ws), std::slice::from_ref(&a));
+            ws.forget_folder(&a, cx);
+            assert!(offered(ws).is_empty());
+            assert!(!ws.snapshot(cx).recent_folders.contains(&a));
+        });
+    }
+
+    /// Removing a recent folder removes exactly the stored entry: one saved
+    /// as a symlink to another remembered folder goes, and the folder it
+    /// points to stays.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_removed_recent_folder_is_matched_as_stored(cx: &mut TestAppContext) {
+        let ft = Folder::new("forget-target");
+        let target = ft.0.clone();
+        let link = std::env::temp_dir().join(format!(
+            "gentle-forget-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_ne!(workspaces::root_key(link.clone()), link);
+        let spaces = vec![Space::new("A".into(), target.clone())];
+        let (stored_link, kept) = (link.clone(), target.clone());
+        with_workspace(cx, spaces, 0, move |ws, _window, cx| {
+            ws.recent_folders = vec![stored_link.clone(), kept.clone()];
+            ws.forget_folder(&stored_link, cx);
+            assert_eq!(ws.snapshot(cx).recent_folders, std::slice::from_ref(&kept));
+        });
+        std::fs::remove_file(&link).unwrap();
     }
 
     /// A launch remembers the folder it shows.
@@ -955,6 +1182,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,

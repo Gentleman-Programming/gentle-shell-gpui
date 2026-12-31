@@ -31,7 +31,8 @@ pub struct ModelChoice {
     pub provider: String,
     pub id: String,
     pub name: String,
-    pub reasoning: bool,
+    /// The levels it takes ([`thinking_levels`]).
+    pub thinking_levels: Vec<&'static str>,
 }
 
 impl ModelChoice {
@@ -141,7 +142,7 @@ pub fn normalize_model_id(value: &str) -> Option<String> {
 }
 
 /// `isSafeAgentName`.
-fn is_safe_agent_name(name: &str) -> bool {
+pub(super) fn is_safe_agent_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -311,6 +312,16 @@ pub fn parse_model_ref(model: &str) -> Option<(String, String)> {
     (!provider.is_empty() && !id.is_empty()).then(|| (provider.to_string(), id.to_string()))
 }
 
+/// The providers that only `run_agent` runs, each in the user's own agent:
+/// Claude Code and Antigravity.
+pub const RUN_AGENT_PROVIDERS: [&str; 2] = ["claude-code", "antigravity"];
+
+/// Whether `model` is of [`RUN_AGENT_PROVIDERS`].
+pub fn is_of_run_agent(model: &str) -> bool {
+    let provider = model.split_once('/').map(|(provider, _)| provider);
+    provider.is_some_and(|provider| RUN_AGENT_PROVIDERS.contains(&provider))
+}
+
 /// `writeModelConfig`: what `models.json` holds, normalized.
 pub fn normalized_json(config: &Routing) -> Value {
     normalize_routing(&config.to_json())
@@ -318,7 +329,25 @@ pub fn normalized_json(config: &Routing) -> Value {
         .to_json()
 }
 
-/// `clampToSupportedLevel`.
+/// The levels a model of `get_available_models` takes, low to high (Pi's
+/// `getSupportedThinkingLevels`): not the ones its `thinkingLevelMap` maps to
+/// `null`, and `xhigh` and `max` only when it maps them.
+pub fn thinking_levels(model: &Value) -> Vec<&'static str> {
+    if model["reasoning"].as_bool() != Some(true) {
+        return vec!["off"];
+    }
+    let map = &model["thinkingLevelMap"];
+    THINKING_LEVELS
+        .into_iter()
+        .filter(|level| match map.get(level) {
+            Some(mapped) => !mapped.is_null(),
+            None => !matches!(*level, "xhigh" | "max"),
+        })
+        .collect()
+}
+
+/// `clampToSupportedLevel`: `level`, or the nearest of `supported`: the next
+/// one up, else down.
 pub fn clamp_level(level: &str, supported: &[&str]) -> String {
     if supported.contains(&level) {
         return level.to_string();
@@ -337,7 +366,11 @@ pub fn clamp_level(level: &str, supported: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelChoice, format_model_price, group_by_provider, sort_like_shell};
+    use super::{
+        ModelChoice, THINKING_LEVELS, clamp_level, format_model_price, group_by_provider,
+        sort_like_shell, thinking_levels,
+    };
+    use serde_json::json;
 
     #[test]
     fn grouping_keeps_each_provider_together_in_first_seen_order() {
@@ -379,6 +412,58 @@ mod tests {
         assert_eq!(format_model_price(f64::NAN, 1.0), None);
     }
 
+    /// The phone's `supportedLevels`, and Pi's: a level mapped to `null` is
+    /// refused, and `xhigh` and `max` need an entry of their own.
+    #[test]
+    fn a_models_levels_follow_its_map() {
+        let levels = |map| thinking_levels(&json!({"reasoning": true, "thinkingLevelMap": map}));
+        let up_to_high = ["off", "minimal", "low", "medium", "high"];
+        assert_eq!(levels(json!({})), up_to_high);
+        assert_eq!(levels(json!(null)), up_to_high);
+        assert_eq!(levels(json!({"xhigh": null, "max": null})), up_to_high);
+        assert_eq!(
+            levels(json!({"off": null, "xhigh": "xhigh"})),
+            ["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            levels(json!({"minimal": null, "low": "low", "max": "max"})),
+            ["off", "low", "medium", "high", "max"]
+        );
+        assert_eq!(
+            levels(json!({"xhigh": "high", "max": "max"})),
+            THINKING_LEVELS
+        );
+    }
+
+    #[test]
+    fn a_model_with_no_map_takes_up_to_high_and_one_without_reasoning_only_off() {
+        assert_eq!(
+            thinking_levels(&json!({"reasoning": true})),
+            ["off", "minimal", "low", "medium", "high"]
+        );
+        assert_eq!(thinking_levels(&json!({"reasoning": false})), ["off"]);
+        assert_eq!(
+            thinking_levels(&json!({"thinkingLevelMap": {"max": "max"}})),
+            ["off"]
+        );
+    }
+
+    #[test]
+    fn an_effort_goes_to_the_next_level_up_else_down() {
+        let some = ["low", "high"];
+        for (level, nearest) in [
+            ("off", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("xhigh", "high"),
+            ("max", "high"),
+        ] {
+            assert_eq!(clamp_level(level, &some), nearest, "{level}");
+        }
+        assert_eq!(clamp_level("xhigh", &["high", "max"]), "max");
+        assert_eq!(clamp_level("max", &["off"]), "off");
+    }
+
     /// Gentle Shell's `supportsOpenAIFast` list, provider included.
     #[test]
     fn fast_follows_the_shell_model_list() {
@@ -386,7 +471,7 @@ mod tests {
             provider: provider.into(),
             id: id.into(),
             name: id.into(),
-            reasoning: true,
+            thinking_levels: THINKING_LEVELS.to_vec(),
         };
         for id in [
             "gpt-6.1-terra",
@@ -506,7 +591,7 @@ mod tests {
             provider: provider.into(),
             id: id.into(),
             name: name.into(),
-            reasoning: false,
+            thinking_levels: vec!["off"],
         }
     }
 
