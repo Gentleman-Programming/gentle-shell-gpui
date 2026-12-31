@@ -74,13 +74,16 @@ impl Rollup {
         }
     }
 
-    /// The circles, checked (`true`) or empty, in display order.
+    /// The circles, checked (`true`) or empty, in display order. The green
+    /// and red circles need every leaf finished or cancelled: a leaf still
+    /// not started or in progress keeps them off, whatever else is done.
     pub fn circles(self) -> [bool; 4] {
+        let pending = self.not_started || self.in_progress;
         [
             self.not_started,
             self.in_progress,
-            self.some_finished,
-            self.cancelled,
+            !pending && self.some_finished,
+            !pending && self.cancelled,
         ]
     }
 }
@@ -90,7 +93,8 @@ impl Rollup {
 /// with children has no status of its own, since it shows this summary.
 /// Circle 1 when some leaf is not started, circle 2 when some is in
 /// progress, circle 3 when some is finished, circle 4 when some is
-/// cancelled. Each circle follows its own rule, whatever the others show.
+/// cancelled. The first two follow their own rule; the last two come on
+/// only once no leaf is not started or in progress ([`Rollup::circles`]).
 pub fn rollup_children(children: &[Node], status_of: &impl Fn(i64) -> Status) -> Rollup {
     let mut rollup = Rollup::EMPTY;
     fold_leaves(children, status_of, &mut rollup);
@@ -332,7 +336,8 @@ mod tests {
             node(4, "d", vec![]),
         ];
         // The others are finished: a stored status lights up no other circle
-        // but the finished one, which follows its own rule.
+        // but the finished one, which follows its own rule, and needs every
+        // leaf final.
         assert_eq!(
             rollup_of(
                 &children,
@@ -344,7 +349,7 @@ mod tests {
                 ]
             )
             .circles(),
-            [true, false, true, false]
+            [true, false, false, false]
         );
         assert_eq!(
             rollup_of(
@@ -357,7 +362,7 @@ mod tests {
                 ]
             )
             .circles(),
-            [false, true, true, false]
+            [false, true, false, false]
         );
         assert_eq!(
             rollup_of(
@@ -389,7 +394,40 @@ mod tests {
         // A status nobody stored reads as Not Started.
         assert_eq!(
             rollup_of(&children, &[(1, Status::Finished)]).circles(),
-            [true, false, true, false]
+            [true, false, false, false]
+        );
+    }
+
+    /// A folder row shows green or red only once every leaf under it is
+    /// finished or cancelled; one leaf not started or in progress keeps them
+    /// off.
+    #[test]
+    fn green_and_red_need_every_leaf_final() {
+        let children = vec![
+            node(1, "a", vec![]),
+            node(2, "b", vec![]),
+            node(3, "c", vec![]),
+        ];
+        let one_pending = |pending: Status| {
+            rollup_of(
+                &children,
+                &[(1, pending), (2, Status::Finished), (3, Status::Cancelled)],
+            )
+            .circles()
+        };
+        assert_eq!(one_pending(Status::NotStarted), [true, false, false, false]);
+        assert_eq!(one_pending(Status::InProgress), [false, true, false, false]);
+        assert_eq!(
+            rollup_of(
+                &children,
+                &[
+                    (1, Status::Cancelled),
+                    (2, Status::Finished),
+                    (3, Status::Cancelled)
+                ]
+            )
+            .circles(),
+            [false, false, true, true]
         );
     }
 
@@ -400,11 +438,11 @@ mod tests {
             rollup_of(&children, &[(1, Status::Finished), (2, Status::Finished)]).circles(),
             [false, false, true, false]
         );
-        // One finished, one not: the finished circle stays on, beside the
-        // circle of the status the other leaf has.
+        // One finished, one not: the circles of the status the other leaf
+        // has; the finished circle waits for every leaf.
         assert_eq!(
             rollup_of(&children, &[(1, Status::Finished)]).circles(),
-            [true, false, true, false]
+            [true, false, false, false]
         );
         assert_eq!(
             rollup_of(&children, &[(1, Status::Finished), (2, Status::Cancelled)]).circles(),
@@ -412,7 +450,7 @@ mod tests {
         );
         assert_eq!(
             rollup_of(&children, &[(1, Status::Finished), (2, Status::InProgress)]).circles(),
-            [false, true, true, false]
+            [false, true, false, false]
         );
     }
 
@@ -430,7 +468,7 @@ mod tests {
         );
         assert_eq!(
             rollup_of(&children, &[(1, Status::Finished), (2, Status::Finished)]).circles(),
-            [true, false, true, false],
+            [true, false, false, false],
             "a leaf without a stored status counts as Not Started"
         );
     }
@@ -454,7 +492,7 @@ mod tests {
                 ]
             )
             .circles(),
-            [true, true, true, true]
+            [true, true, false, false]
         );
     }
 
@@ -483,11 +521,11 @@ mod tests {
         // down: one in progress, one finished. The subtask, one leaf.
         assert_eq!(
             rollup_of(&tree[0].children, &map).circles(),
-            [false, true, true, false]
+            [false, true, false, false]
         );
         assert_eq!(
             rollup_of(&tree[0].children[0].children, &map).circles(),
-            [false, true, true, false]
+            [false, true, false, false]
         );
         assert_eq!(
             rollup_of(&tree[0].children[0].children[0].children, &map).circles(),
@@ -496,7 +534,7 @@ mod tests {
         // A status nobody stored reads as NotStarted, at any depth.
         assert_eq!(
             rollup_of(&tree[0].children, &[(101, Status::Finished)]).circles(),
-            [true, false, true, false]
+            [true, false, false, false]
         );
     }
 }

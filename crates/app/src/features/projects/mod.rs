@@ -2439,11 +2439,11 @@ mod tests {
         both(cx, [false, false, false, true]);
         assert_eq!(circles(cx, subtask), [false, false, false, true]);
 
-        // Two subtasks, one finished and one not started: the first circle
-        // and the finished one, each on its own.
+        // Two subtasks, one finished and one not started: only the first
+        // circle, since a leaf is still pending.
         let second = added(&view, cx, task, "Second");
         set(&view, cx, subtask, Status::Finished);
-        both(cx, [true, false, true, false]);
+        both(cx, [true, false, false, false]);
         // All finished, seen two levels above.
         set(&view, cx, second, Status::Finished);
         both(cx, [false, false, true, false]);
@@ -2452,13 +2452,13 @@ mod tests {
         set(&view, cx, other, Status::Cancelled);
         assert_eq!(circles(cx, project), [false, false, true, true]);
         assert_eq!(circles(cx, task), [false, false, true, false]);
-        // Several at once: not started, finished and cancelled under one project.
+        // A leaf not started under one project: green and red wait for it.
         let third = added(&view, cx, task, "Third");
-        assert_eq!(circles(cx, project), [true, false, true, true]);
-        assert_eq!(circles(cx, task), [true, false, true, false]);
+        assert_eq!(circles(cx, project), [true, false, false, false]);
+        assert_eq!(circles(cx, task), [true, false, false, false]);
         // Deleting the cancelled one takes its circle with it.
         cx.update(|_, cx| view.update(cx, |view, cx| view.delete(other, cx)));
-        assert_eq!(circles(cx, project), [true, false, true, false]);
+        assert_eq!(circles(cx, project), [true, false, false, false]);
         // Moving the finished subtask under the not-started `Third` leaves
         // `Third` a parent: every leaf is finished, two levels up.
         drop_on(&view, cx, subtask, third, DropPlace::Into);
