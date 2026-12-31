@@ -122,6 +122,9 @@ pub struct NotesDialog {
     resize_from: Option<ResizeStart>,
     /// The panel's bounds as last drawn.
     panel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The bounds of the dialog's own frame as last drawn: the room it has
+    /// (the workspace's inset area between its rails, or the window).
+    frame_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The room the panel has, as last drawn: the window less the margin on
     /// every side. Nothing bounds it until the first draw.
     room: Option<Size<Pixels>>,
@@ -156,6 +159,7 @@ impl NotesDialog {
             size: None,
             resize_from: None,
             panel_bounds: Rc::new(Cell::new(None)),
+            frame_bounds: Rc::new(Cell::new(None)),
             room: None,
             thumbnails_scroll: ScrollHandle::new(),
         }
@@ -382,14 +386,29 @@ impl NotesDialog {
             return;
         };
         let mut offset = event.event.position - press;
-        // The panel stays inside the window: none of its edges leaves it.
+        // The panel stays inside the frame: none of its edges leaves it.
         if let Some(bounds) = self.panel_bounds.get() {
-            let moved = bounds.origin + (offset - self.offset);
-            let kept = kept_inside(moved, bounds.size, window.viewport_size());
+            let frame = self.frame(window);
+            let moved = bounds.origin + (offset - self.offset) - frame.origin;
+            let kept = kept_inside(moved, bounds.size, frame.size);
             offset += kept - moved;
         }
         self.offset = offset;
         cx.notify();
+    }
+
+    /// The frame the panel is drawn in, as last drawn: the area the
+    /// workspace gives the overlay (between its rails), else the window.
+    fn frame(&self, window: &Window) -> Bounds<Pixels> {
+        self.frame_bounds.get().unwrap_or_else(|| Bounds {
+            origin: point(px(0.), px(0.)),
+            size: window.viewport_size(),
+        })
+    }
+
+    /// The room the panel has, within its frame.
+    fn room(&self, window: &Window) -> Size<Pixels> {
+        self.frame(window).size
     }
 
     /// Make the dialog `size` big, never under the minimum; the window
@@ -426,7 +445,9 @@ impl NotesDialog {
             return;
         };
         let delta = event.event.position - start.press;
-        let viewport = window.viewport_size();
+        // The frame's far edges, in window coordinates as `start.bounds`.
+        let frame = self.frame(window);
+        let viewport = size(frame.right(), frame.bottom());
         let room = px(MARGIN);
         let mut bounds = start.bounds;
         if start.edges & EDGE_LEFT != 0 {
@@ -869,9 +890,10 @@ impl Render for NotesDialog {
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         let item_keys = (self.selected.is_some() || self.selected_file.is_some()) && !text_focused;
         let measured = self.panel_bounds.clone();
-        // The window bounds the panel: it opens no wider than the room left
+        let framed = self.frame_bounds.clone();
+        // The frame bounds the panel: it opens no wider than the room left
         // around it, and a size asked for is kept within that room.
-        let viewport = window.viewport_size();
+        let viewport = self.room(window);
         let room = size(
             px(f32::max(0., f32::from(viewport.width) - 2. * MARGIN)),
             px(f32::max(0., f32::from(viewport.height) - 2. * MARGIN)),
@@ -951,6 +973,15 @@ impl Render for NotesDialog {
         backdrop
             .occlude()
             .debug_selector(|| "projects-notes".into())
+            // The dialog's frame as drawn, for the room the panel has.
+            .child(
+                canvas(
+                    move |bounds, _, _| framed.set(Some(bounds)),
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_drag_move(cx.listener(Self::follow_title_drag))
             .on_drag_move(cx.listener(Self::follow_resize))
             .on_mouse_up(
