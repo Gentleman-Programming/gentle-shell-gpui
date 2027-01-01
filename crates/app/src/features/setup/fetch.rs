@@ -13,12 +13,12 @@ use serde_json::Value;
 use super::{Log, MIN_NODE, Words, capture, parse_version, prefix_bin, toolchain_dir};
 use crate::features::app_update::{expected_digest, extract_tar_gz, extract_tar_xz, extract_zip};
 use crate::platform::move_exclusive;
+use crate::shared::http::{GITHUB, latest_release_tag};
 
 const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION"));
 const NODE_DIST: &str = "https://nodejs.org/dist";
-const ENGRAM_LATEST: &str =
-    "https://api.github.com/repos/Gentleman-Programming/engram/releases/latest";
-const MAESTRO_LATEST: &str = "https://api.github.com/repos/mobile-dev-inc/maestro/releases/latest";
+const ENGRAM_REPO: &str = "Gentleman-Programming/engram";
+const MAESTRO_REPO: &str = "mobile-dev-inc/maestro";
 const ADOPTIUM_LATEST: &str = "https://api.adoptium.net/v3/assets/latest";
 /// The Java Maestro runs on: Temurin's LTS JRE (Maestro needs 17 or newer).
 const JAVA_FEATURE: u32 = 21;
@@ -108,6 +108,21 @@ pub fn parse_release(json: &str) -> Option<Release> {
         version: tag.strip_prefix('v').unwrap_or(tag).to_string(),
         assets,
     })
+}
+
+/// The release tagged `tag`, for when the API doesn't list it: its files are
+/// at known addresses, whether they exist or not.
+fn release_at(repo: &str, tag: &str, files: &[String]) -> Release {
+    Release {
+        version: tag.strip_prefix('v').unwrap_or(tag).to_string(),
+        assets: files
+            .iter()
+            .map(|name| {
+                let url = format!("{GITHUB}/{repo}/releases/download/{tag}/{name}");
+                (name.clone(), url)
+            })
+            .collect(),
+    }
 }
 
 /// Adoptium's query for the latest Temurin JRE on `(os, arch)` as
@@ -208,6 +223,36 @@ fn get_text(url: &str, github_api: bool, words: &Words) -> Result<String, String
         .limit(32 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| format!("{} {url}: {e}", words.error_read))
+}
+
+/// `repo`'s latest release from GitHub's API, or from its public page when the
+/// API refuses: `files` names the ones needed of a version. `unreadable` says
+/// that the API's answer made no sense.
+fn latest_release(
+    repo: &str,
+    files: impl Fn(&str) -> Vec<String>,
+    unreadable: &str,
+    words: &Words,
+) -> Result<Release, String> {
+    let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+    match get_text(&api, true, words) {
+        Ok(json) => parse_release(&json).ok_or_else(|| unreadable.to_string()),
+        Err(error) => {
+            let tag = latest_release_tag(GITHUB, repo).ok_or(error)?;
+            let version = tag.strip_prefix('v').unwrap_or(&tag);
+            Ok(release_at(repo, &tag, &files(version)))
+        }
+    }
+}
+
+fn latest_engram(os: &str, arch: &str, words: &Words) -> Result<Release, String> {
+    let files = |version: &str| {
+        engram_asset(version, os, arch)
+            .into_iter()
+            .chain(["checksums.txt".to_string()])
+            .collect()
+    };
+    latest_release(ENGRAM_REPO, files, &words.engram_github_unreadable, words)
 }
 
 /// Stalls in a row (no new bytes between them) before a download gives up.
@@ -413,9 +458,8 @@ pub fn install_node(log: &Log, words: &Words) -> Result<(), String> {
 /// The latest Engram release's version (`3.7.2`), from GitHub.
 pub fn engram_latest() -> Result<String, String> {
     let words = Words::english();
-    parse_release(&get_text(ENGRAM_LATEST, true, &words)?)
+    latest_engram(std::env::consts::OS, std::env::consts::ARCH, &words)
         .map(|release| release.version)
-        .ok_or_else(|| words.engram_github_unreadable.clone())
 }
 
 /// The latest Engram release binary into `<toolchain>/bin`, verified when
@@ -542,8 +586,19 @@ pub(super) fn download_engram_for(
 ) -> Result<(Staging, PathBuf, String), String> {
     let toolchain = toolchain_dir().ok_or_else(|| words.no_data_dir.clone())?;
     log(words.engram_looking_up.clone());
-    let release = parse_release(&get_text(ENGRAM_LATEST, true, words)?)
-        .ok_or_else(|| words.engram_github_unreadable.clone())?;
+    let release = latest_engram(os, arch, words)?;
+    download_engram_release(release, &toolchain, os, arch, purpose, log, words)
+}
+
+pub(super) fn download_engram_release(
+    release: Release,
+    toolchain: &Path,
+    os: &str,
+    arch: &str,
+    purpose: EngramDownload,
+    log: &Log,
+    words: &Words,
+) -> Result<(Staging, PathBuf, String), String> {
     let name =
         engram_asset(&release.version, os, arch).ok_or_else(|| words.engram_no_build.clone())?;
     let url = release
@@ -553,7 +608,7 @@ pub(super) fn download_engram_for(
         .map(|(_, u)| u.clone())
         .ok_or_else(|| format!("Engram {} {} {name}.", release.version, words.has_no))?;
     let sums_url = release.engram_checksums(purpose, words)?;
-    let staging = engram_download_staging(&toolchain, words)?;
+    let staging = engram_download_staging(toolchain, words)?;
     let archive = staging.0.join(&name);
     log(format!("{} {name}…", words.download_downloading));
     let digest = download(&url, &archive, log, words)?;
@@ -1432,10 +1487,15 @@ pub fn install_maestro_release(log: &Log, words: &Words) -> Result<(), String> {
 /// `target` here.
 pub fn install_maestro_into(target: &Path, log: &Log, words: &Words) -> Result<(), String> {
     const NAME: &str = "maestro.zip";
+    const SUMS: &str = "checksums_sha256.txt";
     let toolchain = toolchain_dir().ok_or_else(|| words.no_data_dir.clone())?;
     log(words.maestro_looking_up.clone());
-    let release = parse_release(&get_text(MAESTRO_LATEST, true, words)?)
-        .ok_or_else(|| words.maestro_unreadable.clone())?;
+    let release = latest_release(
+        MAESTRO_REPO,
+        |_| vec![NAME.to_string(), SUMS.to_string()],
+        &words.maestro_unreadable,
+        words,
+    )?;
     let asset = |wanted: &str| {
         release
             .assets
@@ -1445,7 +1505,7 @@ pub fn install_maestro_into(target: &Path, log: &Log, words: &Words) -> Result<(
     };
     let url = asset(NAME)
         .ok_or_else(|| format!("Maestro {} {} {NAME}.", release.version, words.has_no))?;
-    let sums = asset("checksums_sha256.txt")
+    let sums = asset(SUMS)
         .ok_or_else(|| format!("Maestro {} {}", release.version, words.error_no_checksums))?;
     let staging = Staging::new(&toolchain, "maestro-download", words)?;
     let archive = staging.0.join(NAME);
@@ -2535,6 +2595,28 @@ mod tests {
         assert_eq!(
             release.assets,
             vec![("checksums.txt".to_string(), "https://x/c".to_string())]
+        );
+    }
+
+    /// Without the API's list, a release's files are where GitHub always has them.
+    #[test]
+    fn a_release_the_api_does_not_list_has_its_files_at_known_addresses() {
+        let release = release_at(ENGRAM_REPO, "v3.9.0", &["checksums.txt".to_string()]);
+        assert_eq!(release.version, "3.9.0");
+        assert_eq!(
+            release.assets,
+            vec![(
+                "checksums.txt".to_string(),
+                "https://github.com/Gentleman-Programming/engram/releases/download/v3.9.0/checksums.txt"
+                    .to_string()
+            )]
+        );
+        let maestro = release_at(MAESTRO_REPO, "cli-2.14.0", &["maestro.zip".to_string()]);
+        assert_eq!(maestro.version, "cli-2.14.0");
+        assert!(
+            maestro.assets[0]
+                .1
+                .ends_with("/download/cli-2.14.0/maestro.zip")
         );
     }
 
