@@ -78,10 +78,10 @@ pub use machines::{
     start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
+#[cfg(test)]
+pub(crate) use machines::{adopt, hear, moved_to, reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
-#[cfg(test)]
-pub(crate) use machines::{hear, reconnect, serve_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
@@ -535,15 +535,18 @@ impl Remote {
     /// app runs and isn't back in the list. One merely disconnected, not
     /// read yet, or gone from the host's list wasn't.
     pub fn forgot_machine(&self, fingerprint: &str) -> bool {
-        self.machines
-            .forgotten
-            .iter()
-            .any(|gone| gone == fingerprint)
-            && !self
-                .machines
-                .list
-                .iter()
-                .any(|machine| machine.saved.fingerprint == fingerprint)
+        // By identity, not spelling: a machine removed here under one
+        // spelling of its fingerprint is forgotten under the other too,
+        // and listed again under either ends it (#1332).
+        self.machines.forgotten.iter().any(|gone| {
+            gone == fingerprint || gentle_core::remote_machines::same_fingerprint(gone, fingerprint)
+        }) && !self.machines.list.iter().any(|machine| {
+            machine.saved.fingerprint == fingerprint
+                || gentle_core::remote_machines::same_fingerprint(
+                    &machine.saved.fingerprint,
+                    fingerprint,
+                )
+        })
     }
 
     /// The machines that list under Machines: every one but this computer,
