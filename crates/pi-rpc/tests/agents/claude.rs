@@ -2234,6 +2234,45 @@ fn subagents_show_apart_and_can_be_stopped() {
     assert_eq!(pi.all("tool_execution_start").len(), 1);
 }
 
+/// One that took long goes after many that began later and ended before: how
+/// it went is told all the same, and it is the oldest end that leaves. Only
+/// its end says how it went, not its progress.
+#[test]
+fn the_last_jobs_that_ended_are_kept() {
+    let folder = with_claude();
+    let run = |ids: &[&str]| {
+        let task = |id: &&str| json!({"task_id": id, "task_type": "local_bash", "description": id});
+        let tasks: Vec<_> = ids.iter().map(task).collect();
+        json!({"say": {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}})
+    };
+    let told = |subtype: &str, id: &str, status: &str| {
+        json!({"say": {"type": "system", "subtype": subtype, "task_id": id,
+            "status": status, "summary": "x"}})
+    };
+    let mut steps = vec![want_user("p"), replay("p"), run(&["long"])];
+    let short: Vec<_> = (0..20).map(|n| format!("s{n}")).collect();
+    for id in &short {
+        steps.push(run(&["long", id]));
+        steps.push(told("task_progress", id, "waiting"));
+        steps.push(run(&["long"]));
+    }
+    steps.push(told("task_notification", "long", "failed"));
+    steps.push(run(&[]));
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.settled();
+    let list = pi.desktop("list_jobs", json!({}));
+    let jobs = list["data"]["jobs"].as_array().unwrap().iter();
+    let jobs: Vec<_> = jobs
+        .map(|job| (job["id"].clone(), job["status"].clone()))
+        .collect();
+    let mut expected = vec![(json!("long"), json!("failed"))];
+    expected.extend(short[1..].iter().map(|id| (json!(id), json!("exited"))));
+    assert_eq!(jobs, expected);
+}
+
 /// Real claude 2.1.358: a command in the background and a `Monitor` are both
 /// `local_bash`, and each change lists all that run, subagents too.
 #[test]

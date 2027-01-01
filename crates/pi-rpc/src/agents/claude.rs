@@ -560,8 +560,9 @@ impl Claude {
                 );
             }
             Some("task_started" | "task_progress" | "task_notification") => {
-                if let (Some(id), Some(status)) =
-                    (record["task_id"].as_str(), record["status"].as_str())
+                if record["subtype"] == "task_notification"
+                    && let Some(id) = record["task_id"].as_str()
+                    && let Some(status) = record["status"].as_str()
                 {
                     pi.jobs.went(id, status);
                 }

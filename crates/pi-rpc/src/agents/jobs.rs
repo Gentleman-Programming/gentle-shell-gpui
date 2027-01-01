@@ -29,15 +29,19 @@ impl Jobs {
         let id = |task: &Value| task["task_id"].as_str().map(String::from);
         let tasks = tasks.iter().filter(|t| t["task_type"] != "local_agent");
         let tasks: Vec<_> = tasks.filter_map(|t| Some((id(t)?, t))).collect();
-        let mut changed = false;
+        let is_over = |job: &Job| !tasks.iter().any(|(id, _)| *id == job.id);
+        let ends = self.list.iter().filter(|job| job.ended.is_none());
+        let ending = ends.filter(|job| is_over(job)).count();
+        // Before these end, so that how each went is told once at least.
+        self.keep(ENDED.saturating_sub(ending));
+        let mut changed = ending > 0;
         for job in self.list.iter_mut().filter(|job| job.ended.is_none()) {
-            if !tasks.iter().any(|(id, _)| *id == job.id) {
+            if is_over(job) {
                 // How it went, when that was told, came before.
                 if job.status == "running" {
                     job.status = "exited";
                 }
                 job.ended = Some(now());
-                changed = true;
             }
         }
         for (id, task) in tasks {
@@ -57,14 +61,22 @@ impl Jobs {
             });
             changed = true;
         }
-        let ended = self.list.iter().filter(|job| job.ended.is_some()).count();
-        let mut old = ended.saturating_sub(ENDED);
+        changed
+    }
+
+    /// Keep the last `most` that ended.
+    fn keep(&mut self, most: usize) {
+        let mut ends: Vec<_> = self.list.iter().filter_map(|job| job.ended).collect();
+        ends.sort_unstable();
+        let mut old = ends.len().saturating_sub(most);
+        let Some(&last) = old.checked_sub(1).and_then(|at| ends.get(at)) else {
+            return;
+        };
         self.list.retain(|job| {
-            let goes = old > 0 && job.ended.is_some();
+            let goes = old > 0 && job.ended.is_some_and(|ended| ended <= last);
             old -= usize::from(goes);
             !goes
         });
-        changed
     }
 
     /// How `id` ended, in claude's words; it is listed as at work until
