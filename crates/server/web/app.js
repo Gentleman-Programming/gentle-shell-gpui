@@ -3658,6 +3658,8 @@ const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
 const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
 const LOST_TRIES = 5; // times a lost session is asked for again while its machine says it is connected
+const FIRST_PAINT = 40;
+const OLDER_BATCH = 30;
 
 function toolTitle(name) {
   if (TOOL_TITLES[name]) return TOOL_TITLES[name];
@@ -4972,11 +4974,11 @@ export function conversation(machineId, sessionId) {
   // Within a screen of the first item, read the page before it. Nothing is
   // read before that, nor again by itself once it failed.
   function nearTop() {
-    if (c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
+    if (!fill && c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
   }
 
   async function loadEarlier() {
-    if (left || c.ended || c.gone || c.switching || c.replaced) return;
+    if (fill || left || c.ended || c.gone || c.switching || c.replaced) return;
     // A new snapshot forgets it, and what it brings then is dropped.
     const page = { error: null };
     c.page = page;
@@ -5026,8 +5028,60 @@ export function conversation(machineId, sessionId) {
 
   let frame = 0;
   let drawnFile = null; // the conversation on screen
+  let fill = null;
   function schedule() {
     if (!left && !frame) frame = requestAnimationFrame(flush);
+  }
+  function stopFill() {
+    fill?.cancel();
+    fill = null;
+  }
+  function idleAfter(fn) {
+    if (typeof requestIdleCallback === 'function') {
+      const id = requestIdleCallback(fn);
+      return () => { if (typeof cancelIdleCallback === 'function') cancelIdleCallback(id); };
+    }
+    const id = setTimeout(fn, 0);
+    return () => clearTimeout(id);
+  }
+  function startFill(items, end) {
+    stopFill();
+    const state = { items, end, at: tx.scrollTop, height: tx.scrollHeight, waiting: new Set(items), cancel: null };
+    fill = state;
+    const next = () => {
+      if (fill !== state || left || c.gone || c.reset) return;
+      const below = tx.scrollHeight - state.height;
+      if (state.end != null) {
+        if (tx.scrollTop !== state.at) state.end = null;
+        else state.end += below;
+      }
+      const batch = state.items.splice(Math.max(0, state.items.length - OLDER_BATCH));
+      const change = () => {
+        const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
+        for (const item of batch) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
+        groupTools();
+      };
+      if (state.end == null) keepPlace(change);
+      else {
+        const fitted = !scrolls();
+        const was = tx.scrollHeight;
+        change();
+        const grew = tx.scrollHeight - was;
+        if (grew) {
+          tx.scrollTop = tx.scrollHeight - state.end;
+          if (fitted) measure(); else seen += grew;
+        }
+      }
+      state.height = tx.scrollHeight;
+      state.at = tx.scrollTop;
+      if (!state.items.length) {
+        fill = null;
+        nearTop();
+        return;
+      }
+      state.cancel = idleAfter(next);
+    };
+    state.cancel = idleAfter(next);
   }
 
   // Consecutive tool calls are one tight group: their position says where its
@@ -5082,8 +5136,10 @@ export function conversation(machineId, sessionId) {
       drawnFile = file;
       const end = tx.scrollHeight - tx.scrollTop;
       const focused = focusedThought(tx);
+      stopFill();
       tx.replaceChildren();
-      for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
+      const cut = Math.max(0, c.items.length - FIRST_PAINT);
+      for (const item of c.items.slice(cut)) tx.append((item.el = renderItem(item, expanded, rctx)));
       focusThought(tx, focused);
       drawFirst();
       c.reset = false;
@@ -5092,6 +5148,7 @@ export function conversation(machineId, sessionId) {
         tx.scrollTop = tx.scrollHeight - end;
         seen = tx.scrollHeight;
       }
+      if (cut) startFill(c.items.slice(0, cut), c.stick ? null : end);
     } else {
       if (c.older.length || earlier.dataset.mark !== earlierMark()) {
         keepPlace(() => {
@@ -5103,6 +5160,7 @@ export function conversation(machineId, sessionId) {
       }
       drawFirst();
       for (const item of c.dirty) {
+        if (!item.el && fill?.waiting.has(item)) continue;
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
           const focused = focusedThought(item.el);
@@ -6185,6 +6243,7 @@ export function conversation(machineId, sessionId) {
         if (c.replaced) c.replaced = 'loaded';
         found();
         c.tries = 0;
+        stopFill();
         loadSnapshot(snap);
         schedule();
         // Another agent may answer now, with its own model and permissions.
@@ -6352,6 +6411,7 @@ export function conversation(machineId, sessionId) {
     drawBar,
     leave() {
       left = true;
+      stopFill();
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
       found();
