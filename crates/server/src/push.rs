@@ -448,8 +448,7 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
 
 /// How long a session must stay idle before "Finished" is sent. A turn that
 /// ends and starts again within it (a background agent's result waking the
-/// agent) never finished. The desktop alert holds the same time
-/// (`gentle_core::alert_timing::FINISHED_GRACE`; the server has no core).
+/// agent) never finished.
 pub const FINISHED_GRACE: Duration = Duration::from_secs(10);
 
 /// "Finished" changes waiting out [`FINISHED_GRACE`]: when each is due (none
