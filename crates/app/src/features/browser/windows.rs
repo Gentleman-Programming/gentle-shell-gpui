@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use gentle_core::browser::Profile;
 use gpui_kit::{Bounds, Pixels, Window};
@@ -20,10 +20,12 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId,
+    IsWindowVisible, RegisterClassW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -34,6 +36,21 @@ pub(super) fn pump() {}
 
 pub(super) fn page_focused() -> bool {
     false
+}
+/// True while a window of this app is in front: the app's own window or the
+/// page's popup. Another program in front means the popup must not stay
+/// painted over it (issue #1435: the page kept covering File Explorer).
+pub(super) fn app_is_in_front() -> bool {
+    // SAFETY: both calls only read the window and process ids.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
 }
 
 pub(super) struct NativeView {
@@ -59,12 +76,40 @@ impl HasWindowHandle for Parent {
     }
 }
 
+/// Every live browser popup, so one losing the foreground to another program
+/// hides its siblings too: only the popup that held activation gets
+/// `WM_ACTIVATE`, and the others wait for a frame that may never come (#1435).
+static POPUPS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+fn popup_handle(popup: isize) -> HWND {
+    HWND(popup as *mut c_void)
+}
 unsafe extern "system" fn popup_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A popup that owned the foreground gets this when another program takes
+    // it; the host window is already inactive and receives nothing, so hide
+    // here instead of waiting for a frame that may never come (#1435).
+    if message == WM_ACTIVATE && (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
+        let next = HWND(lparam.0 as *mut c_void);
+        let mut pid = 0u32;
+        if !next.0.is_null() {
+            unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) };
+        }
+        if pid != unsafe { GetCurrentProcessId() } {
+            let popups: Vec<isize> = POPUPS
+                .lock()
+                .map(|popups| popups.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+            for popup in popups {
+                unsafe {
+                    let _ = ShowWindow(popup_handle(popup), SW_HIDE);
+                }
+            }
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -165,13 +210,18 @@ impl NativeView {
         }
         .build_as_child(&Parent(popup));
         match webview {
-            Ok(webview) => Ok(Self {
-                webview: Some(webview),
-                _context: context,
-                popup,
-                owner,
-                placed: None,
-            }),
+            Ok(webview) => {
+                if let Ok(mut popups) = POPUPS.lock() {
+                    popups.push(popup.0 as isize);
+                }
+                Ok(Self {
+                    webview: Some(webview),
+                    _context: context,
+                    popup,
+                    owner,
+                    placed: None,
+                })
+            }
             Err(error) => {
                 unsafe {
                     let _ = DestroyWindow(popup);
@@ -195,8 +245,14 @@ impl NativeView {
         let width = ((bounds.size.width.as_f32() * scale).round() as i32).max(1);
         let height = ((bounds.size.height.as_f32() * scale).round() as i32).max(1);
         let key = (origin.x, origin.y, width, height, visible);
+        // Another page's popup losing activation hides every popup out of
+        // band (#1435), so the cached key can claim a hidden window is
+        // shown; a visible placement checks the window really is.
         if self.placed == Some(key) {
-            return;
+            let shown = !visible || unsafe { IsWindowVisible(self.popup).as_bool() };
+            if shown {
+                return;
+            }
         }
         let show = if visible {
             SWP_SHOWWINDOW
@@ -298,6 +354,12 @@ impl NativeView {
         }
     }
 
+    /// Have the next `place` put the popup at the card's current bounds even
+    /// when those bounds match the last ones used: the app's window may have
+    /// moved or changed size without a frame that re-placed it.
+    pub(super) fn invalidate(&mut self) {
+        self.placed = None;
+    }
     /// Hide the popup now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         unsafe {
@@ -318,6 +380,9 @@ impl NativeView {
 impl Drop for NativeView {
     fn drop(&mut self) {
         self.webview = None;
+        if let Ok(mut popups) = POPUPS.lock() {
+            popups.retain(|popup| *popup != self.popup.0 as isize);
+        }
         unsafe {
             let _ = DestroyWindow(self.popup);
         }

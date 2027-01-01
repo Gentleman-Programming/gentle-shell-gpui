@@ -28,6 +28,11 @@ pub(super) fn pump() {}
 pub(super) fn page_focused() -> bool {
     false
 }
+/// A child view never outlives its window here, so nothing is in front of
+/// another program on its own.
+pub(super) fn app_is_in_front() -> bool {
+    true
+}
 
 /// The window's content view, which the web view is added to.
 pub(super) struct Host(NonNull<std::ffi::c_void>);
@@ -254,6 +259,9 @@ impl NativeView {
     pub(super) fn clear_data(&self) {
         let _ = self.webview.clear_all_browsing_data();
     }
+
+    /// Nothing to forget: a child view follows its window here.
+    pub(super) fn invalidate(&mut self) {}
 
     /// The page is about to hide, which GPUI does once it isn't drawn: a
     /// page in full screen has to leave it, as WebKit's window would stay.
