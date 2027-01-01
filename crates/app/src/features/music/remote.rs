@@ -427,14 +427,14 @@ impl Music {
             return;
         };
         let now = Instant::now();
-        external
-            .covers
-            .want(external.snapshot.covers(QUEUE_COVERS), now);
+        let found = match external.search.view() {
+            Searching::Results(found) => found,
+            _ => &[],
+        };
         // What is searched for is looked at first.
-        if let Searching::Results(found) = external.search.view() {
-            let found = found.iter().filter_map(|f| f.track.thumbnail.as_deref());
-            external.covers.want(found, now);
-        }
+        let found = found.iter().filter_map(|f| f.track.thumbnail.as_deref());
+        let queue = external.snapshot.covers(QUEUE_COVERS);
+        external.covers.want(covers::wanted(found, queue), now);
         while let Some(url) = external.covers.next() {
             let owner = external.covers.owner();
             cx.spawn(async move |this, cx| {

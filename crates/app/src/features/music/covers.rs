@@ -154,6 +154,18 @@ impl Covers {
     }
 }
 
+/// The covers to want at once: the search's, then the queue's, no more than
+/// the cache keeps. Past that each download would delete another wanted one,
+/// to be fetched again without end; the search's last ones are left out.
+pub(super) fn wanted<'a>(
+    found: impl IntoIterator<Item = &'a str>,
+    queue: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    let queue: Vec<&str> = queue.into_iter().collect();
+    let room = KEPT.saturating_sub(queue.len());
+    found.into_iter().take(room).chain(queue)
+}
+
 /// The cover of `url` from the disk, else from the network. Blocking.
 pub(super) fn fetch(url: &str) -> Fetched {
     let Some(dir) = crate::shared::data_dir::app().map(|dir| dir.join("covers")) else {
@@ -392,6 +404,34 @@ mod tests {
         covers.want([url], now);
         assert_eq!(covers.get(Some(url)), None);
         assert_eq!(covers.next().as_deref(), Some(url));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn more_covers_than_the_cache_keeps_still_stop_downloading() {
+        let dir = scratch("settles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let urls: Vec<String> = (0..KEPT + 20)
+            .map(|n| format!("https://img.test/{n}"))
+            .collect();
+        let (queue, found) = urls.split_at(10);
+        let now = Instant::now();
+        let mut covers = Covers::default();
+        let mut downloads = 0;
+        loop {
+            let found = found.iter().map(String::as_str);
+            let queue = queue.iter().map(String::as_str);
+            covers.want(wanted(found, queue), now);
+            let Some(url) = covers.next() else { break };
+            downloads += 1;
+            assert!(downloads <= KEPT, "downloads do not stop");
+            let path = file(&dir, &url);
+            std::fs::write(&path, b"x").unwrap();
+            prune(&dir, KEPT);
+            covers.done(url, Fetched::Ready(path), now);
+        }
+        // The queue's are not crowded out by the search's.
+        assert!(queue.iter().all(|url| covers.get(Some(url)).is_some()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
