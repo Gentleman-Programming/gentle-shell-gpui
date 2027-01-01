@@ -697,7 +697,12 @@ fn what_is_dictated_stays_in_its_field(cx: &mut TestAppContext) {
 /// microphone closes first.
 #[gpui::test]
 fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
-    for closes in [false, true] {
+    for (closes, unanswered, gap) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let mut home = Home::new(cx);
         let here = [listed("one", Activity::Idle, None)];
         let _served = serve(here.to_vec(), Vec::new(), &mut home.cx);
@@ -713,8 +718,15 @@ fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
         home.offers_voice(ONE, true);
         home.target("command-center-target-1");
         home.types("mine ");
-        home.records(ONE, 3);
-        home.partial(ONE, 4, "hello");
+        if unanswered {
+            home.unanswered_start();
+            if gap {
+                home.voice_tells(ONE, told(5, status(true, true, false)));
+            }
+        } else {
+            home.records(ONE, 3);
+            home.partial(ONE, 4, "hello");
+        }
         if closes {
             // Nothing but its tab keeps it.
             home.agents[ONE] = home.agents[TWO].clone();
@@ -744,7 +756,10 @@ fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
         }
         home.redraw();
         home.says(LOST);
-        assert_eq!(home.message(), "mine hello");
+        assert_eq!(
+            home.message(),
+            if unanswered { "mine " } else { "mine hello" }
+        );
         assert!(!home.shows("voice-recording-pulse"));
         assert!(home.sent(TWO, 0).is_empty());
         home.offers_voice(TWO, true);

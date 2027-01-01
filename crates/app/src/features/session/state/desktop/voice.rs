@@ -141,6 +141,23 @@ pub(in crate::features::session) struct Voice {
     run: u64,
 }
 
+impl super::Desktop {
+    /// The lender is closing: no one will read the outstanding status reply.
+    /// Only flush a real cancel, never a dismissed start or a status refresh.
+    pub(in crate::features::session) fn cancel_voice_on_close(&mut self) -> Applied {
+        if self.step != super::Step::Ready
+            || !self.voice.cancel()
+            || self.voice.queued != Some(Action::Cancel)
+        {
+            return Applied::default();
+        }
+        self.session.abandon();
+        self.voice.start_check = None;
+        // A resync owed after a missed event cannot run before close.
+        self.voice.pump(&mut self.session)
+    }
+}
+
 impl Voice {
     /// Adopt the peer's capabilities once the probe completes; the first
     /// status read is owed from here.

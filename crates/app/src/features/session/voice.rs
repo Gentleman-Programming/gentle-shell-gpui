@@ -173,12 +173,8 @@ impl SessionView {
         let Some(link) = self.link().filter(|_| self.voice_lent.is_some()) else {
             return;
         };
-        if self.desktop.voice_cancel() {
-            // Whatever it waits for, nobody is left to read it.
-            self.desktop.session().abandon();
-            for send in self.desktop.voice_pump().sends {
-                drop(link.request(send.request.prompt_command()));
-            }
+        for send in self.desktop.cancel_voice_on_close().sends {
+            drop(link.request(send.request.prompt_command()));
         }
     }
 }
