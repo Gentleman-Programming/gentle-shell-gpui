@@ -89,6 +89,18 @@ impl Home {
         id
     }
 
+    #[track_caller]
+    fn escape_during_start_recovery(&mut self) {
+        self.types("mine");
+        let id = self.unanswered_start();
+        self.keys("escape");
+        self.voice_tells(ONE, answered(&id, status(true, true, false)));
+        self.takes_voice(ONE, "voice_cancel");
+        assert_eq!(self.asked_voice(ONE), None);
+        assert!(self.sent(ONE, 0).is_empty());
+        assert!(self.sent(TWO, 0).is_empty());
+    }
+
     fn native(&mut self, agent: Agent) {
         let session = self.agents[TWO].clone();
         self.cx
@@ -192,6 +204,39 @@ fn native_start_timeout_keeps_a_recovered_microphone_cancellable(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn native_escape_during_start_recovery(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        home.native(agent);
+        home.escape_during_start_recovery();
+        home.whole(ONE, 3, "late");
+        assert_eq!(home.composer(TWO), "mine");
+        assert_eq!(home.composer(ONE), "");
+    }
+}
+
+#[gpui::test]
+fn own_escape_during_start_recovery(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.at_tab(11);
+    home.escape_during_start_recovery();
+    assert_eq!(home.composer(ONE), "mine");
+}
+
+#[gpui::test]
+fn center_escape_during_start_recovery(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.target("command-center-target-1");
+    let to = home.talks_to();
+    home.escape_during_start_recovery();
+    assert_eq!((home.message(), home.talks_to()), ("mine".into(), to));
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
 fn a_failed_start_read_keeps_the_native_destination(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.offers_voice(ONE, true);
@@ -262,6 +307,28 @@ fn a_refused_native_start_releases_the_microphone(cx: &mut TestAppContext) {
     assert_eq!(home.message(), "center");
     assert_eq!(home.composer(TWO), "mine");
     assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn center_cannot_repeat_a_native_install_awaiting_acknowledgement(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, false);
+    home.native(Agent::Claude);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-confirm");
+    home.back_home();
+    home.click("voice-button");
+    home.redraw();
+    assert!(!home.shows("voice-install-confirm"));
+    let (id, method) = home.asked_voice(ONE).unwrap();
+    assert_eq!(method, "voice_install");
+    home.voice_tells(ONE, answered(&id, json!({"started": true})));
+    home.voice_tells(ONE, told(3, status(true, false, false)));
+    home.records(ONE, 4);
+    home.whole(ONE, 5, "center");
+    assert_eq!(home.message(), "center");
+    assert_eq!(home.composer(TWO), "");
 }
 
 #[gpui::test]

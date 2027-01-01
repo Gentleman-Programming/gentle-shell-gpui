@@ -209,11 +209,19 @@ impl Voice {
         self.confirming
     }
 
+    pub(in crate::features::session) fn install_requested(&self) -> bool {
+        self.queued == Some(Action::Install) || self.pending == Some(Action::Install)
+    }
+
     /// Start when idle, stop only once the mic is open. Reserve Starting
     /// before the shared slot is free so repeated toggles cannot enqueue
     /// another start or cut off a mic that is still opening.
     pub(in crate::features::session) fn toggle(&mut self) -> bool {
-        if !self.available() || self.machine.installing() || self.reconciling_start() {
+        if !self.available()
+            || self.machine.installing()
+            || self.install_requested()
+            || self.reconciling_start()
+        {
             return false;
         }
         if self.start_unconfirmed() {
@@ -257,9 +265,13 @@ impl Voice {
         self.confirming = false;
     }
 
+    pub(in crate::features::session) fn can_cancel(&self) -> bool {
+        self.recording() || self.reconciling_start()
+    }
+
     /// Esc while the mic is opening or open: discard the audio.
     pub(in crate::features::session) fn cancel(&mut self) -> bool {
-        if !self.recording() && !self.reconciling_start() {
+        if !self.can_cancel() {
             return false;
         }
         if self.queued == Some(Action::Start) {

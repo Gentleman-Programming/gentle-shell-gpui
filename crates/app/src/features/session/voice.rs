@@ -80,10 +80,10 @@ pub(crate) enum VoiceOffer {
 ///
 /// [`SessionEvent::Dictated`]: super::SessionEvent::Dictated
 impl SessionView {
-    /// A pending start or decode belongs to its original field across idle.
+    /// A pending install, start or decode belongs to its original field across idle.
     fn voice_reserved(&self) -> bool {
         let voice = self.desktop.voice();
-        voice.awaiting_decode() || voice.reconciling_start()
+        voice.awaiting_decode() || voice.reconciling_start() || voice.install_requested()
     }
 
     pub(super) fn reconciling_loan(&self) -> bool {
@@ -453,11 +453,22 @@ impl SessionView {
         self.voice_lent.is_none() && self.desktop.voice().recording()
     }
 
+    pub(crate) fn can_cancel_voice(&self) -> bool {
+        self.desktop.voice().can_cancel()
+    }
+
     /// Esc while the mic is opening or open: the recording closes before
     /// anything else Esc would stop (the abort chain's close step). The
     /// provisional region leaves with it; the user's draft stays.
     pub(super) fn voice_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dictating(cx) {
+        let can_cancel = match &self.borrowed {
+            Some(voice) => voice
+                .lender
+                .upgrade()
+                .is_some_and(|peer| peer.read(cx).can_cancel_voice()),
+            None => self.voice_lent.is_none() && self.can_cancel_voice(),
+        };
+        if can_cancel {
             self.voice_send_pending = false;
             self.in_window(cx, |this, window, cx| {
                 this.voice_remove_provisional(window, cx);

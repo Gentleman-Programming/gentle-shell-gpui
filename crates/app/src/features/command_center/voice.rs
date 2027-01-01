@@ -188,8 +188,7 @@ impl CommandCenter {
         let Some(agent) = self.lent(cx) else {
             return false;
         };
-        let phase = agent.read(cx).voice_phase();
-        if !matches!(phase, VoicePhase::Starting | VoicePhase::Recording) {
+        if !agent.read(cx).can_cancel_voice() {
             return false;
         }
         if let Some(voice) = &mut self.voice {
