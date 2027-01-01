@@ -2768,7 +2768,9 @@ export function center(was) {
       }
     }
     draw();
-    for (const message of messages) air.tell(message);
+    // The minimal view has no row of a subagent's for one to go to.
+    const shown = messages.filter(({ from, to: got }) => !centerMinimal.get() || (!from.agent && !got.agent));
+    for (const message of shown) air.tell(message);
   }
 
   // Nothing goes on a page nobody sees, and nothing old waits for its return.

@@ -10887,6 +10887,22 @@ test('Command center: in the minimal view a row is only its name, project, time 
   for (const part of ['Its to-do', 'Its subagents']) assert.ok(parts(c.panel()).includes(part), part);
 });
 
+test('Command center: in the minimal view what a subagent writes or is told is only the last message, and sessions still tell each other', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  phoneStorage(t);
+  app.showMinimal(true);
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three)), doing('v', 'working')])]);
+  for (const [from, to, line] of [[here('w', 'w1'), here('w'), 'Worker 1 to Talk w: Green'], [here('w'), here('w', 'w1'), 'Talk w to Worker 1: Green']]) {
+    c.view.messages([tells(from, to, 'result', 'Green')]);
+    assert.deepEqual(flying(c), { lights: [], notes: [], last: [line] });
+    t.mock.timers.tick(3000);
+    assert.deepEqual(flying(c).notes, []);
+  }
+  c.view.messages([tells(here('w'), here('v'), 'message', 'Hi')]);
+  assert.deepEqual(flying(c).notes, ['From Talk w: Hi']);
+});
+
 for (const [on, shown] of [[false, 3], [true, 0]]) {
   test(`Command center: with the minimal view ${on ? 'on' : 'off'}, ${shown} subagents hang, even when the phone keeps nothing`, (t) => {
     phoneStorage(t, null);
