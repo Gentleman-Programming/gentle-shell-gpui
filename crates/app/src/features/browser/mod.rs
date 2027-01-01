@@ -1531,9 +1531,9 @@ impl BrowserPanel {
         ]
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.draws_design() {
-            return self.design_header(cx);
+            return self.design_header(window, cx);
         }
         let title = self.title(cx);
         let icon = if self.label.is_some() {
@@ -1971,7 +1971,7 @@ impl Render for BrowserPanel {
                 .overflow_hidden()
                 .relative()
                 .child(self.geometry.measure_card())
-                .child(self.header(cx))
+                .child(self.header(window, cx))
                 .child(self.design_body(window, cx))
                 .into_any_element();
         }
@@ -1989,7 +1989,7 @@ impl Render for BrowserPanel {
             .map(|card| floating::position(&self.card, card))
             .map(|card| self.marked(card))
             .child(self.geometry.measure_card())
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .child(self.design_body(window, cx))
             .children(self.grips(cx));
         let drag_layer = floating::drag_layer(

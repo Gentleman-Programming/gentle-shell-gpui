@@ -7126,7 +7126,7 @@ fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppCon
             labels.collect::<Vec<_>>()
         })
     };
-    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(labels(cx), ["Tray · Orders"]);
     assert_eq!(composer_tokens(&view, cx)[0].0, "design-element");
     let has_card = |cx: &mut VisualTestContext| {
         view.update_in(cx, |view, _, cx| {
@@ -7144,7 +7144,7 @@ fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppCon
         let text = view.composer.read(cx).value().to_string();
         view.set_composer_text(text.clone(), text.len(), window, cx);
     });
-    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(labels(cx), ["Tray · Orders"]);
     let typed = composer_text(&view, cx);
     let sent = view.read_with(cx, |view, _| attachments::expand(&typed, &view.pasted));
     assert_eq!(sent, format!("Make {ELEMENT} smaller"));
