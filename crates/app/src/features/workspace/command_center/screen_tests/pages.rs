@@ -27,6 +27,35 @@ impl Home {
         home
     }
 
+    /// The agent that floats in a new canvas, shown.
+    pub(super) fn floats_in_a_canvas(&mut self) -> Entity<SessionView> {
+        use gpui_kit::{AppContext as _, Focusable as _};
+
+        use crate::features::canvas::CanvasView;
+        use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+        let path = self.dir.0.join("canvas.json");
+        act(&self.workspace, &mut self.cx, |ws, window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "canvas".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            ws.leave_command_center(window, cx);
+            ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
+        });
+        self.click("canvas-agent");
+        self.workspace.read_with(&self.cx, |ws, cx| {
+            ws.pane_agent(ws.focused_pane().unwrap(), cx).unwrap()
+        })
+    }
+
     /// The notices of the bell nobody read.
     fn unread(&self) -> usize {
         self.workspace
@@ -432,6 +461,44 @@ fn a_page_hides_under_the_menus(cx: &mut TestAppContext) {
     }
 }
 
+/// S4: a link of a notice has the same menu, also when its session said
+/// nothing.
+#[gpui::test]
+fn a_link_of_a_notice_has_its_menu(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    let text = format!("[Read the guide]({GUIDE}) first");
+    let about = json!({"recipientSessionId": "s2", "message": text});
+    let args = json!({"recipient_session_id": "s2", "message": text});
+    let tool = "orchestrator_send_message";
+    let messages = json!([
+        {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "1", "name": tool, "arguments": args}]},
+        {"role": "toolResult", "toolCallId": "1", "toolName": tool, "content": [],
+            "details": {"gentleAgents": about}}]);
+    home.attached_to(ONE, "s1", messages);
+    home.target("command-center-target-0");
+    home.redraw();
+    for says in [false, true] {
+        if says {
+            home.said(ONE, "Done");
+        }
+        assert_eq!(home.shows("command-center-said"), says);
+        home.cx
+            .write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        let words = home.bounds("command-center-notice-text-all");
+        let at = point(words.left() + px(12.), words.top() + px(8.));
+        home.cx
+            .simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        home.cx
+            .simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        home.redraw();
+        home.keys("down enter");
+        home.redraw();
+        let copied = home.cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(GUIDE), "said something: {says}");
+    }
+}
+
 /// Zoomed there it hides the screen, so what needs the user is told as from
 /// a tab, until it goes back to its place.
 #[gpui::test]
@@ -528,32 +595,8 @@ fn a_page_to_pick_on_comes_out_from_under_a_zoomed_one(cx: &mut TestAppContext) 
 /// It hides under the link's menu of the agent that floats in a canvas too.
 #[gpui::test]
 fn a_page_hides_under_a_canvas_agents_menu(cx: &mut TestAppContext) {
-    use gpui_kit::{AppContext as _, Focusable as _};
-
-    use crate::features::canvas::CanvasView;
-    use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
     let mut home = Home::docked(cx);
-    let path = home.dir.0.join("canvas.json");
-    act(&home.workspace, &mut home.cx, |ws, window, cx| {
-        let mut factories = PaneFactories::get(cx);
-        factories.canvas = Some(Rc::new(|path, window, cx| {
-            let view = cx.new(|cx| CanvasView::open(path, window, cx));
-            PaneItem {
-                kind: PaneKind::Canvas,
-                focus: view.focus_handle(cx),
-                view: view.into(),
-                title: Rc::new(|_| "canvas".into()),
-                unsaved: None,
-            }
-        }));
-        cx.set_global(factories);
-        ws.leave_command_center(window, cx);
-        ws.open_tab(PaneKind::Canvas, path, None, None, window, cx)
-    });
-    home.click("canvas-agent");
-    let agent = home.workspace.read_with(&home.cx, |ws, cx| {
-        ws.pane_agent(ws.focused_pane().unwrap(), cx).unwrap()
-    });
+    let agent = home.floats_in_a_canvas();
     home.agents.push(agent);
     home.said(3, &format!("[Read the guide]({GUIDE}) first"));
     home.open_page("about:blank#one", true);
