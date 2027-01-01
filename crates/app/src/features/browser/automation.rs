@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::browser::{Action, Op, Target, error, eval_script, ok, run_script, take_script};
+use gentle_core::cursor::Action as CursorAction;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -24,7 +25,12 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Run `op` (not `open`, `tabs`, `close` or `release`: the window does those)
 /// in `surface`'s page; the JSON answer.
-pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
+pub async fn run(
+    op: Op,
+    surface: Entity<WebSurface>,
+    agent: String,
+    cx: &mut AsyncWindowContext,
+) -> Value {
     if let Err(answer) = running(&surface, cx).await {
         return answer;
     }
@@ -67,8 +73,22 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
                 return error("bad_op", format!("{action:?} needs a target"));
             }
             let target = target.map(|t| Target::parse(&t).to_json());
-            let action = serde_json::to_value(action).unwrap_or(Value::Null);
-            act(&surface, json!([action, target, text, dy]), deadline, cx).await
+            let args = json!([action, target, text, dy]);
+            let mut answer = act(&surface, args, deadline, cx).await;
+            if let Ok(done) = &mut answer
+                && let Some(point) = take_hotspot(done)
+            {
+                let action = match action {
+                    Action::Click | Action::Select | Action::Check | Action::Uncheck => {
+                        CursorAction::Click
+                    }
+                    Action::Hover | Action::Focus => CursorAction::Move,
+                    Action::Fill | Action::Press | Action::Type => CursorAction::Typing,
+                    Action::Scroll => CursorAction::Scroll,
+                };
+                crate::features::cursors::browser_event(&surface, agent, action, point, cx);
+            }
+            answer
         }
         Op::Wait {
             target,
@@ -87,6 +107,13 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         }
     };
     result.unwrap_or_else(|answer| answer)
+}
+
+// Page results are untrusted. Never pass geometry through to the tool.
+fn take_hotspot(reply: &mut Value) -> Option<[f64; 4]> {
+    let point = reply.get_mut("ok")?.as_object_mut()?.remove("hotspot")?;
+    let [x, y, width, height] = serde_json::from_value::<[f64; 4]>(point).ok()?;
+    ((0.0..width).contains(&x) && (0.0..height).contains(&y)).then_some([x, y, width, height])
 }
 
 fn next_id() -> String {
@@ -361,4 +388,25 @@ async fn screenshot(
     Ok(ok(
         json!({ "path": path, "width": width, "height": height }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_hotspot;
+    use gentle_core::browser::ok;
+    use serde_json::json;
+    #[test]
+    fn action_coordinates_are_private_and_confined_to_the_viewport() {
+        for (point, expected) in [
+            (json!([2.5, 0, 10, 20]), Some([2.5, 0., 10., 20.])),
+            (json!([-1, 1, 10, 20]), None),
+            (json!([1, 20, 10, 20]), None),
+            (json!([1, 1, 0, 0]), None),
+            (json!("invalid"), None),
+        ] {
+            let mut reply = ok(json!({"done":true, "hotspot":point}));
+            assert_eq!(take_hotspot(&mut reply), expected);
+            assert_eq!(reply, ok(json!({"done":true})));
+        }
+    }
 }

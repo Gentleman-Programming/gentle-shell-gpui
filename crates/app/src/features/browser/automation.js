@@ -331,8 +331,24 @@
 		}
 	}
 
+	// Measure before dispatch: the action itself may remove or move the target.
+	function hotspot(el, action) {
+		try {
+			if (!el && action === "scroll") return [innerWidth / 2, innerHeight / 2, innerWidth, innerHeight];
+			if (!el) {
+				el = document.activeElement;
+				if (!el || el === document.body || el === document.documentElement) return;
+			}
+			const { clientX, clientY } = center(el);
+			return [clientX, clientY, innerWidth, innerHeight];
+		} catch {
+			// Optional feedback must never prevent an input.
+		}
+	}
+
 	async function perform(el, action, text, dy, leaving) {
 		if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center" });
+		const point = hotspot(el, action);
 		switch (action) {
 			case "click":
 				mouse(el, "pointerover");
@@ -398,7 +414,7 @@
 		await sleep(150);
 		const until = Date.now() + 10000;
 		while (leaving() && Date.now() < until) await sleep(50);
-		return { done: true, url: location.href, title: document.title };
+		return { done: true, url: location.href, title: document.title, hotspot: point };
 	}
 
 	async function wait(target, gone, timeoutMs) {

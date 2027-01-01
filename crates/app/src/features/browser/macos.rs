@@ -110,6 +110,32 @@ pub(super) struct NativeView {
 }
 
 impl NativeView {
+    pub(super) fn visible_at(&self, x: f64, y: f64) -> bool {
+        self.frame
+            .window()
+            .is_some_and(|w| crate::features::screen::visible_at(w.windowNumber() as u64, x, y))
+    }
+
+    // AppKit uses bottom-left global points; screen input uses Quartz's top-left.
+    pub(super) fn screen_rect(&self) -> Option<[f64; 4]> {
+        let window = self.frame.window()?;
+        if self.frame.isHiddenOrHasHiddenAncestor() || !window.isVisible() {
+            return None;
+        }
+        let rect =
+            window.convertRectToScreen(self.frame.convertRect_toView(self.frame.bounds(), None));
+        let height = core_graphics::display::CGDisplay::main()
+            .bounds()
+            .size
+            .height;
+        Some([
+            rect.origin.x,
+            height - rect.origin.y - rect.size.height,
+            rect.size.width,
+            rect.size.height,
+        ])
+    }
+
     pub(super) fn new(
         host: Host,
         url: &str,

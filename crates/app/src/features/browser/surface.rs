@@ -123,6 +123,20 @@ fn loadable(url: &str) -> Option<String> {
 }
 
 impl WebSurface {
+    pub(crate) fn cursor_point(&self, window: &Window, viewport: [f64; 4]) -> Option<(f64, f64)> {
+        if self.hidden || self.covered {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let point = gentle_core::browser::cursor_point(view.screen_rect()?, viewport)?;
+        let active = window.is_window_active();
+        #[cfg(target_os = "macos")]
+        let active = active || view.visible_at(point.0, point.1);
+        #[cfg(windows)]
+        let active = active || view.popup_focused();
+        (active || native::page_focused()).then_some(point)
+    }
+
     pub fn new(url: String, script: Option<String>) -> Self {
         Self {
             url,
