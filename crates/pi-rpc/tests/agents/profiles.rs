@@ -146,6 +146,63 @@ fn each_provider_of_the_profile_runs_in_its_program() {
     );
 }
 
+/// The tier is for the model it was chosen with. Gentle Shell gives its own
+/// subagents both in the same variable.
+#[test]
+fn a_role_in_gentle_shell_has_the_tier_of_the_profile() {
+    let shell = Folder::of("gentle-shell");
+    let mut steps = takes_the_prompt().to_vec();
+    steps.extend(gentle_shell_says(json!("Done")));
+    shell.script(0, &steps);
+    let mut folder = session("claude", &[]);
+    let program = shell.program().into();
+    folder.vars.push(("GENTLE_SHELL_BIN", program));
+    for name in ["fast", "standard", "unsaid"] {
+        role(&folder, name, "tools: read");
+    }
+    role(&folder, "defined", "model: openai/gpt-d\ntools: read");
+    has_profiles(
+        &folder,
+        "work",
+        json!({"work": {
+            "fast": {"model": "openai/gpt", "thinking": "high", "tier": "fast"},
+            "standard": {"model": "openai/gpt", "tier": "standard"},
+            "unsaid": {"model": "openai/gpt"},
+            "defined": {"tier": "fast"},
+        }}),
+    );
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let mut tier = |mut ask: Value| {
+        ask["task"] = json!("x");
+        let (said, failed) = mcp.run("run_agent", ask);
+        assert!(!failed, "{said}");
+        let env = shell.read("env");
+        let mut lines = env.lines();
+        let given = lines.find_map(|line| line.strip_prefix("GENTLE_PI_AGENT_SERVICE_TIER="));
+        given.map(|given| serde_json::from_str::<Value>(given).unwrap())
+    };
+    let fast = Some(json!({"tier": "fast", "model": "openai/gpt"}));
+    assert_eq!(tier(json!({"role": "fast"})), fast);
+    let same = json!({"role": "fast", "provider": "openai", "model": "gpt"});
+    assert_eq!(tier(same), fast);
+    let provider = json!({"role": "fast", "provider": "openai"});
+    assert_eq!(tier(provider), fast);
+    let other = json!({"role": "fast", "model": "openai/other"});
+    assert_eq!(tier(other), None);
+    let standard = Some(json!({"tier": "standard", "model": "openai/gpt"}));
+    assert_eq!(tier(json!({"role": "standard"})), standard);
+    assert_eq!(tier(json!({"role": "unsaid"})), None);
+    let defined = Some(json!({"tier": "fast", "model": "openai/gpt-d"}));
+    assert_eq!(tier(json!({"role": "defined"})), defined);
+    let provider = json!({"role": "defined", "provider": "openai"});
+    assert_eq!(tier(provider), defined);
+    let same = json!({"role": "defined", "model": "openai/gpt-d"});
+    assert_eq!(tier(same), defined);
+    let other = json!({"role": "defined", "model": "openai/other"});
+    assert_eq!(tier(other), None);
+}
+
 /// Gentle Shell's order: the clone's, the repository's, the user's. What a
 /// project declares says which programs run, so it needs the user's trust; its
 /// roles are never freer for it. Each session keeps the one it began with.
