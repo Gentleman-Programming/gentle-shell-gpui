@@ -531,7 +531,9 @@ impl Music {
                 }
                 changed
             }
-            external::Event::Message(Message::Results(found)) => external.search.answer(found),
+            external::Event::Message(Message::Results(query, found)) => {
+                external.search.answer(query.as_deref(), found)
+            }
             external::Event::Message(Message::Error(error) | Message::Refused(error)) => {
                 external.failure = Some(error);
                 true

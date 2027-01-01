@@ -143,6 +143,7 @@ try {
   app.send({ type: 'search-request', query: '-x --exec calc', searchType: 'songs' });
   const found = await app.message();
   assert.equal(found.type, 'search-results');
+  assert.equal(found.query, '-x --exec calc', 'the reply says which search it answers');
   assert.deepEqual(found.results.map((r) => [r.type, r.data.videoId, r.data.duration]),
     [['song', 'first000000', 120], ['song', 'second00000', 120]]);
   assert(isTrack(found.results[0].data));

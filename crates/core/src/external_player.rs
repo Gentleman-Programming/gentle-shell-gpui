@@ -421,8 +421,9 @@ pub enum Message {
     Refused(String),
     /// The player reports a failure.
     Error(String),
-    /// The songs a search found.
-    Results(Vec<Found>),
+    /// The songs a search found, and the query they answer when the player
+    /// says it.
+    Results(Option<String>, Vec<Found>),
 }
 
 /// One text frame from the player; `None` for what ♪ doesn't use.
@@ -433,7 +434,10 @@ pub fn parse(text: &str) -> Option<Message> {
         "state-update" => Some(Message::State(update_of(value["state"].as_object()?))),
         "auth" if value["success"] == false => Some(Message::Refused(said("message"))),
         "error" => Some(Message::Error(said("error"))),
-        "search-results" => Some(Message::Results(found_of(value["results"].as_array()?))),
+        "search-results" => Some(Message::Results(
+            value["query"].as_str().map(str::to_string),
+            found_of(value["results"].as_array()?),
+        )),
         _ => None,
     }
 }
@@ -530,13 +534,16 @@ pub enum Searching<'a> {
     Results(&'a [Found]),
 }
 
-/// The one search of a connection. Answers don't say what they answer, so
-/// they are counted: the one that completes the count is shown, and so is
-/// one more for each search that expired, which may be the real one.
+/// The one search of a connection. An answer that says its query is taken
+/// only for the newest search. One that doesn't is counted: the one that
+/// completes the count is shown, and so is one more for each search that
+/// expired, which may be the real one.
 #[derive(Debug, Default)]
 pub struct Search {
     /// Numbers the searches, so an older one's timeout says nothing.
     run: u64,
+    /// The newest search's query, as sent.
+    query: String,
     /// Searches sent and not answered yet.
     waiting: u32,
     /// Searches that expired, whose answers may still come.
@@ -560,13 +567,21 @@ impl Search {
         self.answered = false;
         self.open = true;
         self.found = None;
+        self.query = query.to_string();
         Some((self.run, Control::Search(query.to_string())))
     }
 
-    /// Results arrived; `true` when they are now shown. With none due, they
-    /// are another client's.
-    pub fn answer(&mut self, found: Vec<Found>) -> bool {
-        if self.waiting > 0 {
+    /// Results arrived, with the query they answer if the player says it;
+    /// `true` when they are now shown. Another query's, or with none due,
+    /// they are a stale search's or another client's.
+    pub fn answer(&mut self, query: Option<&str>, found: Vec<Found>) -> bool {
+        if let Some(query) = query {
+            if query != self.query {
+                return false;
+            }
+            self.waiting = 0;
+            self.answered = true;
+        } else if self.waiting > 0 {
             self.waiting -= 1;
             self.answered = self.waiting == 0;
         } else if self.overdue > 0 {
@@ -1608,7 +1623,7 @@ mod tests {
 
     fn found() -> Vec<Found> {
         match parse(RESULTS) {
-            Some(Message::Results(found)) => found,
+            Some(Message::Results(None, found)) => found,
             other => panic!("not results: {other:?}"),
         }
     }
@@ -1639,16 +1654,16 @@ mod tests {
         let (_, control) = search.begin("  lo fi ").unwrap();
         assert_eq!(control, Control::Search("lo fi".into()));
         assert_eq!(search.view(), Searching::Loading);
-        assert!(search.answer(found()));
+        assert!(search.answer(None, found()));
         assert_eq!(search.view(), Searching::Results(&found()));
         // Another client's search says nothing about this one.
-        assert!(!search.answer(Vec::new()));
+        assert!(!search.answer(None, Vec::new()));
         search.clear();
         assert_eq!(search.view(), Searching::Closed);
-        assert!(!search.answer(found()));
+        assert!(!search.answer(None, found()));
         assert_eq!(search.view(), Searching::Closed);
         search.begin("x").unwrap();
-        search.answer(Vec::new());
+        search.answer(None, Vec::new());
         assert_eq!(search.view(), Searching::Results(&[]));
     }
 
@@ -1659,20 +1674,54 @@ mod tests {
         assert!(search.expire(first));
         search.begin("b").unwrap();
         // The late reply can't be told from b's: it shows until b's comes.
-        assert!(search.answer(Vec::new()));
-        assert!(search.answer(found()));
+        assert!(search.answer(None, Vec::new()));
+        assert!(search.answer(None, found()));
         assert_eq!(search.view(), Searching::Results(&found()));
-        assert!(!search.answer(Vec::new()));
+        assert!(!search.answer(None, Vec::new()));
 
         // Late, with no newer search: not shown, and nothing is owed.
         let (third, _) = search.begin("c").unwrap();
         assert!(search.expire(third));
-        assert!(!search.answer(found()));
+        assert!(!search.answer(None, found()));
         assert_eq!(search.view(), Searching::Failed);
         search.begin("d").unwrap();
-        assert!(search.answer(found()));
-        assert!(!search.answer(Vec::new()));
+        assert!(search.answer(None, found()));
+        assert!(!search.answer(None, Vec::new()));
         assert_eq!(search.view(), Searching::Results(&found()));
+    }
+
+    #[test]
+    fn a_labelled_reply_is_taken_only_for_the_newest_search() {
+        let labelled = r#"{"type":"search-results","query":"a","results":[]}"#;
+        assert_eq!(
+            parse(labelled),
+            Some(Message::Results(Some("a".into()), Vec::new()))
+        );
+        let newer_first = [("b", found()), ("a", Vec::new())];
+        let older_first = [("a", Vec::new()), ("b", found())];
+        for replies in [newer_first, older_first] {
+            let mut search = Search::default();
+            let (first, _) = search.begin("a").unwrap();
+            assert!(search.expire(first));
+            search.begin("b").unwrap();
+            for (query, results) in replies {
+                assert_eq!(search.answer(Some(query), results), query == "b");
+            }
+            assert_eq!(search.view(), Searching::Results(&found()));
+        }
+
+        // Nothing is counted: another client's search leaves it loading, and
+        // the newest one's reply is taken even after its timeout.
+        let mut search = Search::default();
+        let (run, _) = search.begin(" c ").unwrap();
+        assert!(!search.answer(Some("x"), Vec::new()));
+        assert_eq!(search.view(), Searching::Loading);
+        assert!(search.expire(run));
+        assert!(search.answer(Some("c"), found()));
+        assert_eq!(search.view(), Searching::Results(&found()));
+        search.clear();
+        assert!(!search.answer(Some("c"), found()));
+        assert_eq!(search.view(), Searching::Closed);
     }
 
     #[test]
@@ -1696,10 +1745,10 @@ mod tests {
         let (old, _) = search.begin("a").unwrap();
         search.clear();
         let (new, _) = search.begin("b").unwrap();
-        assert!(!search.answer(Vec::new()));
+        assert!(!search.answer(None, Vec::new()));
         assert_eq!(search.view(), Searching::Loading);
         assert!(!search.expire(old));
-        assert!(search.answer(found()));
+        assert!(search.answer(None, found()));
         assert_eq!(search.view(), Searching::Results(&found()));
         assert!(!search.expire(new));
     }
@@ -1712,12 +1761,12 @@ mod tests {
         assert_eq!(search.view(), Searching::Failed);
         // The next one starts clean.
         search.begin("b").unwrap();
-        search.answer(found());
+        search.answer(None, found());
         assert_eq!(search.view(), Searching::Results(&found()));
         // The first of two never answered: the one answer is shown.
         search.begin("c").unwrap();
         let (run, _) = search.begin("d").unwrap();
-        search.answer(Vec::new());
+        search.answer(None, Vec::new());
         assert!(search.expire(run));
         assert_eq!(search.view(), Searching::Results(&[]));
     }

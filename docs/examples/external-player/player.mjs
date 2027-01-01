@@ -284,13 +284,14 @@ function receive(text, client) {
   if (message?.type === 'command' && Object.hasOwn(actions, message.action?.category)) {
     run(() => actions[message.action.category](message.action));
   } else if (message?.type === 'search-request' && typeof message.query === 'string') {
-    // Answers carry no query id, so one client's searches answer in order.
+    // Each answer says its query; one client's searches also answer in order,
+    // for apps that don't read it.
     client.searches = (client.searches ?? Promise.resolve()).then(async () => {
       try {
-        client.send({ type: 'search-results', results: await search(message.query.slice(0, 200)) });
+        client.send({ type: 'search-results', query: message.query, results: await search(message.query.slice(0, 200)) });
       } catch (problem) {
         client.send({ type: 'error', error: problem.message });
-        client.send({ type: 'search-results', results: [] });
+        client.send({ type: 'search-results', query: message.query, results: [] });
       }
     });
   }
