@@ -7,11 +7,11 @@ const source = readFileSync(new URL('../crates/app/src/features/browser/automati
 
 function page(target) {
   const context = vm.createContext({
-    innerWidth: 800, innerHeight: 600, location: { href: 'old' },
+    innerWidth: 800, innerHeight: 600, location: { href: 'old' }, performance: { timeOrigin: 0 },
     document: { title: 'Old', querySelector: () => target, scrollingElement: target,
-      addEventListener() {}, removeEventListener() {} },
+      addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [] },
     addEventListener() {}, removeEventListener() {},
-    MouseEvent: class {}, PointerEvent: class {}, setTimeout: resolve => resolve(),
+    HTMLInputElement: class {}, MouseEvent: class {}, PointerEvent: class {}, setTimeout: resolve => resolve(),
   });
   context.window = context;
   vm.runInContext(source, context);
@@ -57,4 +57,21 @@ test('a navigating click returns its own point before dispatch and only clicks o
   assert.equal(clicks, 1);
   assert.equal(current.__gentleBrowser, undefined);
   assert.deepEqual(JSON.parse(start), { started: 'g2', hotspot: [30, 30, 800, 600] });
+});
+
+test('an upload brings its target into view before the click', async () => {
+  const calls = [];
+  const browser = page({
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+    scrollIntoView() { calls.push('scroll'); }, dispatchEvent() {}, click() { calls.push('click'); },
+  }).__gentleBrowser;
+  const answer = async (id, fn, args) => {
+    browser.run(id, fn, args);
+    await new Promise(setImmediate);
+    return JSON.parse(browser.take(id));
+  };
+  const { ok } = await answer('g3', 'uploadPage', []);
+  const { error } = await answer('g4', 'upload', ['token', ok.page, { css: 'button' }]);
+  assert.equal(error.kind, 'no_chooser');
+  assert.deepEqual(calls, ['scroll', 'click']);
 });

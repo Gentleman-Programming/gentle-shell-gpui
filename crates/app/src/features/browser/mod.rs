@@ -40,6 +40,8 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 mod surface;
+#[cfg(target_os = "linux")]
+mod upload;
 pub use surface::WebSurface;
 #[cfg(any(test, not(target_os = "macos")))]
 mod toasts;
@@ -595,6 +597,10 @@ pub struct BrowserPanel {
     /// An agent drives it: the header says so, and the page keeps running
     /// out of sight until the user takes it back.
     driven: bool,
+    /// How many times the driving was set: a hand-back that waits for an
+    /// upload only happens if nobody set it again meanwhile.
+    #[cfg(target_os = "linux")]
+    drives: u64,
     /// The workspace's folder, offered as the Repository profile.
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
@@ -691,6 +697,10 @@ impl BrowserPanel {
             surface.relay_escape(escapes);
             surface
         });
+        // An operation still running keeps the page: closing the card ends its
+        // agent's hold on it, so an upload sends no more.
+        cx.on_release(|this, cx| this.surface.update(cx, |s, cx| s.set_live(false, cx)))
+            .detach();
         let escaped = cx.spawn(async move |this, cx| {
             while escaped.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.restore(cx)).is_err() {
@@ -713,6 +723,8 @@ impl BrowserPanel {
             label,
             name: None,
             driven: false,
+            #[cfg(target_os = "linux")]
+            drives: 0,
             repository: None,
             choosing: None,
             address_field: None,
@@ -935,6 +947,10 @@ impl BrowserPanel {
 
     /// An agent starts or stops driving the page.
     pub fn set_driven(&mut self, driven: bool, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.drives += 1;
+        }
         if self.driven != driven {
             self.driven = driven;
             // An agent takes the page: what the user was typing doesn't apply.
@@ -945,6 +961,40 @@ impl BrowserPanel {
                 .update(cx, |surface, cx| surface.set_live(driven, cx));
             cx.notify();
         }
+    }
+
+    /// Give the page back to the user. The task ends once it is theirs, or
+    /// with `false` when an agent drives it again before that.
+    pub fn hand_back(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        // An upload is putting its files in the page this very moment: the page
+        // is the user's once that is over (seconds at most, on a hung page).
+        #[cfg(target_os = "linux")]
+        if let Some(mut given) = self.surface.read(cx).giving() {
+            let drives = self.drives;
+            return cx.spawn(async move |this, cx| {
+                loop {
+                    let _ = given.recv().await;
+                    let next = this.update(cx, |this, cx| {
+                        if this.drives != drives {
+                            return Err(!this.driven);
+                        }
+                        // Another upload may have got this far meanwhile.
+                        this.surface.read(cx).giving().ok_or_else(|| {
+                            this.set_driven(false, cx);
+                            true
+                        })
+                    });
+                    match next {
+                        Ok(Ok(next)) => given = next,
+                        Ok(Err(released)) => return released,
+                        // Closed meanwhile: no agent has it either.
+                        Err(_) => return true,
+                    }
+                }
+            });
+        }
+        self.set_driven(false, cx);
+        Task::ready(true)
     }
 
     pub fn profile(&self, cx: &App) -> Profile {
@@ -1422,7 +1472,7 @@ impl BrowserPanel {
                                 .xsmall()
                                 .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
                                 .label(language::text(cx, "browser.take_over"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
+                                .on_click(cx.listener(|this, _, _, cx| this.hand_back(cx).detach()))
                                 .map(|button| {
                                     self.tipped(button, language::text(cx, "browser.take_over_tip"))
                                 }),
@@ -2037,6 +2087,123 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn an_upload_waiting_for_its_page_to_start_ends_when_it_is_handed_back(
+        cx: &mut TestAppContext,
+    ) {
+        use super::automation;
+        use gentle_core::browser::{Op, UploadFile};
+        use std::time::Duration;
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let surface = panel.update(cx, |panel, cx| {
+            panel.set_driven(true, cx);
+            panel.surface.update(cx, |s, _| s.starting());
+            panel.surface().clone()
+        });
+        let op = Op::Upload {
+            tab: "t".into(),
+            target: "#file".into(),
+            files: vec![UploadFile::Path("/tmp/a.txt".into())],
+        };
+        let answer = cx.update(|window, cx| {
+            window.spawn(cx, async move |cx| {
+                automation::run(op, surface, "agent".into(), cx).await
+            })
+        });
+        cx.run_until_parked();
+        assert!(!answer.is_ready());
+        panel.update(cx, |panel, cx| panel.hand_back(cx).detach());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(answer.is_ready());
+        let answer = cx.foreground_executor().block_test(answer);
+        assert_eq!(answer["error"]["kind"], "released", "{answer}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_page_is_handed_back_once_its_upload_is_in(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| BrowserPanel::new("http://localhost/".into(), None, cx));
+        let hand_back = |cx: &mut gpui::VisualTestContext| {
+            let (giving, given) = async_channel::bounded(1);
+            let done = panel.update(cx, |panel, cx| {
+                panel.set_driven(true, cx);
+                panel.surface.update(cx, |s, _| s.set_giving(given));
+                panel.hand_back(cx)
+            });
+            cx.run_until_parked();
+            assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+            assert!(!done.is_ready());
+            (giving, done)
+        };
+        let released = |done: gpui::Task<bool>, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            assert!(done.is_ready());
+            let released = cx.foreground_executor().block_test(done);
+            let driven = panel.read_with(cx, |panel, _| panel.is_driven());
+            assert_eq!(released, !driven);
+            released
+        };
+        let (giving, done) = hand_back(cx);
+        drop(giving);
+        assert!(released(done, cx));
+
+        // Another upload that started giving its files meanwhile is waited
+        // for too, whichever of them ends first.
+        for earlier_first in [true, false] {
+            let (earlier, done) = hand_back(cx);
+            let (later, given) = async_channel::bounded(1);
+            panel.update(cx, |panel, cx| {
+                panel.surface.update(cx, |s, _| s.set_giving(given))
+            });
+            // One that asks now finds both.
+            let again = panel.update(cx, |panel, cx| panel.hand_back(cx));
+            let (first, last) = if earlier_first {
+                (earlier, later)
+            } else {
+                (later, earlier)
+            };
+            drop(first);
+            cx.run_until_parked();
+            assert!(panel.read_with(cx, |panel, _| panel.is_driven()));
+            drop(last);
+            assert!(released(done, cx));
+            assert!(released(again, cx));
+        }
+
+        // An agent that drives it again before that keeps it, also when that
+        // agent's own upload is the one a second hand-back waits for.
+        let (first, earlier) = hand_back(cx);
+        let (second, later) = hand_back(cx);
+        drop(first);
+        assert!(!released(earlier, cx));
+        drop(second);
+        assert!(released(later, cx));
+    }
+
+    /// An upload checks the page is still its agent's: one whose card was
+    /// closed, which nobody can take over any more, gets no more content.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn closing_a_card_ends_the_driving_of_its_page(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        cx.update(gpui_kit::init);
+        let panel =
+            cx.update(|cx| cx.new(|cx| BrowserPanel::new("http://localhost/".into(), None, cx)));
+        panel.update(cx, |panel, cx| panel.set_driven(true, cx));
+        let surface = panel.read_with(cx, |panel, _| panel.surface().clone());
+        assert!(surface.read_with(cx, |surface, _| surface.drive().is_some()));
+        // GPUI lets go of it at the end of an update.
+        cx.update(|_| drop(panel));
+        assert!(surface.read_with(cx, |surface, _| surface.drive().is_none()));
     }
 
     /// Issue #632: why a page can't show wraps inside its room instead of
