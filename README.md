@@ -174,7 +174,7 @@ The Files sidebar (`⌘B`) keeps the project next to the conversation, and the t
 Commands, workspaces, tabs, files and branches in one search, including every Gentle Shell slash command and skill. Gentle Shell commands whose screen only exists in the terminal open the app's own: Usage, Agents, Profiles, Review and Configuration.
 
 - **Sessions (`⌘⇧O`)**: resume any conversation, from this project or another.
-- **Instances**: pages, the design canvas and devices that agents open wait in a title-bar tray instead of popping up over your work.
+- **Instances**: pages and devices that agents open wait in a title-bar tray instead of popping up over your work; the design canvas opens beside its chat.
 - **Notifications (🔔)**: extension notices in one inbox; a click jumps to the session that raised it.
 
 **[Docs →](docs/features.md#your-workspace)**
