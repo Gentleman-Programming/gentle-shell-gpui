@@ -273,6 +273,7 @@ mod tests {
                 .env("CLAUDE_CONFIG_DIR", "/user")
                 .env("CODEX_HOME", "/user")
                 .env("GENTLE_AI_INSTALL_SCOPE", "workspace")
+                .env("GENTLE_AI_TODO_HOST", "inherited")
                 .env("GENTLE_AI_TELEMETRY", "1")
                 .env("GENTLE_AI_ENGRAM_BIN", "/user")
                 .env("GENTLE_AI_CHANNEL", "beta")
