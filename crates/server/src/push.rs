@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
@@ -563,19 +563,37 @@ enum Delivery {
 pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
     let changes_seen = hub.watch();
     let mut before = states(&hub.machines());
-    while changes_seen.recv().is_ok() {
-        let after = states(&hub.machines());
+    let mut paused = false;
+    loop {
+        let deadline = hub.presence().deadline();
+        let woken = match deadline {
+            Some(deadline) => {
+                changes_seen.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => changes_seen
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        if matches!(woken, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+            break;
+        }
+        let machines = hub.machines();
+        let after = states(&machines);
         let found = changes(&before, &after);
+        let turn = hub
+            .presence()
+            .turn(found, &machines, Instant::now(), paused);
+        paused = turn.paused;
         // Read as they are now: the owner may have changed them.
         let channels = crate::notify::Channels::load(&state);
         let targets = channels.targets(!sender.store.list().is_empty());
-        if !found.is_empty() && !targets.is_empty() {
+        if !turn.due.is_empty() && !targets.is_empty() {
             // For ntfy's link to the session; read once for them all.
             let tailnet = channels
                 .ntfy
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
-            for (key, change) in found {
+            for (key, change) in turn.due {
                 let (_, title, machine_name) = &after[&key];
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)

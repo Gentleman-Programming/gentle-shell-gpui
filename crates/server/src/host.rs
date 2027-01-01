@@ -3947,6 +3947,13 @@ impl Server {
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
+            DeviceMessage::Presence { active } => {
+                only_here("report its presence")?;
+                if let Some(hub) = self.hub.lock().unwrap().clone() {
+                    hub.report_presence(active, Instant::now());
+                }
+                Ok(None)
+            }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
             DeviceMessage::NotifyTest { channel } => {

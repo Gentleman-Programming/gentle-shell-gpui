@@ -442,6 +442,7 @@ pub struct Hub {
     viewers: Mutex<Vec<Weak<Viewer>>>,
     /// What the sessions, their subagents and the user told each other.
     post: Mutex<letters::Post>,
+    presence: Mutex<crate::presence::Presence>,
     counter: AtomicU64,
 }
 
@@ -456,6 +457,7 @@ impl Hub {
             watchers: Mutex::default(),
             viewers: Mutex::default(),
             post: Mutex::default(),
+            presence: Mutex::default(),
             counter: AtomicU64::new(0),
         });
         hub.spawn(THIS.into(), String::new(), Target::This);
@@ -534,6 +536,22 @@ impl Hub {
         let (sender, receiver) = mpsc::sync_channel(1);
         self.watchers.lock().unwrap().push(sender);
         receiver
+    }
+
+    pub fn presence(&self) -> std::sync::MutexGuard<'_, crate::presence::Presence> {
+        self.presence.lock().unwrap()
+    }
+
+    pub fn report_presence(&self, active: bool, now: Instant) {
+        {
+            let mut presence = self.presence();
+            if active {
+                presence.active(now);
+            } else {
+                presence.away();
+            }
+        }
+        self.changed();
     }
 
     /// How many messages were told until now ([`Self::told_since`]).

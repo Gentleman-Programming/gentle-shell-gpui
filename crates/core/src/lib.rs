@@ -62,6 +62,7 @@ pub mod panel_borders;
 pub mod paths;
 pub mod phone_serve;
 pub mod picture_motion;
+pub mod presence;
 pub mod preview;
 pub mod profiles;
 pub mod prompt_history;
