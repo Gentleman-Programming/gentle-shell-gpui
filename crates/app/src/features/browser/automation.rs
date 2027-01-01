@@ -74,9 +74,10 @@ pub async fn run(
             }
             let target = target.map(|t| Target::parse(&t).to_json());
             let args = json!([action, target, text, dy]);
-            let mut answer = act(&surface, args, deadline, cx).await;
-            if let Ok(done) = &mut answer
-                && let Some(point) = take_hotspot(done)
+            let captured = surface.read_with(cx, |s, _| s.cursor_rect());
+            let answer = act(&surface, args, deadline, cx).await;
+            if let Ok((_, Some(point))) = &answer
+                && let Some(rect) = captured
             {
                 let action = match action {
                     Action::Click | Action::Select | Action::Check | Action::Uncheck => {
@@ -86,9 +87,9 @@ pub async fn run(
                     Action::Fill | Action::Press | Action::Type => CursorAction::Typing,
                     Action::Scroll => CursorAction::Scroll,
                 };
-                crate::features::cursors::browser_event(&surface, agent, action, point, cx);
+                crate::features::cursors::browser_event(&surface, agent, action, rect, *point, cx);
             }
-            answer
+            answer.map(|(done, _)| done)
         }
         Op::Wait {
             target,
@@ -110,10 +111,14 @@ pub async fn run(
 }
 
 // Page results are untrusted. Never pass geometry through to the tool.
-fn take_hotspot(reply: &mut Value) -> Option<[f64; 4]> {
-    let point = reply.get_mut("ok")?.as_object_mut()?.remove("hotspot")?;
-    let [x, y, width, height] = serde_json::from_value::<[f64; 4]>(point).ok()?;
-    ((0.0..width).contains(&x) && (0.0..height).contains(&y)).then_some([x, y, width, height])
+fn action_hotspot(raw: &str, id: &str) -> Result<Option<[f64; 4]>, Value> {
+    let mut start: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    if start["started"] != id {
+        return Err(error("failed", "the page didn't start the operation"));
+    }
+    let point = serde_json::from_value::<[f64; 4]>(start["hotspot"].take()).ok();
+    Ok(point
+        .filter(|&[x, y, width, height]| (0.0..width).contains(&x) && (0.0..height).contains(&y)))
 }
 
 fn next_id() -> String {
@@ -188,13 +193,21 @@ fn as_text(raw: &str) -> String {
 }
 
 /// Load the page script (once per page) and run `script` after it.
+async fn launch(
+    surface: &Entity<WebSurface>,
+    script: &str,
+    cx: &mut AsyncWindowContext,
+) -> Result<String, Value> {
+    let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
+    Ok(as_text(&raw))
+}
+
 async fn start(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), Value> {
-    let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
-    if as_text(&raw) == "started" {
+    if launch(surface, script, cx).await? == "started" {
         Ok(())
     } else {
         Err(error("failed", "the page didn't start the operation"))
@@ -263,15 +276,25 @@ async fn act(
     args: Value,
     deadline: Instant,
     cx: &mut AsyncWindowContext,
-) -> Result<Value, Value> {
+) -> Result<(Value, Option<[f64; 4]>), Value> {
     let id = next_id();
-    start(surface, &run_script(&id, "act", &args), cx).await?;
-    match answer(surface, &id, deadline, cx).await? {
-        Some(done) => Ok(done),
-        None => settle(surface, deadline, cx).await.map(|state| {
-            ok(json!({ "done": true, "navigated": true, "url": state["url"], "title": state["title"] }))
-        }),
-    }
+    let raw = launch(surface, &run_script(&id, "act", &args), cx).await?;
+    let point = action_hotspot(&raw, &id)?;
+    let done = match answer(surface, &id, deadline, cx).await? {
+        Some(mut done) => {
+            if let Some(fields) = done["ok"].as_object_mut() {
+                fields.remove("hotspot");
+            }
+            done
+        }
+        None => {
+            let state = settle(surface, deadline, cx).await?;
+            ok(
+                json!({ "done": true, "navigated": true, "url": state["url"], "title": state["title"] }),
+            )
+        }
+    };
+    Ok((done, point))
 }
 
 /// Wait until the page has loaded: the page script answers and the
@@ -392,8 +415,7 @@ async fn screenshot(
 
 #[cfg(test)]
 mod tests {
-    use super::take_hotspot;
-    use gentle_core::browser::ok;
+    use super::action_hotspot;
     use serde_json::json;
     #[test]
     fn action_coordinates_are_private_and_confined_to_the_viewport() {
@@ -404,9 +426,9 @@ mod tests {
             (json!([1, 1, 0, 0]), None),
             (json!("invalid"), None),
         ] {
-            let mut reply = ok(json!({"done":true, "hotspot":point}));
-            assert_eq!(take_hotspot(&mut reply), expected);
-            assert_eq!(reply, ok(json!({"done":true})));
+            let start = json!({"started":"g2", "hotspot":point}).to_string();
+            assert!(action_hotspot(&start, "g1").is_err());
+            assert_eq!(action_hotspot(&start, "g2"), Ok(expected));
         }
     }
 }

@@ -143,11 +143,12 @@ pub fn browser_event(
     surface: &Entity<WebSurface>,
     agent: String,
     action: Action,
+    captured: [f64; 4],
     point: [f64; 4],
     cx: &mut AsyncWindowContext,
 ) {
     let _ = cx.update(|window, cx| {
-        if let Some((x, y)) = surface.read(cx).cursor_point(window, point) {
+        if let Some((x, y)) = surface.read(cx).cursor_point(window, captured, point) {
             show(
                 CursorEvent {
                     agent,
