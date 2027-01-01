@@ -576,6 +576,7 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element(),
             _ => Button::new("send")
+                .debug_selector(|| "send".into())
                 .small()
                 .primary()
                 .rounded(px(999.))

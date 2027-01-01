@@ -247,6 +247,60 @@ fn closing_a_native_composer_keeps_a_refused_cancel_out_of_the_lender(cx: &mut T
 }
 
 #[gpui::test]
+fn native_stop_and_send_receive_the_final_after_idle(cx: &mut TestAppContext) {
+    for agent in [Agent::Antigravity, Agent::Claude] {
+        for send in [false, true] {
+            let mut home = Home::new(cx);
+            home.offers_voice(ONE, true);
+            home.native(agent);
+            home.types("mine ");
+            home.records(ONE, 3);
+            home.partial(ONE, 4, "hello");
+            assert_eq!(home.composer(TWO), "mine hello");
+            home.click(if send { "send" } else { "voice-button" });
+            home.takes_voice(ONE, "voice_stop");
+            home.voice_tells(ONE, told(5, status(true, false, true)));
+            home.voice_tells(ONE, told(6, status(true, false, false)));
+            if send {
+                // Repeated send while the final decode is still outstanding.
+                home.click("send");
+            }
+            assert_eq!(home.composer(TWO), "mine hello");
+            assert!(home.sent(TWO, 0).is_empty());
+            home.whole(ONE, 7, "hello there");
+            assert_eq!(home.composer(ONE), "");
+            assert!(home.sent(ONE, 0).is_empty());
+            if send {
+                assert_eq!(home.sent(TWO, 1), [json!("mine hello there")]);
+                assert_eq!(home.composer(TWO), "");
+            } else {
+                assert_eq!(home.composer(TWO), "mine hello there");
+                assert!(home.sent(TWO, 0).is_empty());
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn another_take_cannot_claim_a_native_decode_after_idle(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Antigravity);
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "mine");
+    home.click("voice-button");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.voice_tells(ONE, told(6, status(true, false, false)));
+    home.at_tab(11);
+    home.click("voice-button");
+    home.whole(ONE, 7, "mine alone");
+    assert_eq!(home.composer(ONE), "");
+    assert_eq!(home.composer(TWO), "mine alone");
+    assert_eq!(home.asked_voice(ONE), None);
+}
+
+#[gpui::test]
 fn a_native_send_ends_with_the_take_even_without_a_transcript(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.offers_voice(ONE, true);

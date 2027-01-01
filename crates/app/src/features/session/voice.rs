@@ -80,13 +80,13 @@ pub(crate) enum VoiceOffer {
 ///
 /// [`SessionEvent::Dictated`]: super::SessionEvent::Dictated
 impl SessionView {
-    /// A native composer must keep its subscriptions through the gap
-    /// between a lost start reply and the status that settles it.
+    /// A native composer owns its loan until an uncertain start settles
+    /// or the announced decode delivers its result, even across idle.
     pub(super) fn reconciling_loan(&self) -> bool {
         matches!(
             self.voice_lent,
             Some(Borrower::Composer(_) | Borrower::Closed)
-        ) && self.desktop.voice().reconciling_start()
+        ) && (self.desktop.voice().reconciling_start() || self.desktop.voice().awaiting_decode())
     }
 
     /// Whether its voice can be lent now: asking starts and wakes nothing.

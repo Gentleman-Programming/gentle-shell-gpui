@@ -112,6 +112,9 @@ enum StartCheck {
 pub(in crate::features::session) struct Voice {
     capabilities: Option<Capabilities>,
     machine: VoiceMachine,
+    /// Shell announced a decode. Its worker can publish idle before
+    /// collect() delivers the one-shot transcript or error.
+    awaiting_decode: bool,
     /// The first status arrived: the mic affordance shows from then.
     seeded: bool,
     /// The seed read failed once: no affordance, no retry loop.
@@ -173,6 +176,10 @@ impl Voice {
 
     pub(in crate::features::session) fn reconciling_start(&self) -> bool {
         self.start_check == Some(StartCheck::Reconciling)
+    }
+
+    pub(in crate::features::session) fn awaiting_decode(&self) -> bool {
+        self.awaiting_decode
     }
 
     /// Which backend and conversation it is of, as a number never used again.
@@ -473,6 +480,8 @@ impl Voice {
                 if checking || self.reconciling_start() {
                     self.start_check = None;
                 }
+                // An explicit status read reconciles a missed event.
+                self.awaiting_decode = status.transcribing;
                 let applied = self.apply_snapshot(status, None, None, None);
                 // Even a fresh idle answer can mean the mic is still opening.
                 // Keep Esc and block duplicate starts until we have confirmation.
@@ -517,6 +526,7 @@ impl Voice {
                     // The next take, asked for meanwhile, is not the one it ended.
                     Action::Cancel if self.queued == Some(Action::Start) => true,
                     Action::Cancel => {
+                        self.awaiting_decode = false;
                         self.start_check = None;
                         self.machine.cancel_accepted()
                     }
@@ -612,6 +622,16 @@ impl Voice {
             Ok(update) => {
                 self.seeded = true;
                 self.unavailable = false;
+                // A stop acknowledgement alone doesn't promise a result.
+                // Keep the destination only for a server-confirmed decode.
+                if update.transcript.is_some()
+                    || update.status.error.is_some()
+                    || update.status.recording
+                {
+                    self.awaiting_decode = false;
+                } else if update.status.transcribing {
+                    self.awaiting_decode = true;
+                }
                 self.apply_snapshot(
                     update.status,
                     update.transcript,
