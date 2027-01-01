@@ -75,7 +75,7 @@ while IFS= read -r line; do
     *'"type":"get_state"'*)
       [ -f moved ] && file=$PWD/$(cat moved)
       if [ -f taken ]; then model=$(cat taken); rm -f taken; fi
-      answer "$id" get_state "{\"isStreaming\":false,\"isCompacting\":$([ -f busy ] && echo true || echo false),\"sessionFile\":\"$file\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
+      answer "$id" get_state "{\"isStreaming\":false,\"isCompacting\":$([ -f busy ] && echo true || echo false),\"sessionFile\":\"$file\",\"sessionId\":\"$who-$$\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
     *'"type":"set_model"'*)
       rm -f taken
       model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')

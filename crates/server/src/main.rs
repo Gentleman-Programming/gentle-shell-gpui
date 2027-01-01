@@ -16,8 +16,9 @@
 //! `--web`, serves the phone on loopback for `tailscale serve`, or on
 //! one address for the owner's own reverse proxy (`web.rs`).
 //! From a
-//! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
-//! protocol for one of them (`rpc.rs`).
+//! terminal, `list` names its sessions, `new` creates an empty one
+//! (`new.rs`) and `rpc <id>` speaks Pi's RPC protocol for one of them
+//! (`rpc.rs`).
 //!
 //! ```text
 //! gentle-shell-server run [OPTIONS]      serve in the foreground (systemd runs this)
@@ -27,6 +28,7 @@
 //! gentle-shell-server phone-url          how the phone reaches this machine
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
+//! gentle-shell-server new --cwd <folder> [--title <title>] --json  create an empty session
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
 //! gentle-shell-server install [OPTIONS]  start at boot and keep running logged out
 //! gentle-shell-server uninstall          undo install
@@ -48,6 +50,7 @@ mod images;
 mod intercom;
 mod local;
 mod login;
+mod new;
 mod notify;
 mod pairing;
 mod paths;
@@ -85,6 +88,9 @@ Commands:
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
              (--json: a JSON array)
+  new --cwd <folder> [--title <title>] --json
+             Start an empty session, starting the server if needed.
+             Print its id (for rpc) and piSessionId as JSON.
   rpc <id>   Speak Pi's RPC protocol (JSONL) on stdin and stdout for the
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
@@ -187,6 +193,7 @@ fn run(command: &str) -> anyhow::Result<()> {
             [json] if json == "--json" => service::list(&paths, true),
             _ => anyhow::bail!("usage: gentle-shell-server list [--json]"),
         },
+        "new" => new::create(&paths, &arguments()),
         "rpc" => match arguments().as_slice() {
             [session] if !session.starts_with('-') => rpc::rpc(&paths, session),
             _ => anyhow::bail!("usage: gentle-shell-server rpc <session id>"),
