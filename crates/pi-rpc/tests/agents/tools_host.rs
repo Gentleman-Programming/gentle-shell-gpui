@@ -343,6 +343,11 @@ fn a_peer_follow_up_during_initialization_waits_for_the_users_prompt() {
     shell.with_peers();
     let mut folder = Folder::of("claude");
     let steps = [
+        json!({"say": {"op": "prompt", "text": "Context", "deliverAs": "nextTurn",
+            "customType": "gentle-design.comments"}}),
+        json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
+            "id": "note", "method": "notify", "message": "note received"}}}),
+        json!({"file": "peer"}),
         json!({"say": {"op": "prompt", "text": "Peer", "deliverAs": "followUp",
             "customType": "orchestrator.message"}}),
         json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
@@ -354,11 +359,13 @@ fn a_peer_follow_up_during_initialization_waits_for_the_users_prompt() {
     turns.extend(claude::answers("Second"));
     folder.script(1, &turns);
     let mut pi = folder.start();
-    sends(&mut pi, "user", "Human");
-    pi.get(json!({"type": "get_state"}));
     assert!(soon(|| folder.starts() == 1));
     let mut mcp = Mcp::from_config(&folder);
     names(&mut mcp);
+    pi.until(json!({"method": "notify", "message": "note received"}));
+    sends(&mut pi, "user", "Human");
+    pi.get(json!({"type": "get_state"}));
+    shell.go("peer");
     pi.until(json!({"method": "notify", "message": "peer received"}));
     std::fs::write(folder.dir.join("initialize"), "").unwrap();
 
@@ -367,8 +374,9 @@ fn a_peer_follow_up_during_initialization_waits_for_the_users_prompt() {
     pi.settled();
     let sent = folder.received_users();
     let sent: Vec<_> = sent.iter().map(|message| &message["content"]).collect();
-    assert_eq!(sent, ["Human", "Peer"]);
+    assert_eq!(sent, ["Human\n\nContext", "Peer"]);
     assert_eq!(pi.messages("user").len(), 1);
+    assert_eq!(pi.messages("user")[0]["content"], "Human");
 }
 
 #[test]

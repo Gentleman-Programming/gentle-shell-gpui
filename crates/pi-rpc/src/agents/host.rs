@@ -598,7 +598,8 @@ impl Host {
 
     /// Does what an extension wants said to the agent.
     fn prompted(&mut self, prompt: Prompt) {
-        if !self.pi.ready {
+        // Next-turn context must be available when the first waiting command starts.
+        if !self.pi.ready && prompt.when != When::NextTurn {
             self.early_prompts.push(prompt);
             return;
         }
