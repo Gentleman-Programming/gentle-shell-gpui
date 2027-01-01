@@ -433,6 +433,29 @@ pub fn canvas_notice(text: &str) -> Option<CanvasNotice> {
     None
 }
 
+/// A canvas's "Design canvas: <url>" for a chat whose designs show in the
+/// app: `opened` in place of the address, without the line on the browser
+/// that wasn't opened. Anything else the message says stays. `None` for any
+/// other message.
+pub fn opened_in_app(text: &str, opened: &str) -> Option<String> {
+    if !matches!(canvas_notice(text), Some(CanvasNotice::Open { .. })) {
+        return None;
+    }
+    let lines = text.lines().filter_map(|line| {
+        if line.starts_with("The system browser was not opened") {
+            return None;
+        }
+        let at = ["Design canvas: ", "Design canvas refreshed: "]
+            .iter()
+            .find_map(|prefix| line.find(prefix));
+        Some(match at {
+            Some(at) => format!("{}{opened}", &line[..at]),
+            None => line.to_string(),
+        })
+    });
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 /// The page an address field opens for what was typed (see
 /// [`gentle_core::web_browsers::typed_address`]), once it parses with a host.
 fn address_url(text: &str) -> Option<String> {
@@ -2284,6 +2307,22 @@ mod tests {
         );
         // Anything else, or a URL that isn't the loopback canvas, is ignored.
         assert_eq!(canvas_notice("No design canvas is running."), None);
+        // S1: the chat doesn't show the address of a design in the app.
+        let said = |text: &str| super::opened_in_app(text, "Opened.");
+        assert_eq!(
+            said(
+                "Design canvas: http://127.0.0.1:1/t/d/x/\nThe system browser was not opened (A=0)."
+            )
+            .as_deref(),
+            Some("Opened.")
+        );
+        assert_eq!(
+            said("1 design skipped.\nDesign canvas refreshed: http://127.0.0.1:1/t/").as_deref(),
+            Some("1 design skipped.\nOpened.")
+        );
+        for other in ["Design canvas stopped.", "See http://127.0.0.1:1/"] {
+            assert_eq!(said(other), None);
+        }
         assert_eq!(canvas_notice("Design canvas: https://example.com/"), None);
         assert_eq!(canvas_notice("Design canvas: http://127.0.0.1:"), None);
         assert_eq!(

@@ -3500,6 +3500,7 @@
   "design.tools": "Design tools",
   "design.tool.move": "Move",
   "design.tool.comment": "Comment",
+  "design.opened": "The design is open in the app.",
   "design.zoom_in": "Zoom in",
   "design.zoom_out": "Zoom out",
   "design.zoom_fit": "Show all the designs",
