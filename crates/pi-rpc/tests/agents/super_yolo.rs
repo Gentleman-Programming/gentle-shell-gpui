@@ -90,7 +90,7 @@ fn claude_in_super_yolo_is_answered_but_for_what_stays_blocked() {
         claude_asks(&mut steps, id, "Bash", json!({"command": command}));
     }
     // Neither plainly one thing nor the other: asked as before.
-    let script = json!({"command": "python3 -c \"import os; os.system('rm -rf ~')\""});
+    let script = json!({"command": "python3 -c \"import os; os.system('git clean -f')\""});
     claude_asks(&mut steps, "q1", "Bash", script);
     let remote = json!({"command": "ssh host 'rm -r ~'"});
     claude_asks(&mut steps, "q2", "Bash", remote);
