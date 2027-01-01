@@ -17,11 +17,15 @@ pub(super) struct Binding {
     saved: Option<Fingerprint>,
 }
 
+/// The server doesn't announce the first file it learns of a session, so a
+/// listing without one only contradicts a conversation already written.
 fn matches_session(info: &SessionInfo, root: &Path, file: Option<&Path>) -> bool {
+    let listed = info.session_file.as_deref().map(Path::new);
+    let unsent = listed.is_none() && file.is_some_and(|file| !file.exists());
     !info.closed
         && info.agent.is_none()
         && info.cwd.as_deref().map(Path::new) == Some(root)
-        && info.session_file.as_deref().map(Path::new) == file
+        && (listed == file || unsent)
 }
 
 // Local tabs can attach by server ID instead of resuming from the file.
@@ -243,22 +247,25 @@ impl Workspace {
     }
 
     /// What `tab` is as Dot's: `None` when it can't be Dot's or its server
-    /// doesn't confirm it, `Some(None)` for a live agent with nothing sent.
+    /// doesn't confirm it, `Some(None)` for an agent with nothing sent.
     fn dot_tab_key(&self, tab: &Tab, root: &Path, cx: &App) -> Option<Option<Fingerprint>> {
         match &tab.state {
             TabState::Unbuilt(saved) => {
                 let PaneTree::Leaf(pane) = &saved.layout else {
                     return None;
                 };
-                let file = pane.session.as_ref()?;
+                let file = pane.session.as_deref();
                 if pane.kind != PaneKind::Agent
                     || pane.agent.is_some()
                     || pane.cwd != root
-                    || !verified_server(pane.served.as_deref(), root, Some(file), cx)
+                    || !verified_server(pane.served.as_deref(), root, file, cx)
                 {
                     return None;
                 }
-                fingerprint(root, file, None).map(Some)
+                match file.filter(|file| file.exists()) {
+                    Some(file) => fingerprint(root, file, None).map(Some),
+                    None => Some(None),
+                }
             }
             TabState::Built {
                 tree: PaneTree::Leaf(pane),
@@ -269,7 +276,7 @@ impl Workspace {
     }
 
     /// Without a bookmark, Dot's reserved workspace still says which tab is
-    /// its own: the only one with a saved conversation, else a live one with
+    /// its own: the only one with a saved conversation, else the first with
     /// nothing sent. `Some(None)` when a new tab leaves nothing behind, and
     /// `None` when a conversation is there but not certain.
     fn unmarked_dot_tab(&self, index: usize, root: &Path, cx: &App) -> Option<Option<usize>> {
@@ -364,6 +371,14 @@ mod tests {
             root,
             Some(Path::new(r"C:\sessions\other.jsonl"))
         ));
+        // Not announced yet: fine until the conversation is written.
+        listed.session_file = None;
+        assert!(matches_session(&listed, root, Some(file)));
+        let scratch = crate::TestDir::new();
+        let written = scratch.0.join("written.jsonl");
+        std::fs::write(&written, "{}").unwrap();
+        assert!(!matches_session(&listed, root, Some(&written)));
+        listed.session_file = Some(file.display().to_string());
         listed.agent = Some(Agent::Claude);
         assert!(!matches_session(&listed, root, Some(file)));
         listed.agent = None;
@@ -504,6 +519,11 @@ mod tests {
             assert_eq!(ws.dot_identity(&root, first, cx).unwrap().1, None);
             ws.open_dot_in(&data, window, cx).unwrap();
             assert_eq!(ws.focused_pane(), Some(first));
+            assert_eq!(
+                ws.spaces[index].tabs.len(),
+                1,
+                "the saved tab is the one used"
+            );
 
             // Closing its tab before sending anything starts another.
             let (_, tab) = ws.pane_location(first).unwrap();
