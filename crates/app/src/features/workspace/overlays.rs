@@ -83,6 +83,7 @@ impl Workspace {
             workspaces,
             recent: self.recent_folders_without_workspace(cx),
             root: self.root(),
+            create_in: self.project_folder(self.root()),
             category,
             tab_layout: self.tab_layout,
             browser_card,
@@ -402,7 +403,7 @@ impl Workspace {
                 self.confirm_delete_workspace(index, window, cx)
             }
             PaletteAction::CreateWorkspace { name } => {
-                let root = self.active_cwd(cx);
+                let root = self.project_folder(self.active_cwd(cx));
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),

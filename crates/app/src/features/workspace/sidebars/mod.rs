@@ -352,11 +352,33 @@ impl Workspace {
     /// reached through the verified palette action, not a workspace switch.
     pub(super) fn project_space(&self, index: usize) -> Option<&Space> {
         let space = self.spaces.get(index)?;
+        (!self.is_dot_root(&space.root)).then_some(space)
+    }
+
+    /// Whether `folder` is the one reserved for Dot's own workspace.
+    pub(super) fn is_dot_root(&self, folder: &Path) -> bool {
         #[cfg(windows)]
-        if self.tab_list.dot_root.as_ref() == Some(&space.root) {
-            return None;
+        {
+            self.tab_list.dot_root.as_deref() == Some(folder)
         }
-        Some(space)
+        #[cfg(not(windows))]
+        {
+            let _ = folder;
+            false
+        }
+    }
+
+    /// Where a workspace named from `folder` goes. In Dot's folder it would be
+    /// hidden and Dot couldn't tell which one is its own, so from there it
+    /// takes the folder of the project shown last.
+    pub(super) fn project_folder(&self, folder: PathBuf) -> PathBuf {
+        if !self.is_dot_root(&workspaces::root_key(folder.clone())) {
+            return folder;
+        }
+        (0..self.spaces.len())
+            .filter_map(|index| self.project_space(index))
+            .max_by_key(|space| space.last_active)
+            .map_or_else(crate::cli::default_cwd, |space| space.root.clone())
     }
 
     /// Whether a project is left without workspace `index`: the last one shown

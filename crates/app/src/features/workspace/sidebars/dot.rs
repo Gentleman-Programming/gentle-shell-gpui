@@ -196,6 +196,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_workspace_named_from_dot_goes_to_the_last_project(cx: &mut TestAppContext) {
+        use crate::features::palette::PaletteAction;
+        use gentle_core::workspace_commands::Command;
+
+        if isolated(
+            "features::workspace::sidebars::dot::tests::a_workspace_named_from_dot_goes_to_the_last_project",
+        ) {
+            return;
+        }
+        let data = crate::shared::data_dir::app().unwrap();
+        let root = data.join("dot-workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let spaces = vec![
+            Space::new("Gentle Dot".into(), root.clone()),
+            Space::new("A".into(), data.join("a")),
+            Space::new("B".into(), data.join("b")),
+        ];
+        let (workspace, mut main) = drawn_workspaces(cx, spaces, 0, 1200., 1.);
+        workspace.update_in(&mut main, |ws, window, cx| {
+            ws.spaces[1].last_active = 2;
+            ws.spaces[2].last_active = 1;
+            let name = "notes".to_string();
+            ws.run_palette_action(PaletteAction::CreateWorkspace { name }, window, cx);
+            assert_eq!(ws.spaces[3].name, "notes");
+            assert_eq!(ws.spaces[3].root, data.join("a"));
+            assert_eq!(ws.workspace_sidebar_order(), [1, 2, 3]);
+            // From a project it stays in that project's folder.
+            ws.switch_workspace(2, window, cx);
+            let name = "more".to_string();
+            ws.run_palette_action(PaletteAction::CreateWorkspace { name }, window, cx);
+            assert_eq!(ws.spaces[4].root, data.join("b"));
+            // Dot's folder can't be asked for either.
+            let name = "taken".to_string();
+            let reserved = Command::Create { name, root };
+            assert!(ws.workspace_command(reserved, window, cx).is_err());
+            assert_eq!(ws.spaces.len(), 5);
+        });
+    }
+
+    #[gpui::test]
     fn both_roses_reopen_one_editor(cx: &mut TestAppContext) {
         if isolated("features::workspace::sidebars::dot::tests::both_roses_reopen_one_editor") {
             return;

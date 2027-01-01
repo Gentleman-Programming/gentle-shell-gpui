@@ -176,7 +176,7 @@ impl PaletteView {
                     detail: format!(
                         "{} {}",
                         language::text(cx, "palette.workspaces.in"),
-                        ui::split_path(&self.root).1
+                        ui::split_path(&self.create_in).1
                     ),
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::CreateWorkspace {
@@ -473,6 +473,7 @@ mod tests {
             workspaces,
             recent: Task::ready(recent),
             root: std::env::temp_dir(),
+            create_in: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,
