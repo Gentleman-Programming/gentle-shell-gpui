@@ -527,6 +527,13 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
         keyed(t("palette.commands.browse_tabs_why"), &ws::BrowseTabs, None),
         PaletteAction::BrowseTabs,
     ));
+    #[cfg(windows)]
+    rows.push(row(
+        IconName::Sparkles,
+        "Gentle Dot".into(),
+        t("palette.commands.dot_why"),
+        PaletteAction::GentleDot,
+    ));
     rows.push(row(
         IconName::Radar,
         t("command_center.name"),

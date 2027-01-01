@@ -13,6 +13,8 @@ use gentle_core::workspaces::{ProjectSection, project_sections};
 mod accordion;
 mod bots;
 mod compact;
+#[cfg(windows)]
+mod dot;
 mod keys;
 mod machine_spaces;
 mod machines;
@@ -346,12 +348,27 @@ impl Workspace {
             .collect()
     }
 
-    fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
-        project_sections(
-            self.spaces
-                .iter()
-                .map(|space| space.project_group.as_deref()),
-        )
+    /// Project controls never expose Dot's reserved root. Its editor is
+    /// reached through the verified palette action, not a workspace switch.
+    pub(super) fn project_space(&self, index: usize) -> Option<&Space> {
+        let space = self.spaces.get(index)?;
+        #[cfg(windows)]
+        if self.tab_list.dot_root.as_ref() == Some(&space.root) {
+            return None;
+        }
+        Some(space)
+    }
+
+    pub(super) fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
+        // Keep real indexes without letting a hidden member place a group.
+        let mut sections = project_sections((0..self.spaces.len()).map(|index| {
+            self.project_space(index)
+                .and_then(|space| space.project_group.as_deref())
+        }));
+        sections.retain(
+            |section| !matches!(section, ProjectSection::Workspace(i) if self.project_space(*i).is_none()),
+        );
+        sections
     }
 
     fn toggle_sidebar_project(&mut self, name: &str, cx: &mut Context<Self>) {

@@ -98,6 +98,8 @@ pub enum PaletteAction {
     BrowseTabs,
     /// Go back to the Command center.
     CommandCenter,
+    #[cfg(windows)]
+    GentleDot,
     OpenFiles,
     OpenGit,
     SetLayoutPreset(LayoutPreset),

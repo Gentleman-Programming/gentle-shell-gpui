@@ -403,7 +403,7 @@ impl Workspace {
             );
         }
 
-        v_flex()
+        let sidebar = v_flex()
             .size_full()
             .items_center()
             .gap_1()
@@ -411,7 +411,10 @@ impl Workspace {
             .when(can_expand, |d| {
                 d.child(self.sidebar_compact_button(true, cx).test_support())
             })
-            .child(self.command_center_entry(Entry::Tile { width: TILE_WIDTH }, cx))
+            .child(self.command_center_entry(Entry::Tile { width: TILE_WIDTH }, cx));
+        #[cfg(windows)]
+        let sidebar = sidebar.child(self.dot_sidebar_entry(true, cx));
+        sidebar
             .child(list)
             .child(Self::new_workspace_button(
                 "compact-new-workspace",

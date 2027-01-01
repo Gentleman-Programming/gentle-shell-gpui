@@ -289,6 +289,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.project_space(index).is_none() {
+            return;
+        }
         let can_delete = self.spaces.len() >= 2;
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
@@ -493,16 +496,24 @@ impl Workspace {
     ) {
         let workspace = cx.entity().downgrade();
         let layout = self.tab_layout;
-        let current = self.current;
         let compact = self.sidebar_compact;
-        let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
+        // Filter before the recency cap. With Dot shown, no project gets
+        // the current-workspace priority or checkmark.
+        let (indexes, last_active): (Vec<_>, Vec<_>) = (0..self.spaces.len())
+            .filter_map(|i| self.project_space(i).map(|space| (i, space.last_active)))
+            .unzip();
+        let current = indexes
+            .iter()
+            .position(|&i| i == self.current)
+            .unwrap_or(indexes.len());
         let names: Vec<_> = gentle_core::workspaces::chip_workspaces(
             &last_active,
             current,
             gentle_core::workspaces::CHIP_WORKSPACES,
         )
         .into_iter()
-        .map(|index| {
+        .map(|position| {
+            let index = indexes[position];
             let name = self.spaces[index].name.clone();
             (index, name, self.workspace_selected(index))
         })
@@ -567,8 +578,11 @@ impl Workspace {
                     let weak = workspace.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(chosen).on_click(
                         move |_, window, cx| {
-                            let _ =
-                                weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
+                            let _ = weak.update(cx, |ws, cx| {
+                                if ws.project_space(index).is_some() {
+                                    ws.switch_workspace(index, window, cx);
+                                }
+                            });
                         },
                     ));
                 }

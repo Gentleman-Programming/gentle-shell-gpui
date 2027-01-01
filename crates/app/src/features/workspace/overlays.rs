@@ -315,6 +315,20 @@ impl Workspace {
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
+            #[cfg(windows)]
+            PaletteAction::GentleDot => {
+                if !crate::shared::data_dir::app()
+                    .is_some_and(|data| self.open_dot_in(&data, window, cx).is_some())
+                {
+                    window.push_notification(
+                        Notification::warning(language::text(
+                            cx,
+                            "palette.commands.dot_unavailable",
+                        )),
+                        cx,
+                    );
+                }
+            }
             PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::ToggleTabsSidebar => self.toggle_tabs_sidebar(window, cx),
