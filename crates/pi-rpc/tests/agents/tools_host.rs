@@ -561,7 +561,11 @@ fn what_ends_while_nobody_waits_reaches_the_agent() {
         folder.script(1, &[vec![want_user("p")], end, next].concat());
         let mut pi = folder.start_with(&["--wait-ms", "0,0"]);
         let mut mcp = Mcp::of(&folder, &mut pi);
-        names(&mut mcp);
+        // A slow host can return only the built-ins on the first list.
+        assert!(
+            soon_mut(|| names(&mut mcp).iter().any(|name| name == "gentle_ui")),
+            "gentle_ui was not registered: {how}"
+        );
         pi.prompt("go");
         let (said, _) = mcp.run("gentle_ui", json!({}));
         let (_, id) = said.split_once("with the id ").unwrap();
