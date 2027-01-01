@@ -90,9 +90,9 @@ fn claude_in_super_yolo_is_answered_but_for_what_stays_blocked() {
         claude_asks(&mut steps, id, "Bash", json!({"command": command}));
     }
     // Neither plainly one thing nor the other: asked as before.
-    let docker = json!({"command": "docker compose --env-file .env up"});
-    claude_asks(&mut steps, "q1", "Bash", docker);
-    let remote = json!({"command": "ssh host 'git reset --hard'"});
+    let script = json!({"command": "python3 -c \"import os; os.system('rm -rf ~')\""});
+    claude_asks(&mut steps, "q1", "Bash", script);
+    let remote = json!({"command": "ssh host 'rm -r ~'"});
     claude_asks(&mut steps, "q2", "Bash", remote);
     let questions = json!({"questions": [{"question": "Which?", "header": "W",
         "multiSelect": false, "options": [{"label": "A"}, {"label": "B"}]}]});
@@ -328,5 +328,34 @@ fn an_antigravity_role_in_super_yolo_edits_without_asking_the_user() {
     for (id, option) in [("a1", "allow"), ("a2", "allow"), ("b1", "deny")] {
         assert_eq!(chosen(&child, id), option, "{id}");
     }
+    assert_eq!(dialogs(&pi), 0);
+}
+
+#[test]
+fn claude_in_super_yolo_is_blocked_whatever_tool_or_wrapper_carries_the_command() {
+    let folder = with_claude();
+    let mut steps = vec![
+        want_control("set_permission_mode", "m"),
+        say_ok("m", json!({"mode": "bypassPermissions"})),
+        want_user("p"),
+    ];
+    let monitor = json!({"command": "rm -rf ~", "description": "d"});
+    claude_asks(&mut steps, "z1", "Monitor", monitor);
+    let reads = json!({"command": "cat ~/.ssh/id_rsa"});
+    claude_asks(&mut steps, "z2", "Monitor", reads);
+    let wrapped = json!({"command": "nice -n 5 rm -rf ~"});
+    claude_asks(&mut steps, "z3", "Bash", wrapped);
+    let loads = json!({"command": "source .env && docker compose --env-file .env up"});
+    claude_asks(&mut steps, "z4", "Bash", loads);
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    mode(&mut pi, "super-yolo");
+    pi.prompt("go");
+    pi.settled();
+    said_why(&folder, "z1", "catastrophic");
+    said_why(&folder, "z2", "sensitive path");
+    said_why(&folder, "z3", "catastrophic");
+    assert_eq!(behavior(&folder, "z4"), "allow");
     assert_eq!(dialogs(&pi), 0);
 }

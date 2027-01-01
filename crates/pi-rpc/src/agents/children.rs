@@ -134,6 +134,8 @@ struct Child {
     waiters: Vec<Waiter>,
     /// The session's agent knows how it ended.
     told: bool,
+    /// The conversation that started it was left: no other one hears of it.
+    left: bool,
     /// The questions it waits for: the dialog here, and the one there with
     /// what it asks.
     dialogs: HashMap<String, (String, String)>,
@@ -411,6 +413,7 @@ impl Children {
             outcome: None,
             waiters: Vec::new(),
             told: false,
+            left: false,
             dialogs: HashMap::new(),
             said: String::new(),
             cut: false,
@@ -454,6 +457,8 @@ impl Children {
     fn cancel_asked(&mut self, call: &Call, args: &Value, pi: &mut Pi, server: &mut Server) {
         if let Some(at) = self.asked_for(call, args, server) {
             self.finish(at, Outcome::Cancelled("you asked for it"), pi, server);
+            // This answer tells it.
+            self.list[at].told = true;
             let (said, failed) = self.tell(at);
             server.answer(call, text(&said), failed);
             self.start_next(pi, server);
@@ -463,11 +468,12 @@ impl Children {
     /// The agent whose id is in `args`; without one, says which there are.
     fn asked_for(&self, call: &Call, args: &Value, server: &mut Server) -> Option<usize> {
         let id = args["id"].as_str().unwrap_or_default();
-        let at = self.at(id);
+        let at = self.at(id).filter(|&at| !self.list[at].left);
         if at.is_none() {
             let known = self
                 .list
                 .iter()
+                .filter(|c| !c.left)
                 .map(|c| format!(" {} ({}).", c.id, c.role.name));
             let known: String = known.collect();
             let known = match known.is_empty() {
@@ -988,7 +994,8 @@ impl Children {
             None => child.turn = Turn::None,
         }
         let waiters = std::mem::take(&mut child.waiters);
-        child.told = !waiters.is_empty() || matches!(child.outcome, Some(Outcome::Cancelled(_)));
+        // Else the session's agent hears of it once it is idle.
+        child.told = !waiters.is_empty();
         if let Some(task) = pi.subagents.get(&child.id) {
             task.error = why;
             task.end(status);
@@ -1102,9 +1109,13 @@ impl Children {
         );
     }
 
-    /// The conversation they work for is left.
+    /// The conversation they work for is left: what they did is its own, and
+    /// the next one neither hears of it nor can ask.
     pub fn stop_all(&mut self, pi: &mut Pi, server: &mut Server) {
         self.cancel_all(|_| true, "its session was left", pi, server);
+        for child in &mut self.list {
+            (child.told, child.left) = (true, true);
+        }
     }
 
     /// The user stops the agent `id`.

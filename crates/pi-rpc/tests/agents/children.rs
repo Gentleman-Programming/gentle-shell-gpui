@@ -1999,3 +1999,112 @@ fn they_end_when_the_session_changes() {
     assert!(child.agent_ends(1));
     assert!(listed(&mut pi, |_| true).is_empty());
 }
+
+/// A turn that takes the prompt and answers it.
+fn turn() -> [Value; 3] {
+    [want_user("p"), claude::replay("p"), claude::done(0.0)]
+}
+
+#[test]
+fn the_agent_hears_once_of_one_the_user_cancels() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    assert!(soon(|| child.starts() == 1));
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    pi.settled();
+    assert!(child.agent_ends(1));
+    // Nothing more comes before the user's next message.
+    pi.prompt("again");
+    pi.settled();
+    let report =
+        format!("Agent {id} (explorer) was cancelled: the user stopped it. It didn't finish.");
+    let cards = pi.messages("custom");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["customType"], "gentle-agents.result");
+    assert_eq!(cards[0]["content"], report);
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(users[1].to_string().contains(&report), "{users:?}");
+}
+
+#[test]
+fn one_the_agent_cancels_is_answered_and_not_told_again() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    let (said, _) = mcp.run("cancel_agent", json!({"id": id}));
+    assert!(said.contains("was cancelled: you asked for it."), "{said}");
+    pi.prompt("again");
+    pi.settled();
+    assert!(pi.messages("custom").is_empty());
+    let users = folder.received_users();
+    assert_eq!(users.len(), 2, "{users:?}");
+}
+
+/// An agent of the conversation ends during a turn of it that never does, and
+/// `leave` changes to another conversation, which must hear nothing of it.
+fn hears_nothing_of_another(leave: impl Fn(&std::path::Path) -> Value) {
+    let child = Folder::of("claude");
+    child.script(0, &answers("OLD SECRET RESULT"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &turn());
+    folder.script(
+        2,
+        &[
+            want_user("p"),
+            claude::replay("p"),
+            json!({"file": "never"}),
+        ],
+    );
+    folder.script(3, &turn());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    // A saved conversation to come back to, then the one that has the agent.
+    pi.prompt("first");
+    pi.settled();
+    let first = pi.file();
+    pi.get(json!({"type": "new_session"}));
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    listed(&mut pi, |agents| are(agents, &["completed"]));
+    pi.get(leave(&first));
+    pi.prompt("again");
+    pi.settled();
+    // A result left over would be told as soon as that turn ends, before
+    // anything else is answered.
+    pi.get(json!({"type": "get_state"}));
+    assert!(
+        pi.messages("custom").is_empty(),
+        "{:?}",
+        pi.messages("custom")
+    );
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(!json!(users).to_string().contains("OLD SECRET RESULT"));
+    // Nor can its agent ask for it, by its id or by what there is.
+    let (said, failed) = mcp.run("wait_agent", json!({"id": id}));
+    assert!(failed && said.ends_with("None was started."), "{said}");
+}
+
+#[test]
+fn a_new_conversation_does_not_get_the_results_of_the_one_before() {
+    hears_nothing_of_another(|_| json!({"type": "new_session"}));
+}
+
+#[test]
+fn a_resumed_conversation_does_not_get_the_results_of_the_one_left() {
+    hears_nothing_of_another(|first| json!({"type": "switch_session", "sessionPath": first}));
+}
