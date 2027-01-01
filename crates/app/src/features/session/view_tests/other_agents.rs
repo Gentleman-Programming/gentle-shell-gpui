@@ -13,6 +13,7 @@ use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
 use super::sleep::{KEY, Played, SESSION, listed, tab as remote_tab};
 use super::{click, composer_text, drawn, press_enter, tab, type_text};
+use crate::features::profiles::{ConfigFailure, ConfigOutcome};
 use crate::features::remote;
 
 /// A tab `agent` runs, none started.
@@ -267,8 +268,9 @@ fn the_model_says_whose_agent_runs_it(cx: &mut TestAppContext) {
 fn a_change_of_agent_is_no_time_out(cx: &mut TestAppContext) {
     let (view, mut played, cx) = on_opus(cx);
     let timed_out = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
-        let items = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
-        items.contains("timed out")
+        let outcomes = view.update(cx, |view, _| view.take_config_outcomes());
+        let late = ConfigOutcome::Failed(ConfigFailure::Timeout);
+        outcomes.iter().any(|(_, outcome)| *outcome == late)
     };
     view.update(cx, |view, cx| {
         view.config_get(ConfigStore::Models, cx).unwrap();
@@ -282,7 +284,7 @@ fn a_change_of_agent_is_no_time_out(cx: &mut TestAppContext) {
     wait(&mut played, 60, cx);
     assert!(!timed_out(&view, cx), "it changes");
     list(Some(Agent::Claude), None, cx);
-    wait(&mut played, 8, cx);
+    wait(&mut played, 28, cx);
     assert!(!timed_out(&view, cx), "it has its time still");
     wait(&mut played, 4, cx);
     assert!(timed_out(&view, cx), "it is only slow");
@@ -337,6 +339,28 @@ fn the_model_is_read_again_when_the_models_arrive(cx: &mut TestAppContext) {
         let after = asked(&played, "get_state").len();
         assert_eq!(after - before, times, "{agent:?}");
     }
+}
+
+/// The levels last read can be another model's, or nobody's yet: the card of a
+/// model of Claude or Antigravity has the ones of that model.
+#[gpui::test]
+fn the_effort_card_has_the_levels_of_a_model_of_theirs(cx: &mut TestAppContext) {
+    let (view, cx) = run_by(Some(Agent::Claude), cx);
+    let efforts = |provider: &str, cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| {
+            let model = json!({"provider": provider, "id": "m", "reasoning": true,
+                "thinkingLevelMap": {"off": null, "minimal": null, "low": "low",
+                    "medium": null, "high": "high", "xhigh": null, "max": "max"}});
+            view.apply_state(&json!({"model": model, "thinkingLevel": "low"}));
+            view.models.efforts()
+        })
+    };
+    for provider in ["claude-code", "antigravity"] {
+        assert_eq!(efforts(provider, cx), ["low", "high", "max"], "{provider}");
+    }
+    // Gentle Shell's own says them when asked.
+    let before = ["off", "minimal", "low", "medium", "high"];
+    assert_eq!(efforts("anthropic", cx), before);
 }
 
 /// S7: the switch of Gentle Shell's own compaction isn't drawn for an agent
@@ -535,6 +559,75 @@ fn on_opus(cx: &mut TestAppContext) -> (Entity<SessionView>, Played, &mut Visual
         view.models.available = models.into();
     });
     (view, played, cx)
+}
+
+/// S1, S2, S4: who is signed in on this computer is what its server's list of
+/// models says, and nothing when the tab runs elsewhere.
+#[gpui::test]
+fn the_models_say_who_is_signed_in_here(cx: &mut TestAppContext) {
+    let gemini = Some(Agent::Antigravity);
+    let of = |provider: &str| json!([{"provider": provider, "id": "m", "name": "M"}]);
+    let missing =
+        |sign_in: bool| json!([{"provider": "antigravity", "why": "no", "signIn": sign_in}]);
+    for (runs, asked, data, says) in [
+        (
+            None,
+            gemini,
+            json!({"models": of("antigravity")}),
+            Some(true),
+        ),
+        (None, gemini, json!({"models": of("google")}), None),
+        (
+            None,
+            gemini,
+            json!({"models": [], "unavailable": missing(true)}),
+            Some(false),
+        ),
+        (
+            None,
+            gemini,
+            json!({"models": [], "unavailable": missing(false)}),
+            None,
+        ),
+        (
+            None,
+            Some(Agent::Claude),
+            json!({"models": of("claude-code")}),
+            Some(true),
+        ),
+        // Claude's own tab lists its models signed in or not.
+        (
+            Some(Agent::Claude),
+            Some(Agent::Claude),
+            json!({"models": of("claude-code")}),
+            None,
+        ),
+        (
+            gemini,
+            gemini,
+            json!({"models": of("antigravity")}),
+            Some(true),
+        ),
+    ] {
+        let (view, mut played, cx) = remote_tab(vec![listed_by(runs)], cx);
+        view.update(cx, |view, cx| view.refresh_models(cx));
+        played.settle(&view, cx);
+        answer(
+            &played,
+            "get_available_models",
+            json!({"success": true, "data": data}),
+        );
+        played.settle(&view, cx);
+        let asked = asked.unwrap();
+        let signed_in =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.signed_in_here(asked));
+        assert_eq!(signed_in(cx), None, "another machine's: {data}");
+        view.update(cx, |view, _| {
+            let here = gentle_core::remote_machines::THIS_MACHINE;
+            view.remote.as_mut().unwrap().machine = here.into();
+        });
+        assert_eq!(signed_in(cx), says, "{runs:?} {data}");
+    }
 }
 
 #[gpui::test]
@@ -840,6 +933,34 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
         played.settle(&view, cx);
         played.sent.clear();
         assert_eq!(drawn(cx, "models-loading-more"), is_said, "{data}");
+    }
+}
+
+/// A mode the tab's agent doesn't have shows in the picker, and neither a
+/// click nor Enter chooses it.
+#[gpui::test]
+fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
+    for (agent, lacks) in [
+        (None, false),
+        (Some(Agent::Claude), false),
+        (Some(Agent::Antigravity), true),
+    ] {
+        let (view, cx) = run_by(agent, cx);
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.open_permission_picker(window, cx));
+            });
+            for mode in ["normal", "auto", "yolo", "super-yolo"] {
+                assert!(drawn(cx, mode), "{agent:?}: {mode}");
+            }
+        };
+        open(cx);
+        // From the first one, up goes to the last.
+        cx.simulate_keystrokes("up enter");
+        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: Enter");
+        open(cx);
+        click(cx, "super-yolo");
+        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: click");
     }
 }
 

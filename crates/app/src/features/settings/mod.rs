@@ -269,6 +269,8 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
+        // Models › Sign-ins shows the subscriptions it finds.
+        cx.observe(&setup, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             cwd,
             tab_layout,
@@ -524,6 +526,7 @@ impl SettingsView {
         self.shell_config_changed(cx);
         self.background_changed(cx);
         self.sign_ins_changed(cx);
+        self.adopt_antigravity(cx);
         self.telemetry_changed(cx);
         self.dictation_changed(cx);
     }
@@ -554,6 +557,7 @@ impl SettingsView {
             }
         }
         self.adopt_sign_ins(cx);
+        self.adopt_antigravity(cx);
         cx.notify();
     }
 
