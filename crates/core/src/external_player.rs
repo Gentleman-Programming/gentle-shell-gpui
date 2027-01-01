@@ -89,14 +89,19 @@ impl Settings {
 
     /// These saved settings with what the user changed on a form that showed
     /// `shown` and now holds `typed`: an untouched field keeps what is saved,
-    /// which another window may have written since. The source is not on it.
+    /// which another window may have written since. A cleared address is the
+    /// default one. The source is not on it.
     pub fn with_edits(&self, shown: &Self, typed: &Self) -> Self {
         let pick = |saved: &String, shown: &String, typed: &String| {
             if typed == shown { saved } else { typed }.clone()
         };
+        let mut url = pick(&self.url, &shown.url, &typed.url);
+        if url.is_empty() {
+            url = DEFAULT_URL.to_string();
+        }
         Self {
             source: self.source,
-            url: pick(&self.url, &shown.url, &typed.url),
+            url,
             token: pick(&self.token, &shown.token, &typed.token),
             start_command: pick(
                 &self.start_command,
@@ -526,13 +531,18 @@ pub enum Searching<'a> {
 }
 
 /// The one search of a connection. Answers don't say what they answer, so
-/// they are counted: the one that completes the count is shown.
+/// they are counted: the one that completes the count is shown, and so is
+/// one more for each search that expired, which may be the real one.
 #[derive(Debug, Default)]
 pub struct Search {
     /// Numbers the searches, so an older one's timeout says nothing.
     run: u64,
     /// Searches sent and not answered yet.
     waiting: u32,
+    /// Searches that expired, whose answers may still come.
+    overdue: u32,
+    /// An answer completed the current search.
+    answered: bool,
     open: bool,
     found: Option<Vec<Found>>,
 }
@@ -547,6 +557,7 @@ impl Search {
         }
         self.run += 1;
         self.waiting += 1;
+        self.answered = false;
         self.open = true;
         self.found = None;
         Some((self.run, Control::Search(query.to_string())))
@@ -555,10 +566,17 @@ impl Search {
     /// Results arrived; `true` when they are now shown. With none due, they
     /// are another client's.
     pub fn answer(&mut self, found: Vec<Found>) -> bool {
-        if self.waiting == 0 {
+        if self.waiting > 0 {
+            self.waiting -= 1;
+            self.answered = self.waiting == 0;
+        } else if self.overdue > 0 {
+            self.overdue -= 1;
+            if !self.answered {
+                return false;
+            }
+        } else {
             return false;
         }
-        self.waiting -= 1;
         self.found = Some(found);
         self.open && self.waiting == 0
     }
@@ -569,6 +587,7 @@ impl Search {
         if run != self.run || self.waiting == 0 {
             return false;
         }
+        self.overdue += self.waiting;
         self.waiting = 0;
         self.open
     }
@@ -1631,6 +1650,44 @@ mod tests {
         search.begin("x").unwrap();
         search.answer(Vec::new());
         assert_eq!(search.view(), Searching::Results(&[]));
+    }
+
+    #[test]
+    fn a_late_reply_does_not_cost_the_newer_search_its_results() {
+        let mut search = Search::default();
+        let (first, _) = search.begin("a").unwrap();
+        assert!(search.expire(first));
+        search.begin("b").unwrap();
+        // The late reply can't be told from b's: it shows until b's comes.
+        assert!(search.answer(Vec::new()));
+        assert!(search.answer(found()));
+        assert_eq!(search.view(), Searching::Results(&found()));
+        assert!(!search.answer(Vec::new()));
+
+        // Late, with no newer search: not shown, and nothing is owed.
+        let (third, _) = search.begin("c").unwrap();
+        assert!(search.expire(third));
+        assert!(!search.answer(found()));
+        assert_eq!(search.view(), Searching::Failed);
+        search.begin("d").unwrap();
+        assert!(search.answer(found()));
+        assert!(!search.answer(Vec::new()));
+        assert_eq!(search.view(), Searching::Results(&found()));
+    }
+
+    #[test]
+    fn a_cleared_address_is_the_default_whatever_was_saved_meanwhile() {
+        let shown = Settings::default();
+        let saved = Settings {
+            url: "ws://127.0.0.1:9999/ws".into(),
+            ..shown.clone()
+        };
+        let typed = Settings {
+            url: String::new(),
+            ..shown.clone()
+        };
+        assert_eq!(saved.with_edits(&shown, &typed).url, DEFAULT_URL);
+        assert_eq!(saved.with_edits(&shown, &shown).url, saved.url);
     }
 
     #[test]

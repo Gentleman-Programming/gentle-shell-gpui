@@ -2,7 +2,9 @@
 //! the backend agents run in): mpv, installed by the system's package
 //! manager, and yt-dlp, the official release binary in the app's toolchain.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gentle_core::player_tools::{
@@ -52,7 +54,7 @@ const PLAYER_NODE: (u64, u64, u64) = (22, 0, 0);
 
 /// Blocking: the Node the built-in player runs on: the app's own, else the
 /// one it runs Gentle Shell with (a self-contained or gentle-ai managed
-/// install's, else the PATH's).
+/// install's, else the first new enough on the PATH).
 pub fn node() -> Option<PathBuf> {
     apply_toolchain_path();
     let app = toolchain_dir().map(|toolchain| {
@@ -69,17 +71,31 @@ pub fn node() -> Option<PathBuf> {
             let spec = pi_rpc::resolve_backend(&here).ok()?;
             Some(spec.bundled?.node)
         },
-        || pi_rpc::resolve_node(&here).ok(),
+        || {
+            // The first first: looking it up reads the login PATH again when
+            // there is none. The app's own can be that one, so then all.
+            let first = pi_rpc::resolve_node(&here).ok();
+            first.into_iter().chain(nodes_on(&pi_rpc::child_path()))
+        },
         |path| output_of(path, &["--version"]),
     )
 }
 
+/// Every `node` on the search PATH `path`, in its order.
+fn nodes_on(path: &OsStr) -> Vec<PathBuf> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .filter(|node| node.is_file())
+        .collect()
+}
+
 /// The first Node new enough for the player: the app's own, then the one of
 /// the install the app runs Gentle Shell with, then the PATH's.
-fn first_node(
+fn first_node<I: IntoIterator<Item = PathBuf>>(
     app: Option<PathBuf>,
     shell_install: impl FnOnce() -> Option<PathBuf>,
-    on_path: impl FnOnce() -> Option<PathBuf>,
+    on_path: impl FnOnce() -> I,
     version: impl Fn(&Path) -> Option<String>,
 ) -> Option<PathBuf> {
     // Looked for only when the ones before don't do.
@@ -249,7 +265,11 @@ fn install_fix(tool: PlayerTool) -> Fix {
 /// naming the command; nothing is run for it.
 pub fn install(tool: PlayerTool, log: &Log, words: &Words) -> Result<(), String> {
     let result = match tool {
-        PlayerTool::YtDlp => fetch::install_ytdlp(log, words),
+        PlayerTool::YtDlp => {
+            // From before the release is looked up until it is in place.
+            let _copy = ytdlp_copy();
+            fetch::install_ytdlp(log, words)
+        }
         PlayerTool::Mpv => match mpv_how() {
             MpvInstall::Winget => extras::winget_install("shinchiro.mpv", "mpv", log, words),
             MpvInstall::Brew => brew_install_mpv(log, words),
@@ -290,6 +310,13 @@ fn brew_install_mpv(log: &Log, words: &Words) -> Result<(), String> {
     run_logged(command, "brew install", log, words)
 }
 
+/// Held while the app's yt-dlp is installed or removed, so that a removal
+/// can't be undone by an install still downloading.
+fn ytdlp_copy() -> MutexGuard<'static, ()> {
+    static COPY: Mutex<()> = Mutex::new(());
+    COPY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Delete the app's yt-dlp; one installed elsewhere is left alone. mpv has no
 /// remove: the app never owns it.
 pub fn remove_ytdlp(log: &Log, words: &Words) -> Result<(), String> {
@@ -300,6 +327,7 @@ pub fn remove_ytdlp(log: &Log, words: &Words) -> Result<(), String> {
 }
 
 fn remove_app_copy(toolchain: &Path, log: &Log, words: &Words) -> Result<(), String> {
+    let _copy = ytdlp_copy();
     let path = ytdlp_path(toolchain);
     if !path.exists() {
         return Ok(());
@@ -498,6 +526,48 @@ mod tests {
         std::fs::remove_dir_all(&toolchain).unwrap();
         assert!(gone && kept);
         assert_eq!(again, Ok(()));
+    }
+
+    #[test]
+    fn a_rejected_node_does_not_hide_a_later_one_on_the_path() {
+        let root = std::env::temp_dir().join(format!("gs-nodes-{}", std::process::id()));
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let nodes = ["old", "system"].map(|dir| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            let node = root.join(dir).join(name);
+            std::fs::write(&node, "x").unwrap();
+            node
+        });
+        let path = std::env::join_paths([root.join("old"), root.join("system")]).unwrap();
+        let version = |node: &Path| {
+            let old = node == nodes[0];
+            Some(if old { "v20.0.0" } else { "v22.19.0" }.to_string())
+        };
+        let picked = first_node(Some(nodes[0].clone()), || None, || nodes_on(&path), version);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(picked.as_ref(), Some(&nodes[1]));
+    }
+
+    #[test]
+    fn removing_waits_for_an_install_under_way() {
+        let toolchain = std::env::temp_dir().join(format!("gs-ytdlp-lock-{}", std::process::id()));
+        let path = ytdlp_path(&toolchain);
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::write(&path, "x").unwrap();
+        let installing = ytdlp_copy();
+        let (done, removed) = std::sync::mpsc::channel();
+        let there = toolchain.clone();
+        let removal = std::thread::spawn(move || {
+            let words = Words::english();
+            done.send(remove_app_copy(&there, &|_| {}, &words)).unwrap();
+        });
+        let early = removed.recv_timeout(Duration::from_millis(500)).ok();
+        let kept = path.exists();
+        drop(installing);
+        removal.join().unwrap();
+        let gone = !path.exists();
+        std::fs::remove_dir_all(&toolchain).unwrap();
+        assert_eq!((early, kept, gone), (None, true, true));
     }
 
     /// yt-dlp's `SHA2-256SUMS` names binaries that prefix one another.

@@ -181,6 +181,21 @@ try {
   app.command('REMOVE_FROM_QUEUE', { index: 1 });
   await app.until((s) => s.queue.length === 1);
 
+  // A track ending with NEXT already waiting advances once.
+  app.command('ADD_TO_QUEUE', { track: found.results[0].data });
+  await app.until((s) => s.queue.length === 2);
+  app.command('SET_QUEUE_POSITION', { position: 0 });
+  await app.until((s) => s.queuePosition === 0 && s.isPlaying);
+  app.command('SEEK', { position: 999 });
+  app.command('NEXT');
+  app.command('SET_VOLUME', { volume: 44 });
+  await app.until((s) => s.volume === 44);
+  assert.equal(app.state.queuePosition, 1);
+  assert.equal(app.state.currentTrack?.videoId, 'first000000');
+  assert.doesNotMatch(errors, /TypeError/);
+  app.command('REMOVE_FROM_QUEUE', { index: 1 });
+  await app.until((s) => s.queue.length === 1);
+
   // A track without a string id never reaches the queue.
   const size = app.state.queue.length;
   for (const track of [null, {}, { videoId: 12 }, { videoId: ['abc'] }]) app.command('ADD_TO_QUEUE', { track });

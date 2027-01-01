@@ -41,7 +41,7 @@ mod start;
 mod tests;
 mod view;
 
-pub use remote::{address_problem, set_settings, settings};
+pub use remote::{address_problem, choose_source, set_settings, settings};
 pub use view::title_button;
 
 use std::path::{Path, PathBuf};
@@ -438,7 +438,10 @@ impl Music {
                     || self
                         .volume_touched
                         .is_some_and(|at| at.elapsed() < VOLUME_SETTLE);
-                if !self.sliding && !settling && (slider - volume).abs() >= 1. {
+                // Asked before the source changed, the answer can come after:
+                // the slider is then the external player's.
+                let ours = self.external.is_none();
+                if ours && !self.sliding && !settling && (slider - volume).abs() >= 1. {
                     self.volume
                         .update(cx, |s, cx| s.set_value(volume, window, cx));
                 }

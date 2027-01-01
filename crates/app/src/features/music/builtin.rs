@@ -435,6 +435,13 @@ async fn start_with<L: Send + 'static>(
     let started = cx.update(|cx| {
         // Another source meanwhile: dropping its input ends the player.
         if !current(cx) {
+            if let Ok(Running {
+                input, mut child, ..
+            }) = launched
+            {
+                drop(input);
+                std::thread::spawn(move || child.wait());
+            }
             return false;
         }
         let player = cx.global_mut::<BuiltIn>();

@@ -89,6 +89,13 @@ pub fn set_settings(settings: Settings, cx: &mut App) {
     cx.set_global(Chosen(settings));
 }
 
+/// The user picked `source`.
+pub fn choose_source(source: Source, cx: &mut App) {
+    let saved = settings(cx);
+    // Saved even when it is the default shown: it then stays.
+    set_settings(Settings { source, ..saved }, cx);
+}
+
 /// The queue's covers fetched at most, the ones nearest the current piece.
 const QUEUE_COVERS: usize = 100;
 
@@ -124,6 +131,8 @@ pub(super) struct Remote {
     added: HashSet<String>,
     /// Ends a search nobody answers.
     search_timeout: Task<()>,
+    /// Shows the volume received while the slider was settling.
+    volume_sync: Task<()>,
     _events: Task<()>,
 }
 
@@ -368,12 +377,25 @@ impl Music {
         };
         let settling = self
             .volume_touched
-            .is_some_and(|at| at.elapsed() < VOLUME_SETTLE);
-        if !self.sliding && !settling {
-            let volume = volume as f32;
-            self.volume
-                .update(cx, |s, cx| s.set_value(volume, window, cx));
+            .and_then(|at| VOLUME_SETTLE.checked_sub(at.elapsed()));
+        if self.sliding {
+            return;
         }
+        if let Some(left) = settling {
+            // A player that only sends changes won't say it again.
+            let later = cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(left).await;
+                let _ =
+                    this.update_in(cx, |this, window, cx| this.show_external_volume(window, cx));
+            });
+            if let Some(external) = &mut self.external {
+                external.volume_sync = later;
+            }
+            return;
+        }
+        let volume = volume as f32;
+        self.volume
+            .update(cx, |s, cx| s.set_value(volume, window, cx));
     }
 
     fn show_external_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,6 +436,7 @@ impl Music {
             external.covers.want(found, now);
         }
         while let Some(url) = external.covers.next() {
+            let owner = external.covers.owner();
             cx.spawn(async move |this, cx| {
                 let job = url.clone();
                 let fetched = cx
@@ -421,16 +444,16 @@ impl Music {
                     .spawn(async move { covers::fetch(&job) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(external) = &mut this.external {
-                        // A new connection has its own, and never asked.
-                        if external.covers.asked(&url) {
-                            let retry = external.covers.done(url, fetched, Instant::now());
-                            if let Some(wait) = retry {
-                                this.fetch_covers_after(wait, cx);
-                            }
-                            this.fetch_covers(cx);
-                            cx.notify();
+                    // A new connection has its own covers.
+                    let retry = this.external.as_mut().and_then(|external| {
+                        external.covers.finish(&owner, url, fetched, Instant::now())
+                    });
+                    if let Some(retry) = retry {
+                        if let Some(wait) = retry {
+                            this.fetch_covers_after(wait, cx);
                         }
+                        this.fetch_covers(cx);
+                        cx.notify();
                     }
                 });
             })
@@ -477,16 +500,23 @@ impl Music {
             return;
         };
         let mut volume = false;
+        // The start command is the external player's: what the built-in one
+        // does is no news of it.
+        let startable = external.settings.source == Source::External;
         let before = (external.snapshot.clock(), external.snapshot.position);
         let changed = match event {
             external::Event::Connected => {
                 external.connected = true;
                 external.problem = None;
-                start::answered(cx);
+                if startable {
+                    start::answered(cx);
+                }
                 true
             }
             external::Event::Message(Message::State(update)) => {
-                start::heard(cx);
+                if startable {
+                    start::heard(cx);
+                }
                 volume = update.volume.is_some();
                 if update.track.is_some() {
                     self.seeking = None;
@@ -507,13 +537,15 @@ impl Music {
                 true
             }
             external::Event::Unreachable => {
-                if external.connected {
+                if startable && external.connected {
                     start::lost(cx);
                 }
                 external.lose(Problem::Unreachable)
             }
             external::Event::Refused(reason) => {
-                start::answered(cx);
+                if startable {
+                    start::answered(cx);
+                }
                 external.lose(Problem::Refused(reason))
             }
         };
@@ -634,13 +666,14 @@ fn connect(settings: Settings, window: &mut Window, cx: &mut Context<Music>) -> 
         search: Search::default(),
         added: HashSet::new(),
         search_timeout: Task::ready(()),
+        volume_sync: Task::ready(()),
         _events: events,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Chosen, Music, builtin, external};
+    use super::{Chosen, Music, VOLUME_SETTLE, builtin, external, start};
     use crate::features::music::title_button;
     use crate::features::setup::Fix;
     use crate::features::workspace::isolate_test_homes;
@@ -648,11 +681,13 @@ mod tests {
     use gentle_core::backend::Backend;
     use gentle_core::external_player::Needed;
     use gentle_core::external_player::{Settings, Source, parse};
+    use gentle_core::music::MusicState;
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, VisualTestContext, Window, WindowOptions, div, px, size,
     };
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     /// The title bar's end, with the player's button in it, as in the app.
     struct Bar(Entity<Music>);
@@ -760,6 +795,136 @@ mod tests {
         music.read_with(cx, |music, _| {
             let external = music.external.as_ref().expect("a player");
             assert!(external.client.is_none() && external.problem.is_none());
+        });
+    }
+
+    /// Picking the source already selected still makes it the user's choice.
+    #[gpui::test]
+    fn picking_the_default_source_keeps_it(cx: &mut TestAppContext) {
+        if isolate_test_homes("features::music::remote::tests::picking_the_default_source_keeps_it")
+        {
+            return;
+        }
+        cx.update(|cx| {
+            super::remember(cx);
+            let shown = super::settings(cx).source;
+            super::choose_source(shown, cx);
+            assert!(!cx.has_global::<super::Unchosen>());
+            crate::features::backend::save(&Backend::Command {
+                prefix: vec!["orb".into()],
+            })
+            .unwrap();
+            assert_eq!(super::settings(cx).source, shown);
+        });
+    }
+
+    /// ♪ in a window, with `settings` chosen.
+    fn player(settings: Settings, cx: &mut TestAppContext) -> (Entity<Music>, VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            themes::init(cx);
+            crate::features::browser::init(cx);
+            cx.set_global(Chosen(settings));
+        });
+        let made = Arc::new(Mutex::new(None));
+        let make = made.clone();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let music = cx.new(|cx| Music::new(window, cx));
+                *make.lock().unwrap() = Some(music.clone());
+                cx.new(|_| Bar(music))
+            })
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let music = made.lock().unwrap().take().unwrap();
+        draw(&mut cx);
+        (music, cx)
+    }
+
+    fn external_player() -> Settings {
+        Settings {
+            source: Source::External,
+            url: "ws://127.0.0.1:9/ws".into(),
+            ..Settings::default()
+        }
+    }
+
+    fn says(music: &mut Music, state: &str, window: &mut Window, cx: &mut Context<Music>) {
+        let message = format!(r#"{{"type":"state-update","state":{state}}}"#);
+        let message = parse(&message).expect("a state");
+        music.on_external(external::Event::Message(message), window, cx);
+    }
+
+    fn slider(music: &Entity<Music>, cx: &mut VisualTestContext) -> f32 {
+        music.read_with(cx, |music, cx| music.volume.read(cx).value().start())
+    }
+
+    /// A poll answered after the switch.
+    #[gpui::test]
+    fn a_late_gentle_stream_answer_leaves_the_external_volume(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::a_late_gentle_stream_answer_leaves_the_external_volume",
+        ) {
+            return;
+        }
+        let (music, mut cx) = player(external_player(), cx);
+        music.update_in(&mut cx, |music, window, cx| {
+            says(music, r#"{"volume":30}"#, window, cx);
+            let late = MusicState {
+                volume: 0.9,
+                ..MusicState::default()
+            };
+            music.apply(Ok(Some(late)), window, cx);
+        });
+        assert_eq!(slider(&music, &mut cx), 30.);
+    }
+
+    /// Another client's change just after this window's shows once the
+    /// slider settles, with nothing more from the player.
+    #[gpui::test]
+    fn a_volume_received_while_settling_shows_afterwards(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::a_volume_received_while_settling_shows_afterwards",
+        ) {
+            return;
+        }
+        let (music, mut cx) = player(external_player(), cx);
+        let left = Duration::from_millis(500);
+        music.update_in(&mut cx, |music, window, cx| {
+            let before = music.volume.read(cx).value().start();
+            music.volume_touched = Some(Instant::now() - (VOLUME_SETTLE - left));
+            says(music, r#"{"volume":30}"#, window, cx);
+            assert_eq!(music.volume.read(cx).value().start(), before);
+        });
+        std::thread::sleep(left);
+        cx.executor().advance_clock(VOLUME_SETTLE);
+        cx.run_until_parked();
+        assert_eq!(slider(&music, &mut cx), 30.);
+    }
+
+    /// What the built-in player says is no news of the external one, whose
+    /// start command must still run.
+    #[gpui::test]
+    fn the_built_in_player_is_not_the_external_one(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::the_built_in_player_is_not_the_external_one",
+        ) {
+            return;
+        }
+        let built_in = Settings {
+            source: Source::BuiltIn,
+            ..Settings::default()
+        };
+        let (music, mut cx) = player(built_in, cx);
+        music.update_in(&mut cx, |music, window, cx| {
+            music.on_external(external::Event::Connected, window, cx);
+            says(music, r#"{"isPlaying":true}"#, window, cx);
+        });
+        cx.update(|_, cx| {
+            start::open("exit 0", false, false, cx);
+            let starting = cx.try_global::<start::Starting>();
+            assert!(starting.is_some_and(|starting| starting.0.running()));
         });
     }
 

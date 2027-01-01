@@ -174,7 +174,8 @@ fn serve(
                     }
                 }
                 match message {
-                    Some(Message::Refused(reason)) => refused = Some(reason),
+                    // The player may leave the socket open after it.
+                    Some(Message::Refused(reason)) => return lost(Some(reason)),
                     Some(message) => {
                         if events.send_blocking(Event::Message(message)).is_err() {
                             return Ended::Stop;
@@ -254,6 +255,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         drop(client);
         assert_eq!(server.join().unwrap(), [Control::Pause.encode()]);
+    }
+
+    #[test]
+    fn a_refusal_is_reported_while_the_socket_stays_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/ws",
+            listener.local_addr().unwrap().port()
+        );
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            ws.send(tungstenite::Message::text(
+                r#"{"type":"auth","success":false,"message":"Authentication failed"}"#,
+            ))
+            .unwrap();
+            // Open until the app hangs up.
+            while ws.read().is_ok() {}
+        });
+        let (tx, events) = async_channel::unbounded();
+        let client = Client::start(url, tx).unwrap();
+        assert_eq!(
+            next(&events),
+            Event::Refused("Authentication failed".into())
+        );
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

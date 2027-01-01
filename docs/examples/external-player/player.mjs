@@ -109,7 +109,9 @@ function onMessage(message) {
   } else if (message.event === 'end-file' && message.playlist_entry_id === loaded) {
     // Only the entry we are on: replacing a track also ends the old one.
     if (message.reason === 'eof') {
-      if (position + 1 < queue.length) return void run(() => play(position + 1));
+      // A control already waiting may have moved on by the time this runs.
+      const ended = loaded;
+      if (position + 1 < queue.length) return void run(() => ended === loaded && inQueue(position + 1) && play(position + 1));
     } else if (message.reason === 'error') {
       error = 'mpv could not play this track (is yt-dlp up to date?)';
     } else return;
@@ -298,6 +300,7 @@ const server = http.createServer((request, response) => response.end(NAME));
 server.on('upgrade', async (request, connection) => {
   connection.on('error', () => {}); // it may reset while mpv is starting
   await ready;
+  if (connection.destroyed) return; // gone meanwhile: its 'close' already fired
   push(); // bring the others up to date before the newcomer gets everything
   const client = accept(request, connection, receive);
   if (!client) return;

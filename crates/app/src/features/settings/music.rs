@@ -153,10 +153,7 @@ impl SettingsView {
     }
 
     fn choose_music_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        let saved = player::settings(cx);
-        if saved.source != source {
-            player::set_settings(Settings { source, ..saved }, cx);
-        }
+        player::choose_source(source, cx);
         cx.notify();
     }
 
@@ -166,15 +163,9 @@ impl SettingsView {
     /// have written since they were filled.
     fn save_external_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let mut url = value(&self.music.url);
+        let url = value(&self.music.url);
         let token = value(&self.music.token);
         let start_command = value(&self.music.start_command);
-        if url.is_empty() {
-            url = DEFAULT_URL.to_string();
-            self.music
-                .url
-                .update(cx, |state, cx| state.set_value(url.clone(), window, cx));
-        }
         let saved = player::settings(cx);
         let typed = Settings {
             url,

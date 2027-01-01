@@ -66,6 +66,7 @@ pub(super) struct Covers {
     known: HashMap<String, Cover>,
     queue: VecDeque<String>,
     running: usize,
+    owner: Arc<()>,
 }
 
 impl Covers {
@@ -79,7 +80,7 @@ impl Covers {
 
     /// Want these covers, nearest first: the ones not asked about yet go
     /// before whatever was still waiting. So do failed ones whose pause is
-    /// over at `now`.
+    /// over at `now`, and ready ones whose file is gone.
     pub(super) fn want<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>, now: Instant) {
         if self.known.len() > REMEMBERED {
             // The failed ones stay: their tries are counted.
@@ -90,6 +91,8 @@ impl Covers {
         for url in urls {
             let failed = match self.known.get(url) {
                 None => 0,
+                // Pruned since, by this window or another.
+                Some(Cover::Ready(path)) if !path.exists() => 0,
                 Some(&Cover::Retry { failed, at }) if now >= at => failed,
                 Some(_) => continue,
             };
@@ -99,9 +102,24 @@ impl Covers {
         }
     }
 
-    /// Whether `url` is waiting for its fetch here.
-    pub(super) fn asked(&self, url: &str) -> bool {
-        matches!(self.known.get(url), Some(Cover::Pending(_)))
+    /// Tells these covers' fetches from another connection's.
+    pub(super) fn owner(&self) -> Arc<()> {
+        self.owner.clone()
+    }
+
+    /// [`Self::done`] for a fetch begun by `owner`; `None` when it was another
+    /// connection's, which says nothing here.
+    pub(super) fn finish(
+        &mut self,
+        owner: &Arc<()>,
+        url: String,
+        fetched: Fetched,
+        now: Instant,
+    ) -> Option<Option<Duration>> {
+        if !Arc::ptr_eq(&self.owner, owner) {
+            return None;
+        }
+        Some(self.done(url, fetched, now))
     }
 
     /// The next one to fetch, while fewer than [`PARALLEL`] run.
@@ -355,6 +373,44 @@ mod tests {
             covers.want([url], now);
         }
         assert_eq!(covers.next(), None);
+    }
+
+    #[test]
+    fn an_evicted_cover_is_fetched_again() {
+        let dir = scratch("evicted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (url, path) = ("https://img.test/a", dir.join("a.png"));
+        std::fs::write(&path, b"x").unwrap();
+        let now = Instant::now();
+        let mut covers = Covers::default();
+        covers.want([url], now);
+        covers.next();
+        covers.done(url.to_string(), Fetched::Ready(path.clone()), now);
+        covers.want([url], now);
+        assert_eq!(covers.next(), None);
+        std::fs::remove_file(&path).unwrap();
+        covers.want([url], now);
+        assert_eq!(covers.get(Some(url)), None);
+        assert_eq!(covers.next().as_deref(), Some(url));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_connections_download_says_nothing() {
+        let url = "https://img.test/a";
+        let now = Instant::now();
+        let (mut old, mut new) = (Covers::default(), Covers::default());
+        for covers in [&mut old, &mut new] {
+            covers.want([url], now);
+            covers.next();
+        }
+        let stale = new.finish(&old.owner(), url.to_string(), Fetched::Failed, now);
+        assert_eq!(stale, None);
+        let path = PathBuf::from("cover.png");
+        let own = new.owner();
+        let done = new.finish(&own, url.to_string(), Fetched::Ready(path.clone()), now);
+        assert_eq!(done, Some(None));
+        assert_eq!(new.get(Some(url)).as_deref(), Some(path.as_path()));
     }
 
     #[test]
