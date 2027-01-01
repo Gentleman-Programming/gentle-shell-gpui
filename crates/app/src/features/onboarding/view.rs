@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::checks::{Tone, all_set, install_plan, is_ok, log_text, required_ok, status_text, tone};
 use super::{Mode, OnboardingEvent, OnboardingView};
-use crate::features::setup::{Check, Fix, Need, Status};
+use crate::features::setup::{Check, CheckId, Fix, Need, Status};
 use crate::shared::banner::pixel_rose;
 use crate::shared::language;
 use crate::shared::ui;
@@ -206,28 +206,45 @@ impl OnboardingView {
         }
     }
 
-    /// `check`'s install output and its failure, while it installs (until
-    /// the look after it lands) or after it failed; `None` otherwise.
-    /// Running, it shows the tail (`lines` at most); failed, all of it,
+    /// Engram's restart warning outlives its log when another install takes over.
+    pub(super) fn log_notice(&self, id: CheckId) -> Option<(&str, Hsla)> {
+        if let Some((failed, message)) = &self.failure
+            && *failed == id
+        {
+            return Some((message, ui::danger()));
+        }
+        self.engram_restart_warning
+            .as_deref()
+            .filter(|_| id == CheckId::Engram)
+            .map(|message| (message, ui::warning()))
+    }
+
+    /// Running, show the tail (`lines` at most); with a notice, all of it,
     /// scrolled to the end, with "Copy log". Lines wrap: an error's cause
     /// often sits at the end of a long one.
     pub(super) fn render_log(&self, check: &Check, lines: usize, cx: &App) -> Option<Div> {
+        let notice = self.log_notice(check.id);
+        if self.log_for != Some(check.id) {
+            return notice.map(|(message, color)| {
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(color)
+                    .child(message.to_owned())
+            });
+        }
         let mine = self.in_progress(check.id);
-        let failure = self
-            .failure
-            .as_ref()
-            .filter(|(failed, _)| *failed == check.id)
-            .map(|(_, message)| message.clone());
-        let show_log = self.log_for == Some(check.id) && (mine || failure.is_some());
-        show_log.then(|| {
-            let start = if failure.is_some() {
+        (mine || notice.is_some()).then(|| {
+            let start = if notice.is_some() {
                 0
             } else {
                 self.log.len().saturating_sub(lines)
             };
-            let copy = failure.as_deref().map(|message| {
+            let copy = notice.map(|(message, _)| {
                 let text = log_text(&self.log, message);
                 ActionButton::new("onboarding-log-copy")
+                    .debug_selector(|| "onboarding-log-copy".into())
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Copy))
@@ -269,8 +286,8 @@ impl OnboardingView {
                             .vertical_scrollbar(&self.log_scroll),
                     )
                 })
-                .when_some(failure, |d, message| {
-                    d.child(div().text_color(ui::danger()).child(message))
+                .when_some(notice, |d, (message, color)| {
+                    d.child(div().text_color(color).child(message.to_owned()))
                 });
             v_flex()
                 .gap_1()
@@ -561,7 +578,7 @@ impl Render for OnboardingView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -585,7 +602,7 @@ mod tests {
         }
     }
 
-    fn check(id: CheckId, status: Status) -> Check {
+    pub(in crate::features::onboarding) fn check(id: CheckId, status: Status) -> Check {
         Check {
             id,
             title: "setup.check.gentle_shell.title",
@@ -624,7 +641,7 @@ mod tests {
         });
     }
 
-    fn settle(cx: &mut VisualTestContext) {
+    pub(in crate::features::onboarding) fn settle(cx: &mut VisualTestContext) {
         for _ in 0..4 {
             draw(cx);
         }
@@ -643,7 +660,7 @@ mod tests {
         open_checks(cx, probe(initial).checks, probe(on_retry).checks)
     }
 
-    fn open_checks(
+    pub(in crate::features::onboarding) fn open_checks(
         cx: &mut TestAppContext,
         initial: Vec<Check>,
         on_retry: Vec<Check>,

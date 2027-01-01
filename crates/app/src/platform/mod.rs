@@ -14,6 +14,7 @@ pub mod gsd;
 pub mod icons;
 pub mod ides;
 pub mod instance;
+mod move_exclusive;
 #[cfg(target_os = "linux")]
 pub mod page_clipboard;
 pub mod power;
@@ -23,3 +24,5 @@ pub mod shims;
 pub mod trash;
 pub mod underlay;
 pub mod video;
+
+pub(crate) use move_exclusive::move_exclusive;

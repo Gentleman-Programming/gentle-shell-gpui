@@ -41,9 +41,10 @@ pub use launch::{
     BundledInstall, FAILED_READ_RETRY, LaunchOptions, LaunchSpec, ManagedInstall, PathProbe,
     backend_version, bundled_install, child_path, command, drop_relative_path_entries,
     find_program, find_program_unaided, forget_cached, forget_versions, managed_install_root,
-    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
-    retry_failed_login_path, set_extensions, set_extra_path, set_login_path_file,
-    set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
+    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with,
+    resolve_launcher, resolve_node, retry_failed_login_path, set_extensions, set_extra_path,
+    set_login_path_file, set_path_fallback, set_system_prompt, split_args, version_output,
+    version_stderr,
 };
 pub use permission_mode::save_default_mode;
 #[cfg(unix)]

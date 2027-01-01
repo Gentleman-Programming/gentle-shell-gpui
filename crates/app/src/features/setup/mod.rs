@@ -185,6 +185,16 @@ pub struct Words {
     engram_not_installed: String,
     engram_brew_updating: String,
     engram_updated_but_no_run: String,
+    engram_close: String,
+    engram_wrapper: String,
+    engram_broken: String,
+    engram_invalid_update: String,
+    engram_permissions: String,
+    engram_original: String,
+    engram_managed_by_shell: String,
+    engram_brew_missing: String,
+    engram_server_unknown: String,
+    engram_server_older: String,
     // The provider sign-in.
     provider_signed_in: String,
     provider_key_set: String,
@@ -283,7 +293,7 @@ pub struct Words {
     maestro_cant_delete_both: String,
     maestro_looking_up: String,
     maestro_unreadable: String,
-    maestro_no_checksums: String,
+    error_no_checksums: String,
     maestro_downloading: String,
     maestro_size_suffix: String,
     tower_no_package: String,
@@ -423,6 +433,16 @@ impl Words {
             engram_not_installed: text("setup.engram.not_installed"),
             engram_brew_updating: text("setup.engram.brew_updating"),
             engram_updated_but_no_run: text("setup.engram.updated_but_no_run"),
+            engram_close: text("setup.engram.close"),
+            engram_wrapper: text("setup.engram.wrapper"),
+            engram_broken: text("setup.engram.broken"),
+            engram_invalid_update: text("setup.engram.invalid_update"),
+            engram_permissions: text("setup.engram.permissions"),
+            engram_original: text("setup.engram.original"),
+            engram_managed_by_shell: text("setup.engram.managed_by_shell"),
+            engram_brew_missing: text("setup.engram.brew_missing"),
+            engram_server_unknown: text("setup.engram.server_unknown"),
+            engram_server_older: text("setup.engram.server_older"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
@@ -517,7 +537,7 @@ impl Words {
             maestro_cant_delete_both: text("setup.maestro.cant_delete_both"),
             maestro_looking_up: text("setup.maestro.looking_up"),
             maestro_unreadable: text("setup.maestro.unreadable"),
-            maestro_no_checksums: text("setup.maestro.no_checksums"),
+            error_no_checksums: text("setup.error.no_checksums"),
             maestro_downloading: text("setup.maestro.downloading"),
             maestro_size_suffix: text("setup.maestro.size_suffix"),
             tower_no_package: text("setup.tower.no_package"),
@@ -837,24 +857,32 @@ pub fn engram_latest() -> Result<String, String> {
     fetch::engram_latest()
 }
 
-/// Blocking: update Engram the way it was installed (Homebrew, or the
-/// release binary in the app's toolchain); the version it runs afterwards.
+/// The verified installation and any server action still needed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EngramUpgrade {
+    pub version: String,
+    pub restart_warning: Option<String>,
+}
+
+/// Blocking: update Engram where agents run.
 pub fn upgrade_engram(
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<String, String> {
+) -> Result<EngramUpgrade, String> {
     let result = extras::upgrade_engram(log, words);
     // A backend's upgrade doesn't refresh this computer's paths.
     extras::forget_engram_version();
     result
 }
 
-/// Blocking: installs `id` unattended, streaming progress lines to `log`.
+/// Blocking: install `id`, streaming progress lines to `log`. A successful
+/// install can still require a manual server restart.
 pub fn install(
     id: CheckId,
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let mut warning = None;
     let result = match id {
         CheckId::Node => {
             fetch::install_node(log, words).and_then(|()| extras::verify_node(log, words))
@@ -874,11 +902,11 @@ pub fn install(
         }
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
-        CheckId::Engram => extras::install_engram(log, words),
+        CheckId::Engram => extras::install_engram(log, words).map(|notice| warning = notice),
     };
     refresh_paths();
     crate::features::settings::forget_claude_auth();
-    result
+    result.map(|()| warning)
 }
 
 // ── Completion marker ──────────────────────────────────────────────────────

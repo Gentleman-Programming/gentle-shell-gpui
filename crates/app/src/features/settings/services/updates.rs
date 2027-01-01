@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::features::setup::EngramUpgrade;
+
 /// How `gentle-shell upgrade` ran, and what the app resolves before and after.
 pub(in crate::features::settings) struct ShellUpgrade {
     pub succeeded: bool,
@@ -80,7 +82,7 @@ pub(in crate::features::settings) fn prewarm_shell(cwd: &Path) {
 /// Update Engram using its existing installer, capturing command output.
 pub(in crate::features::settings) fn upgrade_engram(
     words: &crate::features::setup::Words,
-) -> (Result<String, String>, Vec<String>) {
+) -> (Result<EngramUpgrade, String>, Vec<String>) {
     let lines = std::sync::Mutex::new(Vec::new());
     let log = |line: String| {
         lines.lock().unwrap().push(line);

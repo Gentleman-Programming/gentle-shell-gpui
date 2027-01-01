@@ -109,7 +109,7 @@ pub enum OnboardingEvent {
 #[cfg(test)]
 type TestProbe = Arc<dyn Fn() -> Probe + Send + Sync>;
 #[cfg(test)]
-type TestInstall = Arc<dyn Fn(CheckId) -> Result<(), String> + Send + Sync>;
+type TestInstall = Arc<dyn Fn(CheckId) -> Result<Option<String>, String> + Send + Sync>;
 
 pub struct OnboardingView {
     mode: Mode,
@@ -141,6 +141,8 @@ pub struct OnboardingView {
     /// The log's scroll area, kept at its end as output and a failure land.
     log_scroll: ScrollHandle,
     failure: Option<(CheckId, String)>,
+    /// A binary recheck cannot confirm that the running server restarted.
+    engram_restart_warning: Option<String>,
     /// Emit [`OnboardingEvent::Installed`] once the checks after an install land.
     announce: bool,
     /// The provider check as the active agent tab's Gentle Shell answered
@@ -179,6 +181,7 @@ impl OnboardingView {
             log_for: None,
             log_scroll: ScrollHandle::new(),
             failure: None,
+            engram_restart_warning: None,
             announce: false,
             registry_sign_in: None,
             antigravity: None,
