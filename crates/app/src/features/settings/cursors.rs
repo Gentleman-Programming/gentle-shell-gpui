@@ -196,8 +196,6 @@ fn stepper(
         .p_0p5()
         .rounded_lg()
         .bg(ui::well())
-        .border_1()
-        .border_color(ui::border())
         .child(button(
             -1,
             IconName::Minus,
