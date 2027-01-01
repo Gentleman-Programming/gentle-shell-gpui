@@ -17,11 +17,15 @@ pub(super) struct Binding {
     saved: Option<Fingerprint>,
 }
 
-/// The server doesn't announce the first file it learns of a session, so a
-/// listing without one only contradicts a conversation already written.
+/// Either side can miss a file nothing was written to: the server doesn't
+/// announce the first one it learns of, and a restored tab drops its own.
+/// That only contradicts a conversation already written.
 fn matches_session(info: &SessionInfo, root: &Path, file: Option<&Path>) -> bool {
     let listed = info.session_file.as_deref().map(Path::new);
-    let unsent = listed.is_none() && file.is_some_and(|file| !file.exists());
+    let unsent = match (listed, file) {
+        (Some(only), None) | (None, Some(only)) => !only.exists(),
+        _ => false,
+    };
     !info.closed
         && info.agent.is_none()
         && info.cwd.as_deref().map(Path::new) == Some(root)
@@ -378,6 +382,11 @@ mod tests {
         let written = scratch.0.join("written.jsonl");
         std::fs::write(&written, "{}").unwrap();
         assert!(!matches_session(&listed, root, Some(&written)));
+        // The same the other way around: a restored tab without its file.
+        listed.session_file = Some(file.display().to_string());
+        assert!(matches_session(&listed, root, None));
+        listed.session_file = Some(written.display().to_string());
+        assert!(!matches_session(&listed, root, None));
         listed.session_file = Some(file.display().to_string());
         listed.agent = Some(Agent::Claude);
         assert!(!matches_session(&listed, root, Some(file)));
@@ -386,11 +395,29 @@ mod tests {
         assert!(!matches_session(&listed, root, Some(file)));
     }
 
+    /// This machine's server, listing one session. The relay fixture needs a
+    /// connection, but no server process: keep what it returns alive.
+    fn serve(listed: SessionInfo, cx: &mut App) -> std::net::TcpStream {
+        use crate::features::remote;
+        use pi_rpc::remote::{Connection, Stream, plain};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let connection = Connection::plain(Stream::Tcp(client), "relay".into()).unwrap();
+        remote::load(None, None, false, cx);
+        remote::serve_machine(
+            remote::SavedMachine::this_machine(),
+            connection,
+            &plain::hello(),
+            vec![listed],
+            cx,
+        );
+        peer
+    }
+
     #[gpui::test]
     fn dot_only_resumes_the_verified_saved_session(cx: &mut gpui_kit::TestAppContext) {
         use super::super::{SavedPane, SavedTab, tab_panel::tests::with_workspace};
-        use crate::features::remote;
-        use pi_rpc::remote::{Connection, Stream, plain};
         let scratch = crate::TestDir::new();
         let data = dunce::canonicalize(&scratch.0).unwrap();
         let root = data.join("dot-workspace");
@@ -426,22 +453,10 @@ mod tests {
             assert!(ws.open_dot_in(&data, window, cx).is_none());
             assert_eq!(ws.focused_pane(), Some(before));
             assert!(!ws.spaces[index].tabs[0].is_built());
-            // The Windows relay fixture needs a connection, but no server process.
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (_peer, _) = listener.accept().unwrap();
-            let connection = Connection::plain(Stream::Tcp(client), "relay".into()).unwrap();
             let mut listed = SessionInfo::named("local-dot", "Dot");
             listed.cwd = Some(root.display().to_string());
             listed.session_file = Some(file.display().to_string());
-            remote::load(None, None, false, cx);
-            remote::serve_machine(
-                remote::SavedMachine::this_machine(),
-                connection,
-                &plain::hello(),
-                vec![listed],
-                cx,
-            );
+            let _peer = serve(listed, cx);
             // A tab saved for another agent is never Dot, whatever file it names.
             let run_by = |ws: &mut Workspace, agent| {
                 let TabState::Unbuilt(saved) = &mut ws.spaces[index].tabs[0].state else {
@@ -549,6 +564,50 @@ mod tests {
             let one = fingerprint(&root, &data.join("one.jsonl"), None);
             assert!(one.is_some());
             assert_eq!(ws.dot_identity(&root, only, cx).unwrap().1, one);
+        });
+    }
+
+    #[gpui::test]
+    fn dot_returns_to_its_served_tab_after_a_restart_with_nothing_sent(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{SavedPane, SavedTab, tab_panel::tests::with_workspace};
+        let scratch = crate::TestDir::new();
+        let data = dunce::canonicalize(&scratch.0).unwrap();
+        let root = data.join("dot-workspace");
+        std::fs::create_dir(&root).unwrap();
+        with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
+            // Pi named the file, but nothing was ever written to it.
+            let file = data.join("unsent.jsonl");
+            let mut listed = SessionInfo::named("local-dot", "Dot");
+            listed.cwd = Some(root.display().to_string());
+            listed.session_file = Some(file.display().to_string());
+            let _peer = serve(listed, cx);
+            let index = ws.add_workspace(None, root.clone(), cx);
+            ws.spaces[index].tabs.push(Tab {
+                id: 9001,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    stamps: Default::default(),
+                    pinned: false,
+                    focused: 0,
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Agent,
+                        cwd: root.clone(),
+                        path: None,
+                        session: Some(file),
+                        title: None,
+                        served: Some("local-dot".into()),
+                        agent: None,
+                    }),
+                }),
+            });
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let first = ws.focused_pane().unwrap();
+            assert_eq!(ws.dot_identity(&root, first, cx).unwrap().1, None);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(first));
+            assert_eq!(ws.spaces[index].tabs.len(), 1);
         });
     }
 
