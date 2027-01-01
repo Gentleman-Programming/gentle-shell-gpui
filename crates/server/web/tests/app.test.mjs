@@ -6501,6 +6501,80 @@ test('a Resend whose image lookup ends after the conversation was replaced sends
   assert.deepEqual(sent, [], 'the prompt belongs to a transcript that is gone');
 });
 
+// A `get_image` or `prompt` that answers when the test says so.
+const heldReply = (type, reply) => {
+  const waiting = [];
+  const gate = {
+    release: () => waiting.forEach(({ resolve }) => { resolve(answer(reply)); }),
+    drop: () => waiting.forEach(({ reject }) => { reject(new TypeError('offline')); }),
+  };
+  gate.on = (command) => (command.type === type ? new Promise((resolve, reject) => { waiting.push({ resolve, reject }); }) : null);
+  return gate;
+};
+const imageReply = { type: 'response', command: 'get_image', success: true, data: { mimeType: 'image/png', data: PNG } };
+const timed = (list, from = 1) => list.map((message, i) => ({ ...message, timestamp: from + i }));
+
+test('a Resend whose image lookup ends after a reconnect rebuilt the same turn still sends it, once', async (t) => {
+  const gate = heldReply('get_image', imageReply);
+  const { root, sent, snapshot } = failedConversation(t, gate.on, timed(failedWith([refImage])));
+  await settle();
+  const tap = buttonNamed(root, 'Resend').click();
+  await settle();
+  snapshot(timed(failedWith([refImage])));
+  await settle();
+  gate.release();
+  await tap;
+  await settle();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'ship it', images: [pic()] }]);
+  assert.equal(buttonNamed(root, 'Resend'), undefined);
+});
+
+test('a Resend whose image lookup ends after the screen was left sends nothing', async (t) => {
+  const gate = heldReply('get_image', imageReply);
+  const { root, sent, view } = failedConversation(t, gate.on, failedWith([refImage]));
+  await settle();
+  const tap = buttonNamed(root, 'Resend').click();
+  await settle();
+  view.leave();
+  gate.release();
+  await tap;
+  await settle();
+  assert.deepEqual(sent, []);
+});
+
+test('a Resend with no confirmation is not offered again, as it may have arrived', async (t) => {
+  const gate = heldReply('prompt', {});
+  const { root, sent } = failedConversation(t, gate.on, failedWith([]));
+  await settle();
+  const tap = buttonNamed(root, 'Resend').click();
+  await settle();
+  gate.drop();
+  await tap;
+  await settle();
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.equal(buttonNamed(root, 'Resend'), undefined);
+  assert.equal(errorLine(root), botCatalog['phone.ui.center_unconfirmed']);
+});
+
+test('a Resend confirmed after another conversation was drawn leaves that one’s failed turn offered', async (t) => {
+  const gate = heldReply('prompt', { ok: true, success: true, data: {} });
+  const { root, stream } = failedConversation(t, gate.on, failedWith([]));
+  const show = (sessionFile) => stream.fire('snapshot', { messages: failedWith([]), state: { isStreaming: false, sessionFile }, questions: [] });
+  show('/a.jsonl');
+  await settle();
+  const tap = buttonNamed(root, 'Resend').click();
+  await settle();
+  show('/b.jsonl');
+  await settle();
+  gate.release();
+  await tap;
+  await settle();
+  await settle();
+  assert.ok(buttonNamed(root, 'Resend'));
+});
+
 test('Resend is withheld while the session is over or its machine unreachable, and comes back when it is usable again', async (t) => {
   const { root, stream, view, snapshot } = failedConversation(t, () => null, failedWith([]));
   await settle();

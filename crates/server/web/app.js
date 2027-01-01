@@ -5472,8 +5472,17 @@ export function conversation(machineId, sessionId) {
       return;
     }
     const turn = turnOf(item);
-    // Still this turn's to send, on a transcript still the screen's.
-    const owns = () => resendOpen() && !c.switching && !c.replaced && c.items.includes(item) && item.resend === prompt && !isWorking();
+    const conversation = c.state?.sessionFile;
+    const here = () => !c.switching && !c.replaced && c.state?.sessionFile === conversation;
+    // A reconnect rebuilds the items: the same turn is then known by its timestamp (a count isn't enough).
+    const owns = () => !left && resendOpen() && here() && !isWorking() && (c.items.includes(item)
+      ? item.resend === prompt
+      : typeof turn === 'string' && c.items.some((x) => x.resend && turnOf(x) === turn));
+    const sent = () => {
+      if (!here()) return;
+      markResent(turn);
+      schedule();
+    };
     c.sending = true;
     sendError.textContent = '';
     drawChrome();
@@ -5488,12 +5497,13 @@ export function conversation(machineId, sessionId) {
         }));
       }
       if (owns()) {
-        await command(cmd);
-        // After a reconnect the turn is another item, still this turn.
-        if (!c.switching && !c.replaced) {
-          markResent(turn);
-          schedule();
-        }
+        await command(cmd).catch((error) => {
+          if (wasAnswered(error)) throw error;
+          // It may have arrived: offering it again could send it twice.
+          sent();
+          throw new Error(ui('center_unconfirmed'));
+        });
+        sent();
       }
     } catch (error) {
       sendError.textContent = error.message;
