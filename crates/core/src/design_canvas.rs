@@ -15,6 +15,8 @@ pub const HOST_VERSION: u32 = 1;
 pub enum Message {
     /// Everything the app draws, whenever any of it changes.
     State(Box<Canvas>),
+    /// An element was clicked with the select tool.
+    Pick(Pick),
     /// The page is a canvas that doesn't know the contract: it shows its own
     /// controls.
     Unsupported,
@@ -45,6 +47,120 @@ pub struct Canvas {
     /// The comments list shows.
     pub panel: bool,
     pub status: Status,
+}
+
+/// An element of an artboard, as the page names it. Its words come from the
+/// design, so they are bounded and escaped wherever they go.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Pick {
+    pub slug: String,
+    pub file: String,
+    /// The artboard's title.
+    pub title: String,
+    pub selector: String,
+    /// What the element says.
+    pub excerpt: String,
+    /// The preview size it was picked at; `None` at the artboard's own.
+    pub viewport: Option<Viewport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+const ELEMENT: &str = "<design-element ";
+const ELEMENT_END: &str = "/>";
+
+impl Pick {
+    /// The element as the agent reads it in the user's message: one line, in
+    /// the words' place.
+    pub fn text(&self) -> String {
+        let file = format!("design/{}/{}", self.slug, self.file);
+        let mut text = ELEMENT.to_string();
+        for (name, value, longest) in [
+            ("file", file.as_str(), 300),
+            ("artboard", &self.title, 120),
+            ("selector", &self.selector, 500),
+            ("text", &self.excerpt, 300),
+        ] {
+            if !value.trim().is_empty() {
+                text.push_str(&format!("{name}=\"{}\" ", attribute(value, longest)));
+            }
+        }
+        if let Some(Viewport { width, height }) = self.viewport {
+            text.push_str(&format!("size=\"{width}x{height}\" "));
+        }
+        text.trim_end().to_string() + ELEMENT_END
+    }
+}
+
+/// `value` on one line, cut to `longest` characters, inside quotes.
+fn attribute(value: &str, longest: usize) -> String {
+    let words: Vec<&str> = value
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let line: String = words.join(" ").chars().take(longest).collect();
+    line.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// How the app names the element `text` stands for ([`Pick::text`]): what it
+/// says, or else what it is. `None` for any other text.
+pub fn element_label(text: &str) -> Option<String> {
+    const LONGEST: usize = 28;
+    let attributes = text.strip_prefix(ELEMENT)?.strip_suffix(ELEMENT_END)?;
+    if attributes.contains(ELEMENT_END) {
+        return None;
+    }
+    let value = |name: &str| {
+        let (_, rest) = attributes.split_once(&format!("{name}=\""))?;
+        let (value, _) = rest.split_once('"')?;
+        Some(
+            value
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&"),
+        )
+    };
+    let selector = value("selector")?;
+    let what = value("text").unwrap_or_else(|| {
+        let last = selector.rsplit(" > ").next().unwrap_or_default();
+        last.to_string()
+    });
+    let mut label: String = what.chars().take(LONGEST).collect();
+    if what.chars().nth(LONGEST).is_some() {
+        label = format!("{}…", label.trim_end());
+    }
+    Some(label)
+}
+
+/// `text` with every element in it under its name ([`element_label`]).
+pub fn name_elements(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(ELEMENT) {
+        let end = rest[start..]
+            .find(ELEMENT_END)
+            .map(|end| start + end + ELEMENT_END.len());
+        let named = end.and_then(|end| Some((end, element_label(&rest[start..end])?)));
+        let Some((end, label)) = named else {
+            let past = start + ELEMENT.len();
+            out.push_str(&rest[..past]);
+            rest = &rest[past..];
+            continue;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&label);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A comment on an element of an artboard.
@@ -172,5 +288,58 @@ mod tests {
         for slug in ["", "..", "A", "a/b", "a?b", "a#b"] {
             assert_eq!(design_url(canvas, slug), None, "{slug}");
         }
+    }
+
+    fn pick() -> Pick {
+        let sent = r#"{"type":"pick","slug":"shop","file":"02-b.html","title":"B · Tray","selector":"main > h1","excerpt":"1.250 \"bookings\"\n & <b>more</b>","viewport":{"width":390,"height":844}}"#;
+        let Some(Message::Pick(pick)) = message(sent) else {
+            panic!("the page's pick was refused");
+        };
+        pick
+    }
+
+    #[test]
+    fn a_picked_element_reads_as_one_line() {
+        assert_eq!(
+            pick().text(),
+            r#"<design-element file="design/shop/02-b.html" artboard="B · Tray" selector="main &gt; h1" text="1.250 &quot;bookings&quot; &amp; &lt;b&gt;more&lt;/b&gt;" size="390x844"/>"#
+        );
+        let long = Pick {
+            excerpt: "é".repeat(900),
+            viewport: None,
+            ..pick()
+        };
+        assert_eq!(long.text().matches('é').count(), 300);
+        assert!(!long.text().contains("size="));
+    }
+
+    /// The name is read back from the text: a draft is saved as text.
+    #[test]
+    fn a_picked_element_has_a_name() {
+        let named = |pick: Pick| element_label(&pick.text()).unwrap();
+        assert_eq!(named(pick()), "1.250 \"bookings\" & <b>more</…");
+        let silent = Pick {
+            excerpt: " ".into(),
+            ..pick()
+        };
+        assert_eq!(named(silent), "h1");
+        for other in [
+            "hello",
+            "<design-element />",
+            "<design-element selector=\"a\"/> b />",
+        ] {
+            assert_eq!(element_label(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_message_names_its_elements() {
+        let silent = Pick {
+            excerpt: String::new(),
+            ..pick()
+        };
+        let text = format!("Make {0} like {0}. <design-element x", silent.text());
+        assert_eq!(name_elements(&text), "Make h1 like h1. <design-element x");
+        assert_eq!(name_elements("plain"), "plain");
     }
 }

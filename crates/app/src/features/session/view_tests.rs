@@ -32,7 +32,7 @@ use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Value, json};
 
-use super::attachments::{AttachedFile, Attachment, Loaded};
+use super::attachments::{self, AttachedFile, Attachment, Loaded};
 use super::{AgentsTab, SessionView};
 use crate::features::agents_dock::AgentsDock;
 use crate::features::files::FileDrag;
@@ -7079,6 +7079,60 @@ fn picking_a_skill_replaces_only_the_query_at_the_caret(cx: &mut TestAppContext)
     let completed = format!("{name} ");
     assert_eq!(composer_text(&tab.view, cx), completed);
     assert_eq!(composer_tokens(&tab.view, cx).len(), 1);
+}
+
+/// An element picked in a design waits as a chip with its name, once, where
+/// the cursor is, and has no card; the agent gets the element in its place.
+#[gpui::test]
+fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppContext) {
+    use super::view::attach::attach_strip;
+    use gpui_kit::Focusable as _;
+    const ELEMENT: &str = r#"<design-element file="design/shop/02-b.html" artboard="Tray" selector="main &gt; h1" text="Orders"/>"#;
+    let (view, cx) = rooted_tab(cx);
+    type_text(&view, cx, "Make");
+    let add = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            view.add_element(ELEMENT.into(), window, cx)
+        });
+        cx.run_until_parked();
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 4), window, cx)
+        });
+    });
+    add(cx);
+    add(cx);
+    assert_eq!(composer_text(&view, cx), "Make [Pasted text #1] ");
+    let labels = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            let tokens = view.composer.read(cx).tokens().to_vec();
+            let labels = tokens.iter().map(|span| span.token().label().to_string());
+            labels.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(composer_tokens(&view, cx)[0].0, "design-element");
+    let has_card = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, _, cx| {
+            attach_strip((&view.attachments, &view.files, &view.pasted), None, cx).is_some()
+        })
+    };
+    assert!(!has_card(cx), "the chip says it all");
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.composer.read(cx).focus_handle(cx).is_focused(window));
+        view.composer
+            .update(cx, |state, cx| state.insert("smaller", window, cx));
+    });
+    // A rebuild of the text (a recalled prompt, a card removed) keeps it.
+    view.update_in(cx, |view, window, cx| {
+        let text = view.composer.read(cx).value().to_string();
+        view.set_composer_text(text.clone(), text.len(), window, cx);
+    });
+    assert_eq!(labels(cx), ["Orders"]);
+    let typed = composer_text(&view, cx);
+    let sent = view.read_with(cx, |view, _| attachments::expand(&typed, &view.pasted));
+    assert_eq!(sent, format!("Make {ELEMENT} smaller"));
 }
 
 /// S3: the reference keeps its marking when the composer is rebuilt from its

@@ -16,6 +16,7 @@ use crate::shared::language;
 /// The id of the inline token over an image's `[Image #N]`, so the input
 /// draws it with an image icon instead of a paste's file icon.
 pub(super) const IMAGE_TOKEN_ID: &str = "image";
+pub(super) const ELEMENT_TOKEN_ID: &str = "design-element";
 
 /// One of the tiles over an input, by its place (0-based) among its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,16 +84,42 @@ impl Beside<'_> {
         true
     }
 
+    /// Keep the element of a design `text` stands for, its chip at the
+    /// cursor. One already waiting isn't added twice.
+    pub(crate) fn add_element(&mut self, text: String, window: &mut Window, cx: &mut App) {
+        if !self.pasted.iter().any(|held| held.text == text) {
+            self.pasted.push(PastedText::new(text));
+            self.type_token(Kind::Pasted, self.pasted.len(), window, cx);
+        }
+    }
+
+    /// The chip of attachment `n` of `kind`.
+    fn chip(&self, kind: Kind, n: usize) -> InlineToken {
+        let element = match kind {
+            Kind::Pasted => self
+                .pasted
+                .get(n - 1)
+                .and_then(|paste| paste.element.as_ref()),
+            Kind::Image => None,
+        };
+        match element {
+            Some(name) => InlineToken::new(ELEMENT_TOKEN_ID, attachments::token(kind, n))
+                .with_label(name.clone()),
+            None => chip(kind, n),
+        }
+    }
+
     /// Type attachment `n`'s token of `kind` at the cursor as its chip,
     /// spaced from the word before it and followed by a space.
     fn type_token(&self, kind: Kind, n: usize, window: &mut Window, cx: &mut App) {
+        let chip = self.chip(kind, n);
         self.input.update(cx, |state, cx| {
             let value = state.value();
             let before = value[..state.cursor().min(value.len())].chars().next_back();
             if attachments::needs_lead(before) {
                 state.replace(" ", window, cx);
             }
-            if state.replace_with_token(chip(kind, n), window, cx).is_err() {
+            if state.replace_with_token(chip, window, cx).is_err() {
                 // Mid-composition the chip can't go in; the token still works.
                 state.replace(attachments::token(kind, n), window, cx);
             }
@@ -166,7 +193,7 @@ impl Beside<'_> {
                 if (1..=count).contains(&n) {
                     content = content
                         .clone()
-                        .with_token(range, chip(kind, n))
+                        .with_token(range, self.chip(kind, n))
                         .unwrap_or(content);
                 }
             }

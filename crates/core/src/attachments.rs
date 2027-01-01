@@ -538,8 +538,10 @@ pub fn needs_lead(before: Option<char>) -> bool {
     before.is_some_and(|c| !c.is_whitespace())
 }
 
-/// A sent message's text with each `[Image #N]` token shown as `🖼 #N`.
+/// A sent message's text with each `[Image #N]` token shown as `🖼 #N`, and
+/// the elements of a design by their name.
 pub fn chip_text(text: &str) -> String {
+    let text = &crate::design_canvas::name_elements(text);
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (range, number) in find_tokens(text, Kind::Image) {
@@ -671,6 +673,9 @@ pub struct PastedText {
     pub lines: usize,
     /// The first lines, cut short, for the card's tile.
     pub preview: String,
+    /// The name of the design's element it stands for, when it is one: its
+    /// chip says it, and it has no card.
+    pub element: Option<String>,
 }
 
 impl PastedText {
@@ -678,6 +683,7 @@ impl PastedText {
         Self {
             lines: line_count(&text),
             preview: preview(&text),
+            element: crate::design_canvas::element_label(&text),
             text,
         }
     }

@@ -183,6 +183,17 @@ impl BrowserPanel {
                 self.reveal_comment(before.as_deref(), &canvas);
                 self.design = DesignPage::Hosted(canvas);
             }
+            Some(Message::Pick(pick)) => {
+                // Only an element of the design on screen.
+                let known = self.canvas().is_some_and(|canvas| {
+                    canvas.slug.as_ref() == Some(&pick.slug)
+                        && canvas.artboards.iter().any(|a| a.file == pick.file)
+                });
+                if known {
+                    cx.emit(BrowserEvent::PickedElement(pick.text()));
+                }
+                return;
+            }
             Some(Message::Unsupported) => self.design = DesignPage::Own,
             None => return,
         }
@@ -194,6 +205,20 @@ impl BrowserPanel {
         let script = format!("window.gentleDesignHost?.receive?.({command})");
         self.surface
             .update(cx, |surface, _| surface.evaluate(&script));
+    }
+
+    /// The picked element was sent or removed: the page lets go of it.
+    pub(crate) fn clear_pick(&self, cx: &mut App) {
+        self.tell(json!({"type": "clear"}), cx);
+    }
+
+    /// How many times the page was told to let go of its element.
+    #[cfg(test)]
+    pub(crate) fn picks_cleared(&self, cx: &App) -> usize {
+        let sent = self.surface.read(cx).evaluated.borrow();
+        sent.iter()
+            .filter(|script| script.contains("\"clear\""))
+            .count()
     }
 
     /// The theme changed: the page follows it.
@@ -410,6 +435,11 @@ impl BrowserPanel {
         let tools = [
             (Tool::Move, IconName::Hand, "design.tool.move"),
             (
+                Tool::Select,
+                IconName::SquareMousePointer,
+                "design.tool.select",
+            ),
+            (
                 Tool::Comment,
                 IconName::MessageSquare,
                 "design.tool.comment",
@@ -551,7 +581,7 @@ mod tests {
     use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
 
-    use super::{BrowserPanel, DesignHost, popovers_open};
+    use super::{BrowserEvent, BrowserPanel, DesignHost, popovers_open};
 
     const ROOT: &str = "http://127.0.0.1:1/tok/";
 
@@ -705,6 +735,37 @@ mod tests {
             panel.set_url("https://example.com/".into(), cx)
         });
         assert!(!panel.read_with(cx, |panel, _| panel.is_design()));
+    }
+
+    /// S4: an element of the design on screen goes out as the agent reads it.
+    #[gpui::test]
+    fn a_picked_element_is_handed_over(cx: &mut TestAppContext) {
+        let (panel, cx) = design_card(cx);
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = picked.clone();
+        let _events = cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &BrowserEvent, _| {
+                if let BrowserEvent::PickedElement(text) = event {
+                    heard.borrow_mut().push(text.clone());
+                }
+            })
+        });
+        let pick = |file: &str| {
+            json!({"type": "pick", "slug": "alpha", "file": file, "title": "First",
+                   "selector": "h1", "excerpt": "Hi", "viewport": null})
+            .to_string()
+        };
+        say(&panel, &pick("01-a.html"), cx);
+        assert!(picked.borrow().is_empty(), "no design on screen yet");
+        say(&panel, &state(json!({"tool": "select"})), cx);
+        say(&panel, &pick("01-a.html"), cx);
+        say(&panel, &pick("../other.html"), cx);
+        assert_eq!(
+            *picked.borrow(),
+            [
+                r#"<design-element file="design/alpha/01-a.html" artboard="First" selector="h1" text="Hi"/>"#
+            ]
+        );
     }
 
     /// Only the canvas's own messages count: an artboard's script doesn't

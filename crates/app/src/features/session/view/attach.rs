@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::{FileStrip, file_tile, image_tile, number_badge};
-use crate::features::session::attach::{IMAGE_TOKEN_ID, Tile};
+use crate::features::session::attach::{ELEMENT_TOKEN_ID, IMAGE_TOKEN_ID, Tile};
 use crate::features::session::attachments::{self, AttachedFile, Attachment, PastedText};
 use crate::shared::{language, ui};
 
@@ -22,13 +22,19 @@ pub(crate) type Remove = Rc<dyn Fn(Tile, &mut Window, &mut App)>;
 
 /// The strip's tiles: numbered image thumbnails, then the files in the same
 /// tile, then the long pastes, each with its ×, which asks to `remove` it,
-/// when it can be. None with nothing to show.
+/// when it can be. A design's element has only its chip. None with nothing to
+/// show.
 pub(crate) fn attach_strip(
     (images, files, pasted): (&[Attachment], &[AttachedFile], &[PastedText]),
     remove: Option<Remove>,
     cx: &App,
 ) -> Option<Div> {
-    if images.is_empty() && files.is_empty() && pasted.is_empty() {
+    let mut pastes = pasted
+        .iter()
+        .enumerate()
+        .filter(|(_, paste)| paste.element.is_none())
+        .peekable();
+    if images.is_empty() && files.is_empty() && pastes.peek().is_none() {
         return None;
     }
     let cross = |id: (&'static str, usize), tile: Tile| {
@@ -69,7 +75,7 @@ pub(crate) fn attach_strip(
                     .test_support()
             }))
     });
-    let pastes = pasted.iter().enumerate().map(|(ix, paste)| {
+    let pastes = pastes.map(|(ix, paste)| {
         let unit = if paste.lines == 1 {
             language::text(cx, "session.composer.pasted_lines.one")
         } else {
@@ -97,10 +103,12 @@ pub(crate) fn attach_strip(
     )
 }
 
-/// A pasted text's or an image's `#N` chip in the input.
+/// A pasted text's or an image's `#N` chip in the input, or the name of a
+/// design's element.
 pub(crate) fn attach_token(token: &InlineTokenContext) -> InputToken {
     let icon = match token.token().id().as_ref() {
         IMAGE_TOKEN_ID => IconName::Image,
+        ELEMENT_TOKEN_ID => IconName::SquareMousePointer,
         _ => IconName::FileText,
     };
     token_chip(token, ui::info(), icon)

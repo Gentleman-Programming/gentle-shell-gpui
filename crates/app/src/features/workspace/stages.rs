@@ -15,6 +15,7 @@ use crate::shared::floating;
 use crate::shared::language;
 use gentle_core::browser::CardLayout;
 use gentle_core::web::same_page;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Selectable};
@@ -50,6 +51,8 @@ pub(super) struct Stage {
     /// What the tray last drew for it: title and address. The page's own
     /// redraws only redraw the window when this changes.
     summary: (String, String),
+    /// Waits for the chat to send or drop the element picked in its design.
+    _picked: Option<Subscription>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -268,6 +271,10 @@ impl Workspace {
         let label = Some(language::text(cx, "workspace.browser.design_canvas"));
         match (card, canvas) {
             (Some(entity), CanvasNotice::Open { refreshed, .. }) => {
+                // What is picked in it goes to the chat that opened it last.
+                if let Some(stage) = self.stages.iter_mut().find(|s| s.panel == entity) {
+                    stage.origin = Some(origin);
+                }
                 entity.update(cx, |panel, cx| {
                     if refreshed && panel.follow_canvas(&url, cx) {
                         return;
@@ -290,6 +297,44 @@ impl Workspace {
             // Inside the app the card holds the page, or was closed on purpose.
             _ => {}
         }
+    }
+
+    /// An element picked in the design of card `id`: it waits in the message
+    /// box of the chat that opened the design, outlined in the page until it
+    /// is sent or removed.
+    fn design_element_picked(
+        &mut self,
+        id: u64,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.stages.iter().position(|stage| stage.id == id) else {
+            return;
+        };
+        let panel = self.stages[at].panel.clone();
+        let chat = self.stages[at]
+            .origin
+            .and_then(|pane| Some((pane, self.pane_agent(pane, cx)?)));
+        let Some((pane, agent)) = chat else {
+            panel.update(cx, |panel, cx| panel.clear_pick(cx));
+            let why = language::text(cx, "design.select.no_chat");
+            window.push_notification(Notification::warning(why), cx);
+            return;
+        };
+        self.reveal_pane(pane, window, cx);
+        // The click gave the keyboard to the page's own window.
+        window.activate_window();
+        agent.update(cx, |agent, cx| agent.add_element(text.clone(), window, cx));
+        self.stages[at]._picked = Some(cx.observe(&agent, move |this, agent, cx| {
+            if agent.read(cx).holds_element(&text) {
+                return;
+            }
+            panel.update(cx, |panel, cx| panel.clear_pick(cx));
+            if let Some(stage) = this.stages.iter_mut().find(|stage| stage.id == id) {
+                stage._picked = None;
+            }
+        }));
     }
 
     fn new_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,6 +402,9 @@ impl Workspace {
                             }
                         }
                         BrowserEvent::Promote => this.promote_browser(panel, window, cx),
+                        BrowserEvent::PickedElement(text) => {
+                            this.design_element_picked(id, text.clone(), window, cx)
+                        }
                         BrowserEvent::Hide => this.set_stage_shown(id, false, window, cx),
                         BrowserEvent::Close => this.remove_stage(id, window, cx),
                         BrowserEvent::ReorderDock(source) => {
@@ -409,6 +457,7 @@ impl Workspace {
             shown: false,
             origin,
             summary,
+            _picked: None,
             _subscriptions: subscriptions,
         };
         stage.set_shown(shown, cx);
@@ -3733,6 +3782,71 @@ mod tests {
         workspace.update(cx, |w, cx| w.show_design_canvas(notice, 1, window, cx));
     }
 
+    /// S4: an element picked in a design waits in the chat that opened it,
+    /// and the page lets go of it when its chip goes. With no chat left it
+    /// lets go at once.
+    #[gpui::test]
+    fn a_picked_element_goes_to_the_chat_that_opened_the_design(cx: &mut TestAppContext) {
+        use super::super::view::tests::{isolated, workspace_window};
+        use gpui_kit::{px, size};
+
+        if isolated(
+            "features::workspace::stages::tests::a_picked_element_goes_to_the_chat_that_opened_the_design",
+        ) {
+            return;
+        }
+        const ELEMENT: &str = r#"<design-element file="design/a/b.html" selector="h1"/>"#;
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1800.), px(900.)));
+        let (page, chat) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                ws.open_agent_tab(ws.root(), window, cx);
+                let chat = ws.focused_pane().unwrap();
+                let open = CanvasNotice::Open {
+                    url: CANVAS.into(),
+                    refreshed: false,
+                };
+                ws.show_design_canvas(open, chat, window, cx);
+                let page = ws.stages[0].panel.clone();
+                ws.focus_pane(page.read(cx).pane().unwrap(), window, cx);
+                (page, chat)
+            })
+        });
+        let pick = |cx: &mut gpui_kit::VisualTestContext| {
+            page.update(cx, |_, cx| {
+                cx.emit(crate::features::browser::BrowserEvent::PickedElement(
+                    ELEMENT.into(),
+                ))
+            });
+            cx.run_until_parked();
+        };
+        let cleared = |cx: &gpui_kit::VisualTestContext| {
+            page.read_with(cx, |page, cx| page.picks_cleared(cx))
+        };
+        pick(&mut cx);
+        let agent = workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.focused_pane(), Some(chat), "to write what to do");
+            ws.pane_agent(chat, cx).unwrap()
+        });
+        assert!(agent.read_with(&cx, |agent, _| agent.holds_element(ELEMENT)));
+        assert_eq!(cleared(&cx), 0, "outlined while it waits");
+        // Its chip is deleted: the space after it, then the chip.
+        agent.update(&mut cx, |agent, cx| agent.enable_test_composer(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("backspace backspace");
+        cx.run_until_parked();
+        assert!(!agent.read_with(&cx, |agent, _| agent.holds_element(ELEMENT)));
+        assert_eq!(cleared(&cx), 1);
+
+        workspace.update(&mut cx, |ws, _| ws.stages[0].origin = None);
+        pick(&mut cx);
+        assert_eq!(cleared(&cx), 2);
+        assert!(!agent.read_with(&cx, |agent, _| agent.holds_element(ELEMENT)));
+    }
+
     /// The canvas an agent opens from the tab in sight shows beside its chat,
     /// which keeps the keyboard; a refresh leaves it where the user put it.
     #[gpui::test]
@@ -3779,6 +3893,9 @@ mod tests {
                 assert!((width(pane) - 800.).abs() < 1., "the rest for the page");
                 assert!(!page.read(cx).surface().read(cx).takes_keyboard());
 
+                // Opened again from another chat, it answers to that one.
+                ws.show_design_canvas(refresh("login"), chat + 100, window, cx);
+                assert_eq!(ws.stages[0].origin, Some(chat + 100));
                 ws.show_design_canvas(refresh("login"), chat, window, cx);
                 assert_eq!(ws.stages.len(), 1);
                 assert_eq!(page.read(cx).pane(), Some(pane));
