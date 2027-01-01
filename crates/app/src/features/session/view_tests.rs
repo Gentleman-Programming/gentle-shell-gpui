@@ -655,6 +655,43 @@ fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
     assert_eq!(gathered, Some((1, 1)));
 }
 
+/// A design that shows in the app is no address to open: the command's card
+/// says where it is. Opened outside the app, it keeps its address.
+#[gpui::test]
+fn a_command_that_opens_a_design_shows_no_address_in_the_app(cx: &mut TestAppContext) {
+    use crate::features::browser::external;
+    use gentle_core::web_browsers::AgentPages;
+
+    let (view, cx) = tab(cx);
+    let message = "Design canvas: http://127.0.0.1:51234/tok/d/login/";
+    let card = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            view.capture = Some(super::builtins::Capture::new(
+                1,
+                "/gentle:design open login",
+            ));
+            let notify = pi_rpc::Incoming::Ui(UiRequest {
+                id: "n1".into(),
+                timeout: None,
+                method: UiMethod::Notify {
+                    message: message.into(),
+                    notify_type: Some("info".into()),
+                },
+            });
+            view.handle_batch([notify], window, cx);
+            view.capture.take().unwrap().notices.remove(0).1
+        })
+    };
+    assert_eq!(card(cx), "The design is open in the app.");
+    cx.update(|_, cx| external::set_test_agent_pages(AgentPages::Browser, cx));
+    assert_eq!(card(cx), message);
+    cx.update(|_, cx| {
+        external::set_test_agent_pages(AgentPages::InApp, cx);
+        external::set_test_window_on_wayland(cx);
+    });
+    assert_eq!(card(cx), message);
+}
+
 /// A tab beside the docked Agents panel, as the workspace's right sidebar
 /// shows it, with the Agents window's modal layer over both.
 struct DockHost {

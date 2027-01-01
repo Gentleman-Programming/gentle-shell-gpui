@@ -417,7 +417,17 @@ impl SessionView {
                     // An extension command's output also lands in the
                     // conversation, as one result card.
                     if let Some(capture) = &mut self.capture {
-                        capture.offer(level, &message, Instant::now());
+                        use crate::features::browser::external;
+                        // In a browser outside the app the address is of use.
+                        let inside = !external::agent_pages(cx).outside()
+                            && !external::window_on_wayland(cx);
+                        let opened = inside
+                            .then(|| language::text(cx, "design.opened"))
+                            .and_then(|opened| {
+                                crate::features::browser::opened_in_app(&message, &opened)
+                            });
+                        let said = opened.as_ref().unwrap_or(&message);
+                        capture.offer(level, said, Instant::now());
                     }
                     // Only a failure the extension cannot get past reaches
                     // the user unasked: a toast, and a row behind the bell.
