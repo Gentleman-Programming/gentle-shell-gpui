@@ -42,7 +42,8 @@ Agent/Task mechanism and the table of worker assignments above, which don't know
 - `odd-verify`: the role `gentle-ai-verify`.
 
 The rest stays as said above: when to delegate, and who does any other task. If `run_agent` isn't \
-there or fails, use the native mechanism and say so.
+there or fails, use the native mechanism and say so. One that failed may have changed files: look \
+at what it did first, and delegate only what is left.
 ";
 
 /// The plugin of Engram, beside them, when the base has it.
@@ -602,13 +603,13 @@ mod tests {
 
         let prompt = read(&out, "claude/prompt.md");
         assert!(prompt.ends_with(&format!("\n\n{DELEGATION}")), "{prompt}");
-        for name in [
-            "run_agent",
-            "gentle-ai-explore",
-            "gentle-ai-worker",
-            "gentle-ai-verify",
+        for (worker, role) in [
+            ("odd-explorer", "gentle-ai-explore"),
+            ("odd-worker", "gentle-ai-worker"),
+            ("odd-verify", "gentle-ai-verify"),
         ] {
-            assert!(DELEGATION.contains(&format!("`{name}`")), "{name}");
+            let line = format!("\n- `{worker}`: the role `{role}`.\n");
+            assert!(prompt.contains(&line), "{line}");
         }
         for path in files(&out.join("gemini")).unwrap() {
             let text = std::fs::read(&path).unwrap();
