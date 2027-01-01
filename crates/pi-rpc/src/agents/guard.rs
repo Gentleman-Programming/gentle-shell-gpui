@@ -723,7 +723,11 @@ fn split(line: &str) -> (Vec<Vec<String>>, Vec<String>) {
                 redirects = true;
                 while chars.next_if(|c| "<>&".contains(*c)).is_some() {}
             }
-            _ if ends_segment => segments.push(Vec::new()),
+            _ if ends_segment => {
+                // `<(` runs a command: it isn't the name of a file.
+                redirects = false;
+                segments.push(Vec::new());
+            }
             _ if c.is_whitespace() => {}
             '\'' => {
                 let word = word.get_or_insert_default();
@@ -858,6 +862,9 @@ fn would_block(text: &str, depth: u8) -> bool {
 
 /// Judges the simple command `words` for what can't be undone.
 fn catastrophic(words: &[String], depth: u8) -> Verdict {
+    if depth > 4 {
+        return Verdict::Ask;
+    }
     let mut words: Vec<&str> = words.iter().map(String::as_str).collect();
     // What stands before the command: reserved words, variables and wrappers.
     loop {
@@ -946,15 +953,14 @@ fn catastrophic(words: &[String], depth: u8) -> Verdict {
             return flag.map_or(Verdict::Allow, |script| shell(script, depth + 1));
         }
         "find" => {
-            let runs = args.iter().enumerate();
-            let runs = runs.filter(|(_, arg)| ["-exec", "-execdir"].contains(*arg));
-            let runs = runs.map(|(at, _)| {
-                let run = args[at + 1..].iter();
-                let run = run.take_while(|arg| ![";", "+"].contains(*arg));
+            let mut verdict = Verdict::Allow;
+            let mut left = args.iter();
+            while left.any(|arg| ["-exec", "-execdir"].contains(arg)) {
+                let run = left.by_ref().take_while(|arg| ![";", "+"].contains(*arg));
                 let run: Vec<String> = run.map(|arg| arg.to_string()).collect();
-                catastrophic(&run, depth + 1)
-            });
-            return runs.max().unwrap_or(Verdict::Allow);
+                verdict = verdict.max(catastrophic(&run, depth + 1));
+            }
+            return verdict;
         }
         _ => false,
     };
@@ -1000,6 +1006,33 @@ mod tests {
         ] {
             assert_eq!(shell(line, 0), Verdict::Allow, "{line}");
         }
+    }
+
+    #[test]
+    fn a_command_in_a_process_substitution_is_blocked() {
+        for line in [
+            "cat <(rm -rf ~)",
+            "cat <(rm -fr ~)",
+            "diff <(git clean -f) b",
+            "while read x; do :; done < <(rm -r ~)",
+            "echo > >(rm -r -f /)",
+            "tee >(rm -fr ~/) <x",
+        ] {
+            assert!(matches!(shell(line, 0), Verdict::Deny(_)), "{line}");
+        }
+        for line in ["diff <(sort a) <(sort b)", "make > >(tee log) 2>&1"] {
+            assert_eq!(shell(line, 0), Verdict::Allow, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_command_of_a_find_is_judged_in_linear_time() {
+        let twice = "find . -exec ls {} + -exec git clean -f {} ;";
+        assert!(matches!(shell(twice, 0), Verdict::Deny(_)));
+        let started = std::time::Instant::now();
+        let nested = format!("find . {}", "-exec find . ".repeat(24));
+        assert_eq!(shell(&nested, 0), Verdict::Ask);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
