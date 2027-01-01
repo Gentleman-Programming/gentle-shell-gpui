@@ -7,7 +7,7 @@ A small [external player](../../integrations.md#external-player) for the ♪ but
 ## Prerequisites
 
 - **Node.js 22 or newer**, which Gentle Shell already needs. There are no npm packages to install.
-- **mpv** and a current **yt-dlp**. The app can install both: use **Player tools** in Configuration → Music, with the built-in or the external source chosen, ([details](../../integrations.md#player-tools)).
+- **mpv** and a current **yt-dlp**. The app can install both: use **Player tools** in Configuration → Music, with the built-in or the external source chosen ([details](../../integrations.md#player-tools)).
 
 ### Where the player finds them
 

@@ -9,9 +9,10 @@
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
-use gentle_core::external_player::{Needed, builtin_args, listening_url, needed};
+use gentle_core::external_player::{Needed, builtin_args, crash_line, listening_url, needed};
 use gentle_core::player_tools::PlayerTool;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
@@ -84,6 +85,8 @@ pub(super) struct BuiltIn {
     busy: bool,
     /// The player lives while this is open.
     input: Option<ChildStdin>,
+    /// Ends a player that hasn't said where it listens yet.
+    starting: Option<mpsc::Sender<Heard>>,
 }
 
 impl Global for BuiltIn {}
@@ -185,6 +188,10 @@ pub(super) fn stop(cx: &mut App) {
     player.run += 1;
     player.busy = false;
     player.input = None;
+    if let Some(starting) = player.starting.take() {
+        // Gone already: it just came up, and dropping its input ends it.
+        let _ = starting.send(Heard::Stop);
+    }
     player.state = State::Idle;
 }
 
@@ -235,21 +242,89 @@ fn look(words: &Words) -> Result<Launch, Vec<Missing>> {
 }
 
 /// A running player.
+#[derive(Debug)]
 struct Running {
     url: String,
     input: ChildStdin,
     child: Child,
-    /// Its last line of errors.
-    error: Arc<Mutex<String>>,
+    errors: Errors,
+}
+
+/// What a player wrote to its error output.
+#[derive(Debug)]
+struct Errors {
+    /// The last lines.
+    lines: Arc<Mutex<Vec<String>>>,
+    /// Closed once it has all been read.
+    read: mpsc::Receiver<()>,
+}
+
+/// The error lines kept: a crash's header is above its stack.
+const ERROR_LINES: usize = 50;
+
+impl Errors {
+    fn read(output: Option<std::process::ChildStderr>) -> Self {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = lines.clone();
+        let (done, read) = mpsc::channel::<()>();
+        // Read to the end, so a full pipe never holds the player up.
+        std::thread::spawn(move || {
+            let _done = done;
+            for line in output
+                .map(BufReader::new)
+                .into_iter()
+                .flat_map(|e| e.lines())
+                .map_while(Result::ok)
+            {
+                eprintln!("gentle-shell-gpui: built-in player: {line}");
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.push(line);
+                let over = kept.len().saturating_sub(ERROR_LINES);
+                kept.drain(..over);
+            }
+        });
+        Self { lines, read }
+    }
+
+    /// Why it ended, if it said. Waits a moment for its last words, not for
+    /// whoever else may hold its output.
+    fn why(&self) -> Option<String> {
+        let _ = self.read.recv_timeout(Duration::from_secs(1));
+        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        crash_line(&lines.join("\n")).map(str::to_string)
+    }
+}
+
+/// How long the player has to say where it listens.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a start waits for.
+enum Heard {
+    Line(String),
+    /// Another source was chosen.
+    Stop,
+}
+
+/// Where a start hears from, and how it is told to stop.
+type Wait = (mpsc::Sender<Heard>, mpsc::Receiver<Heard>);
+
+/// Why the player isn't up.
+#[derive(Debug)]
+enum NotUp {
+    Stopped,
+    /// It said nothing in time; its error, if it gave one.
+    Late(Option<String>),
+    /// It couldn't run or ended: why.
+    Ended(String),
 }
 
 /// Blocking: run it and wait for the address it listens at.
-fn launch(launch: &Launch) -> Result<Running, String> {
+fn launch(launch: &Launch, wait: Wait) -> Result<Running, NotUp> {
     let dir = crate::shared::data_dir::app()
-        .ok_or_else(|| "no data folder".to_string())?
+        .ok_or_else(|| NotUp::Ended("no data folder".to_string()))?
         .join("player");
-    let script = unpack(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut child = pi_rpc::command(&launch.node)
+    let script = unpack(&dir).map_err(|e| NotUp::Ended(format!("{}: {e}", dir.display())))?;
+    let child = pi_rpc::command(&launch.node)
         .args(builtin_args(&script.to_string_lossy()))
         .env("PATH", pi_rpc::child_path())
         .env("MPV", &launch.mpv)
@@ -258,54 +333,73 @@ fn launch(launch: &Launch) -> Result<Running, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{}: {e}", launch.node.display()))?;
-    let error = Arc::new(Mutex::new(String::new()));
-    let kept = error.clone();
-    let errors = child.stderr.take().map(BufReader::new);
-    // Read to the end, so a full pipe never holds the player up.
-    let drain = std::thread::spawn(move || {
-        for line in errors
-            .into_iter()
-            .flat_map(|e| e.lines())
-            .map_while(Result::ok)
-        {
-            eprintln!("gentle-shell-gpui: built-in player: {line}");
-            *kept.lock().unwrap_or_else(PoisonError::into_inner) = line;
-        }
-    });
+        .map_err(|e| NotUp::Ended(format!("{}: {e}", launch.node.display())))?;
+    listen(child, wait, START_TIMEOUT)
+}
+
+/// Blocking: the address `child` prints, or why it isn't up; it is killed
+/// then.
+fn listen(mut child: Child, wait: Wait, timeout: Duration) -> Result<Running, NotUp> {
+    let errors = Errors::read(child.stderr.take());
+    let (tell, heard) = wait;
+    let output = child.stdout.take();
     // It prints nothing else.
-    let mut line = String::new();
-    if let Some(output) = child.stdout.take() {
-        let _ = BufReader::new(output).read_line(&mut line);
-    }
-    match (listening_url(&line), child.stdin.take()) {
-        (Some(url), Some(input)) => Ok(Running {
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Some(output) = output {
+            let _ = BufReader::new(output).read_line(&mut line);
+        }
+        let _ = tell.send(Heard::Line(line));
+    });
+    let heard = heard.recv_timeout(timeout);
+    if let Ok(Heard::Line(line)) = &heard
+        && let Some(url) = listening_url(line)
+        && let Some(input) = child.stdin.take()
+    {
+        return Ok(Running {
             url,
             input,
             child,
-            error,
-        }),
-        _ => {
-            let _ = child.kill();
-            let status = child.wait();
-            let _ = drain.join();
-            let said = error.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            Err(match status {
-                _ if !said.is_empty() => said,
-                Ok(status) => status.to_string(),
-                Err(e) => e.to_string(),
-            })
-        }
+            errors,
+        });
+    }
+    let _ = child.kill();
+    let status = child.wait();
+    Err(match heard {
+        Ok(Heard::Stop) => NotUp::Stopped,
+        Ok(Heard::Line(_)) => NotUp::Ended(errors.why().unwrap_or_else(|| exit_words(status))),
+        Err(_) => NotUp::Late(errors.why()),
+    })
+}
+
+fn exit_words(status: std::io::Result<std::process::ExitStatus>) -> String {
+    match status {
+        Ok(status) => status.to_string(),
+        Err(e) => e.to_string(),
     }
 }
 
 /// Look for what it needs and run it, as run `run`.
 async fn start(run: u64, install_error: Option<String>, words: Words, cx: &mut AsyncApp) {
-    let looked = cx
-        .background_executor()
-        .spawn(async move { look(&words) })
-        .await;
-    let current = |cx: &mut App| cx.default_global::<BuiltIn>().run == run;
+    let look = move || look(&words);
+    let launch = |ready: Launch, wait| launch(&ready, wait);
+    start_with(run, install_error, look, launch, cx).await
+}
+
+/// [`start`] with how it looks and launches.
+async fn start_with<L: Send + 'static>(
+    run: u64,
+    install_error: Option<String>,
+    look: impl FnOnce() -> Result<L, Vec<Missing>> + Send + 'static,
+    launch: impl FnOnce(L, Wait) -> Result<Running, NotUp> + Send + 'static,
+    cx: &mut AsyncApp,
+) {
+    let looked = cx.background_executor().spawn(async move { look() }).await;
+    // Without `default_global`: looking must not notify the observers.
+    let current = |cx: &mut App| {
+        cx.try_global::<BuiltIn>()
+            .is_some_and(|player| player.run == run)
+    };
     let ready = match looked {
         Ok(ready) => ready,
         Err(missing) => {
@@ -319,14 +413,23 @@ async fn start(run: u64, install_error: Option<String>, words: Words, cx: &mut A
             return;
         }
     };
-    cx.update(|cx| {
-        if current(cx) {
+    let (tell, heard) = mpsc::channel();
+    let stopper = tell.clone();
+    // Another source was chosen during the look: nothing runs.
+    let wanted = cx.update(|cx| {
+        let wanted = current(cx);
+        if wanted {
+            cx.global_mut::<BuiltIn>().starting = Some(stopper);
             show(State::Starting, cx);
         }
+        wanted
     });
+    if !wanted {
+        return;
+    }
     let launched = cx
         .background_executor()
-        .spawn(async move { launch(&ready) })
+        .spawn(async move { launch(ready, (tell, heard)) })
         .await;
     let (ended, exit) = async_channel::bounded(1);
     let started = cx.update(|cx| {
@@ -334,30 +437,34 @@ async fn start(run: u64, install_error: Option<String>, words: Words, cx: &mut A
         if !current(cx) {
             return false;
         }
-        cx.global_mut::<BuiltIn>().busy = false;
+        let player = cx.global_mut::<BuiltIn>();
+        player.busy = false;
+        player.starting = None;
         match launched {
             Ok(Running {
                 url,
                 input,
                 mut child,
-                error,
+                errors,
             }) => {
                 cx.global_mut::<BuiltIn>().input = Some(input);
                 show(State::Up(url), cx);
                 // A thread of its own: it waits for as long as the app runs.
                 std::thread::spawn(move || {
                     let status = child.wait();
-                    let said = error.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                    let _ = ended.send_blocking(match status {
-                        _ if !said.is_empty() => said,
-                        Ok(status) => status.to_string(),
-                        Err(e) => e.to_string(),
-                    });
+                    let why = errors.why().unwrap_or_else(|| exit_words(status));
+                    let _ = ended.send_blocking(why);
                 });
                 true
             }
-            Err(error) => {
-                show(State::Failed(error), cx);
+            Err(why) => {
+                let why = match why {
+                    NotUp::Ended(why) | NotUp::Late(Some(why)) => why,
+                    NotUp::Late(None) => language::text(cx, "music.builtin.no_answer"),
+                    // Only an abandoned run is told to stop.
+                    NotUp::Stopped => return false,
+                };
+                show(State::Failed(why), cx);
                 false
             }
         }
@@ -526,7 +633,91 @@ pub(super) fn set_state(state: State, cx: &mut App) {
 mod tests {
     use gpui_kit::TestAppContext;
 
-    use super::{BuiltIn, FILES, State, open, state, stop, unpack};
+    use std::process::{Child, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        BuiltIn, FILES, Heard, NotUp, State, listen, open, start_with, state, stop, unpack,
+    };
+
+    /// A program that runs a script in the system's shell, run as the player
+    /// is.
+    fn program(windows: &str, unix: &str) -> Child {
+        let (shell, args) = if cfg!(windows) {
+            ("powershell", vec!["-NoProfile", "-Command", windows])
+        } else {
+            ("/bin/sh", vec!["-c", unix])
+        };
+        pi_rpc::command(shell)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn silent() -> Child {
+        program("Start-Sleep 8", "exec sleep 8")
+    }
+
+    #[test]
+    fn a_silent_player_is_given_up_on() {
+        let started = Instant::now();
+        let result = listen(silent(), mpsc::channel(), Duration::from_millis(300));
+        assert!(matches!(result, Err(NotUp::Late(None))));
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_player_still_starting_is_ended_when_told_to_stop() {
+        let started = Instant::now();
+        let (tell, heard) = mpsc::channel();
+        tell.send(Heard::Stop).unwrap();
+        let result = listen(silent(), (tell, heard), Duration::from_secs(20));
+        assert!(matches!(result, Err(NotUp::Stopped)));
+        assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_player_that_ends_says_why() {
+        let child = program(
+            "[Console]::Error.WriteLine('Error: boom'); \
+             [Console]::Error.WriteLine('Node.js v22.1.0'); exit 1",
+            "echo 'Error: boom' >&2; echo 'Node.js v22.1.0' >&2; exit 1",
+        );
+        let result = listen(child, mpsc::channel(), Duration::from_secs(60));
+        assert!(
+            matches!(&result, Err(NotUp::Ended(why)) if why == "Error: boom"),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    /// A start whose source was left during the tool check launches nothing.
+    #[gpui::test]
+    fn an_abandoned_start_launches_nothing(cx: &mut TestAppContext) {
+        let launched = Arc::new(AtomicBool::new(false));
+        let flag = launched.clone();
+        cx.update(|cx| {
+            let player = cx.default_global::<BuiltIn>();
+            (player.run, player.busy) = (1, true);
+            cx.spawn(async move |cx| {
+                let launch = move |(), _| {
+                    flag.store(true, Ordering::SeqCst);
+                    Err(NotUp::Stopped)
+                };
+                start_with(1, None, || Ok(()), launch, cx).await
+            })
+            .detach();
+            stop(cx);
+        });
+        cx.run_until_parked();
+        assert!(!launched.load(Ordering::SeqCst));
+    }
 
     /// Every window's ♪ asks; one start runs.
     #[gpui::test]

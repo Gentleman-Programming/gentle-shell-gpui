@@ -51,7 +51,8 @@ impl ToolStatus {
 const PLAYER_NODE: (u64, u64, u64) = (22, 0, 0);
 
 /// Blocking: the Node the built-in player runs on: the app's own, else the
-/// one it runs Gentle Shell with.
+/// one it runs Gentle Shell with (a self-contained or gentle-ai managed
+/// install's, else the PATH's).
 pub fn node() -> Option<PathBuf> {
     apply_toolchain_path();
     let app = toolchain_dir().map(|toolchain| {
@@ -61,21 +62,41 @@ pub fn node() -> Option<PathBuf> {
             "node"
         })
     });
-    app.filter(|path| path.is_file())
-        .into_iter()
-        .chain(pi_rpc::resolve_node(&std::env::temp_dir()).ok())
+    let here = std::env::temp_dir();
+    first_node(
+        app.filter(|path| path.is_file()),
+        || {
+            let spec = pi_rpc::resolve_backend(&here).ok()?;
+            Some(spec.bundled?.node)
+        },
+        || pi_rpc::resolve_node(&here).ok(),
+        |path| output_of(path, &["--version"]),
+    )
+}
+
+/// The first Node new enough for the player: the app's own, then the one of
+/// the install the app runs Gentle Shell with, then the PATH's.
+fn first_node(
+    app: Option<PathBuf>,
+    shell_install: impl FnOnce() -> Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+    version: impl Fn(&Path) -> Option<String>,
+) -> Option<PathBuf> {
+    // Looked for only when the ones before don't do.
+    app.into_iter()
+        .chain(std::iter::once_with(shell_install).flatten())
+        .chain(std::iter::once_with(on_path).flatten())
         .find(|path| {
-            output_of(path, &["--version"])
+            version(path)
                 .and_then(|version| parse_version(&version))
                 .is_some_and(|version| version >= PLAYER_NODE)
         })
 }
 
-/// Blocking: download the app's own Node.
+/// Blocking: download the app's own Node and see that it answers, as the
+/// setup checklist does.
 pub fn install_node(log: &Log, words: &Words) -> Result<(), String> {
-    fetch::install_node(log, words)?;
-    refresh_paths();
-    Ok(())
+    super::install(super::CheckId::Node, log, words)
 }
 
 /// mpv itself: on Windows a `PATH` search finds the `mpv.com` console wrapper
@@ -344,6 +365,25 @@ mod tests {
         let other = not_the_wrapper(dir.join("mpv"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((alone, beside, other), (com, exe, dir.join("mpv")));
+    }
+
+    /// gentle-ai's managed install has its own Node, not on the PATH.
+    #[test]
+    fn the_shell_installs_node_is_used_before_downloading_another() {
+        let path = |name: &str| Some(PathBuf::from(name));
+        let version = |node: &Path| {
+            let old = node == Path::new("old");
+            Some(if old { "v20.0.0" } else { "v22.19.0" }.to_string())
+        };
+        let pick = |app, shell, on_path| first_node(app, || shell, || on_path, version);
+        assert_eq!(pick(None, path("shell"), None), path("shell"));
+        assert_eq!(pick(None, path("shell"), path("system")), path("shell"));
+        assert_eq!(pick(path("app"), path("shell"), None), path("app"));
+        assert_eq!(
+            pick(path("old"), path("old"), path("system")),
+            path("system")
+        );
+        assert_eq!(pick(None, None, path("old")), None);
     }
 
     #[test]

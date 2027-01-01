@@ -140,6 +140,26 @@ pub fn listening_url(line: &str) -> Option<String> {
     (port.parse::<u16>().ok()? != 0).then(|| url.to_string())
 }
 
+/// The line of `errors` that says why the player ended.
+pub fn crash_line(errors: &str) -> Option<&str> {
+    let said = || {
+        errors
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("Node.js v"))
+    };
+    // `Error: …`, `TypeError [CODE]: …`: Node's stack follows it.
+    let header = |line: &&str| {
+        line.split_once(':').is_some_and(|(before, _)| {
+            before
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name.ends_with("Error"))
+        })
+    };
+    said().rfind(header).or_else(|| said().next_back())
+}
+
 /// A program the built-in player can't run without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Needed {
@@ -1221,6 +1241,36 @@ mod tests {
         ] {
             assert_eq!(listening_url(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn only_a_whole_loopback_address_is_taken_from_the_player() {
+        for other in [
+            "Listening on ws://127.0.0.1:70000/ws",
+            "Listening on ws://127.0.0.1:80/ws/x",
+            "Listening on ws://127.0.0.1:80@evil.com/ws",
+            "warning Listening on ws://127.0.0.1:80/ws",
+        ] {
+            assert_eq!(listening_url(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_crash_is_said_by_its_error_not_nodes_version() {
+        let missing = "node:internal/modules/cjs/loader:1228\n  throw err;\n  ^\n\n\
+            Error: Cannot find module 'x'\n    at Module._resolve (a.js:1:1) {\n  \
+            code: 'MODULE_NOT_FOUND'\n}\n\nNode.js v22.19.0\n";
+        assert_eq!(crash_line(missing), Some("Error: Cannot find module 'x'"));
+        assert_eq!(
+            crash_line("TypeError [ERR_X]: bad\n    at f\nNode.js v22.1.0"),
+            Some("TypeError [ERR_X]: bad")
+        );
+        assert_eq!(
+            crash_line("a warning\nPort 0 is not available\n\nNode.js v22.1.0\n"),
+            Some("Port 0 is not available")
+        );
+        assert_eq!(crash_line("\nNode.js v22.1.0\n"), None);
+        assert_eq!(crash_line(""), None);
     }
 
     #[test]

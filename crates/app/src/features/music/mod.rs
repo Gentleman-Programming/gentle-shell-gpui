@@ -286,8 +286,9 @@ impl Music {
             loop {
                 // Nobody looks at a window in the background: check back
                 // without asking the player.
-                let Ok((wait, poll)) = this.update_in(cx, |this, window, _| {
+                let Ok((wait, poll)) = this.update_in(cx, |this, window, cx| {
                     if window.is_window_active() {
+                        this.follow_default(window, cx);
                         this.next_poll()
                     } else {
                         (INACTIVE_POLL, None)

@@ -22,9 +22,18 @@ pub struct Chosen(Settings);
 
 impl Global for Chosen {}
 
+/// Set while no source was ever chosen: it is then the default of where
+/// agents run now, which can change while the app runs.
+struct Unchosen;
+
+impl Global for Unchosen {}
+
+fn saved_value() -> Option<serde_json::Value> {
+    themes::store_path().and_then(|path| themes::read_key(&path, SETTINGS_KEY))
+}
+
 fn load() -> Settings {
-    let value = themes::store_path().and_then(|path| themes::read_key(&path, SETTINGS_KEY));
-    Settings::from_json(value.as_ref(), default_source())
+    Settings::from_json(saved_value().as_ref(), default_source())
 }
 
 /// The source when the user never chose one.
@@ -34,8 +43,29 @@ fn default_source() -> Source {
 }
 
 pub fn settings(cx: &App) -> Settings {
-    cx.try_global::<Chosen>()
-        .map_or_else(load, |chosen| chosen.0.clone())
+    let Some(chosen) = cx.try_global::<Chosen>() else {
+        return load();
+    };
+    let mut settings = chosen.0.clone();
+    if cx.has_global::<Unchosen>() {
+        settings.source = default_source();
+    }
+    settings
+}
+
+/// Keep the saved choice in memory.
+fn remember(cx: &mut App) {
+    if !cx.has_global::<Chosen>() {
+        let value = saved_value();
+        let value = value.as_ref();
+        // No source of its own: it reads as whatever the default is.
+        if Settings::from_json(value, Source::BuiltIn).source
+            != Settings::from_json(value, Source::GentleStream).source
+        {
+            cx.set_global(Unchosen);
+        }
+        cx.set_global(Chosen(Settings::from_json(value, default_source())));
+    }
 }
 
 /// Save the choice; every window's ♪ follows it.
@@ -52,6 +82,9 @@ pub fn set_settings(settings: Settings, cx: &mut App) {
     }
     if old.url != settings.url {
         start::unheard(cx);
+    }
+    if cx.has_global::<Unchosen>() {
+        cx.remove_global::<Unchosen>();
     }
     cx.set_global(Chosen(settings));
 }
@@ -241,11 +274,21 @@ impl Remote {
 }
 
 impl Music {
+    /// Where agents run changed the default source: follow it. gentle-stream
+    /// isn't stopped, since it ran where agents no longer do.
+    pub(super) fn follow_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_global::<Unchosen>() && settings(cx).source != self.source() {
+            self.follow_source(window, cx);
+            // Whether gentle-stream is there was looked up for the old place.
+            if self.external.is_none() {
+                self.refresh(cx);
+            }
+        }
+    }
+
     /// Connect to the external player, or drop the connection, as chosen.
     pub(super) fn follow_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !cx.has_global::<Chosen>() {
-            cx.set_global(Chosen(load()));
-        }
+        remember(cx);
         let mut settings = settings(cx);
         match settings.source {
             // Its address is the one it took; it asks for no token or command.
@@ -602,6 +645,7 @@ mod tests {
     use crate::features::setup::Fix;
     use crate::features::workspace::isolate_test_homes;
     use crate::shared::themes;
+    use gentle_core::backend::Backend;
     use gentle_core::external_player::Needed;
     use gentle_core::external_player::{Settings, Source, parse};
     use gpui_kit::{
@@ -633,6 +677,34 @@ mod tests {
                 let _ = window.draw(cx);
             });
         }
+    }
+
+    /// Without a saved choice the default follows where agents run.
+    #[gpui::test]
+    fn an_unchosen_source_follows_where_agents_run(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::an_unchosen_source_follows_where_agents_run",
+        ) {
+            return;
+        }
+        let local = Source::default_for(std::env::consts::OS, false);
+        let backend = Source::default_for(std::env::consts::OS, true);
+        cx.update(|cx| {
+            super::remember(cx);
+            assert_eq!(super::settings(cx).source, local);
+            crate::features::backend::save(&Backend::Command {
+                prefix: vec!["orb".into()],
+            })
+            .unwrap();
+            assert_eq!(super::settings(cx).source, backend);
+            // A choice made is kept.
+            let chosen = Settings {
+                source: local,
+                ..Settings::default()
+            };
+            super::set_settings(chosen, cx);
+            assert_eq!(super::settings(cx).source, local);
+        });
     }
 
     /// The built-in player without its yt-dlp: ♪ says what is missing and

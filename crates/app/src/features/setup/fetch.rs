@@ -391,9 +391,22 @@ impl Drop for Staging {
 
 // ── Node.js ────────────────────────────────────────────────────────────────
 
+/// Run one install of the app's Node: the setup checklist and ♪ both ask for
+/// it, and share its folder.
+fn one_node_install<T>(install: impl FnOnce() -> T) -> T {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    install()
+}
+
 /// The latest Node 22 LTS into `<toolchain>/node`, verified against the
 /// release's `SHASUMS256.txt`. Never touches a system Node.
 pub fn install_node(log: &Log, words: &Words) -> Result<(), String> {
+    // The next one finds what the first placed.
+    one_node_install(|| download_node(log, words))
+}
+
+fn download_node(log: &Log, words: &Words) -> Result<(), String> {
     let toolchain = toolchain_dir().ok_or_else(|| words.no_data_dir.clone())?;
     log(words.node_looking_up.clone());
     let index: Value =
@@ -1107,6 +1120,25 @@ mod tests {
         let too_old =
             json!([{"version": "v22.18.0", "lts": "Jod"}, {"version": "v22.20.0", "lts": false}]);
         assert_eq!(pick_node22(&too_old), None);
+    }
+
+    /// ♪ and the setup checklist can both ask: never two at once.
+    #[test]
+    fn one_node_install_runs_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let install = || {
+            one_node_install(|| {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                running.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(install);
+            scope.spawn(install);
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 
     #[test]

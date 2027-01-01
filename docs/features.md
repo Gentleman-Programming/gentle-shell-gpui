@@ -881,7 +881,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 <br>
 
-Configuration → Music → **Source** chooses what ♪ drives: **Built-in player**, **gentle-stream** or **External player**. Until you choose, it is the built-in player on Windows (where gentle-stream can't run) and gentle-stream on macOS and Linux, and on Windows when agents run in a backend such as WSL, where gentle-stream runs. A choice you made is kept. The built-in player is on every system.
+Configuration → Music → **Source** chooses what ♪ drives: **Built-in player**, **gentle-stream** or **External player**. Until you choose, it is the built-in player on Windows (where gentle-stream can't run) and gentle-stream on macOS and Linux, and on Windows when agents run in a backend such as WSL, where gentle-stream runs. Changing where agents run changes that default right away. A choice you made is kept. The built-in player is on every system.
 
 It plays music from YouTube with the same controls and search as an [external player](#music---songs-from-youtube-or-endless-music-composed-live) (below). It starts the first time you open ♪, runs only on this computer, and stops when you quit the app or choose another source. It keeps no queue between runs. When a program can't be installed for you (mpv on Linux, or without winget or Homebrew), ♪ shows the command to copy or the page that explains it, and **Check again**.
 
