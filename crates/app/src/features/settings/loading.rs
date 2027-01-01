@@ -258,6 +258,9 @@ impl SettingsView {
     /// reload runs them again). The page the dialog opens on counts too.
     pub(super) fn page_opened(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         let generation = self.load.phases.generation;
+        if page == SettingsPage::UpdatesTools {
+            self.check_native_updates(cx);
+        }
         match self.load.phases.open(page) {
             Some(Check::Claude) => self.start_claude(generation, cx),
             Some(Check::Updates) => self.start_updates(generation, cx),
