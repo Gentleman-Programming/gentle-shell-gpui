@@ -33,7 +33,7 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{content_language, file_icon, human_size, mermaid};
+use super::{content_language, file_icon, human_size, mermaid, notebook};
 use crate::features::git::{self, Folder};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
@@ -98,6 +98,8 @@ pub struct FileView {
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
     focus: FocusHandle,
+    /// Tabs keep the pane's handle across mode changes; forward it to the visible body.
+    mode_focus: Option<Subscription>,
     /// The header's width in the last frame, for fitting its facts.
     header_width: Rc<Cell<f32>>,
     /// How a diff shows its two sides (Unified until the header's toggle or
@@ -196,7 +198,6 @@ struct Markdown {
     measured_at: Rc<Cell<Option<Pixels>>>,
     _debounce: Task<()>,
     _scroll: Subscription,
-    _focus: Subscription,
 }
 
 /// The editable buffer against the file on disk.
@@ -212,6 +213,7 @@ struct Editing {
     /// Briefly set after a save lands, for the header's "Saved".
     just_saved: bool,
     banner: Option<Banner>,
+    notebook: Option<notebook::Preview>,
     _changes: Subscription,
     _poll: Task<()>,
     _flash: Task<()>,
@@ -248,6 +250,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -288,6 +291,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -366,8 +370,11 @@ impl FileView {
 
     /// Content replaced the notice while the pane had focus: give it to
     /// what takes keys now (the editor or the diff).
-    fn refocus(&self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if focused {
+    fn refocus(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if focused && self.is_notebook() {
+            // An already-focused pane won't receive another focus event.
+            self.focus_body(window, cx);
+        } else if focused {
             let handle = self.focus_handle(cx);
             window.focus(&handle, cx);
         }
@@ -460,12 +467,22 @@ impl FileView {
                     saving: false,
                     just_saved: false,
                     banner: None,
-                    _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.refresh_dirty(cx);
-                            this.schedule_preview(cx);
-                        }
-                    }),
+                    notebook: None,
+                    _changes: cx.subscribe_in(
+                        &editor,
+                        window,
+                        |this, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let edit = this.edit.as_mut();
+                                if edit.is_some_and(|edit| edit.notebook.take().is_some()) {
+                                    let focused = this.focus.contains_focused(window, cx);
+                                    this.refocus(focused, window, cx);
+                                }
+                                this.refresh_dirty(cx);
+                                this.schedule_preview(cx);
+                            }
+                        },
+                    ),
                     _poll: Self::watch(path.clone(), asked, window, cx),
                     _flash: Task::ready(()),
                 });
@@ -493,9 +510,6 @@ impl FileView {
             measured_at: Rc::default(),
             _debounce: Task::ready(()),
             _scroll: cx.observe(&editor, |this, _, cx| this.mirror_scroll(cx)),
-            _focus: cx.on_focus(&self.focus, window, |this, window, cx| {
-                this.focus_body(window, cx)
-            }),
             diagram_blocks,
             // The renderer installed (or failed): draw, or say why.
             _renderer: cx.observe_global::<mermaid::RendererState>(|this, cx| {
@@ -503,6 +517,8 @@ impl FileView {
                 cx.notify();
             }),
         });
+        self.mode_focus = (self.markdown.is_some() || self.is_notebook())
+            .then(|| cx.on_focus(&self.focus, window, Self::focus_body));
         self.body = Body::Code(editor);
         self.draw_diagrams(drawing, cx);
     }
@@ -597,6 +613,7 @@ impl FileView {
             edit: None,
             markdown: None,
             focus: cx.focus_handle(),
+            mode_focus: None,
             header_width: Rc::default(),
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
@@ -671,6 +688,9 @@ impl FileView {
 
     /// Put the cursor at the start of `line` (1-based), scrolled into view.
     pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notebook().is_some() {
+            self.toggle_notebook(window, cx);
+        }
         if let Body::Code(editor) = &self.body {
             let row = line.saturating_sub(1);
             editor.update(cx, |state, cx| {
@@ -817,6 +837,9 @@ impl FileView {
                     Outside::Reload => {
                         replace_buffer(editor, text, window, cx);
                         edit.saved = editor.read(cx).text().clone();
+                        if edit.notebook.take().is_some() {
+                            self.refocus(self.focus.contains_focused(window, cx), window, cx);
+                        }
                     }
                     Outside::Conflict => edit.banner = Some(Banner::Conflict(text)),
                 }
@@ -996,6 +1019,9 @@ impl FileView {
         };
         replace_buffer(editor, text, window, cx);
         edit.saved = editor.read(cx).text().clone();
+        if edit.notebook.take().is_some() {
+            self.focus_body(window, cx);
+        }
         self.refresh_dirty(cx);
         self.schedule_preview(cx);
     }
@@ -1089,11 +1115,36 @@ impl FileView {
         cx.notify();
     }
 
+    fn is_notebook(&self) -> bool {
+        self.edit.is_some()
+            && self
+                .path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"))
+    }
+
+    fn notebook(&self) -> Option<&notebook::Preview> {
+        self.edit.as_ref()?.notebook.as_ref()
+    }
+
+    fn toggle_notebook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Body::Code(editor), Some(edit)) = (&self.body, &mut self.edit) else {
+            return;
+        };
+        if edit.notebook.take().is_none() {
+            edit.notebook = Some(notebook::snapshot(editor.read(cx).text()));
+        }
+        self.focus_body(window, cx);
+        cx.notify();
+    }
+
     /// Focus what takes keys in the current mode: the editor, or the pane
     /// itself while only the preview shows, so ⌘S still reaches it.
     fn focus_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.body, self.markdown.as_ref()) {
-            (Body::Code(editor), Some(md)) if md.mode != MdMode::Preview => {
+            (Body::Code(editor), md)
+                if md.is_none_or(|md| md.mode != MdMode::Preview) && self.notebook().is_none() =>
+            {
                 editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
             _ => self.focus.focus(window, cx),
@@ -1252,7 +1303,9 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
+        let notebook = self.is_notebook();
         let action_count = 3
+            + usize::from(notebook)
             + usize::from(edit.is_some())
             + usize::from(has_mode)
             + usize::from(diff_mode.is_some());
@@ -1444,6 +1497,23 @@ impl FileView {
             });
 
         let actions = ui::header_actions()
+            .when(notebook, |d| {
+                let (icon, label) = if self.notebook().is_some() {
+                    (IconName::Pencil, "files.notebook.edit")
+                } else {
+                    (IconName::BookOpen, "files.notebook.preview")
+                };
+                d.child(
+                    ActionButton::new("file-view-notebook")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(icon))
+                        .tooltip(language::text(cx, label))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_notebook(window, cx)),
+                        ),
+                )
+            })
             .when_some(mode, |d, mode| {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
@@ -1691,7 +1761,7 @@ impl Focusable for FileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.body {
             // The pane itself, so the mode decides where focus lands.
-            Body::Code(_) if self.markdown.is_some() => self.focus.clone(),
+            Body::Code(_) if self.mode_focus.is_some() => self.focus.clone(),
             Body::Code(editor) => editor.focus_handle(cx),
             Body::Diff(state) => state.focus_handle(cx),
             _ => self.focus.clone(),
@@ -1719,13 +1789,14 @@ impl Render for FileView {
                         .text_size(ui::code_rems(12.5))
                         .size_full()
                 };
-                match self.markdown.as_ref() {
-                    Some(md) if md.mode == MdMode::Preview => {
+                match (self.notebook(), self.markdown.as_ref()) {
+                    (Some(preview), _) => notebook::render(preview, cx).into_any_element(),
+                    (_, Some(md)) if md.mode == MdMode::Preview => {
                         Self::render_preview(md, &pane, cx).into_any_element()
                     }
                     // Editor left, preview right on an inset tint, kept off
                     // the pane's edges.
-                    Some(md) if md.mode == MdMode::Split => h_flex()
+                    (_, Some(md)) if md.mode == MdMode::Split => h_flex()
                         .size_full()
                         .gap_2()
                         .child(div().flex_1().min_w_0().h_full().child(code()))
@@ -3253,6 +3324,95 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(stamps(repo.path()), repo_before, "the machine's, unsaved");
         let _ = fs::remove_dir_all(&there);
         let _ = fs::remove_dir_all(repo.path());
+    }
+
+    #[gpui::test]
+    fn notebook_follows_the_editor_not_disk(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Focusable as _, VisualTestContext};
+
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("notebook");
+        let path = dir.join("sample.ipynb");
+        let empty = r#"{"nbformat":4,"cells":[]}"#;
+        let draft = r#"{"nbformat":4,"cells":[{"cell_type":"code","source":"x"}]}"#;
+        fs::write(&path, empty).unwrap();
+        let file = path.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| super::FileView::open(file, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        // PaneItem keeps the handle it got when the file opened.
+        let tab = view.read_with(cx, |view, cx| view.focus_handle(cx));
+        let reactivate = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(window.focused(cx).is_none());
+                tab.focus(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        assert_eq!(text(&view, cx).as_deref(), Some(empty));
+        let editor = view.read_with(cx, |view, _| match &view.body {
+            super::Body::Code(editor) => editor.clone(),
+            _ => unreachable!(),
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_notebook(window, cx));
+        });
+        cx.run_until_parked();
+        reactivate(cx);
+        cx.update(|window, cx| {
+            assert!(view.read(cx).focus.is_focused(window));
+            assert!(!editor.focus_handle(cx).is_focused(window));
+            super::replace_buffer(&editor, draft.into(), window, cx);
+            editor.update(cx, |_, cx| cx.emit(super::InputEvent::Change));
+        });
+        cx.update(|window, cx| {
+            assert!(
+                editor.focus_handle(cx).is_focused(window),
+                "the editor takes keys once a change closes the preview"
+            );
+            view.update(cx, |view, cx| {
+                assert!(view.notebook().is_none());
+                view.toggle_notebook(window, cx);
+                assert_eq!(view.notebook().unwrap().as_ref().unwrap()[0].source, "x");
+                assert!(view.has_unsaved());
+                assert_eq!(fs::read_to_string(&path).unwrap(), empty);
+                view.go_to_line(1, window, cx);
+                assert!(view.notebook().is_none());
+                assert!(editor.focus_handle(cx).contains_focused(window, cx));
+                view.toggle_notebook(window, cx);
+                let disk = format!("{empty}\n");
+                fs::write(&path, &disk).unwrap();
+                view.on_disk_change(
+                    super::stamp_of(&path),
+                    Some(Ok((disk.clone(), disk.len() as u64))),
+                    window,
+                    cx,
+                );
+                assert!(view.notebook().is_some(), "conflict keeps the draft");
+                view.reload_from_disk(window, cx);
+                assert!(view.notebook().is_none());
+                assert_eq!(editor.read(cx).text().to_string(), disk);
+                assert!(!view.has_unsaved());
+                view.toggle_notebook(window, cx);
+                fs::write(&path, empty).unwrap();
+                view.on_disk_change(
+                    super::stamp_of(&path),
+                    Some(Ok((empty.into(), empty.len() as u64))),
+                    window,
+                    cx,
+                );
+                assert!(view.notebook().is_none());
+            });
+        });
+        assert_eq!(text(&view, cx).as_deref(), Some(empty));
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        reactivate(cx);
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A file here opens as before: read from this computer's disk,

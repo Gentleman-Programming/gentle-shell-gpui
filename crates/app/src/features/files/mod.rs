@@ -5,6 +5,7 @@
 mod changes;
 mod listing;
 mod mermaid;
+mod notebook;
 mod ops;
 mod refs;
 mod tree;
