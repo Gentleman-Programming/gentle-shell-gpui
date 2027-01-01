@@ -95,6 +95,13 @@ impl Home {
         self.redraw();
     }
 
+    fn dismiss_close_notice(&mut self) {
+        // The two-line tab-close notification can cover the mic button.
+        self.cx.update(|window, cx| window.clear_notifications(cx));
+        self.cx.executor().advance_clock(Duration::from_secs(1));
+        self.redraw();
+    }
+
     fn composer(&self, n: usize) -> String {
         self.agents[n].read_with(&self.cx, |agent, cx| {
             agent.composer().read(cx).value().to_string()
@@ -220,6 +227,7 @@ fn native_composer_needs_consent_and_releases_voice_on_close(cx: &mut TestAppCon
     });
     home.takes_voice(ONE, "voice_cancel");
     home.back_home();
+    home.dismiss_close_notice();
     home.records(ONE, 5);
     home.whole(ONE, 6, "here");
     assert_eq!(home.message(), "here");
@@ -278,6 +286,73 @@ fn native_stop_and_send_receive_the_final_after_idle(cx: &mut TestAppContext) {
                 assert!(home.sent(TWO, 0).is_empty());
             }
         }
+    }
+}
+
+#[gpui::test]
+fn an_idle_status_read_does_not_end_a_native_decode(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine ");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "hello");
+    home.click("send");
+    // The decode overtakes the stop reply and its reconciliation read.
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.refuses_voice(ONE, "voice_stop", "internal", status(true, false, false));
+    assert_eq!(home.composer(TWO), "mine hello");
+    assert!(home.sent(TWO, 0).is_empty());
+    home.whole(ONE, 6, "hello there");
+    assert_eq!(home.sent(TWO, 1), [json!("mine hello there")]);
+    assert_eq!(home.composer(ONE), "");
+    assert!(home.sent(ONE, 0).is_empty());
+}
+
+#[gpui::test]
+fn center_send_waits_for_the_final_across_idle(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.target("command-center-target-1");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "ship");
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(5, status(true, false, true)));
+    home.voice_tells(ONE, told(6, status(true, false, false)));
+    home.keys("enter");
+    assert!(home.sent(TWO, 0).is_empty());
+    assert_eq!(home.message(), "ship");
+    home.whole(ONE, 7, "ship it");
+    assert_eq!(home.sent(TWO, 1), [json!("ship it")]);
+    assert!(home.message().is_empty());
+    assert!(home.sent(ONE, 0).is_empty());
+}
+
+#[gpui::test]
+fn a_native_composer_cannot_borrow_a_pending_decode(cx: &mut TestAppContext) {
+    for center in [false, true] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        if !center {
+            home.at_tab(11);
+        }
+        home.records(ONE, 3);
+        home.click("voice-button");
+        home.takes_voice(ONE, "voice_stop");
+        home.voice_tells(ONE, told(4, status(true, false, true)));
+        home.voice_tells(ONE, told(5, status(true, false, false)));
+        home.native(Agent::Antigravity);
+        home.keys("ctrl-shift-space");
+        assert_eq!(home.asked_voice(ONE), None);
+        home.whole(ONE, 6, "original");
+        assert_eq!(home.composer(TWO), "");
+        assert_eq!(home.composer(ONE), if center { "" } else { "original" });
+        home.records(ONE, 7);
+        home.whole(ONE, 8, "next");
+        assert_eq!(home.composer(TWO), "next");
+        home.back_home();
+        assert_eq!(home.message(), if center { "original" } else { "" });
     }
 }
 
@@ -588,10 +663,7 @@ fn the_dictation_ends_with_the_one_that_listens(cx: &mut TestAppContext) {
                 "it goes on listening: {told:?}"
             );
             home.back_home();
-            // What says that the tab closed comes down, in real time, over the
-            // button when it takes two lines.
-            home.cx.update(|window, cx| window.clear_notifications(cx));
-            home.cx.executor().advance_clock(Duration::from_secs(1));
+            home.dismiss_close_notice();
         } else {
             home.keys("enter");
             home.feed(ONE, [Incoming::Exited(Some(1))]);

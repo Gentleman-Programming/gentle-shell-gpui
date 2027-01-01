@@ -480,8 +480,6 @@ impl Voice {
                 if checking || self.reconciling_start() {
                     self.start_check = None;
                 }
-                // An explicit status read reconciles a missed event.
-                self.awaiting_decode = status.transcribing;
                 let applied = self.apply_snapshot(status, None, None, None);
                 // Even a fresh idle answer can mean the mic is still opening.
                 // Keep Esc and block duplicate starts until we have confirmation.
@@ -563,6 +561,14 @@ impl Voice {
                 }
             },
         };
+        // A stop acknowledgement alone doesn't promise a result. Once a
+        // decode is announced, neither an idle event nor an idle status
+        // read rules out a one-shot transcript still on its way.
+        if transcript.is_some() || error.is_some() || status.recording {
+            self.awaiting_decode = false;
+        } else if status.transcribing {
+            self.awaiting_decode = true;
+        }
         let snapshot = VoiceSnapshot {
             installed: status.installed,
             installing: status.installing,
@@ -622,16 +628,6 @@ impl Voice {
             Ok(update) => {
                 self.seeded = true;
                 self.unavailable = false;
-                // A stop acknowledgement alone doesn't promise a result.
-                // Keep the destination only for a server-confirmed decode.
-                if update.transcript.is_some()
-                    || update.status.error.is_some()
-                    || update.status.recording
-                {
-                    self.awaiting_decode = false;
-                } else if update.status.transcribing {
-                    self.awaiting_decode = true;
-                }
                 self.apply_snapshot(
                     update.status,
                     update.transcript,

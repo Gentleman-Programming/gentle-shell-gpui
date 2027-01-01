@@ -80,13 +80,19 @@ pub(crate) enum VoiceOffer {
 ///
 /// [`SessionEvent::Dictated`]: super::SessionEvent::Dictated
 impl SessionView {
-    /// A native composer owns its loan until an uncertain start settles
-    /// or the announced decode delivers its result, even across idle.
+    /// A decode belongs to its original field even across idle. A native
+    /// composer also keeps its loan while a start is being reconciled.
+    fn voice_reserved(&self) -> bool {
+        let voice = self.desktop.voice();
+        voice.awaiting_decode()
+            || matches!(
+                self.voice_lent,
+                Some(Borrower::Composer(_) | Borrower::Closed)
+            ) && voice.reconciling_start()
+    }
+
     pub(super) fn reconciling_loan(&self) -> bool {
-        matches!(
-            self.voice_lent,
-            Some(Borrower::Composer(_) | Borrower::Closed)
-        ) && (self.desktop.voice().reconciling_start() || self.desktop.voice().awaiting_decode())
+        self.voice_lent.is_some() && self.voice_reserved()
     }
 
     /// Whether its voice can be lent now: asking starts and wakes nothing.
@@ -96,7 +102,7 @@ impl SessionView {
         if !up || !self.asks_on_its_own() || !voice.available() {
             VoiceOffer::No
         } else if voice.machine().phase() != VoicePhase::Idle
-            || self.reconciling_loan()
+            || self.voice_reserved()
             || voice.confirming()
             || voice.machine().installing()
         {
@@ -109,7 +115,7 @@ impl SessionView {
     /// The mic toggle, pressed outside: as [`Self::toggle_voice`], for the
     /// one who asks.
     pub(crate) fn lend_voice(&mut self, to: Borrower, cx: &mut Context<Self>) {
-        if !self.reconciling_loan() {
+        if !self.voice_reserved() {
             self.voice_goes(Some(to));
             self.press_voice(cx);
         }
@@ -124,9 +130,16 @@ impl SessionView {
         self.voice_lent == Some(by) && (busy || voice.confirming() || self.reconciling_loan())
     }
 
-    /// What its microphone is at.
+    /// A borrower is still waiting for text when the microphone goes idle
+    /// before the final decode. In particular, Send must not submit a partial.
     pub(crate) fn voice_phase(&self) -> VoicePhase {
-        self.desktop.voice().machine().phase()
+        let voice = self.desktop.voice();
+        match voice.machine().phase() {
+            VoicePhase::Idle if self.voice_lent.is_some() && voice.awaiting_decode() => {
+                VoicePhase::Transcribing
+            }
+            phase => phase,
+        }
     }
 
     /// Whether it asks, for who borrows its voice, to install the model.
