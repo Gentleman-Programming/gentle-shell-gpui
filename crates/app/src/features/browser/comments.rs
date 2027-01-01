@@ -251,8 +251,15 @@ impl BrowserPanel {
         h_flex()
             .flex_none()
             .flex_wrap()
+            .items_center()
             .px_2()
             .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "design.comments.mode")),
+            )
             .child(ui::segmented(
                 "design-comment-mode",
                 language::text(cx, "design.comments.mode"),
