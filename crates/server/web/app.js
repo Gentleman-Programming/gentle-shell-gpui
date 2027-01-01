@@ -5793,18 +5793,22 @@ export function conversation(machineId, sessionId) {
   }
 
   async function refreshAgent() {
-    try {
-      const st = (await command({ type: 'get_state' }))?.data;
-      if (st) {
-        bar.model = st.model || bar.model;
-        bar.thinking = st.thinkingLevel || bar.thinking;
-      }
-    } catch { /* the snapshot's state stands */ }
-    try {
-      const stats = (await command({ type: 'get_session_stats' }))?.data;
-      bar.stats = stats || null;
-      bar.percent = stats?.contextUsage?.percent ?? bar.percent;
-    } catch { /* no stats */ }
+    const read = (type, keep) => command({ type }).then((answer) => {
+      keep(answer?.data);
+      drawBar();
+    }, () => {});
+    await Promise.all([
+      read('get_state', (st) => {
+        if (st) {
+          bar.model = st.model || bar.model;
+          bar.thinking = st.thinkingLevel || bar.thinking;
+        }
+      }),
+      read('get_session_stats', (stats) => {
+        bar.stats = stats || null;
+        bar.percent = stats?.contextUsage?.percent ?? bar.percent;
+      }),
+    ]);
     drawBar();
   }
 
@@ -5819,16 +5823,17 @@ export function conversation(machineId, sessionId) {
       return;
     }
     desktopBusy = true;
-    const read = (method, params) => ask(method, params).catch(() => undefined);
-    const agents = await read('list_subagents');
-    if (agents !== undefined) bar.agents = Array.isArray(agents?.agents) ? agents.agents : [];
-    const jobs = await read('list_jobs');
-    if (jobs !== undefined) bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
-    const changes = await read('get_changes');
-    if (changes !== undefined) bar.changes = changes || { files: [], roots: [] };
-    const permissions = await read('get_permission_mode');
-    if (permissions !== undefined) bar.mode = permissions?.mode || null;
-    await readProfile(); // it draws the bar
+    const read = (method, keep) => ask(method).then((data) => {
+      keep(data);
+      drawBar();
+    }, () => {});
+    await Promise.all([
+      read('list_subagents', (agents) => { bar.agents = Array.isArray(agents?.agents) ? agents.agents : []; }),
+      read('list_jobs', (jobs) => { bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : []; }),
+      read('get_changes', (changes) => { bar.changes = changes || { files: [], roots: [] }; }),
+      read('get_permission_mode', (permissions) => { bar.mode = permissions?.mode || null; }),
+      readProfile(),
+    ]);
     desktopBusy = false;
     if (!desktopAgain) return;
     desktopAgain = false;
