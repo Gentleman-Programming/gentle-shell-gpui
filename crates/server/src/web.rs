@@ -7,7 +7,8 @@
 //! is served only under `/<prefix>` ([`prefix`]); anything else is 404.
 //!
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
-//!   `/icon.svg`: the client, built into the server (`crates/server/web`).
+//!   `/icon.svg`: the client, built into the server (`crates/server/web`),
+//!   gzipped and with an `ETag` (304 on `If-None-Match`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change, with what the
 //!   Command center draws ([`crate::hub::center`]).
@@ -955,15 +956,19 @@ fn decode(text: &str) -> Option<String> {
 fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: &AtomicBool) {
     let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
     let deadline = Instant::now() + READ_DEADLINE;
-    let failed = |stream: &mut TcpStream, (status, why): (u16, String)| {
-        let _ = reply(stream, status, &json!({"error": why}));
+    let failed = |stream: &mut TcpStream, gzip: bool, (status, why): (u16, String)| {
+        let _ = reply(stream, status, &json!({"error": why}), gzip);
     };
     let (mut request, rest) = match read_head(&mut stream, deadline) {
         Ok(read) => read,
-        Err(error) => return failed(&mut stream, error),
+        Err(error) => return failed(&mut stream, false, error),
     };
     let Some(path) = under(&request.path, &auth.prefix).map(str::to_string) else {
-        return failed(&mut stream, (404, "not found".into()));
+        return failed(
+            &mut stream,
+            accepts_gzip(&request),
+            (404, "not found".into()),
+        );
     };
     let path = path.as_str();
     // Let in from the head, before its body is read.
@@ -984,11 +989,11 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     });
     if let Err(why) = admitted {
         eprintln!("phone access: refused {} {path}: {why}", request.method);
-        return failed(&mut stream, (403, why));
+        return failed(&mut stream, accepts_gzip(&request), (403, why));
     }
     if request.method == "POST" && !is_json(&request) {
         let why = "a request body must be application/json".to_string();
-        return failed(&mut stream, (415, why));
+        return failed(&mut stream, accepts_gzip(&request), (415, why));
     }
     // Only a message to the agent, which may carry images, may be large.
     let (limit, deadline) = match (request.method.as_str(), path) {
@@ -997,13 +1002,13 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     };
     match read_body(&mut stream, deadline, &request, rest, limit) {
         Ok(body) => request.body = body,
-        Err(error) => return failed(&mut stream, error),
+        Err(error) => return failed(&mut stream, accepts_gzip(&request), error),
     }
     // Phone access may have been switched off, or serve others, while the
     // body arrived.
     if request.method == "POST" && stop.load(Ordering::SeqCst) {
         let why = "phone access stopped or changed since this request was let in".to_string();
-        return failed(&mut stream, (403, why));
+        return failed(&mut stream, accepts_gzip(&request), (403, why));
     }
     // `/<prefix>` alone: the client's relative URLs need the trailing slash.
     if request.path.len() == auth.prefix.len() + 1 {
@@ -1081,18 +1086,20 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", path) => {
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
                 Some(("/", kind, bytes)) => {
-                    send(&mut stream, 200, kind, localized_index(bytes), false)
+                    static_reply(&mut stream, &request, kind, localized_index(bytes))
                 }
                 Some(("/scenes.js", kind, bytes)) => {
-                    send(&mut stream, 200, kind, crate::scene::script(bytes), false)
+                    static_reply(&mut stream, &request, kind, crate::scene::script(bytes))
                 }
-                Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
+                Some((_, kind, bytes)) => static_reply(&mut stream, &request, kind, bytes),
                 None => send(
                     &mut stream,
                     404,
                     "text/plain; charset=utf-8",
                     b"not found",
                     false,
+                    false,
+                    None,
                 ),
             };
             return;
@@ -1100,8 +1107,13 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         _ => Err((405, "that method is not served there".into())),
     };
     let _ = match answered {
-        Ok(body) => reply(&mut stream, 200, &body),
-        Err((status, why)) => reply(&mut stream, status, &json!({"error": why})),
+        Ok(body) => reply(&mut stream, 200, &body, accepts_gzip(&request)),
+        Err((status, why)) => reply(
+            &mut stream,
+            status,
+            &json!({"error": why}),
+            accepts_gzip(&request),
+        ),
     };
 }
 
@@ -1625,6 +1637,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             &mut stream,
             400,
             &json!({"error": "machine and session are needed"}),
+            accepts_gzip(request),
         );
         return;
     };
@@ -1733,14 +1746,79 @@ fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Answer with `body` as JSON, never cached.
-fn reply(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+fn reply(stream: &mut TcpStream, status: u16, body: &Value, gzip: bool) -> std::io::Result<()> {
     send(
         stream,
         status,
         "application/json",
         body.to_string().as_bytes(),
         true,
+        gzip,
+        None,
     )
+}
+
+/// Whether the client's `Accept-Encoding` takes gzip.
+fn accepts_gzip(request: &Request) -> bool {
+    request
+        .header_values("accept-encoding")
+        .join(",")
+        .split(',')
+        .any(|part| {
+            let mut fields = part.split(';');
+            fields
+                .next()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("gzip"))
+                && !fields.any(|field| {
+                    field
+                        .trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.trim().parse::<f32>().ok())
+                        == Some(0.0)
+                })
+        })
+}
+
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body).expect("writing to a Vec");
+    encoder.finish().expect("compressing to a Vec")
+}
+
+/// A static file: its `ETag`, 304 when the client already has it, else its
+/// bytes, compressed when the client accepts it.
+fn static_reply(
+    stream: &mut TcpStream,
+    request: &Request,
+    kind: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let etag = format!("W/\"{:x}-{:x}\"", body.len(), hash(body));
+    let unchanged = request.header("if-none-match").is_some_and(|header| {
+        let bare = etag.trim_start_matches("W/");
+        header.split(',').any(|candidate| {
+            let candidate = candidate.trim();
+            candidate == "*" || candidate.trim_start_matches("W/") == bare
+        })
+    });
+    if unchanged {
+        return send(stream, 304, kind, b"", false, false, Some(&etag));
+    }
+    send(
+        stream,
+        200,
+        kind,
+        body,
+        false,
+        accepts_gzip(request),
+        Some(&etag),
+    )
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn send(
@@ -1749,9 +1827,12 @@ fn send(
     kind: &str,
     body: &[u8],
     no_store: bool,
+    gzip: bool,
+    etag: Option<&str>,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -1772,9 +1853,19 @@ fn send(
     } else {
         ""
     };
+    let compressed = gzip.then(|| gzipped(body));
+    let body = compressed.as_deref().unwrap_or(body);
+    let encoding = if compressed.is_some() {
+        "Content-Encoding: gzip\r\n"
+    } else {
+        ""
+    };
+    let etag = etag
+        .map(|tag| format!("ETag: {tag}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{cache}\
-         X-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{encoding}{cache}{etag}\
+         Vary: Accept-Encoding\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -2722,5 +2813,158 @@ mod tests {
                 "{method} {params}"
             );
         }
+    }
+
+    fn phone(dir: &Path) -> (Arc<Hub>, Running, u16) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let proxy = WebProxy::default();
+        let start = NEXT.fetch_add(1, Ordering::SeqCst) * 1000;
+        let (port, bound) = (0..1000)
+            .map(|step| 30_000 + ((std::process::id() as usize + start + step) % 2_000) as u16)
+            .find_map(|port| bind(port, dir, &proxy).ok().map(|bound| (port, bound)))
+            .expect("a free port");
+        let hub = Hub::start(crate::paths::Paths::in_dir(dir), "test".into(), &[]);
+        let auth = Arc::new(Auth {
+            local: true,
+            proxy: proxy.clone(),
+            prefix: "secret".into(),
+            machine: Mutex::default(),
+            push: None,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicUsize::new(0));
+        let threads = bound
+            .listeners
+            .into_iter()
+            .map(|listener| {
+                let (hub, auth, stop, open) =
+                    (hub.clone(), auth.clone(), stop.clone(), open.clone());
+                std::thread::spawn(move || accept(&listener, &hub, &auth, &stop, &open))
+            })
+            .collect();
+        let running = Running {
+            port,
+            prefix: "secret".into(),
+            proxy,
+            threads,
+            stop,
+        };
+        (hub, running, port)
+    }
+
+    fn ask_web(port: u16, path: &str, headers: &[(&str, &str)]) -> (String, Vec<u8>) {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut head = format!("GET /secret{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        client.write_all(head.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let at = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8(response[..at].to_vec()).unwrap(),
+            response[at + 4..].to_vec(),
+        )
+    }
+
+    fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(": ")?;
+            key.eq_ignore_ascii_case(name).then_some(value.trim())
+        })
+    }
+
+    fn gunzip(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(body)
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_static_file_carries_an_etag_and_answers_304_when_it_matches() {
+        let dir = scratch("etag");
+        let (hub, running, port) = phone(&dir);
+        let (head, body) = ask_web(port, "/app.js", &[]);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, FILES[1].2);
+        let etag = header_value(&head, "ETag").expect("an ETag");
+        let (head, body) = ask_web(port, "/app.js", &[("If-None-Match", etag)]);
+        assert!(head.starts_with("HTTP/1.1 304 Not Modified"), "{head}");
+        assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+        let (head, body) = ask_web(port, "/app.js", &[("If-None-Match", "\"other\"")]);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, FILES[1].2);
+        let (head, _) = ask_web(port, "/", &[]);
+        let etag = header_value(&head, "ETag").expect("an ETag on the index");
+        let (head, body) = ask_web(port, "/", &[("If-None-Match", etag)]);
+        assert!(head.starts_with("HTTP/1.1 304 Not Modified"), "{head}");
+        assert!(body.is_empty());
+        running.stop();
+        hub.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzip_is_used_only_when_the_client_accepts_it() {
+        let dir = scratch("gzip");
+        let (hub, running, port) = phone(&dir);
+        let (head, body) = ask_web(port, "/app.js", &[("Accept-Encoding", "gzip")]);
+        assert_eq!(
+            header_value(&head, "Content-Encoding"),
+            Some("gzip"),
+            "{head}"
+        );
+        assert_eq!(gunzip(&body), FILES[1].2);
+        let (head, body) = ask_web(port, "/app.js", &[]);
+        assert_eq!(header_value(&head, "Content-Encoding"), None, "{head}");
+        assert_eq!(body, FILES[1].2);
+        let (head, body) = ask_web(port, "/app.js", &[("Accept-Encoding", "gzip;q=0")]);
+        assert_eq!(header_value(&head, "Content-Encoding"), None, "{head}");
+        assert_eq!(body, FILES[1].2);
+        let (plain_head, plain) = ask_web(port, "/api/machine-themes", &[]);
+        assert_eq!(
+            header_value(&plain_head, "Content-Encoding"),
+            None,
+            "{plain_head}"
+        );
+        let (head, body) = ask_web(
+            port,
+            "/api/machine-themes",
+            &[("Accept-Encoding", "br, gzip")],
+        );
+        assert_eq!(
+            header_value(&head, "Content-Encoding"),
+            Some("gzip"),
+            "{head}"
+        );
+        assert_eq!(gunzip(&body), plain);
+        running.stop();
+        hub.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_event_stream_is_never_compressed() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        open_stream(&mut server).unwrap();
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let head = String::from_utf8_lossy(&response).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"),
+            "{head}"
+        );
+        assert!(!head.to_lowercase().contains("content-encoding"), "{head}");
+        assert!(head.contains("event: alive\ndata: {}\n\n"), "{head}");
     }
 }
