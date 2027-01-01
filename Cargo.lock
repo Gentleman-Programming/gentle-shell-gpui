@@ -2612,6 +2612,7 @@ dependencies = [
  "dirs 7.0.0",
  "dunce",
  "embed-resource",
+ "flate2",
  "gentle-core",
  "httparse",
  "libc",

@@ -36,6 +36,8 @@ httparse = "1.10"
 # through pi-rpc and the app.
 base64 = "0.22"
 ureq = { version = "3", features = ["platform-verifier"] }
+# Gzip for static files and JSON answers (`web.rs`). Already in Cargo.lock.
+flate2 = "1"
 
 # Windows version info (`build.rs`); already in Cargo.lock through the app.
 [target.'cfg(windows)'.build-dependencies]
