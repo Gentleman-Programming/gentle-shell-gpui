@@ -22,6 +22,11 @@ impl ShellIdle {
         imp::Probe::new(pty, program).map(Self)
     }
 
+    /// The shell's process.
+    pub fn pid(&self) -> u32 {
+        self.0.pid
+    }
+
     /// Whether the shell waits at its prompt with nothing in the foreground.
     /// A few system calls: cheap enough for each Ctrl+C.
     pub fn idle(&self) -> bool {
@@ -48,7 +53,7 @@ mod imp {
     pub struct Probe {
         /// A duplicate of the PTY's master side, owned here.
         master: File,
-        pid: u32,
+        pub(super) pid: u32,
         name: OsString,
     }
 
@@ -91,7 +96,7 @@ mod imp {
     };
 
     pub struct Probe {
-        pid: u32,
+        pub(super) pid: u32,
     }
 
     impl Probe {

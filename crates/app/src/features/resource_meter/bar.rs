@@ -4,15 +4,18 @@ use std::cell::Cell;
 
 use gentle_core::resource_meter::{self as model, Fit, Level, Need, Setting, fit};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{Icon, Selectable, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ResourceMeter, get, sampler};
+use super::detail::Detail;
+use super::{ResourceMeter, Whose, get, sampler, set_open};
 use crate::features::workspace::Workspace;
 use crate::shared::{language, ui};
 
-/// The meter's padding at each side, an icon, the gap to its figure, the one
-/// between both figures and the title bar's between its buttons (px at
+/// The button's padding at each side, an icon, the gap to its figure, the
+/// one between both figures and the title bar's between its buttons (px at
 /// 100 %).
 const PAD: f32 = 9.;
 const ICON: f32 = 15.;
@@ -24,6 +27,9 @@ const BAR_GAP: f32 = 4.;
 const AROUND: f32 = 12. + 8.;
 /// The most the layout's rounding can change what is measured (px at 100 %).
 const ROUNDING: f32 = 2.;
+/// The detail's width, less in a narrower window (px at 100 %).
+const DETAIL_WIDTH: f32 = 400.;
+const DETAIL_MARGIN: f32 = 24.;
 
 /// What of the title bar is measured as it is laid out.
 #[derive(Clone, Copy)]
@@ -117,13 +123,21 @@ pub(crate) fn title_meter(
     } else {
         Fit::Hidden
     };
-    if room.drawn.replace(fits) != fits {
+    let changed = room.drawn.replace(fits) != fits;
+    if state.workspace.entity_id() != workspace.entity_id() {
+        let workspace = workspace.downgrade();
+        meter.update(cx, |meter, _| meter.workspace = workspace);
+    }
+    if changed {
         // Something to measure for, or nobody looking at the bar any more.
         let meter = meter.clone();
         cx.defer(move |cx| meter.update(cx, |meter, cx| meter.follow(cx)));
     }
     if fits == Fit::Hidden {
         room.meter.set(px(0.));
+        if meter.read(cx).open {
+            window.defer(cx, |window, cx| set_open(false, window, cx));
+        }
         return None;
     }
     let bar = meter.read(cx).bar.clone().unwrap_or_else(|| {
@@ -277,27 +291,16 @@ pub(super) struct Figures {
 }
 
 impl Figures {
+    /// What the bar shows.
     pub fn new(meter: &ResourceMeter, cx: &App) -> Self {
         let setting = meter.setting;
         let waiting = || Shown {
             text: "–".into(),
             level: Level::Normal,
         };
-        let now = meter.now.as_ref();
-        let cpu = now.filter(|now| setting.cpu && now.cpu_known).map(|now| {
-            let share = now.reading.cpu;
-            Shown {
-                text: model::percent(share, &language::text(cx, "meter.percent")),
-                level: Level::of(share),
-            }
-        });
-        let memory = now.filter(|_| setting.memory).map(|now| {
-            let memory = now.reading.memory;
-            Shown {
-                text: model::memory(memory, &language::text(cx, "meter.decimal")),
-                level: Level::of(model::share(memory, now.computer.memory)),
-            }
-        });
+        let Self { cpu, memory, .. } = Self::whole(meter, cx);
+        let figure = |on: bool, shown: &Option<Shown>| shown.clone().filter(|_| on);
+        let (cpu, memory) = (figure(setting.cpu, &cpu), figure(setting.memory, &memory));
         let key = match (&cpu, &memory) {
             (Some(_), Some(_)) => "meter.says.both",
             (Some(_), None) => "meter.says.cpu",
@@ -316,6 +319,24 @@ impl Figures {
             cpu: setting.cpu.then(|| cpu.unwrap_or_else(waiting)),
             memory: setting.memory.then(|| memory.unwrap_or_else(waiting)),
             says,
+        }
+    }
+
+    /// Both as last measured, whichever the bar shows.
+    pub fn whole(meter: &ResourceMeter, cx: &App) -> Self {
+        let now = meter.now.as_ref();
+        let cpu = now.and_then(|now| now.cpu).map(|share| Shown {
+            text: model::percent(share, &language::text(cx, "meter.percent")),
+            level: Level::of(share),
+        });
+        let memory = now.map(|now| Shown {
+            text: model::memory(now.memory, &language::text(cx, "meter.decimal")),
+            level: Level::of(model::share(now.memory, now.computer.memory)),
+        });
+        Self {
+            cpu,
+            memory,
+            says: String::new(),
         }
     }
 }
@@ -338,15 +359,18 @@ pub(super) fn tone(level: Level) -> Option<Hsla> {
     }
 }
 
-/// The figures: a view of its own, so a new reading draws only them.
+/// The button with the figures, and the detail under it: a view of its own,
+/// so a new reading draws only them.
 pub(super) struct Bar {
     meter: Entity<ResourceMeter>,
+    detail: Entity<Detail>,
     _follow: [Subscription; 2],
 }
 
 impl Bar {
     fn new(meter: &Entity<ResourceMeter>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            detail: cx.new(|cx| Detail::new(meter, cx)),
             _follow: [
                 cx.observe(meter, |_, _, cx| cx.notify()),
                 cx.observe_window_visibility(window, |bar, visibility, _, cx| {
@@ -364,30 +388,102 @@ impl Bar {
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let meter = self.meter.read(cx);
+        let (open, full) = (meter.open, meter.room.drawn() == Fit::Full);
         let widths = Widths::new(window);
-        let full = meter.room.drawn() == Fit::Full;
-        let place = |width: Pixels| full.then_some(width);
-        let Figures { cpu, memory, says } = Figures::new(meter, cx);
-        let meter = self.meter.clone();
-        // Only to be read: a press does nothing.
-        h_flex()
-            .id("resource-meter")
-            .role(Role::Label)
+        let trigger = Trigger {
+            meter: self.meter.clone(),
+            figures: Figures::new(meter, cx),
+            widths: full.then_some((widths.cpu, widths.memory)),
+            open,
+        };
+        let detail = self.detail.clone();
+        let width = f32::from(window.viewport_size().width) / scale(window) - DETAIL_MARGIN;
+        div()
+            // Clicks here are not title-bar drags.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Popover::new("resource-meter")
+                    .anchor(Anchor::TopRight)
+                    .trigger(trigger)
+                    .open(open)
+                    .on_open_change(|open, window, cx| set_open(*open, window, cx))
+                    .w(rems(width.min(DETAIL_WIDTH) / 16.))
+                    .appearance(false)
+                    .content(move |_, _, cx| {
+                        let popover = cx.entity().downgrade();
+                        detail.update(cx, |detail, _| detail.popover = Some(popover));
+                        ui::island(cx).w_full().child(ui::popover_in(
+                            ElementId::Name("resource-meter-in".into()),
+                            div()
+                                .debug_selector(|| "resource-meter-detail".into())
+                                .p(rems(14. / 16.))
+                                .child(detail.clone()),
+                        ))
+                    }),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+struct Trigger {
+    meter: Entity<ResourceMeter>,
+    figures: Figures,
+    /// How wide each figure's place is; without them only the icons show.
+    widths: Option<(Pixels, Pixels)>,
+    open: bool,
+}
+
+impl Selectable for Trigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for Trigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let Figures { cpu, memory, says } = self.figures;
+        let (meter, widths) = (self.meter, self.widths);
+        div()
+            .id("resource-meter-button")
+            .role(Role::Button)
             .aria_label(says)
+            .aria_expanded(self.open)
             .debug_selector(|| "resource-meter".into())
+            // The popover opens on mouse down; listening for the click lets
+            // a screen reader press it.
+            .on_click(|_, _, _| {})
+            .flex()
+            .items_center()
             .h(rems(28. / 16.))
             .px(rems(PAD / 16.))
             .gap(rems(BETWEEN / 16.))
-            .tooltip(move |window, cx| {
-                let meter = meter.clone();
-                ui::live_tooltip(move |_, cx| tooltip_text(&meter, cx)).build(window, cx)
+            .rounded(rems(8. / 16.))
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(self.open, |d| d.bg(ui::surface_hover()))
+            // The open detail sits right under it.
+            .when(!self.open, |d| {
+                d.tooltip(move |window, cx| {
+                    let meter = meter.clone();
+                    ui::live_tooltip(move |_, cx| tooltip_text(&meter, cx)).build(window, cx)
+                })
             })
-            .children(
-                cpu.map(|cpu| figure("resource-meter-cpu", IconName::Cpu, cpu, place(widths.cpu))),
-            )
+            .children(cpu.map(|cpu| {
+                figure(
+                    "resource-meter-cpu",
+                    IconName::Cpu,
+                    cpu,
+                    widths.map(|w| w.0),
+                )
+            }))
             .children(memory.map(|memory| {
                 let icon = IconName::MemoryStick;
-                figure("resource-meter-memory", icon, memory, place(widths.memory))
+                figure("resource-meter-memory", icon, memory, widths.map(|w| w.1))
             }))
             .test_support()
     }
@@ -429,4 +525,18 @@ fn figure(
                 .text_color(tone.unwrap_or_else(ui::fg))
                 .child(shown.text)
         }))
+}
+
+impl Whose {
+    /// How a row names it, and what goes beside it in a quieter color.
+    pub(super) fn names(&self, cx: &App) -> (String, String) {
+        let text = |key| language::text(cx, key);
+        match self {
+            Self::Place(place) => (place.title.clone(), place.about.join(" · ")),
+            Self::Agents => (text("meter.agents"), text("meter.agents.what")),
+            Self::App => (text("meter.app"), text("meter.app.what")),
+            Self::Server => (text("meter.server"), text("meter.server.what")),
+            Self::Left => (text("meter.left"), text("meter.left.what")),
+        }
+    }
 }

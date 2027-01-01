@@ -63,6 +63,7 @@ mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
+mod measured;
 mod menu;
 #[cfg(test)]
 mod other_agents_tests;

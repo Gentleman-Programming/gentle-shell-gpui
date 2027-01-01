@@ -876,7 +876,7 @@ impl Workspace {
 
     /// Close the open screen, unless an install running in it keeps it
     /// until it ends.
-    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let busy = match &self.overlay {
             None => return,
             Some((Overlay::Onboarding(view), _)) => view.read(cx).busy(),

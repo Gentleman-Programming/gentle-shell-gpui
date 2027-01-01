@@ -92,6 +92,8 @@ pub enum PaletteAction {
     ToggleSidebar,
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,
+    /// Turn the title bar's CPU and memory on or off.
+    ShowResourceMeter(bool),
     /// Show or hide the vertical tab sidebar.
     ToggleTabsSidebar,
     /// Move through the tab sidebar from the keyboard.

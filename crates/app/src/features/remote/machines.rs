@@ -2507,8 +2507,8 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 session: session.to_string(),
                 title,
             };
-            // Where the person asked for it: the window in front.
-            if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+            // Where the person asked for it: the window with the tabs.
+            if let Some(window) = crate::shared::ui::main_window(cx) {
                 let _ = window.update(cx, |_, window, cx| {
                     window.dispatch_action(Box::new(super::OpenSession(at)), cx)
                 });
@@ -2526,7 +2526,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                 .as_ref()
                 .map(|why| format!("{} couldn't start a session: {why}", machine.saved.name));
             if let Some(why) = said
-                && let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied())
+                && let Some(window) = crate::shared::ui::main_window(cx)
             {
                 let _ = window.update(cx, |_, window, cx| {
                     window.push_notification(Notification::warning(why), cx)

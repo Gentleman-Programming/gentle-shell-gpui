@@ -143,11 +143,11 @@ mod tests {
             Some(json!({"show": false, "cpu": true, "memory": true}))
         );
         assert!(cx.debug_bounds("resource-meter").is_none());
-        assert!(!cx.update(|_, cx| measuring(cx)));
+        assert_eq!(cx.update(|_, cx| measuring(cx)), None);
         press("resource-meter-show", &mut cx);
         assert_eq!(saved(), Some(both));
         press("resource-meter-show", &mut cx);
         assert!(cx.debug_bounds("resource-meter").is_none());
-        assert!(!cx.update(|_, cx| measuring(cx)));
+        assert_eq!(cx.update(|_, cx| measuring(cx)), None);
     }
 }

@@ -314,6 +314,10 @@ impl Workspace {
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
+            PaletteAction::ShowResourceMeter(show) => {
+                use crate::features::resource_meter;
+                resource_meter::set(resource_meter::setting(cx).turned(show), cx);
+            }
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),

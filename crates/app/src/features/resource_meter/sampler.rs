@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gentle_core::diagnostics::Process;
-use gentle_core::resource_meter::{
-    Asked, Key, Reading, Roots, core_percent, key, ours, read, unasked,
-};
+use gentle_core::resource_meter::{Key, Known, Meter, Reading, Roots, Said, core_percent, key};
 
 use crate::features::diagnostics::processes::{self, Launch, ProcessTable};
 use crate::platform::instance;
@@ -38,12 +36,15 @@ const APP: &str = "gentle-shell-gpui";
 /// Linux keeps this much of a process's name.
 const SHORT_NAME: usize = 15;
 /// What tells whose a process without a parent is ([`started`]).
-const STARTED: [&str; 4] = [
+const STARTED: [&str; 6] = [
     instance::STARTED_BY_ENV,
     instance::AGENT_ENV,
     data_dir::OVERRIDE,
     // Any whole environment has it.
     if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+    // Gentle Shell gives it to what its agents run, but not to a `!command`.
+    "PI_SESSION_FILE",
+    instance::TERMINAL_ENV,
 ];
 /// How long, in seconds, a process that can't be read is asked again: one
 /// that is starting may have nothing to read yet.
@@ -67,6 +68,7 @@ pub(super) struct Sample {
 /// Measures one time after another; it is dropped while nobody looks.
 pub(super) struct Sampler {
     system: Source,
+    meter: Meter,
     /// It measured once.
     before: bool,
 }
@@ -88,6 +90,7 @@ impl Sampler {
     pub fn new(system: Source) -> Self {
         Self {
             system,
+            meter: Meter::default(),
             before: false,
         }
     }
@@ -97,28 +100,31 @@ impl Sampler {
         self.before = false;
     }
 
-    /// Measure now.
-    pub fn sample(&mut self) -> Sample {
-        let (reading, computer) = match &mut self.system {
+    /// Measure now. `known` are the conversations and terminals the app can
+    /// name; `unnamed`, that the server doesn't say which its agents are.
+    pub fn sample(&mut self, known: Vec<Known>, unnamed: bool) -> Sample {
+        let (app, server, table, computer) = match &mut self.system {
             Source::Computer(local) => {
                 let table = local.processes();
-                let roots = Roots {
-                    app: std::process::id(),
-                    server: local.server(&table),
-                };
-                let computer = local.computer();
-                let ours = local.ours(&table, roots);
-                (read(&table, ours, computer.cores), computer)
+                let server = local.server(&table);
+                (std::process::id(), server, table, local.computer())
             }
             #[cfg(test)]
-            Source::Told(told) => {
-                let (app, server, table, computer) = told.read();
-                let ours = ours(&table, Roots { app, server }, &Asked::new());
-                (read(&table, &ours, computer.cores), computer)
-            }
+            Source::Told(told) => told.read(),
         };
+        let roots = Roots {
+            app,
+            server,
+            known,
+            unnamed,
+        };
+        match &self.system {
+            Source::Computer(local) => local.ask(&table, &roots, &mut self.meter),
+            #[cfg(test)]
+            Source::Told(told) => self.meter.asked = told.asked(),
+        }
         Sample {
-            reading,
+            reading: self.meter.read(&table, &roots, computer.cores),
             cpu_known: std::mem::replace(&mut self.before, true),
             computer,
         }
@@ -138,10 +144,6 @@ pub(super) struct Local {
     /// What this app gives those it starts to tell them by; none in most
     /// tests, where nobody is asked.
     mark: Option<Mark>,
-    /// What the processes without a parent said.
-    asked: Asked,
-    /// This app's, by the last reading.
-    ours: HashSet<Key>,
     computer: Option<Computer>,
 }
 
@@ -169,8 +171,6 @@ impl Default for Local {
                 record,
                 data: std::env::var_os(data_dir::OVERRIDE).filter(|dir| !dir.is_empty()),
             }),
-            asked: Asked::new(),
-            ours: HashSet::new(),
             computer: None,
         }
     }
@@ -229,58 +229,58 @@ impl Local {
         first_ours(&mut self.servers, &found, is_ours)
     }
 
-    /// Which of `table` are this app's. Those that lost their parent are
-    /// asked, once each.
-    fn ours(&mut self, table: &[Process], roots: Roots) -> &HashSet<Key> {
+    /// Asks those of `table` that lost their parent who started them, once
+    /// each, for `meter` to read it.
+    fn ask(&self, table: &[Process], roots: &Roots, meter: &mut Meter) {
+        let Some(mark) = &self.mark else {
+            return;
+        };
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |now| now.as_secs());
         let alive: HashSet<Key> = table.iter().map(key).collect();
-        self.asked.retain(|process, said| {
-            alive.contains(process) && (said.is_some() || process.1 + STARTING < now)
+        meter.asked.retain(|process, said| {
+            alive.contains(process) && (*said != Said::Unknown || process.1 + STARTING < now)
         });
-        if let Some(mark) = &self.mark {
-            // Another copy of the app, opened by one of this one's agents.
-            let copies = (table.iter())
-                .filter(|process| process.pid != roots.app && runs(&process.name, APP))
-                .map(|process| (key(process), Some(false)));
-            self.asked.extend(copies);
-            loop {
-                let ask = unasked(table, roots, &self.asked);
-                if ask.is_empty() {
-                    break;
-                }
-                let pids: Vec<u32> = ask.iter().map(|(pid, _)| *pid).collect();
-                let mut launches = processes::launches(&pids, STARTED);
-                for process in ask {
-                    let its = launches.remove(&process.0);
-                    // One that can't tell may have been seen under the app.
-                    let seen = self.ours.contains(&process).then_some(true);
-                    let said = its.and_then(|its| started(its, mark)).or(seen);
-                    self.asked.insert(process, said);
-                }
+        // Another copy of the app, opened by one of this one's agents.
+        let copies = (table.iter())
+            .filter(|process| process.pid != roots.app && runs(&process.name, APP))
+            .map(|process| (key(process), Said::Theirs));
+        meter.asked.extend(copies);
+        loop {
+            let ask = meter.unasked(table, roots);
+            if ask.is_empty() {
+                break;
+            }
+            let pids: Vec<u32> = ask.iter().map(|(pid, _)| *pid).collect();
+            let mut launches = processes::launches(&pids, STARTED);
+            for process in ask {
+                let its = launches.remove(&process.0);
+                let said = its.map_or(Said::Unknown, |its| started(its, mark));
+                meter.asked.insert(process, said);
             }
         }
-        self.ours = ours(table, roots, &self.asked);
-        &self.ours
     }
 }
 
-/// Whether `its` environment says that this app's agents or terminals
-/// started it, `mark` being what they give; `None` when it can't tell.
-fn started(its: Launch<4>, mark: &Mark) -> Option<bool> {
+/// What `its` environment says of who started it, `mark` being what this
+/// app's agents and terminals give.
+fn started(its: Launch<6>, mark: &Mark) -> Said {
     // One whose user can't be read isn't this one's.
     if its.this_users != Some(true) {
-        return Some(false);
+        return Said::Theirs;
     }
     let given = |value: Option<OsString>| value.filter(|value| !value.is_empty());
-    let [started_by, agents, data, home] = its.values.map(given);
+    let [started_by, agents, data, home, session, terminal] = its.values.map(given);
     match started_by.or(agents) {
         // Another copy an agent of this one opened has its folder besides.
-        Some(record) => Some(mark.record == Path::new(&record) && data == mark.data),
+        Some(record) if mark.record == Path::new(&record) && data == mark.data => {
+            let marks = [session, terminal].into_iter().flatten();
+            Said::Ours(marks.filter_map(|mark| mark.into_string().ok()).collect())
+        }
         // Git Bash gives its own programs a handful of variables, and macOS
         // tells nobody those of the system's programs.
-        None if home.is_none() => None,
-        None => Some(false),
+        None if home.is_none() => Said::Unknown,
+        _ => Said::Theirs,
     }
 }
 
@@ -351,6 +351,8 @@ fn state(said: [Option<OsString>; 4], os: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use gentle_core::resource_meter::Owner;
+
     use super::*;
 
     #[test]
@@ -438,7 +440,7 @@ mod tests {
         };
         let (app, copy) = (mark(None), mark(Some("/copy")));
         let (ours, theirs) = ("/data/instance.json", "/copy/instance.json");
-        let says = |values: [&str; 4], mark: &Mark| {
+        let all = |values: [&str; 6], mark: &Mark| {
             let its = Launch {
                 this_users: Some(true),
                 arguments: Vec::new(),
@@ -446,30 +448,39 @@ mod tests {
             };
             started(its, mark)
         };
+        // Without a mark of who, in this app.
+        let says = |[by, agents, data, home]: [&str; 4], mark: &Mark| {
+            all([by, agents, data, home, "", ""], mark)
+        };
+        let nobodys = Said::Ours(Vec::new());
         // An agent's, a terminal's, and those of an agent whose server is
         // from before it said so.
-        assert_eq!(says([ours, ours, "", "/me"], &app), Some(true));
-        assert_eq!(says([ours, "", "", "/me"], &app), Some(true));
-        assert_eq!(says(["", ours, "", "/me"], &app), Some(true));
+        assert_eq!(says([ours, ours, "", "/me"], &app), nobodys);
+        assert_eq!(says([ours, "", "", "/me"], &app), nobodys);
+        assert_eq!(says(["", ours, "", "/me"], &app), nobodys);
         // Another copy's, its terminal's when an agent of this one opened
         // it, and that copy itself.
-        assert_eq!(says([theirs, theirs, "/copy", "/me"], &app), Some(false));
-        assert_eq!(says([theirs, ours, "", "/me"], &app), Some(false));
-        assert_eq!(says([ours, ours, "/copy", "/me"], &app), Some(false));
+        assert_eq!(says([theirs, theirs, "/copy", "/me"], &app), Said::Theirs);
+        assert_eq!(says([theirs, ours, "", "/me"], &app), Said::Theirs);
+        assert_eq!(says([ours, ours, "/copy", "/me"], &app), Said::Theirs);
         // Somebody else's, and one that was given only a few variables, as
         // Git Bash does with its own programs.
-        assert_eq!(says(["", "", "", "/me"], &app), Some(false));
-        assert_eq!(says([""; 4], &app), None);
+        assert_eq!(says(["", "", "", "/me"], &app), Said::Theirs);
+        assert_eq!(says([""; 4], &app), Said::Unknown);
         let mut copys = mark(Some("/copy"));
         copys.record = theirs.into();
-        assert_eq!(says([theirs, ours, "/copy", "/me"], &copys), Some(true));
-        assert_eq!(says([ours, ours, "", "/me"], &copy), Some(false));
+        assert_eq!(says([theirs, ours, "/copy", "/me"], &copys), nobodys);
+        assert_eq!(says([ours, ours, "", "/me"], &copy), Said::Theirs);
         let others = Launch {
             this_users: Some(false),
             arguments: Vec::new(),
-            values: [const { None }; 4],
+            values: [const { None }; 6],
         };
-        assert_eq!(started(others, &app), Some(false));
+        assert_eq!(started(others, &app), Said::Theirs);
+        // The conversation, then the terminal, that started it.
+        let marks = |marks: [&str; 2]| Said::Ours(marks.map(str::to_owned).into());
+        let both = all([ours, "", "", "/me", "/talk.jsonl", "7-1"], &app);
+        assert_eq!(both, marks(["/talk.jsonl", "7-1"]));
     }
 
     /// Whose the processes of the next test are, and what the first of them
@@ -503,7 +514,8 @@ mod tests {
     }
 
     /// The real system: a process whose parent ended, as a script leaves
-    /// one, is this app's by what it was given, and nobody else's.
+    /// one, is this app's by what it was given, of the terminal it names,
+    /// and nobody else's.
     #[test]
     fn a_process_left_by_its_parent_is_found() {
         use std::io::{BufRead as _, BufReader};
@@ -513,6 +525,7 @@ mod tests {
         let record = dir.0.join("instance.json");
         let mut first = as_role("first")
             .env(instance::STARTED_BY_ENV, &record)
+            .env(instance::TERMINAL_ENV, "the terminal")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -536,7 +549,11 @@ mod tests {
         };
         let roots = Roots {
             app: std::process::id(),
-            server: None,
+            known: vec![Known {
+                pid: None,
+                mark: Some("the terminal".into()),
+            }],
+            ..Roots::default()
         };
         let mut local = Local {
             mark: mark(record),
@@ -545,22 +562,27 @@ mod tests {
         let table = local.processes();
         let its = table.iter().find(|process| process.pid == left);
         let its = its.expect("it goes on").clone();
-        let counted = local.ours(&table, roots).contains(&key(&its));
-        // Asked once: the next reading has it.
-        let asked = local.asked.len();
-        let again = local.ours(&table, roots).contains(&key(&its));
-        let known = local.asked.len();
-        let mut copy = Local {
-            mark: mark(dir.0.join("copy")),
-            ..Local::default()
+        let its_row = |local: &Local, meter: &mut Meter| {
+            local.ask(&table, &roots, meter);
+            let reading = meter.read(&table, &roots, 1);
+            let mut rows = reading.rows.into_iter();
+            rows.find(|row| row.owner == Owner::Known(0))
         };
-        let copys = copy.ours(&table, roots).contains(&key(&its));
+        let mut meter = Meter::default();
+        let counted = its_row(&local, &mut meter);
+        // Asked once: the next reading has it.
+        let asked = meter.asked.len();
+        let again = its_row(&local, &mut meter);
+        let known = meter.asked.len();
+        local.mark = mark(dir.0.join("copy"));
+        let copys = its_row(&local, &mut Meter::default());
         drop(input);
 
         assert_ne!(its.parent, Some(roots.app));
-        assert!(counted && again, "{its:?}");
+        assert_eq!(counted.expect("its terminal's").memory, its.rss);
+        assert!(again.is_some());
         assert!(asked > 0 && known == asked);
-        assert!(!copys, "another copy's");
+        assert!(copys.is_none(), "another copy's");
     }
 
     /// The real system: this process and a child of it, with what both hold,
@@ -578,19 +600,17 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let mut local = Local::default();
-        let table = local.processes();
+        let mut sampler = Sampler::new(Source::default());
+        let known = Known {
+            pid: Some(child.id()),
+            mark: None,
+        };
+        let first = sampler.sample(vec![known.clone()], false);
+        let second = sampler.sample(vec![known], false);
         let _ = child.kill();
         let _ = child.wait();
-
-        let own = std::process::id();
-        let find = |pid| table.iter().find(|process| process.pid == pid);
-        let (app, below) = (find(own).unwrap(), find(child.id()).unwrap());
-        assert_eq!(below.parent, Some(own));
-        assert!(app.rss > 1 << 20, "{app:?}");
-        assert!(below.rss > 0 && below.rss < app.rss, "{below:?}");
-        let computer = local.computer();
-        assert!(computer.cores > 0 && computer.memory > 1 << 30);
+        assert!(!first.cpu_known && second.cpu_known);
+        assert!(first.computer.cores > 0 && first.computer.memory > 1 << 30);
         // The computer's, never fewer than this process may use.
         let mut full = ProcessTable::new();
         full.refresh();
@@ -598,15 +618,17 @@ mod tests {
         assert!(full.cores().is_none_or(|cores| cores >= allowed));
         // macOS doesn't count them there, and allows them all.
         assert!(full.cores().is_some() || cfg!(target_os = "macos"));
-        let roots = Roots {
-            app: own,
-            server: None,
-        };
-        let all = read(&table, local.ours(&table, roots), computer.cores);
-        assert!(all.memory >= app.rss + below.rss);
+        let row = |owner| second.reading.rows.iter().find(|row| row.owner == owner);
+        let own = row(Owner::App).expect("this process");
+        let named = row(Owner::Known(0)).expect("its child");
+        assert!(own.memory > 1 << 20, "{own:?}");
+        assert!(named.memory > 0 && named.memory < own.memory, "{named:?}");
+        // All of them can add up to more than there is, with some of it kept
+        // on the disk.
+        assert!(second.reading.memory >= own.memory + named.memory);
 
         // Windows doesn't write that name the same everywhere.
-        let launch = processes::launch(own, ["PATH"]).unwrap();
+        let launch = processes::launch(std::process::id(), ["PATH"]).unwrap();
         assert!(launch.this_users == Some(true) && !launch.arguments.is_empty());
         assert!(launch.values[0].is_some() || cfg!(windows));
         // Process 1 is the system's: another user's.
@@ -616,5 +638,46 @@ mod tests {
             let first = processes::launch(1, ["PATH"]);
             assert!(first.is_none_or(|first| first.this_users != Some(true)));
         }
+    }
+
+    /// The real system: between two readings, a process that works counts for
+    /// about the CPU time the system says it used in its whole life.
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::zombie_processes, reason = "`wait4` waits for it")]
+    fn the_cpu_of_a_process_that_works_is_what_it_used() {
+        // It ends by itself, should the test end before.
+        let mut child = pi_rpc::command("/bin/sh")
+            .args(["-c", "ulimit -t 20; while :; do :; done"])
+            .spawn()
+            .unwrap();
+        let born = Instant::now();
+        let mut sampler = Sampler::new(Source::default());
+        let mut read = || {
+            let pid = Some(child.id());
+            sampler.sample(vec![Known { pid, mark: None }], false)
+        };
+        read();
+        std::thread::sleep(Duration::from_secs(2));
+        let second = read();
+        let life = born.elapsed();
+        let _ = child.kill();
+        let mut status = 0;
+        let mut used = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: a child of this test nobody has waited for; it fills both in.
+        let used = unsafe {
+            libc::wait4(child.id() as i32, &mut status, 0, used.as_mut_ptr());
+            used.assume_init()
+        };
+        let seconds = |time: libc::timeval| time.tv_sec as f32 + time.tv_usec as f32 / 1e6;
+        let used = seconds(used.ru_utime) + seconds(used.ru_stime);
+        let expected = used / life.as_secs_f32() * 100.;
+
+        let mut rows = second.reading.rows.iter();
+        let its = rows.find(|row| row.owner == Owner::Known(0));
+        let its = its.expect("its row").cpu * second.computer.cores as f32;
+        assert!(expected > 0.);
+        // Of one core; a busy computer doesn't give it the same all along.
+        assert!((its - expected).abs() < 30., "{its}, used {expected}");
     }
 }
