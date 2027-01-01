@@ -307,6 +307,36 @@ fn a_reading_draws_the_meter_only_when_its_figures_change(cx: &mut TestAppContex
     assert_eq!((meter.get(), whole.get()), (1, 0));
 }
 
+/// Open, the tooltip says what the bar says as it changes, and nothing is
+/// measured more often for it.
+#[gpui_kit::test]
+fn the_open_tooltip_follows_the_bar(cx: &mut TestAppContext) {
+    let told = Told::default();
+    told.say(app_alone(9., 1400 * MB));
+    let (_, mut cx) = window(&told, None, 1400., 1., cx);
+    turn(on(), &mut cx);
+    wait(2, &mut cx);
+    let tooltip = |cx: &mut VisualTestContext| {
+        let says = cx.update(|_, cx| says(cx));
+        let selector: &'static str = format!("resource-meter-tooltip: {says}").leak();
+        (cx.debug_bounds(selector).is_some(), says)
+    };
+    assert!(!tooltip(&mut cx).0, "nobody asked for it");
+    let meter = cx.debug_bounds("resource-meter").unwrap().center();
+    cx.simulate_mouse_move(meter, None, Modifiers::none());
+    wait(2, &mut cx);
+    let (open, before) = tooltip(&mut cx);
+    assert!(open, "no tooltip with {before:?}");
+
+    let reads = told.reads();
+    told.say(app_alone(4., 2200 * MB));
+    wait(10, &mut cx);
+    let (follows, now) = tooltip(&mut cx);
+    assert_ne!(now, before);
+    assert!(follows, "the bar says {now:?}, the tooltip doesn't");
+    assert_eq!(told.reads(), reads + 2, "every 5 s, as without it");
+}
+
 /// Minimized or covered whole, nobody sees the figures: nothing is measured
 /// until the window is seen again, and what it said stays meanwhile.
 #[gpui_kit::test]

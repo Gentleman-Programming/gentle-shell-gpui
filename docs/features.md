@@ -878,7 +878,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 ### CPU and memory usage — What Gentle Shell takes of your computer
 
-Two figures in the title bar, for the whole of Gentle Shell on this computer: the app, its server, your agents with their subagents and everything they run, and your terminals. Off until you turn it on in Configuration › Appearance › Workspace › **CPU and memory usage**; each figure can be off by itself. A figure turns orange over half of the computer and red over three quarters; the tooltip says both in words and, on Windows and Linux, that shared memory counts in each process.
+Two figures in the title bar, for the whole of Gentle Shell on this computer: the app, its server, your agents with their subagents and everything they run, and your terminals. Off until you turn it on in Configuration › Appearance › Workspace › **CPU and memory usage**; each figure can be off by itself. A figure turns orange over half of the computer and red over three quarters; the tooltip says both in words, as they change, and, on Windows and Linux, that shared memory counts in each process.
 
 <details>
 <summary><kbd>More</kbd> <strong>What is counted, and when</strong></summary>

@@ -1162,7 +1162,19 @@ pub fn island(cx: &App) -> Div {
 /// not blend into what it covers. Use it with `.tooltip(|window, cx|
 /// ui::tooltip(text).build(window, cx))`.
 pub fn tooltip(text: impl Into<SharedString>) -> Tooltip {
-    Tooltip::new(text.into())
+    off_the_ui(Tooltip::new(text.into()))
+}
+
+/// A [`tooltip`] of what `content` gives each time it is drawn: what it
+/// reads may change while it is open, where a text stays as it was.
+pub fn live_tooltip<E: IntoElement>(
+    content: impl Fn(&mut Window, &mut App) -> E + 'static,
+) -> Tooltip {
+    off_the_ui(Tooltip::element(content))
+}
+
+fn off_the_ui(tooltip: Tooltip) -> Tooltip {
+    tooltip
         .border_color(border_strong().opacity(0.8))
         .shadow(vec![BoxShadow {
             color: backdrop().opacity(0.3),

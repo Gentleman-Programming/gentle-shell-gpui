@@ -368,7 +368,7 @@ impl Render for Bar {
         let full = meter.room.drawn() == Fit::Full;
         let place = |width: Pixels| full.then_some(width);
         let Figures { cpu, memory, says } = Figures::new(meter, cx);
-        let tip = says.clone();
+        let meter = self.meter.clone();
         // Only to be read: a press does nothing.
         h_flex()
             .id("resource-meter")
@@ -378,7 +378,10 @@ impl Render for Bar {
             .h(rems(28. / 16.))
             .px(rems(PAD / 16.))
             .gap(rems(BETWEEN / 16.))
-            .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                let meter = meter.clone();
+                ui::live_tooltip(move |_, cx| tooltip_text(&meter, cx)).build(window, cx)
+            })
             .children(
                 cpu.map(|cpu| figure("resource-meter-cpu", IconName::Cpu, cpu, place(widths.cpu))),
             )
@@ -388,6 +391,14 @@ impl Render for Bar {
             }))
             .test_support()
     }
+}
+
+/// Read each time it is drawn: open, the tooltip follows the bar.
+fn tooltip_text(meter: &Entity<ResourceMeter>, cx: &App) -> impl IntoElement + use<> {
+    let Figures { says, .. } = Figures::new(meter.read(cx), cx);
+    div()
+        .debug_selector(|| format!("resource-meter-tooltip: {says}"))
+        .child(says)
 }
 
 /// A figure with its icon; without the `width` of its place, only the icon.
