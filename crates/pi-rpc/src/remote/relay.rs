@@ -2885,7 +2885,7 @@ impl Activity {
 }
 
 /// One entry of `sessions`. `cwd`, `activity`, `since`, `error`,
-/// `sessionFile` and `agent` are optional on the wire.
+/// `sessionFile`, `agent` and `pid` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2916,6 +2916,9 @@ pub struct SessionInfo {
     pub question: Option<Question>,
     /// The agent it runs; `None` is Gentle Shell.
     pub agent: Option<Agent>,
+    /// Its agent's process on the server's machine, while it is awake: what
+    /// the app on that machine measures it by. An older server doesn't say.
+    pub pid: Option<u32>,
 }
 
 impl SessionInfo {
@@ -2935,6 +2938,7 @@ impl SessionInfo {
             session_file: None,
             question: None,
             agent: None,
+            pid: None,
         }
     }
 
@@ -2973,6 +2977,9 @@ impl SessionInfo {
         if let Some(agent) = self.agent {
             entry["agent"] = json!(agent.as_str());
         }
+        if let Some(pid) = self.pid {
+            entry["pid"] = json!(pid);
+        }
         entry
     }
 }
@@ -3006,6 +3013,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 session_file: text(entry, "sessionFile"),
                 question: Question::parse(&entry["question"]),
                 agent: entry["agent"].as_str().and_then(Agent::parse),
+                pid: entry["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
             })
         })
         .collect()
@@ -4989,6 +4997,25 @@ mod tests {
     }
 
     #[test]
+    fn a_session_says_its_agents_process_and_an_older_list_says_none() {
+        let list = [
+            SessionInfo {
+                pid: Some(4321),
+                ..SessionInfo::named("s", "web")
+            },
+            SessionInfo::named("asleep", "api"),
+        ];
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["pid"], 4321);
+        assert_eq!(sent["sessions"][1].get("pid"), None);
+        assert_eq!(parse_sessions(&sent), list);
+        for odd in [json!(-1), json!("7"), json!(1_u64 << 32)] {
+            let odd = json!({"sessions": [{"id": "c", "title": "t", "pid": odd}]});
+            assert_eq!(parse_sessions(&odd), [SessionInfo::named("c", "t")]);
+        }
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -5009,6 +5036,7 @@ mod tests {
                     "options": ["A", "B"], "asked": 7}),
                 ),
                 agent: Some(Agent::Antigravity),
+                pid: Some(77),
             },
         ];
         assert!(list[1].question.is_some());
