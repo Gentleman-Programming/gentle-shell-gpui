@@ -22,13 +22,14 @@ const OPS = [
 type Json = Record<string, unknown>;
 
 /** Runs one operation in the app; its `{ok}` or `{error}` answer. */
-async function run(op: Json, signal?: AbortSignal, cwd?: string): Promise<Json> {
+async function run(op: Json, agent: string, signal?: AbortSignal, cwd?: string): Promise<Json> {
 	const app = await hostPath(APP, signal);
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
 	// An upload's content can pass the 128 KiB Linux allows one argument, so it goes on stdin.
 	const upload = op.op === "upload";
 	const args = ["--browser", "--json", upload ? "-" : JSON.stringify(op)];
-	const child = execFile(app, args, { signal, cwd, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+	const env = cursorEnv(app, agent);
+	const child = execFile(app, args, { env, signal, cwd, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
@@ -92,8 +93,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 							? { op: "upload", tab: p.tab, target: p.target, files: [...(p.files ?? []), ...(p.contents ?? [])] }
 							: { ...p, op: p.op };
 			delete op.hidden;
+			const agent = ctx?.sessionManager?.getSessionId?.() || String(process.pid);
 			// Relative paths are the agent's folder's.
-			const answer = await run(op, signal, p.op === "upload" ? ctx.cwd : undefined);
+			const answer = await run(op, agent, signal, p.op === "upload" ? ctx?.cwd : undefined);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {

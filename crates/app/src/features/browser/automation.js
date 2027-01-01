@@ -298,7 +298,7 @@
 		}
 	}
 
-	async function act(action, target, text, dy) {
+	async function act(start, action, target, text, dy) {
 		const el = target ? find(target) : null;
 		// A link, a form or a script may start a navigation: then the answer
 		// is the next page (the app sees this one go), not this one. A form
@@ -321,6 +321,10 @@
 		nav?.addEventListener("navigatesuccess", stay);
 		nav?.addEventListener("navigateerror", stay);
 		try {
+			if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center" });
+			start.hotspot = hotspot(el, action);
+			// Return the measurement to the host before dispatch can replace the document.
+			await Promise.resolve();
 			return await perform(el, action, text, dy, () => leaving);
 		} finally {
 			removeEventListener("beforeunload", leave);
@@ -331,8 +335,29 @@
 		}
 	}
 
+	// Measure before dispatch: the action itself may remove or move the target.
+	function hotspot(el, action) {
+		try {
+			if (action === "scroll") {
+				if (!el) return [innerWidth / 2, innerHeight / 2, innerWidth, innerHeight];
+				const box = el.getBoundingClientRect();
+				const left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
+				const top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+				if (left >= right || top >= bottom) return;
+				return [(left + right) / 2, (top + bottom) / 2, innerWidth, innerHeight];
+			}
+			if (!el) {
+				el = document.activeElement;
+				if (!el || el === document.body || el === document.documentElement) return;
+			}
+			const { clientX, clientY } = center(el);
+			return [clientX, clientY, innerWidth, innerHeight];
+		} catch {
+			// Optional feedback must never prevent an input.
+		}
+	}
+
 	async function perform(el, action, text, dy, leaving) {
-		if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center" });
 		switch (action) {
 			case "click":
 				mouse(el, "pointerover");
@@ -546,7 +571,10 @@
 		if (page !== here) throw fail("interrupted", "the page was reloaded or left before its input was clicked; it got no file");
 		const el = find(target);
 		let clicked;
-		const inputs = await askedBy(() => (clicked = perform(el, "click", "", 0, () => false)));
+		const inputs = await askedBy(() => {
+			el.scrollIntoView({ block: "center", inline: "center" });
+			clicked = perform(el, "click", "", 0, () => false);
+		});
 		// Now: what the page's own handlers left, before it has time for more.
 		const [first] = inputs.map(({ input, attached }) => ({ input, attached, multiple: input.multiple, accept: input.accept }));
 		await clicked;
@@ -595,7 +623,6 @@
 
 	const fns = {
 		snapshot,
-		act,
 		uploadPage: () => ({ page: here, site: site() }),
 		upload,
 		uploadPart,
@@ -618,6 +645,11 @@
 
 	window.__gentleBrowser = {
 		run(id, fn, args) {
+			if (fn === "act") {
+				const start = { started: id };
+				settle(id, act(start, ...args));
+				return JSON.stringify(start);
+			}
 			settle(id, Promise.resolve().then(() => fns[fn](...args)));
 			return "started";
 		},

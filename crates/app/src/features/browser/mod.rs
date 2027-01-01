@@ -2111,7 +2111,9 @@ mod tests {
             files: vec![UploadFile::Path("/tmp/a.txt".into())],
         };
         let answer = cx.update(|window, cx| {
-            window.spawn(cx, async move |cx| automation::run(op, surface, cx).await)
+            window.spawn(cx, async move |cx| {
+                automation::run(op, surface, "agent".into(), cx).await
+            })
         });
         cx.run_until_parked();
         assert!(!answer.is_ready());
