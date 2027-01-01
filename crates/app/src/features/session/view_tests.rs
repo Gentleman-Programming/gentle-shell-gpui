@@ -655,6 +655,21 @@ fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
     assert_eq!(gathered, Some((1, 1)));
 }
 
+/// A tab named by its first message shows the name of a design's element.
+#[gpui::test]
+fn a_tab_named_by_its_first_message_names_a_designs_element(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let text = r#"Make <design-element file="design/a/b.html" selector="h1" text="Save"/> small"#;
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": text}],
+        "state": {"isStreaming": false}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(snapshot)], window, cx);
+    });
+    let title = view.read_with(cx, |view, _| view.named_title());
+    assert_eq!(title.as_deref(), Some("Make Save small"));
+}
+
 /// A design that shows in the app is no address to open: the command's card
 /// says where it is. Opened outside the app, it keeps its address.
 #[gpui::test]

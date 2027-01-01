@@ -70,17 +70,16 @@ pub struct Viewport {
     pub height: u32,
 }
 
-const ELEMENT: &str = "<design-element ";
+const ELEMENT: &str = "<design-element file=\"design/";
 const ELEMENT_END: &str = "/>";
 
 impl Pick {
     /// The element as the agent reads it in the user's message: one line, in
     /// the words' place.
     pub fn text(&self) -> String {
-        let file = format!("design/{}/{}", self.slug, self.file);
-        let mut text = ELEMENT.to_string();
+        let file = attribute(&format!("{}/{}", self.slug, self.file), 300);
+        let mut text = format!("{ELEMENT}{file}\" ");
         for (name, value, longest) in [
-            ("file", file.as_str(), 300),
             ("artboard", &self.title, 120),
             ("selector", &self.selector, 500),
             ("text", &self.excerpt, 300),
@@ -110,11 +109,12 @@ fn attribute(value: &str, longest: usize) -> String {
 }
 
 /// How the app names the element `text` stands for ([`Pick::text`]): what it
-/// says, or else what it is. `None` for any other text.
+/// says, or else what it is. `None` for any other text, which the escaped
+/// values of a [`Pick::text`] tell apart.
 pub fn element_label(text: &str) -> Option<String> {
     const LONGEST: usize = 28;
     let attributes = text.strip_prefix(ELEMENT)?.strip_suffix(ELEMENT_END)?;
-    if attributes.contains(ELEMENT_END) {
+    if attributes.contains(['<', '>', '\n']) {
         return None;
     }
     let value = |name: &str| {
@@ -142,6 +142,12 @@ pub fn element_label(text: &str) -> Option<String> {
 
 /// `text` with every element in it under its name ([`element_label`]).
 pub fn name_elements(text: &str) -> String {
+    replace_elements(text, |_, label| label)
+}
+
+/// `text` with what `with` gives in place of every element in it, from its
+/// text and its name.
+pub fn replace_elements(text: &str, mut with: impl FnMut(&str, String) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(ELEMENT) {
@@ -156,7 +162,7 @@ pub fn name_elements(text: &str) -> String {
             continue;
         };
         out.push_str(&rest[..start]);
-        out.push_str(&label);
+        out.push_str(&with(&rest[start..end], label));
         rest = &rest[end..];
     }
     out.push_str(rest);
@@ -327,8 +333,13 @@ mod tests {
             "hello",
             "<design-element />",
             "<design-element selector=\"a\"/> b />",
+            // Code someone pastes, not a line of the app's.
+            "<design-element selector=\"a\"/>",
+            "<design-element file=\"design/a/b.html\" selector=\"a\">\n<br/>",
+            "<design-element file=\"design/a/b.html\"\n selector=\"a\"/>",
         ] {
             assert_eq!(element_label(other), None, "{other}");
+            assert_eq!(name_elements(other), other);
         }
     }
 

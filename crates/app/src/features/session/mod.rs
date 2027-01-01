@@ -1097,7 +1097,8 @@ impl SessionView {
             .or_else(|| {
                 self.transcript.items.iter().find_map(|item| match item {
                     gentle_core::transcript::Item::User { text, .. } if !text.trim().is_empty() => {
-                        Some(gentle_core::text::first_line(text.trim(), TITLE_CHARS))
+                        let text = gentle_core::design_canvas::name_elements(text.trim());
+                        Some(gentle_core::text::first_line(&text, TITLE_CHARS))
                     }
                     _ => None,
                 })

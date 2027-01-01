@@ -131,6 +131,9 @@ pub struct WebSurface {
     /// The scripts run in the page, which a headless window doesn't have.
     #[cfg(test)]
     pub(super) evaluated: std::cell::RefCell<Vec<String>>,
+    /// How many times the page was asked to load again.
+    #[cfg(test)]
+    pub(super) reloads: usize,
     /// Whether the native view takes the keyboard as it is built.
     takes_keyboard: bool,
     #[cfg(target_os = "macos")]
@@ -183,6 +186,8 @@ impl WebSurface {
             design: None,
             #[cfg(test)]
             evaluated: Default::default(),
+            #[cfg(test)]
+            reloads: 0,
             takes_keyboard: true,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
@@ -415,6 +420,10 @@ impl WebSurface {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.reloads += 1;
+        }
         if let Some(view) = &self.view {
             view.reload();
         }

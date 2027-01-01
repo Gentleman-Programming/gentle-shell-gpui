@@ -370,6 +370,8 @@ impl BrowserPanel {
                     .collect()
             })
             .unwrap_or_default();
+        let loading = self.canvas().is_none();
+        let reload = language::text(cx, "browser.reload");
         let outside = language::text(cx, "browser.open_external");
         let in_pane = self.pane.is_some();
         let to_pane = language::text(cx, "browser.to_pane");
@@ -393,6 +395,20 @@ impl BrowserPanel {
             .aria_label(more.clone())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let url = url.clone();
+                // A design that loaded keeps itself up to date.
+                let menu = match loading {
+                    true => {
+                        let panel = panel.clone();
+                        menu.item(
+                            PopupMenuItem::new(reload.clone())
+                                .icon(Icon::new(IconName::RotateCw))
+                                .on_click(move |_, _, cx| {
+                                    let _ = panel.update(cx, |panel, cx| panel.reload(cx));
+                                }),
+                        )
+                    }
+                    false => menu,
+                };
                 let menu = choose(menu, &arrangements, &panel);
                 let menu = if arrangements.is_empty() {
                     menu
@@ -668,6 +684,25 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(browser(cx).len(), 3);
         assert!(cx.debug_bounds("design-tools").is_none());
+    }
+
+    /// A design whose page doesn't load can be tried again from the menu.
+    #[gpui::test]
+    fn a_design_that_does_not_load_can_be_reloaded(cx: &mut TestAppContext) {
+        let (panel, cx) = design_card(cx);
+        let reloads = |cx: &VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.surface.read(cx).reloads)
+        };
+        click("More options", cx);
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert_eq!(reloads(cx), 1);
+        // One that loaded keeps itself up to date.
+        say(&panel, &state(json!({})), cx);
+        click("More options", cx);
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert_eq!(reloads(cx), 1);
     }
 
     /// S5: a canvas that doesn't know the contract keeps the browser's header.

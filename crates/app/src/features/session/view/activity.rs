@@ -421,13 +421,9 @@ impl SessionView {
                     .gap_2()
                     .rounded_md()
                     .text_color(ui::muted())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(one_line(&self.activity.queue[i].text)),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(one_line(
+                        &gentle_core::design_canvas::name_elements(&self.activity.queue[i].text),
+                    )))
                     .when(!stopping, |row| {
                         row.cursor_pointer()
                             .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))

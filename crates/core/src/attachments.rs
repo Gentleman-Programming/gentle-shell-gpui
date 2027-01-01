@@ -421,11 +421,11 @@ pub fn typed(message: &str) -> &str {
 
 /// How a sent message reads where its files have no cards (a preview, a
 /// title): its body, or the names of the files it attached when it carried
-/// no text of its own.
+/// no text of its own. A design's element reads as its name.
 pub fn summary(message: &str) -> String {
     let (body, files) = split_files(message);
     if !body.is_empty() {
-        return body.to_string();
+        return crate::design_canvas::name_elements(body);
     }
     files
         .iter()
@@ -541,7 +541,11 @@ pub fn needs_lead(before: Option<char>) -> bool {
 /// A sent message's text with each `[Image #N]` token shown as `🖼 #N`, and
 /// the elements of a design by their name.
 pub fn chip_text(text: &str) -> String {
-    let text = &crate::design_canvas::name_elements(text);
+    chip_images(&crate::design_canvas::name_elements(text))
+}
+
+/// `text` with each `[Image #N]` token shown as `🖼 #N`.
+pub fn chip_images(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (range, number) in find_tokens(text, Kind::Image) {
@@ -1419,6 +1423,13 @@ mod tests {
         let text = chip_text("see [Image #1] and [Image#2], not [Image #] or [Pasted text #1]");
         assert_eq!(text, "see 🖼 #1 and 🖼 #2, not [Image #] or [Pasted text #1]");
         assert_eq!(chip_text("no images"), "no images");
+    }
+
+    /// A title or a preview names a design's element, as the transcript does.
+    #[test]
+    fn a_summary_names_the_elements_of_a_design() {
+        let element = r#"<design-element file="design/a/b.html" selector="h1" text="Save"/>"#;
+        assert_eq!(summary(&format!("Make {element} small")), "Make Save small");
     }
 
     #[test]
