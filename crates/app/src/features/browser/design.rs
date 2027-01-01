@@ -179,6 +179,8 @@ impl BrowserPanel {
                 {
                     self.set_url(url, cx);
                 }
+                let before = self.canvas().and_then(|c| c.active_comment.clone());
+                self.reveal_comment(before.as_deref(), &canvas);
                 self.design = DesignPage::Hosted(canvas);
             }
             Some(Message::Unsupported) => self.design = DesignPage::Own,
@@ -434,6 +436,7 @@ impl BrowserPanel {
                 None => self.zoom_tools(canvas, cx).into_any_element(),
             })
             .child(self.design_status(canvas))
+            .child(self.comments_button(canvas, cx))
     }
 
     /// What the canvas did last, or why it couldn't. The whole text is in the
@@ -557,7 +560,7 @@ mod tests {
             "slug": "alpha", "title": "Alpha",
             "artboards": [{"file": "01-a.html", "title": "First"}, {"file": "02-b.html", "title": "Second"}],
             "focus": null, "tool": "move", "zoom": 64, "size": "desktop", "arrangement": "row",
-            "comments": [], "activeComment": null, "panel": false,
+            "comments": [], "activeComment": null, "collect": false, "panel": false,
             "status": {"text": "", "error": false},
         });
         for (key, value) in over.as_object().unwrap() {
@@ -741,5 +744,97 @@ mod tests {
         let second = host(cx).unwrap();
         assert_eq!(second.root(), "http://127.0.0.1:2/new/");
         assert_ne!(second.prefix, first.prefix);
+    }
+
+    fn comments() -> Value {
+        json!([
+            {"id": "a", "number": 1, "file": "01-a.html", "text": "Bigger title", "open": true, "sent": true},
+            {"id": "b", "number": 2, "file": "02-b.html", "text": "Done", "open": false, "sent": true},
+            {"id": "c", "number": 3, "file": "02-b.html", "text": "Less red", "open": true, "sent": false},
+        ])
+    }
+
+    /// The list shows beside the designs when the page says so: its own pins
+    /// open it too.
+    #[gpui::test]
+    fn the_comments_list_follows_the_page(cx: &mut TestAppContext) {
+        let (panel, cx) = design_card(cx);
+        say(&panel, &state(json!({"comments": comments()})), cx);
+        assert!(cx.debug_bounds("design-comment-list").is_none());
+        click("design-comments", cx);
+        assert_eq!(told(&panel, cx), [json!({"type": "panel", "open": true})]);
+
+        let shown = |over: Value| {
+            let mut all = json!({"comments": comments(), "panel": true});
+            all.as_object_mut()
+                .unwrap()
+                .extend(over.as_object().unwrap().clone());
+            state(all)
+        };
+        say(&panel, &shown(json!({})), cx);
+        let rows = |cx: &mut VisualTestContext| {
+            ["design-comment-1", "design-comment-2", "design-comment-3"]
+                .map(|row| cx.debug_bounds(row).is_some())
+        };
+        assert_eq!(rows(cx), [true, false, true], "the open ones");
+        // A pin of a resolved comment brings its list.
+        say(&panel, &shown(json!({"activeComment": "b"})), cx);
+        assert_eq!(rows(cx), [false, true, false]);
+    }
+
+    #[gpui::test]
+    fn the_comments_are_shown_settled_and_sent(cx: &mut TestAppContext) {
+        let (panel, cx) = design_card(cx);
+        let over = json!({"comments": comments(), "panel": true});
+        say(&panel, &state(over), cx);
+        click("design-comment-1", cx);
+        click("design-comment-settle-1", cx);
+        click("design-comments-send", cx);
+        assert_eq!(
+            told(&panel, cx),
+            [
+                json!({"type": "comment", "id": "a"}),
+                json!({"type": "resolve", "id": "a", "open": false}),
+                json!({"type": "sendAll"}),
+            ]
+        );
+        let sent = json!([{"id": "a", "number": 1, "file": "gone.html", "text": "x", "open": true, "sent": true}]);
+        say(&panel, &state(json!({"comments": sent, "panel": true})), cx);
+        assert!(cx.debug_bounds("design-comments-send").is_none());
+    }
+
+    /// In a narrow card the list goes under the designs, and nothing of the
+    /// bar leaves the card.
+    #[gpui::test]
+    fn a_narrow_card_keeps_every_control_inside(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        for (width, scale) in [(320., 1.), (420., 1.5), (900., 1.)] {
+            cx.simulate_resize(size(px(width), px(600.)));
+            cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+            say(
+                &panel,
+                &state(json!({"comments": comments(), "panel": true})),
+                cx,
+            );
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            for control in [
+                "design-implement",
+                "More options",
+                "Close",
+                "Show all the designs",
+                "design-comments",
+                "design-comment-list",
+            ] {
+                let bounds = cx.debug_bounds(control).expect(control);
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(width),
+                    "{control} at {width} px, {scale}: {bounds:?}"
+                );
+            }
+            let list = cx.debug_bounds("design-comment-list").unwrap();
+            assert_eq!(list.left() > px(width / 2.), width > 800., "{list:?}");
+        }
     }
 }

@@ -40,6 +40,7 @@ use crate::shared::ui;
 
 pub mod automation;
 pub mod cli;
+mod comments;
 mod design;
 pub mod external;
 use design::{DesignHost, DesignPage};
@@ -633,6 +634,9 @@ pub struct BrowserPanel {
     label: Option<String>,
     /// The page of a design card (see `design.rs`).
     design: DesignPage,
+    /// The comments list shows the resolved ones.
+    resolved_comments: bool,
+    comments_scroll: ScrollHandle,
     /// Where the canvas's messages go: [`Self::hear_design`].
     design_messages: async_channel::Sender<String>,
     /// The name an agent opened it with (`gentle-browser open --name`).
@@ -780,6 +784,8 @@ impl BrowserPanel {
             url,
             label,
             design: DesignPage::default(),
+            resolved_comments: false,
+            comments_scroll: ScrollHandle::new(),
             design_messages,
             name: None,
             driven: false,
@@ -1931,7 +1937,7 @@ impl BrowserPanel {
 }
 
 impl Render for BrowserPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let zoom = cx.listener(
             |this, _: &crate::features::workspace::TogglePaneZoom, window, cx| {
                 this.toggle_zoom(window, cx)
@@ -1957,7 +1963,7 @@ impl Render for BrowserPanel {
                 .relative()
                 .child(self.geometry.measure_card())
                 .child(self.header(cx))
-                .child(self.body(cx))
+                .child(self.design_body(window, cx))
                 .into_any_element();
         }
         self.card.fit();
@@ -1975,7 +1981,7 @@ impl Render for BrowserPanel {
             .map(|card| self.marked(card))
             .child(self.geometry.measure_card())
             .child(self.header(cx))
-            .child(self.body(cx))
+            .child(self.design_body(window, cx))
             .children(self.grips(cx));
         let drag_layer = floating::drag_layer(
             &self.card,
