@@ -29,7 +29,8 @@ use std::rc::Rc;
 use gentle_core::remote_host::RemoteHost;
 use gentle_core::remote_machines::TailnetAddress;
 use gpui_kit::*;
-use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
+use pi_rpc::remote::proxy::{Net, WebProxy};
+use pi_rpc::remote::relay::{self as wire, Agent, HostSetting, Hosting};
 use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::Value;
 
@@ -53,35 +54,46 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
-pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
+#[cfg(test)]
+pub(crate) use machines::set_this_machine;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
-    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
-    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
+    refresh_assignments, refresh_bots, refresh_sweep_settings, refresh_terminals,
+    refuse_bot_delete, request_assignment_run, request_bot_daily, request_bot_delete,
+    retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
+    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+};
+pub(crate) use machines::{
+    CloseOutcome, activation, after_close, ask_session, listed_session, this_computer,
 };
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
-    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
-    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
+    make_host, next_model, offers_close_undo, offers_engram, offers_exec, offers_files,
+    open_session, opening as opening_session, out_of_reach, remove as remove_machine,
+    rename as rename_machine, serves, session_agent, session_cwd, session_folder, start_here,
+    start_there, terminal_folder, this_machine,
 };
-pub(crate) use machines::{ask_session, listed_session, this_computer};
-#[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
+pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
+#[cfg(test)]
+pub(crate) use machines::{hear, reconnect, serve_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
 pub(crate) use terminals::{
     RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
 };
+
+/// The agent a saved conversation is `kind`'s, as its header says it: the
+/// word it is started with (`agent-rpc`), not the relay's.
+pub fn agent_of_file(kind: &str) -> Option<Agent> {
+    Agent::ALL.into_iter().find(|agent| agent.program() == kind)
+}
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,7 +299,8 @@ impl Global for Remote {}
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
 /// Without it, an installed app downloads it beside itself from its own
 /// release, once per run (`app_update::repair_server`): an update by
-/// 0.1.31's updater brought only the app. Else how to get it: a
+/// 0.1.31's updater brought only the app. So it does with one older than
+/// itself. Else how to get it: a
 /// development build (the app's folder is Cargo's, which keeps its
 /// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
 /// reaches this machine.
@@ -305,6 +318,14 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
+    // An update that couldn't replace the server left the one of the version
+    // before. Brought back the same way; until it can be, that one serves,
+    // and Configuration says it is older.
+    if let Some(program) = &beside
+        && pi_rpc::remote::local::older_program(program, env!("CARGO_PKG_VERSION"))
+    {
+        let _ = crate::features::app_update::repair_server();
+    }
     let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
         Some(program) => program,
         None if folder
@@ -316,15 +337,20 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         None => crate::features::app_update::repair_server().map_err(anyhow::Error::msg)?,
     };
     let mut env = Vec::new();
-    if data_dir::overridden()
-        && let Some(dir) = data_dir::app()
-    {
-        env.push((
-            "GENTLE_SHELL_SERVER_DIR".to_string(),
-            dir.join("server").into_os_string(),
-        ));
+    if let Some(dir) = own_server_dir() {
+        env.push((SERVER_DIR.to_string(), dir.into_os_string()));
     }
     Ok((program, env))
+}
+
+/// The variable that says where the server keeps its state.
+pub(crate) const SERVER_DIR: &str = "GENTLE_SHELL_SERVER_DIR";
+
+/// Where an isolated app's own server keeps its state; `None` for the
+/// server every other app shares.
+pub(crate) fn own_server_dir() -> Option<PathBuf> {
+    let dir = data_dir::overridden().then(data_dir::app).flatten()?;
+    Some(dir.join("server"))
 }
 
 /// Read the saved setting and reach this machine's server, which hosts.
@@ -366,6 +392,15 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
 
 pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
+}
+
+/// Whether the machine whose key is `fingerprint` is this computer, by any
+/// of its addresses.
+pub(crate) fn is_this_computer(fingerprint: &str, cx: &App) -> bool {
+    get(cx).is_some_and(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.any(|m| m.saved.fingerprint == fingerprint && m.is_this_computer())
+    })
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -511,6 +546,16 @@ impl Remote {
                 .any(|machine| machine.saved.fingerprint == fingerprint)
     }
 
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines()
+            .iter()
+            .filter(|machine| !machine.is_this_computer())
+    }
+
     /// Why the machine list could not be read or saved.
     pub fn machines_error(&self) -> Option<&str> {
         self.machines.error.as_deref()
@@ -599,6 +644,72 @@ pub fn set_tailnet(on: bool, cx: &mut App) {
 /// changes.
 pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
+}
+
+/// Put phone access behind the owner's own proxy as `proxy` says (the
+/// default: back on `tailscale serve`); the server validates it, keeps it
+/// across restarts and answers `hosting`. The caller has validated it
+/// ([`web_proxy_from_text`]). Not connected, nothing changes.
+pub fn set_web_proxy(proxy: WebProxy, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::web_proxy(&proxy), cx);
+}
+
+/// Phone access's proxy settings from the text of their fields: an empty
+/// field is no value, the proxies are split by commas, and the result is
+/// checked like the server will ([`WebProxy::validate`]). The error is the
+/// model's own message.
+pub fn web_proxy_from_text(
+    bind: &str,
+    trusted: &str,
+    identity_header: &str,
+    owner: &str,
+    host: &str,
+) -> Result<WebProxy, String> {
+    let text = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    let bind = text(bind)
+        .map(|bind| {
+            bind.parse()
+                .map_err(|_| format!("{bind}: not an IP address"))
+        })
+        .transpose()?;
+    let trusted = trusted
+        .split(',')
+        .filter_map(text)
+        .map(|net| net.parse::<Net>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let proxy = WebProxy {
+        bind,
+        trusted,
+        identity_header: text(identity_header),
+        owner: text(owner),
+        host: text(host).map(|host| host.to_ascii_lowercase()),
+    };
+    proxy.validate()?;
+    Ok(proxy)
+}
+
+/// Where phone access listens while it serves, for `tailscale serve`: the
+/// bind address (`127.0.0.1` by default, IPv6 bracketed) and port, then
+/// the secret path, without a trailing slash.
+pub fn web_serve_target(web: &wire::WebStatus) -> String {
+    let address = match web.proxy.bind {
+        None => "127.0.0.1".to_string(),
+        Some(std::net::IpAddr::V6(bind)) => format!("[{bind}]"),
+        Some(bind) => bind.to_string(),
+    };
+    format!("http://{address}:{}/{}", web.port, web.prefix)
+}
+
+/// The address the proxy must forward to while phone access serves:
+/// [`web_serve_target`] with a trailing slash.
+pub fn web_forward_url(web: &wire::WebStatus) -> String {
+    format!("{}/", web_serve_target(web))
+}
+
+/// The address the proxy serves it at, when it has a public host.
+pub fn web_public_url(web: &wire::WebStatus) -> Option<String> {
+    let host = web.proxy.host.as_ref()?;
+    Some(format!("https://{host}/{}/", web.prefix))
 }
 
 /// Ask this machine's server how its notification channels stand (how

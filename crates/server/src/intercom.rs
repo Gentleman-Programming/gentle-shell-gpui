@@ -306,6 +306,8 @@ impl Intercom {
         let _closing = self.closing.lock().unwrap();
         let daemon = std::mem::take(&mut self.inner.lock().unwrap().daemon);
         if let Daemon::Ours { stop, stopped, .. } = daemon {
+            // Every session's reach ends with it.
+            self.inner.lock().unwrap().ends += 1;
             stop.store(true, Ordering::SeqCst);
             if stopped.recv_timeout(STOP_GRACE * 2).is_ok() {
                 self.inner.lock().unwrap().process = None;
@@ -666,6 +668,11 @@ fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
                 .machines
                 .retain(|machine| machine.address != address);
         }
+        if forgotten.is_err() {
+            // It may still have access: cut off now, not once the sessions are
+            // off.
+            close_unneeded(server);
+        }
         rest(server);
         changed(server);
         forgotten?;
@@ -731,7 +738,8 @@ fn forget_left_over(server: &Arc<Server>) -> Result<(), Failed> {
 fn rest(server: &Arc<Server>) {
     let reached = {
         let inner = server.intercom.inner.lock().unwrap();
-        !inner.reached.is_empty()
+        // One being asked now isn't in `reached` until it answers.
+        inner.settling || !inner.reached.is_empty()
     };
     if reached {
         settle(server);
@@ -1255,11 +1263,11 @@ fn revive(server: &Arc<Server>) {
 pub(crate) fn settle(server: &Arc<Server>) {
     {
         let mut inner = server.intercom.inner.lock().unwrap();
-        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
-            return;
-        }
         if inner.settling {
             inner.settle_again = true;
+            return;
+        }
+        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
             return;
         }
         inner.settling = true;
@@ -1335,12 +1343,23 @@ fn reach(server: &Arc<Server>) -> bool {
                         turn_off(server, session, had).map(|()| None)
                     }
                 };
-                (session, scope.spawn(ask))
+                // `scope.spawn` would panic without a thread for it, and end
+                // the settling for good.
+                (
+                    session,
+                    std::thread::Builder::new().spawn_scoped(scope, ask),
+                )
             })
             .collect();
         asked
             .into_iter()
-            .map(|(session, asked)| (session, asked.join().unwrap_or(Err("panicked".into()))))
+            .map(|(session, asked)| {
+                let answer = match asked {
+                    Ok(asked) => asked.join().unwrap_or(Err("panicked".into())),
+                    Err(error) => Err(error.to_string()),
+                };
+                (session, answer)
+            })
             .collect()
     });
     let (mut settled, mut gone) = (true, false);
@@ -1489,21 +1508,60 @@ fn turn_off(server: &Server, session: &Hosted, had: Option<&Reached>) -> Result<
 /// Send `session`'s agent one `session_intercom` request: whether it is
 /// reachable then, or the code it refused with.
 fn ask(server: &Server, session: &Hosted, params: Value) -> Result<bool, String> {
-    let (tag, request) = (server.next(), "intercom");
+    let method = "session_intercom";
+    let tag = server.next();
+    let data = ask_desktop(&session.process, tag, method, params, AGENT_DEADLINE)?;
+    Ok(data["on"] == true)
+}
+
+const DESKTOP_REQUEST: &str = "server";
+
+/// The command of the Desktop request `method`, under the server's `tag`.
+pub(crate) fn desktop(tag: u64, method: &str, params: Value) -> Result<Value, String> {
     let payload = json!({
         "schema": pi_rpc::desktop_rpc::SCHEMA,
-        "requestId": request,
-        "method": "session_intercom",
+        "requestId": DESKTOP_REQUEST,
+        "method": method,
         "params": params,
     });
-    let command = relay::desktop_command(&payload.to_string(), tag)?;
+    relay::desktop_command(&payload.to_string(), tag)
+}
+
+/// Whether `answer`, a Desktop record as the agent wrote it, is to one of
+/// those requests.
+pub(crate) fn is_ours(answer: &Value) -> bool {
+    let request = answer["requestId"].as_str().unwrap_or_default();
+    let request = request.strip_prefix(relay::RELAYED_REQUEST);
+    let request = request.and_then(|request| request.split_once('-'));
+    request.is_some_and(|(_, request)| request == DESKTOP_REQUEST)
+}
+
+/// The answer in `record` to that request, if it is of it.
+pub(crate) fn desktop_answer(record: Value, tag: u64) -> Option<Value> {
+    if record["widgetKey"] != pi_rpc::desktop_rpc::WIDGET_KEY {
+        return None;
+    }
+    let record = relay::desktop_record(record, tag)?;
+    let answer = serde_json::from_str::<Value>(record["widgetLines"][0].as_str()?).ok()?;
+    (answer["requestId"] == DESKTOP_REQUEST).then_some(answer)
+}
+
+/// Send `process` that request and wait for its data, or the code it refused
+/// with.
+pub(crate) fn ask_desktop(
+    process: &PiProcess,
+    tag: u64,
+    method: &str,
+    params: Value,
+    deadline: Duration,
+) -> Result<Value, String> {
+    let command = desktop(tag, method, params)?;
     let (sink, records) = async_channel::unbounded();
-    session.process.tap(sink);
-    session
-        .process
+    process.tap(sink);
+    process
         .relay(command)
         .map_err(|error| format!("{error:#}"))?;
-    let until = Instant::now() + AGENT_DEADLINE;
+    let until = Instant::now() + deadline;
     loop {
         let record = match records.try_recv() {
             Ok(record) => record,
@@ -1514,17 +1572,9 @@ fn ask(server: &Server, session: &Hosted, params: Value) -> Result<bool, String>
                 continue;
             }
         };
-        if record["widgetKey"] != pi_rpc::desktop_rpc::WIDGET_KEY {
-            continue;
-        }
-        let answer = relay::desktop_record(record, tag)
-            .and_then(|record| {
-                serde_json::from_str::<Value>(record["widgetLines"][0].as_str()?).ok()
-            })
-            .filter(|answer| answer["requestId"] == request);
-        if let Some(answer) = answer {
+        if let Some(mut answer) = desktop_answer(record, tag) {
             return if answer["ok"] == true {
-                Ok(answer["data"]["on"] == true)
+                Ok(answer["data"].take())
             } else {
                 Err(answer["error"]["code"]
                     .as_str()

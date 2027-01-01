@@ -63,15 +63,24 @@ fn say_how(question: &mut Value, options: &[String], whole: bool) {
     }
 }
 
+/// The longest `nextModel` a list may say.
+const MODEL_BYTES: usize = 512;
+
 /// What a machine's list says of a session for the Command center.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     todo: Option<Value>,
     subagents: Option<Value>,
     failed: Option<String>,
+    /// The model it goes on with once its work ends (`provider/id`).
+    next_model: Option<String>,
 }
 
 impl Listed {
+    pub fn next_model(&self) -> Option<&str> {
+        self.next_model.as_deref()
+    }
+
     /// Adds it to the phone's `entry` of a session doing `activity`.
     pub fn add_to(&self, entry: &mut Value, activity: Activity) {
         let at_work = matches!(activity, Activity::Working | Activity::Waiting);
@@ -86,6 +95,9 @@ impl Listed {
         if let Some(why) = self.failed.as_ref().filter(|_| activity == Activity::Idle) {
             entry["failed"] = json!(why);
         }
+        if let Some(model) = &self.next_model {
+            entry["nextModel"] = json!(model);
+        }
     }
 }
 
@@ -99,6 +111,10 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
                 todo: details::checked_summary(&entry["todo"]),
                 subagents: agents::checked_list(&entry["subagents"]),
                 failed: details::checked_failure(&entry["failed"]),
+                next_model: entry["nextModel"]
+                    .as_str()
+                    .filter(|model| model.len() <= MODEL_BYTES)
+                    .map(str::to_string),
             };
             Some((entry["id"].as_str()?.to_string(), listed))
         })
@@ -123,8 +139,7 @@ fn word(state: SessionState) -> &'static str {
 /// session, `center`: its state, its project's name, told apart from another
 /// one called the same, and, when it needs the user, its number. To each
 /// machine, `center`: its place among the boxes, its name, the sessions with a
-/// card, in order, and the folded ones by state. In one column every session
-/// that isn't quiet has its card.
+/// card, in order, and the folded ones by state: the same as on the desktop.
 pub fn arrange(machines: &mut [Value]) {
     let (mut entries, mut sites) = (Vec::new(), Vec::new());
     for (at, machine) in machines.iter().enumerate() {
@@ -185,7 +200,7 @@ pub fn arrange(machines: &mut [Value]) {
         // Unfolded, to name what each one folds.
         folds.toggle(&(site.id != THIS).then(|| site.id.clone()));
     }
-    let boxes = folds.boxes(&entries, "", entries.len(), None, &[]);
+    let boxes = folds.boxes(&entries, "", None, &[]);
     let ids: Vec<Vec<Value>> = machines
         .iter()
         .map(|machine| {
@@ -276,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn each_machine_has_its_cards_in_order_and_folds_only_the_quiet_ones() {
+    fn each_machine_has_its_cards_in_order_and_folds_only_the_ones_asleep() {
         let machines = arranged(json!([
             machine(
                 "this",
@@ -297,8 +312,7 @@ mod tests {
         ]));
         assert_eq!(
             machines[0]["center"],
-            json!({"place": 0, "name": "mac", "cards": ["b", "d", "e", "f"], "folded": [
-                {"state": "idle", "sessions": ["c", "g"]},
+            json!({"place": 0, "name": "mac", "cards": ["b", "c", "d", "e", "f", "g"], "folded": [
                 {"state": "asleep", "sessions": ["a"]},
             ]})
         );
@@ -318,11 +332,8 @@ mod tests {
         );
         gone["sessionsKnown"] = json!(false);
         let machines = arranged(json!([gone]));
-        assert_eq!(machines[0]["center"]["cards"], json!([]));
-        assert_eq!(
-            machines[0]["center"]["folded"],
-            json!([{"state": "unknown", "sessions": ["a", "b"]}])
-        );
+        assert_eq!(machines[0]["center"]["cards"], json!(["a", "b"]));
+        assert_eq!(machines[0]["center"]["folded"], json!([]));
         assert_eq!(
             machines[0]["sessions"][0]["center"],
             json!({"state": "unknown", "project": ""})

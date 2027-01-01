@@ -333,7 +333,11 @@ impl Workspace {
                             (None, Some(saved)) => sidebars::saved_title(saved, cx),
                             _ => SharedString::default(),
                         };
-                        let icon_color = if active { ui::petal() } else { ui::faint() };
+                        let icon_color = if active {
+                            ui::accent_icon()
+                        } else {
+                            ui::faint()
+                        };
                         let is_tab_selected = self.is_tab_selected(self.current, tab.id);
                         let drag = TabDrag {
                             tab: tab.id,
@@ -464,7 +468,11 @@ impl Workspace {
                                         None if kind == PaneKind::Agent => div()
                                             .text_size(rems(13. / 16.))
                                             .line_height(relative(1.))
-                                            .text_color(icon_color)
+                                            .text_color(if active {
+                                                ui::petal()
+                                            } else {
+                                                ui::faint()
+                                            })
                                             .child("❀")
                                             .into_any_element(),
                                         None => Icon::new(kind.icon())
@@ -602,6 +610,7 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
+                            .debug_selector(|| "title-new-tab".into())
                             .action_tooltip(
                                 language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
@@ -1369,7 +1378,7 @@ pub(super) fn menu_row(
                 .border_1()
                 .border_color(ui::border_strong())
                 .bg(ui::well())
-                .text_color(ui::petal())
+                .text_color(ui::accent_icon())
                 .child(Icon::new(icon).small()),
         )
         .child(
@@ -1458,6 +1467,10 @@ pub(super) mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -1513,6 +1526,7 @@ pub(super) mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -1851,6 +1865,7 @@ done
                     session: None,
                     title: Some("kept".into()),
                     served: Some("kept".into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2086,7 +2101,7 @@ done
         /// It answers `get_state` with `state` and a switch with `switch`
         /// (refused without that file) once `go` is there, or `once` for one
         /// switch, and the switch after that with `then`, if any. It stops waiting when
-        /// the test's folder goes.
+        /// the test's folder goes, or the test itself: a killed one leaves it.
         const BACKEND: &str = r#"PATH=/usr/bin:/bin
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -2095,7 +2110,7 @@ while IFS= read -r line; do
     *'"get_state"'*) data=$(cat "$1/state") ;;
     *'"get_fork_messages"'*) data='{"messages":[{"entryId":"e","text":"hello"}]}' ;;
     *'"new_session"'*|*'"switch_session"'*|*'"fork"'*)
-      while [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
+      while kill -0 $PPID 2>/dev/null && [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
       data=$(cat "$1/switch" 2>/dev/null) || { ok=false; data='{}'; }
       [ ! -e "$1/then" ] || mv "$1/then" "$1/switch" ;;
   esac
@@ -3136,6 +3151,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            agent: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -3248,6 +3264,82 @@ exec /bin/cat >/dev/null
         let status = command.status().expect("run isolated menu test");
         assert!(status.success(), "isolated menu test failed: {status}");
         true
+    }
+
+    /// The shown tab is restored while the window is still being built: the
+    /// notice of a folder that's gone must wait for the window's root, or the
+    /// app closes at every launch (#1476).
+    #[gpui::test]
+    fn a_launch_restores_a_terminal_whose_folder_is_gone(cx: &mut TestAppContext) {
+        use crate::features::workspaces::{SavedPane, SavedState, SavedTab, SavedWorkspace, save};
+        use gpui_kit::component::WindowExt as _;
+
+        if isolated(
+            "features::workspace::view::tests::a_launch_restores_a_terminal_whose_folder_is_gone",
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir();
+        crate::features::setup::mark_done();
+        save(&SavedState {
+            workspaces: vec![SavedWorkspace {
+                name: "shop".into(),
+                root: root.clone(),
+                tabs: vec![SavedTab {
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Terminal,
+                        cwd: root.join("deleted"),
+                        path: None,
+                        session: None,
+                        agent: None,
+                        title: None,
+                        served: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                    stamps: Default::default(),
+                }],
+                active_tab: 0,
+                last_active: 0,
+                badge: Default::default(),
+                sidebar_expanded: true,
+                project_group: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+        });
+        // Opened with its folder: a plain launch shows the Command center.
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(root), None, None, window, cx))
+            })
+        });
+        let (handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
+        cx.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                assert_eq!(workspace.read(cx).panes.len(), 1);
+                assert_eq!(window.notifications(cx).len(), 1);
+            })
+        })
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -3557,7 +3649,72 @@ exec /bin/cat >/dev/null
         });
     }
 
+    /// An agent in a turn it has not told of yet has a message queued that
+    /// goes with it: closing its tab or quitting asks first, as in one seen.
     #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_in_a_turn_not_seen_yet_is_asked_about(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::an_agent_in_a_turn_not_seen_yet_is_asked_about",
+            true,
+        ) {
+            return;
+        }
+        use crate::features::session::InertTestBackend;
+        use std::time::{Duration, Instant};
+        let script = r#"while IFS= read -r line; do
+  id=${line##*'"id":"'}
+  id=${id%%'"'*}
+  case "$line" in
+    *'"message":"go"'*)
+      printf '{"type":"queue_update","steering":["go"],"followUp":[]}\n'
+      data='{"disposition":"queued"}' ;;
+    *) data='{"isStreaming":true}' ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+done"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let session = cx.update(|window, cx| {
+            cx.set_global(InertTestBackend(Default::default()));
+            ws.update(cx, |ws, cx| {
+                let root = std::env::temp_dir();
+                ws.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                ws.active_session().expect("the agent's tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx);
+            assert!(!view.in_turn());
+            view.send_message("go", window, cx).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.read_with(&cx, |view, _| view.in_turn()) {
+            assert!(Instant::now() < deadline, "the message was never queued");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let agent = ws.active_session();
+                let pane = ws.panes.iter().find(|(_, pane)| pane.session == agent);
+                let pane = *pane.unwrap().0;
+                assert!(!ws.panes[&pane].running, "nothing says it works yet");
+                assert_eq!(ws.busy_titles([pane], cx).len(), 1);
+                assert!(!ws.may_close(window, cx));
+            });
+        });
+        session.update(&mut cx, |view, _| view.shutdown_backend());
+    }
+
     pub(crate) fn settings_capture_window(
         cx: &mut TestAppContext,
     ) -> (
@@ -3810,12 +3967,15 @@ exec /bin/cat >/dev/null
             }
         }
 
-        fn request(cx: &mut VisualTestContext, relay: &Connection) -> Value {
+        fn request_of(cx: &mut VisualTestContext, relay: &Connection, kind: &str) -> Value {
             let incoming = relay.incoming();
-            until(cx, "idle_timeout request", |_| {
-                std::iter::from_fn(|| incoming.try_recv().ok())
-                    .find(|msg| msg["type"] == "idle_timeout")
+            until(cx, kind, |_| {
+                std::iter::from_fn(|| incoming.try_recv().ok()).find(|msg| msg["type"] == kind)
             })
+        }
+
+        fn request(cx: &mut VisualTestContext, relay: &Connection) -> Value {
+            request_of(cx, relay, "idle_timeout")
         }
 
         let (settings, mut cx) = settings_capture_window(cx);
@@ -3825,13 +3985,15 @@ exec /bin/cat >/dev/null
         let (remote, remote_relay) = relay_pair();
         let (old_remote, old_relay) = relay_pair();
         let old_hello = json!({"type":"hello", "version":1});
+        // This computer's server is from before the second setting.
         let hello = json!({"type":"hello", "version":1,"idleTimeout":true});
+        let newer = json!({"type":"hello", "version":1,"idleTimeout":true,"closeAsleep":true});
         cx.update(|_, cx| {
             remote::load(None, None, false, cx);
             remote::set_this_machine(remote::MachineState::Connecting, cx);
             remote::reconnect(THIS_MACHINE, Some(local), &hello, cx);
             for (saved, desktop, hello) in
-                [(&old, old_remote, &old_hello), (&owner, remote, &hello)]
+                [(&old, old_remote, &old_hello), (&owner, remote, &newer)]
             {
                 let (placeholder, _peer) = relay_pair();
                 remote::serve_machine(saved.clone(), placeholder, &old_hello, Vec::new(), cx);
@@ -3854,6 +4016,19 @@ exec /bin/cat >/dev/null
             cx.debug_bounds("idle-timeout:ssh://me@old").is_none(),
             "a relay that doesn't advertise the owner capability has no control"
         );
+        assert!(
+            cx.debug_bounds("close-asleep:ssh://me@studio").is_some(),
+            "a server that closes sleeping sessions offers when"
+        );
+        for older in [
+            "close-asleep:local://this-machine",
+            "close-asleep:ssh://me@old",
+        ] {
+            assert!(
+                cx.debug_bounds(older).is_none(),
+                "an older server offers {older}"
+            );
+        }
 
         for (relay, seconds) in [(&local_relay, 61), (&remote_relay, 1800)] {
             let get = request(&mut cx, relay);
@@ -3862,6 +4037,50 @@ exec /bin/cat >/dev/null
                 .send(&json!({"type":"idle_timeout", "id":get["id"], "seconds":seconds}))
                 .unwrap();
         }
+        // Off until the server says otherwise; a choice shows once it is saved.
+        let get = request_of(&mut cx, &remote_relay, "close_asleep");
+        assert_eq!(get, json!({"type":"close_asleep", "id":get["id"]}));
+        remote_relay
+            .send(&json!({"type":"close_asleep", "id":get["id"], "seconds":0}))
+            .unwrap();
+        let off = "close-asleep:ssh://me@studio:Never";
+        let picker = until(&mut cx, off, |cx| cx.debug_bounds(off));
+        let body = cx.debug_bounds("settings-body").expect("settings body");
+        cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), body.center().y - picker.center().y)),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        let picker = cx.debug_bounds(off).unwrap();
+        assert!(body.contains(&picker.center()), "the picker is in view");
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        for preset in [
+            "close-asleep-choice:0",
+            "close-asleep-choice:3600",
+            "close-asleep-choice:14400",
+            "close-asleep-choice:28800",
+            "close-asleep-choice:86400",
+            "close-asleep-choice:259200",
+            "close-asleep-choice:604800",
+        ] {
+            assert!(cx.debug_bounds(preset).is_some(), "missing preset {preset}");
+        }
+        let day = cx.debug_bounds("close-asleep-choice:86400").unwrap();
+        cx.simulate_click(day.center(), Modifiers::none());
+        let set = request_of(&mut cx, &remote_relay, "close_asleep");
+        assert_eq!(
+            set,
+            json!({"type":"close_asleep", "id":set["id"], "seconds":86400})
+        );
+        assert!(cx.debug_bounds(off).is_some(), "shown before it was saved");
+        remote_relay
+            .send(&json!({"type":"close_asleep", "id":set["id"], "seconds":86400}))
+            .unwrap();
+        let day = "close-asleep:ssh://me@studio:After 24 hours";
+        until(&mut cx, day, |cx| cx.debug_bounds(day));
+
         let custom = "idle-timeout:local://this-machine:After 61 seconds";
         until(&mut cx, custom, |cx| cx.debug_bounds(custom));
         let previous = "idle-timeout:ssh://me@studio:After 30 minutes";
@@ -4241,6 +4460,10 @@ exec /bin/cat >/dev/null
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -4297,6 +4520,7 @@ exec /bin/cat >/dev/null
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         recent_folders: Vec::new(),

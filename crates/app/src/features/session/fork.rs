@@ -228,7 +228,7 @@ impl ForkView {
                             let text = data["text"].as_str().unwrap_or_default().to_owned();
                             agent.reset_conversation();
                             agent.session_file = None;
-                            agent.reset_desktop_channel();
+                            agent.reset_desktop_channel(cx);
                             agent.refresh_state(cx);
                             agent.in_window(cx, move |agent, window, cx| {
                                 if agent.conversation() == asked
@@ -277,7 +277,7 @@ impl ForkView {
                     .gap_2()
                     .text_sm()
                     .text_color(ui::muted())
-                    .child(Spinner::new().small().color(ui::accent()))
+                    .child(Spinner::new().small().color(ui::accent_icon()))
                     .child(reading),
             );
         }
