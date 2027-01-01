@@ -325,7 +325,11 @@ impl Workspace {
             return;
         };
         let here = match panel.read(cx).pane() {
-            Some(pane) => self.pane_location(pane) == self.pane_location(origin),
+            Some(pane) => {
+                let chat = self.pane_location(origin);
+                let zoomed = chat.and_then(|(s, t)| self.spaces[s].tabs[t].state.zoomed_pane());
+                self.pane_location(pane) == chat && zoomed.is_none_or(|zoomed| zoomed == pane)
+            }
             None => true,
         };
         let Some(stage) = self.stages.iter_mut().find(|stage| stage.id == id) else {
@@ -335,10 +339,14 @@ impl Workspace {
         if stage.shown && here {
             return;
         }
+        // Out of its pane first: that ends the zoom it was hidden behind, and
+        // without room it shows in a card here, not in the tab it was in.
+        if panel.read(cx).pane().is_some() {
+            self.set_stage_shown(id, false, window, cx);
+        }
         let Some(axis) = self.room_beside(origin, window, cx) else {
             return self.set_stage_shown(id, true, window, cx);
         };
-        self.detach_browser(&panel, window, cx);
         if let Some(stage) = self.stages.iter_mut().find(|stage| stage.id == id) {
             stage.set_shown(true, cx);
         }
@@ -4018,6 +4026,72 @@ mod tests {
                     assert!(ws.stages.is_empty(), "closed by the user, it stays closed");
                     ws.show_design_canvas(asked(), chat, window, cx);
                     shows(ws, window, cx);
+                    ws.show_design_canvas(CanvasNotice::Stopped, chat, window, cx);
+                })
+            });
+        }
+    }
+
+    /// The canvas is in a pane already, out of the asking chat's sight: behind
+    /// its zoom it comes back beside it; from a pane of another tab it comes
+    /// to this one, in a card when nothing fits beside the chat.
+    #[gpui::test]
+    fn the_canvas_comes_to_the_chat_that_asks_for_it(cx: &mut TestAppContext) {
+        use super::super::view::tests::{isolated, workspace_window};
+        use gpui_kit::{px, size};
+
+        if isolated(
+            "features::workspace::stages::tests::the_canvas_comes_to_the_chat_that_asks_for_it",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        for case in ["zoomed chat", "other tab", "other tab, small"] {
+            cx.simulate_resize(size(px(1800.), px(900.)));
+            let open =
+                |ws: &mut Workspace, window: &mut Window, cx: &mut gpui_kit::Context<Workspace>| {
+                    cx.set_global(crate::features::session::InertTestBackend(
+                        Default::default(),
+                    ));
+                    ws.open_agent_tab(ws.root(), window, cx);
+                    let chat = ws.focused_pane().unwrap();
+                    let open = CanvasNotice::Open {
+                        url: CANVAS.into(),
+                        refreshed: false,
+                    };
+                    ws.show_design_canvas(open, chat, window, cx);
+                    chat
+                };
+            let first = cx.update(|window, cx| workspace.update(cx, |ws, cx| open(ws, window, cx)));
+            let small = case == "other tab, small";
+            if small {
+                cx.simulate_resize(size(px(560.), px(380.)));
+            }
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    assert!(ws.stages[0].panel.read(cx).pane().is_some(), "{case}");
+                    let chat = match case {
+                        "zoomed chat" => {
+                            ws.toggle_pane_zoom(window, cx);
+                            assert_eq!(ws.tab().unwrap().state.zoomed_pane(), Some(first));
+                            first
+                        }
+                        _ => {
+                            ws.open_agent_tab(ws.root(), window, cx);
+                            ws.focused_pane().unwrap()
+                        }
+                    };
+                    let asked = CanvasNotice::Asked { url: CANVAS.into() };
+                    ws.show_design_canvas(asked, chat, window, cx);
+                    let here = Some((ws.current, ws.spaces[ws.current].active));
+                    assert_eq!(ws.pane_location(chat), here, "{case}: the chat stays");
+                    assert_eq!(ws.focused_pane(), Some(chat), "{case}");
+                    assert_eq!(ws.tab().unwrap().state.zoomed_pane(), None, "{case}");
+                    assert_eq!(ws.stages.len(), 1, "{case}");
+                    assert!(ws.stages[0].shown, "{case}");
+                    let beside = ws.stages[0].panel.read(cx).pane();
+                    let beside = beside.map(|pane| ws.pane_location(pane));
+                    assert_eq!(beside, (!small).then_some(here), "{case}");
                     ws.show_design_canvas(CanvasNotice::Stopped, chat, window, cx);
                 })
             });
