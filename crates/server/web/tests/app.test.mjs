@@ -11314,3 +11314,97 @@ test('Stats goes on to the next session when one fails, and tells why only when 
   // One that has it and can't say it isn't one without it.
   assert.match(await shown('e', 'broken', 'none'), /broken has none/);
 });
+
+// A session screen whose host holds every read until the test gives its answer.
+async function gatedScreen(t, { fail = [] } = {}) {
+  const log = [];
+  const gates = new Map();
+  const failing = new Set(fail);
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], (path, request) => {
+    if (path !== 'api/command' && path !== 'api/desktop') return answer({ ok: true, data: {} });
+    const body = JSON.parse(request.body);
+    const name = path === 'api/desktop' ? body.method : body.command?.type;
+    log.push(name);
+    if (failing.has(name)) return Promise.resolve(answer({ ok: false, success: false, error: `${name} failed` }));
+    return new Promise((resolve) => gates.set(name, (data) => resolve(answer({ ok: true, success: true, data }))));
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  const bar = () => ofClass(env.root, 'cbar')[0]?.childNodes || [];
+  return {
+    ...env,
+    log,
+    failing,
+    snapshot: async () => {
+      stream.fire('snapshot', { messages: [], state: { isStreaming: false, model: { provider: 'anthropic', id: 'opus', name: 'Opus' }, thinkingLevel: 'high' }, questions: [] });
+      await settled();
+    },
+    give: async (name, data) => { gates.get(name)(data); await settled(); },
+    chips: () => bar().map((b) => b.getAttribute('aria-label')),
+    chip: (prefix) => bar().find((b) => b.getAttribute('aria-label').startsWith(prefix)),
+  };
+}
+const announces = ['set_permission_mode', 'get_permission_mode', 'get_config', 'get_profile_binding', 'list_subagents', 'list_jobs', 'get_changes'];
+
+test('after a snapshot the reads that depend on none are sent together, and each control is drawn as its answer arrives', async (t) => {
+  const env = await gatedScreen(t);
+  await env.snapshot();
+  assert.deepEqual(env.log.toSorted(), ['capabilities', 'get_session_stats', 'get_state'], 'the three reads wait for none, and none waits for an answer');
+  await env.give('capabilities', { methods: announces });
+  assert.deepEqual(env.log.slice(3).toSorted(), ['get_changes', 'get_permission_mode', 'get_profile_binding', 'list_jobs', 'list_subagents'], 'the desktop reads follow capabilities, together');
+  assert.equal(env.chip('Subagents').getAttribute('aria-label'), 'Subagents: loading');
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: loading');
+  await env.give('list_jobs', { jobs: [{ id: 'j1', status: 'running' }] });
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 1');
+  assert.equal(env.chip('Subagents').getAttribute('aria-label'), 'Subagents: loading', 'the one still on its way keeps its place');
+  await env.give('get_session_stats', { contextUsage: { percent: 42 } });
+  assert.equal(env.chip('Context').getAttribute('aria-label'), 'Context used: 42%. Session stats');
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 1', 'what came stays');
+  await env.give('list_subagents', { agents: [{ id: 'a1', status: 'running' }] });
+  await env.give('get_changes', { files: [{ root: 'r', path: 'a.md', added: 2, deleted: 0 }], roots: [] });
+  await env.give('get_permission_mode', { mode: 'normal' });
+  await env.give('get_profile_binding', { kind: 'explicit', profile: 'fable' });
+  await env.give('get_state', { model: { provider: 'openai', id: 'gpt-9', name: 'GPT-9' }, thinkingLevel: 'low' });
+  assert.deepEqual(env.chips(), [
+    'Model: GPT-9. Change it',
+    'Effort: low. Change it',
+    'Permission mode: Normal. Change it',
+    'Context used: 42%. Session stats',
+    'Profiles',
+    'Subagents: 1',
+    'Background processes: 1',
+    'Changes: 1 files',
+  ]);
+});
+
+test('a read that fails holds back neither the reads sent with it nor their controls', async (t) => {
+  const env = await gatedScreen(t, { fail: ['get_state', 'list_subagents'] });
+  await env.snapshot();
+  assert.deepEqual(env.log.toSorted(), ['capabilities', 'get_session_stats', 'get_state'], 'a failed read does not hold the ones that wait for none');
+  await env.give('capabilities', { methods: announces });
+  assert.deepEqual(env.log.slice(3).toSorted(), ['get_changes', 'get_permission_mode', 'get_profile_binding', 'list_jobs', 'list_subagents'], 'nor the desktop reads');
+  await env.give('get_session_stats', { contextUsage: { percent: 30 } });
+  await env.give('list_jobs', { jobs: [] });
+  await env.give('get_changes', { files: [] });
+  await env.give('get_permission_mode', { mode: 'normal' });
+  await env.give('get_profile_binding', { kind: 'explicit', profile: 'fable' });
+  assert.equal(env.chip('Context').getAttribute('aria-label'), 'Context used: 30%. Session stats');
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 0');
+  assert.equal(env.chip('Changes').getAttribute('aria-label'), 'Changes: 0 files');
+  assert.equal(env.chip('Permission mode').getAttribute('aria-label'), 'Permission mode: Normal. Change it');
+  assert.equal(env.chip('Profiles').getAttribute('aria-label'), 'Profiles');
+  assert.equal(env.chip('Subagents').getAttribute('aria-label'), 'Subagents: loading', 'the one that failed leaves its control loading');
+});
+
+test('a desktop read that fails later keeps the control it drew before', async (t) => {
+  const env = await gatedScreen(t);
+  await env.snapshot();
+  await env.give('capabilities', { methods: ['list_jobs'] });
+  await env.give('list_jobs', { jobs: [{ id: 'j1', status: 'running' }] });
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 1');
+  env.failing.add('list_jobs');
+  await env.snapshot();
+  await env.give('capabilities', { methods: ['list_jobs'] });
+  assert.equal(env.chip('Background').getAttribute('aria-label'), 'Background processes: 1');
+});
