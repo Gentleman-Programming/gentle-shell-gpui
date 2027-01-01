@@ -196,7 +196,7 @@ impl Voice {
     /// before the shared slot is free so repeated toggles cannot enqueue
     /// another start or cut off a mic that is still opening.
     pub(in crate::features::session) fn toggle(&mut self) -> bool {
-        if !self.available() || self.machine.installing() {
+        if !self.available() || self.machine.installing() || self.reconciling_start() {
             return false;
         }
         if self.start_unconfirmed() {
@@ -298,7 +298,8 @@ impl Voice {
             if check_due {
                 self.start_check = Some(StartCheck::Reading);
             }
-            self.status_for_start = self.machine.phase() == VoicePhase::Starting;
+            self.status_for_start =
+                self.machine.phase() == VoicePhase::Starting || self.reconciling_start();
             self.read_due = false;
             session.issue_voice_status()
         } else {
@@ -458,16 +459,25 @@ impl Voice {
         self.machine.phase() != VoicePhase::Starting || self.queued == Some(Action::Start)
     }
 
-    fn fail_check(&mut self) {
+    // The request rolled back, not necessarily the worker. From the first
+    // update or check outcome, handle it just like an acknowledged start.
+    fn resume_start_check(&mut self) {
         if self.reconciling_start() {
-            self.start_check = None;
-        } else if self.start_check == Some(StartCheck::Reading) {
+            self.machine.start_accepted();
+            self.start_check = Some(StartCheck::Reading);
+        }
+    }
+
+    fn fail_check(&mut self) {
+        self.resume_start_check();
+        if self.start_check == Some(StartCheck::Reading) {
             self.start_check = (!self.check_superseded()).then_some(StartCheck::Unconfirmed);
         }
     }
 
     /// The `voice_status` answer: the machine reconciles with the server.
     fn apply_status_response(&mut self, response: DesktopResponse) -> Applied {
+        self.resume_start_check();
         let checking = self.start_check == Some(StartCheck::Reading);
         if self.status_for_start && self.check_superseded() {
             self.start_check = None;
@@ -477,7 +487,7 @@ impl Voice {
             Ok(status) => {
                 self.seeded = true;
                 self.unavailable = false;
-                if checking || self.reconciling_start() {
+                if checking {
                     self.start_check = None;
                 }
                 let applied = self.apply_snapshot(status, None, None, None);
@@ -626,6 +636,7 @@ impl Voice {
         }
         match event.voice_update() {
             Ok(update) => {
+                self.resume_start_check();
                 self.seeded = true;
                 self.unavailable = false;
                 self.apply_snapshot(

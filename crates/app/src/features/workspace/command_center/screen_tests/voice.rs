@@ -79,6 +79,16 @@ impl Home {
         assert!(self.shows("voice-recording-pulse"));
     }
 
+    fn unanswered_start(&mut self) -> String {
+        self.click("voice-button");
+        assert_eq!(self.asked_voice(ONE).unwrap().1, "voice_start");
+        self.cx.executor().advance_clock(Duration::from_secs(11));
+        self.cx.run_until_parked();
+        let (id, method) = self.asked_voice(ONE).expect("reconcile after timeout");
+        assert_eq!(method, "voice_status");
+        id
+    }
+
     fn native(&mut self, agent: Agent) {
         let session = self.agents[TWO].clone();
         self.cx
@@ -162,14 +172,7 @@ fn native_start_timeout_keeps_a_recovered_microphone_cancellable(cx: &mut TestAp
         home.offers_voice(ONE, true);
         home.native(agent);
         home.types("mine ");
-        home.click("voice-button");
-        assert_eq!(home.asked_voice(ONE).unwrap().1, "voice_start");
-        home.cx
-            .executor()
-            .advance_clock(std::time::Duration::from_secs(11));
-        home.cx.run_until_parked();
-        let (id, method) = home.asked_voice(ONE).expect("reconcile after timeout");
-        assert_eq!(method, "voice_status");
+        let id = home.unanswered_start();
         if agent == Agent::Antigravity {
             // Another click while the outcome is unknown must not queue a start.
             home.click("voice-button");
@@ -185,6 +188,62 @@ fn native_start_timeout_keeps_a_recovered_microphone_cancellable(cx: &mut TestAp
         assert_eq!(home.composer(ONE), "");
         assert!(home.sent(TWO, 0).is_empty());
         assert!(home.sent(ONE, 0).is_empty());
+    }
+}
+
+#[gpui::test]
+fn a_failed_start_read_keeps_the_native_destination(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine ");
+    let id = home.unanswered_start();
+    home.voice_tells(ONE, refused(&id, "internal"));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.keys("ctrl-shift-space");
+    let (retry, method) = home.asked_voice(ONE).expect("manual retry");
+    assert_eq!(method, "voice_status");
+    home.voice_tells(ONE, answered(&retry, status(true, true, false)));
+    home.whole(ONE, 3, "heard");
+    assert_eq!(home.composer(TWO), "mine heard");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn an_idle_start_read_keeps_the_native_microphone_cancellable(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Antigravity);
+    home.types("mine");
+    let id = home.unanswered_start();
+    home.voice_tells(ONE, answered(&id, status(true, false, false)));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.keys("escape");
+    home.takes_voice(ONE, "voice_cancel");
+    home.whole(ONE, 3, "late");
+    assert_eq!(home.composer(TWO), "mine");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn a_native_composer_cannot_claim_an_unanswered_start(cx: &mut TestAppContext) {
+    for center in [false, true] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        if !center {
+            home.at_tab(11);
+        }
+        let id = home.unanswered_start();
+        home.native(Agent::Claude);
+        assert!(!home.shows("voice-button"));
+        home.keys("ctrl-shift-space");
+        // A hidden Center closes an open mic, but still takes its final.
+        home.voice_tells(ONE, answered(&id, status(true, false, true)));
+        home.whole(ONE, 3, "original");
+        assert_eq!(home.composer(TWO), "");
+        assert_eq!(home.composer(ONE), if center { "" } else { "original" });
+        home.back_home();
+        assert_eq!(home.message(), if center { "original" } else { "" });
     }
 }
 

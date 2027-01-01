@@ -80,15 +80,10 @@ pub(crate) enum VoiceOffer {
 ///
 /// [`SessionEvent::Dictated`]: super::SessionEvent::Dictated
 impl SessionView {
-    /// A decode belongs to its original field even across idle. A native
-    /// composer also keeps its loan while a start is being reconciled.
+    /// A pending start or decode belongs to its original field across idle.
     fn voice_reserved(&self) -> bool {
         let voice = self.desktop.voice();
-        voice.awaiting_decode()
-            || matches!(
-                self.voice_lent,
-                Some(Borrower::Composer(_) | Borrower::Closed)
-            ) && voice.reconciling_start()
+        voice.awaiting_decode() || voice.reconciling_start()
     }
 
     pub(super) fn reconciling_loan(&self) -> bool {
