@@ -325,6 +325,32 @@ impl OnboardingView {
                         button.secondary()
                     })
                 }
+                // The optional tools are this computer's, and the terminal
+                // tab opens where agents run: copy instead.
+                Fix::Terminal(command) if check.need == Need::Optional => {
+                    let command = command.clone();
+                    Some(
+                        ActionButton::new(("onboarding-copy", index))
+                            .small()
+                            .icon(Icon::new(IconName::Copy))
+                            .label(language::text(cx, "onboarding.action.copy_command"))
+                            .tooltip(command.clone())
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                            }),
+                    )
+                }
+                Fix::Page(url) => {
+                    let url = *url;
+                    Some(
+                        ActionButton::new(("onboarding-page", index))
+                            .small()
+                            .icon(Icon::new(IconName::ArrowUpRight))
+                            .label(language::text(cx, "onboarding.action.open_page"))
+                            .tooltip(url)
+                            .on_click(move |_, _, cx| cx.open_url(url)),
+                    )
+                }
                 Fix::Terminal(command) => {
                     let command = command.clone();
                     Some(
@@ -361,6 +387,7 @@ impl OnboardingView {
         for (need, label) in [
             (Need::Required, "onboarding.group.required"),
             (Need::Recommended, "onboarding.group.recommended"),
+            (Need::Optional, "onboarding.group.optional"),
         ] {
             let group: Vec<&Check> = checks.iter().filter(|c| c.need == need).collect();
             if group.is_empty() {
@@ -835,6 +862,25 @@ mod tests {
         );
         assert_eq!(announced.load(Ordering::SeqCst), 0);
         assert!(!view.read_with(cx, |view, _| view.busy()));
+    }
+
+    #[gpui::test]
+    fn missing_optional_tools_leave_the_machine_ready(cx: &mut TestAppContext) {
+        let mut optional = check(CheckId::Setup, Status::Missing("not found".into()));
+        optional.need = Need::Optional;
+        let checks = vec![
+            check(CheckId::GentleShell, Status::Ok("found".into())),
+            optional,
+        ];
+        let (view, _, _, cx) = open_checks(cx, checks.clone(), checks);
+        view.read_with(cx, |view, _| {
+            assert!(view.ready(), "finishing is not blocked");
+            assert!(!view.can_install(), "nothing to install unasked");
+        });
+        assert!(
+            cx.debug_bounds("onboarding-install-2").is_some(),
+            "its own row still installs it"
+        );
     }
 
     #[gpui::test]

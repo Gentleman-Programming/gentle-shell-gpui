@@ -35,6 +35,8 @@ There is no setting to turn off the update check, the downloads of missing files
 | --- | --- | --- |
 | Agents | Your prompts, and the files and output the agent uses | The AI provider you chose |
 | Setup and optional tools | Download requests | Node.js, npm, GitHub, Homebrew, Adoptium, and other publishers |
+| Player tools for ♪ (**Install** or **Update** of yt-dlp and mpv, and **Install** in ♪, which can also download Node.js) | Download requests | GitHub (yt-dlp); winget or Homebrew and their sources (mpv); Node.js |
+| ♪'s built-in player (the default on Windows), once you search or play | Your search words, and the requests for the songs, their audio, video and covers | YouTube (Google) |
 | Contribution calendar from GitHub | Your Git email or GitHub user | GitHub |
 | In-app browser, HTML panels, and theme links | Whatever the page you or an agent opens requests | That site |
 | Phone notifications | Session title, status, and machine name. Web Push is encrypted end to end; ntfy is not, and with Tailscale it also carries a link with the host name and the machine and session IDs | Google or Apple, or your ntfy server |

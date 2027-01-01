@@ -26,9 +26,13 @@ pub(super) fn required_ok(checks: &[Check]) -> bool {
     checks.iter().filter(|c| blocks(c)).all(is_ok)
 }
 
-/// Every check passes, the recommended ones included.
+/// Every check passes, the recommended ones included. The optional ones
+/// are never missed.
 pub(super) fn all_set(checks: &[Check]) -> bool {
-    checks.iter().all(is_ok)
+    checks
+        .iter()
+        .filter(|c| c.need != Need::Optional)
+        .all(is_ok)
 }
 
 /// gentle-shell can start: the launcher and what it runs on are in place
@@ -45,7 +49,7 @@ pub(super) fn usable(checks: &[Check]) -> bool {
 pub(super) fn install_plan(checks: &[Check]) -> VecDeque<CheckId> {
     checks
         .iter()
-        .filter(|c| c.fix == Fix::Auto && !is_ok(c))
+        .filter(|c| c.need != Need::Optional && c.fix == Fix::Auto && !is_ok(c))
         .map(|c| c.id)
         .collect()
 }
@@ -417,6 +421,25 @@ mod tests {
             Fix::Auto,
         ));
         assert!(!required_ok(&checks));
+    }
+
+    #[test]
+    fn optional_tools_never_count_as_missing() {
+        let mut checks = vec![
+            ok(CheckId::Node, Need::Required),
+            ok(CheckId::GentleShell, Need::Required),
+        ];
+        for status in [
+            Status::Missing("none".into()),
+            Status::Failed("broken".into()),
+        ] {
+            checks.push(check(CheckId::Git, Need::Optional, status, Fix::Auto));
+        }
+        assert!(required_ok(&checks));
+        assert!(usable(&checks));
+        assert!(all_set(&checks));
+        assert!(install_plan(&checks).is_empty());
+        assert_eq!(tone(&checks[2]), Tone::Warn);
     }
 
     #[test]

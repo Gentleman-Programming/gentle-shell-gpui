@@ -366,7 +366,7 @@ impl SettingsPage {
                 "settings-nav-integrations-music",
                 "settings.nav.integrations.music",
                 "settings.nav.integrations.music.description",
-                "music gentle stream player instruments soundfont",
+                "music gentle stream player instruments soundfont external websocket",
             ),
             Self::IntegrationsTower => (
                 C::Integrations,
