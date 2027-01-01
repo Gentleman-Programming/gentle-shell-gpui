@@ -534,6 +534,21 @@ impl SessionView {
         cx.notify();
     }
 
+    // The destination may change before the window task runs. A final
+    // releases its loan immediately, so check the conversation, not the loan.
+    fn in_voice_window(
+        &self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let run = self.voice_run();
+        self.in_window(cx, move |this, window, cx| {
+            if this.voice_run() == run {
+                edit(this, window, cx);
+            }
+        });
+    }
+
     pub(super) fn apply_dictated(&mut self, told: &super::voice::Dictated, cx: &mut Context<Self>) {
         if let Some(report) = &told.report {
             self.transcript.notice(NoticeLevel::Warning, report.clone());
@@ -544,7 +559,7 @@ impl SessionView {
             self.voice_send_pending = false;
             let idle = told.over;
             let keeps = told.keeps;
-            self.in_window(cx, move |this, window, cx| {
+            self.in_voice_window(cx, move |this, window, cx| {
                 if !keeps {
                     this.voice_remove_provisional(window, cx);
                 } else if idle {
@@ -555,13 +570,13 @@ impl SessionView {
             });
         }
         if let Some(partial) = told.partial.clone() {
-            self.in_window(cx, move |this, window, cx| {
+            self.in_voice_window(cx, move |this, window, cx| {
                 this.voice_write_partial(partial, window, cx);
             });
         }
         if let Some(transcript) = told.transcript.clone() {
             let truncated = transcript.truncated;
-            self.in_window(cx, move |this, window, cx| {
+            self.in_voice_window(cx, move |this, window, cx| {
                 let committed = this.commit_dictation(transcript.text, window, cx);
                 if truncated {
                     let note = language::text(cx, "session.voice.truncated");
@@ -577,7 +592,7 @@ impl SessionView {
         } else if told.over && !self.voice_provisional.is_none() {
             // Recording ended without a delivery (a cancel, a failure, a
             // reset): the provisional leaves with it.
-            self.in_window(cx, |this, window, cx| {
+            self.in_voice_window(cx, |this, window, cx| {
                 this.voice_remove_provisional(window, cx);
             });
         }

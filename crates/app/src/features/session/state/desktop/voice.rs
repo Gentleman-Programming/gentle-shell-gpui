@@ -242,7 +242,7 @@ impl Voice {
 
     /// Esc while the mic is opening or open: discard the audio.
     pub(in crate::features::session) fn cancel(&mut self) -> bool {
-        if !self.recording() {
+        if !self.recording() && !self.reconciling_start() {
             return false;
         }
         if self.queued == Some(Action::Start) {
@@ -286,7 +286,11 @@ impl Voice {
             return Applied::default();
         }
         let check_due = self.start_check == Some(StartCheck::Due);
-        let request = if let Some(action) = self.queued.take() {
+        // A cancellation requested during reconciliation belongs behind
+        // the status read. A terminal snapshot clears it before we pump.
+        let request = if !self.reconciling_start()
+            && let Some(action) = self.queued.take()
+        {
             self.pending = Some(action);
             match action {
                 Action::Install => session.issue_voice_install(),

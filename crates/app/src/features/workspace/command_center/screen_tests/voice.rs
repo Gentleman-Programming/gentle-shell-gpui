@@ -294,6 +294,21 @@ fn native_composer_needs_consent_and_releases_voice_on_close(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn closing_during_start_reconciliation_cancels_even_a_silent_mic(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    let id = home.unanswered_start();
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.voice_tells(ONE, answered(&id, status(true, true, false)));
+    home.takes_voice(ONE, "voice_cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
 fn closing_a_native_composer_keeps_a_refused_cancel_out_of_the_lender(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.offers_voice(ONE, true);
