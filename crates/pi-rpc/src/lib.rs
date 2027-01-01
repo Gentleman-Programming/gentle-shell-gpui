@@ -15,6 +15,7 @@ mod home;
 mod job;
 mod launch;
 mod login;
+mod permission_mode;
 mod process;
 mod record;
 pub mod remote;
@@ -32,6 +33,8 @@ pub use login::{
 pub use job::contain;
 #[cfg(windows)]
 pub use job::{child_job, whole_job};
+#[cfg(unix)]
+pub use launch::account_shell;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
@@ -42,6 +45,7 @@ pub use launch::{
     retry_failed_login_path, set_extensions, set_extra_path, set_login_path_file,
     set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
+pub use permission_mode::save_default_mode;
 #[cfg(unix)]
 pub use process::foreground_cwd;
 pub use process::{process_cwd, redirection_guard};
