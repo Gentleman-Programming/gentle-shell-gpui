@@ -32,7 +32,7 @@ use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Value, json};
 
-use super::attachments::{AttachedFile, Attachment, Loaded};
+use super::attachments::{self, AttachedFile, Attachment, Loaded};
 use super::{AgentsTab, SessionView};
 use crate::features::agents_dock::AgentsDock;
 use crate::features::files::FileDrag;
@@ -653,6 +653,21 @@ fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
             .map(|capture| (capture.id, capture.notices.len()))
     });
     assert_eq!(gathered, Some((1, 1)));
+}
+
+/// A tab named by its first message shows the name of a design's element.
+#[gpui::test]
+fn a_tab_named_by_its_first_message_names_a_designs_element(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let text = r#"Make <design-element file="design/a/b.html" selector="h1" text="Save"/> small"#;
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": text}],
+        "state": {"isStreaming": false}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(snapshot)], window, cx);
+    });
+    let title = view.read_with(cx, |view, _| view.named_title());
+    assert_eq!(title.as_deref(), Some("Make Save small"));
 }
 
 /// A design that shows in the app is no address to open: the command's card
@@ -7079,6 +7094,60 @@ fn picking_a_skill_replaces_only_the_query_at_the_caret(cx: &mut TestAppContext)
     let completed = format!("{name} ");
     assert_eq!(composer_text(&tab.view, cx), completed);
     assert_eq!(composer_tokens(&tab.view, cx).len(), 1);
+}
+
+/// An element picked in a design waits as a chip with its name, once, where
+/// the cursor is, and has no card; the agent gets the element in its place.
+#[gpui::test]
+fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppContext) {
+    use super::view::attach::attach_strip;
+    use gpui_kit::Focusable as _;
+    const ELEMENT: &str = r#"<design-element file="design/shop/02-b.html" artboard="Tray" selector="main &gt; h1" text="Orders"/>"#;
+    let (view, cx) = rooted_tab(cx);
+    type_text(&view, cx, "Make");
+    let add = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            view.add_element(ELEMENT.into(), window, cx)
+        });
+        cx.run_until_parked();
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 4), window, cx)
+        });
+    });
+    add(cx);
+    add(cx);
+    assert_eq!(composer_text(&view, cx), "Make [Pasted text #1] ");
+    let labels = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            let tokens = view.composer.read(cx).tokens().to_vec();
+            let labels = tokens.iter().map(|span| span.token().label().to_string());
+            labels.collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(composer_tokens(&view, cx)[0].0, "design-element");
+    let has_card = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, _, cx| {
+            attach_strip((&view.attachments, &view.files, &view.pasted), None, cx).is_some()
+        })
+    };
+    assert!(!has_card(cx), "the chip says it all");
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.composer.read(cx).focus_handle(cx).is_focused(window));
+        view.composer
+            .update(cx, |state, cx| state.insert("smaller", window, cx));
+    });
+    // A rebuild of the text (a recalled prompt, a card removed) keeps it.
+    view.update_in(cx, |view, window, cx| {
+        let text = view.composer.read(cx).value().to_string();
+        view.set_composer_text(text.clone(), text.len(), window, cx);
+    });
+    assert_eq!(labels(cx), ["Orders"]);
+    let typed = composer_text(&view, cx);
+    let sent = view.read_with(cx, |view, _| attachments::expand(&typed, &view.pasted));
+    assert_eq!(sent, format!("Make {ELEMENT} smaller"));
 }
 
 /// S3: the reference keeps its marking when the composer is rebuilt from its

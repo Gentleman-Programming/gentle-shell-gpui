@@ -700,6 +700,25 @@ impl SessionView {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
+    /// An element picked in a design: its chip goes at the cursor and the
+    /// keyboard comes here, to say what to do with it.
+    pub(crate) fn add_element(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.beside().add_element(text, window, cx);
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Whether the element `text` stands for waits to be sent.
+    pub(crate) fn holds_element(&self, text: &str) -> bool {
+        self.pasted.iter().any(|held| held.text == text)
+    }
+
     /// [`Self::attach`], with localized failures from a remote upload shown
     /// in the same warning, and the keyboard left where it is.
     fn attach_with_warnings(

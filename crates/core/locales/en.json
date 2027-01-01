@@ -3501,6 +3501,8 @@
   "design.tool.move": "Move",
   "design.tool.comment": "Comment",
   "design.opened": "The design is open in the app.",
+  "design.tool.select": "Select",
+  "design.select.no_chat": "The chat that opened this design is closed. Open the design again from a chat.",
   "design.zoom_in": "Zoom in",
   "design.zoom_out": "Zoom out",
   "design.zoom_fit": "Show all the designs",

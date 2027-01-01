@@ -546,6 +546,9 @@ pub enum BrowserEvent {
     /// address; the workspace resolves duplicates (a card already showing
     /// it is shown instead).
     OpenAddress(String),
+    /// An element of a design was picked ([`design_canvas::Pick::text`]), for
+    /// the chat that opened it.
+    PickedElement(String),
     /// The card's − button: send it to the instance tray.
     Hide,
     /// The card's X button: close it, page and all (as the tray's X).

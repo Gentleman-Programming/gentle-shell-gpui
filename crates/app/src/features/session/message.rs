@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use gentle_core::design_canvas;
 use gpui_kit::Entity;
 use gpui_kit::component::input::TextareaState;
 
@@ -61,9 +62,23 @@ impl Message {
     }
 
     /// The words of one that Pi gave back, without its images, or that no
-    /// input wrote: an `[Image #N]` in them stands for no attachment.
+    /// input wrote: an `[Image #N]` in them stands for no attachment. A
+    /// design's element goes behind its chip again, unless they have words
+    /// that would be taken for one.
     pub(crate) fn only_words(text: &str) -> Self {
-        attachments::chip_text(text).into()
+        if !attachments::find_tokens(text, Kind::Pasted).is_empty() {
+            return attachments::chip_images(text).into();
+        }
+        let mut pasted = Vec::new();
+        let text = design_canvas::replace_elements(text, |element, _| {
+            pasted.push(PastedText::new(element.to_string()));
+            attachments::token(Kind::Pasted, pasted.len())
+        });
+        let attached = Attached {
+            pasted,
+            ..Attached::default()
+        };
+        Self::new(attachments::chip_images(&text), attached)
     }
 
     /// Whether it says nothing: images or files alone are a message.
@@ -132,5 +147,43 @@ impl From<String> for Message {
 impl From<&str> for Message {
     fn from(text: &str) -> Self {
         text.to_string().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message given back keeps the elements of a design whole, each behind
+    /// its chip: sent again, the agent reads the same.
+    #[test]
+    fn a_message_given_back_keeps_its_elements() {
+        const ELEMENT: &str =
+            r#"<design-element file="design/a/b.html" selector="h1" text="[Image #1]"/>"#;
+        let sent = format!("Make {ELEMENT} like {ELEMENT}, see [Image #1]");
+        let back = Message::only_words(&sent);
+        assert_eq!(
+            back.text,
+            "Make [Pasted text #1] like [Pasted text #2], see 🖼 #1"
+        );
+        assert!(back.attached.pasted.iter().all(|p| p.element.is_some()));
+        assert_eq!(
+            back.words(),
+            format!("Make {ELEMENT} like {ELEMENT}, see 🖼 #1")
+        );
+    }
+
+    /// Code that looks like one, and words that look like a chip, come back
+    /// as they were.
+    #[test]
+    fn other_words_given_back_are_left_alone() {
+        for sent in [
+            r#"<design-element selector="x"/>"#,
+            r#"[Pasted text #1] <design-element file="design/a/b.html" selector="h1"/>"#,
+        ] {
+            let back = Message::only_words(sent);
+            assert_eq!(back.words(), sent);
+            assert!(back.attached.pasted.is_empty());
+        }
     }
 }
