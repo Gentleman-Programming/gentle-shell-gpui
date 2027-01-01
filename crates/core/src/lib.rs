@@ -24,6 +24,7 @@ pub mod contrast;
 pub mod crash_report;
 pub mod credits;
 pub mod design_board;
+pub mod design_canvas;
 pub mod devices;
 pub mod diagnostics;
 pub mod digits;

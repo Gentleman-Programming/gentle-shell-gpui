@@ -23,6 +23,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gentle_core::browser::{CardLayout, LAYOUT_KEY, Profile};
+use gentle_core::design_canvas;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,9 @@ use crate::shared::ui;
 
 pub mod automation;
 pub mod cli;
+mod design;
 pub mod external;
+use design::{DesignHost, DesignPage};
 mod surface;
 pub use surface::WebSurface;
 #[cfg(any(test, not(target_os = "macos")))]
@@ -129,6 +132,8 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    /// Gentle Design's canvas, when the app draws its controls.
+    design: Option<DesignHost>,
     takes_keyboard: bool,
 }
 
@@ -221,12 +226,15 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
         }),
         None => builder,
     };
+    let design = relays.design;
     match relays.escapes {
         Some(escapes) => builder
             .with_initialization_script(ESCAPE_SCRIPT)
             .with_ipc_handler(move |request| {
                 if request.body() == ESCAPE_MESSAGE {
                     let _ = escapes.try_send(());
+                } else if let Some(design) = &design {
+                    design.relay(request.body());
                 }
             }),
         None => builder,
@@ -450,11 +458,7 @@ fn design_slug(url: &str) -> Option<&str> {
 /// Whether two canvas URLs (`<origin>/<token>/`, then maybe `d/<slug>/`) are
 /// of the same running canvas.
 fn same_canvas(a: &str, b: &str) -> bool {
-    let canvas = |url: &str| {
-        let root = url.split_once("/d/").map_or(url, |(root, _)| root);
-        root.trim_end_matches('/').to_string()
-    };
-    canvas(a) == canvas(b)
+    design_canvas::root(a) == design_canvas::root(b)
 }
 
 /// A generic web page's title: the host, without the scheme or path.
@@ -604,6 +608,10 @@ pub struct BrowserPanel {
     /// What the header calls this page. `None` derives it from the URL (the
     /// host), so any web app can use the card, not only Gentle Design.
     label: Option<String>,
+    /// The page of a design card (see `design.rs`).
+    design: DesignPage,
+    /// Where the canvas's messages go: [`Self::hear_design`].
+    design_messages: async_channel::Sender<String>,
     /// The name an agent opened it with (`gentle-browser open --name`).
     name: Option<String>,
     /// An agent drives it: the header says so, and the page keeps running
@@ -638,6 +646,8 @@ pub struct BrowserPanel {
     _escapes: Task<()>,
     /// Pages the page opens in a new window: they load here.
     _popups: Task<()>,
+    /// What the canvas says, and the theme and the language it follows.
+    _design: (Task<()>, [Subscription; 2]),
 }
 
 #[derive(Default)]
@@ -699,12 +709,17 @@ impl BrowserPanel {
     pub fn new(url: String, label: Option<String>, cx: &mut Context<Self>) -> Self {
         let (escapes, escaped) = async_channel::bounded(1);
         let (popups, popped) = async_channel::bounded::<String>(8);
+        let (design_messages, said) = async_channel::unbounded::<String>();
+        let host = label
+            .is_some()
+            .then(|| DesignHost::new(design_canvas::root(&url), design_messages.clone()));
         let surface = cx.new(|_| {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(popups);
             surface.relay_escape(escapes);
             // The canvas opens by itself beside a chat someone may be typing in.
             surface.take_keyboard(label.is_none());
+            surface.design = host;
             surface
         });
         let escaped = cx.spawn(async move |this, cx| {
@@ -724,9 +739,25 @@ impl BrowserPanel {
                 }
             }
         });
+        let said = cx.spawn(async move |this, cx| {
+            while let Ok(message) = said.recv().await {
+                if this
+                    .update(cx, |this, cx| this.hear_design(&message, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let looks = [
+            cx.observe_global::<crate::shared::themes::Themes>(|this, cx| this.send_look(cx)),
+            cx.observe_global::<language::InterfaceLanguage>(|this, cx| this.send_language(cx)),
+        ];
         Self {
             url,
             label,
+            design: DesignPage::default(),
+            design_messages,
             name: None,
             driven: false,
             repository: None,
@@ -751,6 +782,7 @@ impl BrowserPanel {
             focus: cx.focus_handle(),
             _escapes: escaped,
             _popups: popped,
+            _design: (said, looks),
         }
     }
 
@@ -1034,6 +1066,11 @@ impl BrowserPanel {
     /// and for a view built later (a parked page started again).
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
         if self.url != url {
+            // The design view never shows an address, so a page that isn't
+            // the canvas gets the browser's header.
+            if self.is_design() && !same_canvas(&self.url, &url) {
+                self.label = None;
+            }
             self.surface
                 .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
@@ -1070,8 +1107,14 @@ impl BrowserPanel {
         if gentle_core::web::loadable_url(&url).is_none() {
             return;
         }
+        let root = label.is_some().then(|| design_canvas::root(&url));
+        let messages = self.design_messages.clone();
+        self.design = DesignPage::Loading;
         self.surface.update(cx, |surface, cx| {
             surface.take_keyboard(label.is_none());
+            if let Some(root) = root {
+                surface.host_design(root, messages, cx);
+            }
             surface.navigate(url.clone(), cx)
         });
         self.url = url;
@@ -1199,6 +1242,11 @@ impl BrowserPanel {
         if self.address_field.is_some() {
             return language::text(cx, "browser.new_page");
         }
+        if let Some(canvas) = self.canvas()
+            && let Some(title) = &canvas.title
+        {
+            return title.clone();
+        }
         match (&self.label, design_slug(&self.url)) {
             (Some(_), Some(slug)) => format!("Design · {slug}"),
             (Some(label), None) => label.clone(),
@@ -1315,32 +1363,14 @@ impl BrowserPanel {
         self.tipped(button.aria_label(label.clone()), label)
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.title(cx);
-        let icon = if self.label.is_some() {
-            IconName::Palette
-        } else {
-            IconName::Globe
-        };
-        let address = self
-            .url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .to_string();
-        let url = self.url.clone();
-        let copied_url = self.url.clone();
-        let editable = !self.driven && self.address_field.is_none();
+    /// The row every header starts with: a press focuses the card, and its
+    /// empty space moves a floating card or reorders a docked one.
+    fn header_row(&self, icon: IconName, cx: &mut Context<Self>) -> Stateful<Div> {
         let maximized = self.card.maximized();
         let zoomed = maximized || self.pane_zoomed;
-        let id = cx.entity_id().as_u64();
         let in_pane = self.pane.is_some();
         let docked = !in_pane && self.mode() == Mode::Docked;
         let floating = !in_pane && !docked;
-        let preferred_docked = !in_pane && self.mode == Mode::Docked;
-        let profile = self.profile(cx);
-        let profile_label = profile
-            .name_part()
-            .unwrap_or_else(|| language::text(cx, profile.label_key()));
         h_flex()
             .id("browser-header")
             .min_h(rems(floating::HEADER / 16.))
@@ -1390,6 +1420,105 @@ impl BrowserPanel {
             .when(!docked || zoomed, |header| {
                 header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
             })
+    }
+
+    /// The button that takes the page back from the agent driving it.
+    fn take_over(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.driven.then(|| {
+            ActionButton::new("browser-take-over")
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
+                .label(language::text(cx, "browser.take_over"))
+                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
+                .map(|button| self.tipped(button, language::text(cx, "browser.take_over_tip")))
+        })
+    }
+
+    /// Zoom, hide and close: every header ends with them.
+    fn window_buttons(&self, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let maximized = self.card.maximized();
+        let zoomed = maximized || self.pane_zoomed;
+        let id = cx.entity_id().as_u64();
+        [
+            div()
+                .debug_selector(move || format!("browser-zoom-{id}"))
+                .child(
+                    // Zoomed, the way back is named: an icon among
+                    // the others is easy to miss with the page this big.
+                    if zoomed {
+                        ActionButton::new("browser-maximize")
+                            .secondary()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Minimize2))
+                            .label(language::text(cx, "browser.restore"))
+                    } else {
+                        ActionButton::new("browser-maximize")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Maximize2))
+                    }
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)))
+                    .map(|button| {
+                        self.tipped_button(
+                            button,
+                            language::text(
+                                cx,
+                                if maximized {
+                                    "browser.restore_tip"
+                                } else if zoomed {
+                                    "browser.restore_layout"
+                                } else {
+                                    "browser.zoom"
+                                },
+                            ),
+                        )
+                    }),
+                )
+                .into_any_element(),
+            ActionButton::new("browser-hide")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Minus))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
+                .map(|button| self.tipped_button(button, language::text(cx, "browser.hide_tip")))
+                .into_any_element(),
+            ActionButton::new("browser-close")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::X))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
+                .map(|button| self.tipped_button(button, language::text(cx, "browser.close")))
+                .into_any_element(),
+        ]
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.draws_design() {
+            return self.design_header(cx);
+        }
+        let title = self.title(cx);
+        let icon = if self.label.is_some() {
+            IconName::Palette
+        } else {
+            IconName::Globe
+        };
+        let address = self
+            .url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_string();
+        let url = self.url.clone();
+        let copied_url = self.url.clone();
+        let editable = !self.driven && self.address_field.is_none();
+        let in_pane = self.pane.is_some();
+        let docked = !in_pane && self.mode() == Mode::Docked;
+        let preferred_docked = !in_pane && self.mode == Mode::Docked;
+        let profile = self.profile(cx);
+        let profile_label = profile
+            .name_part()
+            .unwrap_or_else(|| language::text(cx, profile.label_key()));
+        self.header_row(icon, cx)
             .child(
                 // In a narrow card the title gives way before the buttons.
                 h_flex()
@@ -1463,19 +1592,7 @@ impl BrowserPanel {
                     .justify_end()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(self.driven, |row| {
-                        row.child(
-                            ActionButton::new("browser-take-over")
-                                .secondary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
-                                .label(language::text(cx, "browser.take_over"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
-                                .map(|button| {
-                                    self.tipped(button, language::text(cx, "browser.take_over_tip"))
-                                }),
-                        )
-                    })
+                    .children(self.take_over(cx))
                     .child(
                         ActionButton::new("browser-profile")
                             .aria_expanded(self.choosing.is_some())
@@ -1606,65 +1723,9 @@ impl BrowserPanel {
                                 }),
                         ),
                     )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("browser-zoom-{id}"))
-                            .child(
-                                // Zoomed, the way back is named: an icon among
-                                // the others is easy to miss with the page this big.
-                                if zoomed {
-                                    ActionButton::new("browser-maximize")
-                                        .secondary()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::Minimize2))
-                                        .label(language::text(cx, "browser.restore"))
-                                } else {
-                                    ActionButton::new("browser-maximize")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::Maximize2))
-                                }
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)),
-                                )
-                                .map(|button| {
-                                    self.tipped_button(
-                                        button,
-                                        language::text(
-                                            cx,
-                                            if maximized {
-                                                "browser.restore_tip"
-                                            } else if zoomed {
-                                                "browser.restore_layout"
-                                            } else {
-                                                "browser.zoom"
-                                            },
-                                        ),
-                                    )
-                                }),
-                            ),
-                    )
-                    .child(
-                        ActionButton::new("browser-hide")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Minus))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide)))
-                            .map(|button| {
-                                self.tipped_button(button, language::text(cx, "browser.hide_tip"))
-                            }),
-                    )
-                    .child(
-                        ActionButton::new("browser-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close)))
-                            .map(|button| {
-                                self.tipped_button(button, language::text(cx, "browser.close"))
-                            }),
-                    ),
+                    .children(self.window_buttons(cx)),
             )
+            .into_any_element()
     }
 
     fn body(&self, cx: &mut Context<Self>) -> impl IntoElement {
