@@ -15,6 +15,8 @@ struct Job {
     status: &'static str,
     started: u64,
     ended: Option<u64>,
+    /// 0 for one claude calls `completed`; it says no other.
+    code: Option<i32>,
 }
 
 #[derive(Default)]
@@ -58,6 +60,7 @@ impl Jobs {
                 status: "running",
                 started: task["start_time"].as_u64().unwrap_or_else(now),
                 ended: None,
+                code: None,
             });
             changed = true;
         }
@@ -79,17 +82,20 @@ impl Jobs {
         });
     }
 
-    /// How `id` ended, in claude's words; it is listed as at work until
-    /// [`Self::at_work`] says it isn't.
-    pub fn went(&mut self, id: &str, status: &str) {
+    /// How `id` ended, in claude's words. Claude says it before it lists what
+    /// is left, and until then the job is at work. Whether to tell it now, as
+    /// it was told as ended already.
+    pub fn went(&mut self, id: &str, status: &str) -> bool {
         let mut list = self.list.iter_mut();
-        if let Some(job) = list.find(|job| job.id == id && job.ended.is_none()) {
-            job.status = match status {
-                "completed" => "exited",
-                "stopped" | "killed" => "stopped",
-                _ => "failed",
-            };
-        }
+        let Some(job) = list.find(|job| job.id == id) else {
+            return false;
+        };
+        (job.status, job.code) = match status {
+            "completed" => ("exited", Some(0)),
+            "stopped" | "killed" => ("stopped", None),
+            _ => ("failed", None),
+        };
+        job.ended.is_some()
     }
 
     /// Its agent is gone, and they with it. Whether there were any.
@@ -99,8 +105,13 @@ impl Jobs {
 
     pub fn list(&self) -> Value {
         let job = |job: &Job| {
-            json!({"id": job.id, "label": job.label, "status": job.status,
-                "startedAt": job.started, "endedAt": job.ended, "exitCode": null})
+            let mut told = json!({"id": job.id, "label": job.label, "status": job.status,
+                "startedAt": job.started, "endedAt": job.ended});
+            // Without it none was recorded; `null` is an exit without a code.
+            if let Some(code) = job.code.filter(|_| job.ended.is_some()) {
+                told["exitCode"] = json!(code);
+            }
+            told
         };
         json!({"jobs": self.list.iter().map(job).collect::<Vec<_>>()})
     }

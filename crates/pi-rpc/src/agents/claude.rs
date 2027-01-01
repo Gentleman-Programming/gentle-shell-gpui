@@ -563,8 +563,9 @@ impl Claude {
                 if record["subtype"] == "task_notification"
                     && let Some(id) = record["task_id"].as_str()
                     && let Some(status) = record["status"].as_str()
+                    && pi.jobs.went(id, status)
                 {
-                    pi.jobs.went(id, status);
+                    pi.publish_jobs();
                 }
                 self.subagent(record, pi);
             }

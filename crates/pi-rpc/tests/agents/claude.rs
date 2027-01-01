@@ -2234,6 +2234,52 @@ fn subagents_show_apart_and_can_be_stopped() {
     assert_eq!(pi.all("tool_execution_start").len(), 1);
 }
 
+/// Real claude 2.1.358 says `completed` only when the command exits with 0,
+/// and says it before it lists what is left; the other way is taken too.
+#[test]
+fn how_a_job_went_is_told_before_or_after_it_ends() {
+    let folder = with_claude();
+    let run = |ids: &[&str]| {
+        let task = |id: &&str| json!({"task_id": id, "task_type": "local_bash", "description": id});
+        let tasks: Vec<_> = ids.iter().map(task).collect();
+        json!({"say": {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks}})
+    };
+    let ended = |id: &str, status: &str| {
+        json!({"say": {"type": "system", "subtype": "task_notification", "task_id": id,
+            "status": status, "summary": "x"}})
+    };
+    let ways = [
+        ("completed", "exited", Some(json!(0))),
+        ("failed", "failed", None),
+        ("stopped", "stopped", None),
+    ];
+    let mut steps = vec![want_user("p"), replay("p")];
+    for (said, ..) in &ways {
+        steps.extend([run(&[said]), ended(said, said), run(&[])]);
+        let late = format!("late {said}");
+        steps.extend([run(&[&late]), run(&[]), ended(&late, said)]);
+    }
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.settled();
+    let widgets = pi.seen.iter();
+    let widgets = widgets.filter(|r| r["widgetKey"] == "gentle-desktop-rpc");
+    let events = widgets.map(desktop_payload);
+    let mut events = events.filter(|payload| payload["event"] == "jobs_update");
+    let last = events.next_back().unwrap()["data"].clone();
+    assert_eq!(last, pi.desktop("list_jobs", json!({}))["data"]);
+    for (said, status, code) in ways {
+        for id in [said.to_string(), format!("late {said}")] {
+            let mut jobs = last["jobs"].as_array().unwrap().iter();
+            let job = jobs.find(|job| job["id"] == *id).unwrap();
+            assert_eq!(job["status"], status, "{id}");
+            assert_eq!(job.get("exitCode"), code.as_ref(), "{id}");
+        }
+    }
+}
+
 /// One that took long goes after many that began later and ended before: how
 /// it went is told all the same, and it is the oldest end that leaves. Only
 /// its end says how it went, not its progress.
