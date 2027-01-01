@@ -18,6 +18,9 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         Flame,
         MessageSquare,
+        // Gentle Design.
+        MessageSquareText,
+        SquareMousePointer,
         Braces,
         FileCode,
         FileDiff,
@@ -258,6 +261,9 @@ gpui_kit::assets::icon_assets!(
         MemoryStick,
         Merge,
         MessageSquare,
+        // Gentle Design.
+        MessageSquareText,
+        SquareMousePointer,
         Monitor,
         Network,
         Package,
@@ -432,6 +438,36 @@ mod tests {
                 matches!(AppAssets.load(&path), Ok(Some(Cow::Borrowed(_)))),
                 "{path} is read from disk"
             );
+        }
+    }
+
+    /// Every icon of a design's bar and comments is bundled: one outside the
+    /// sets compiles and leaves a gap in its button.
+    #[test]
+    fn design_icons_are_bundled() {
+        use gpui_kit::assets::IconName;
+        for icon in [
+            IconName::ArrowLeft,
+            IconName::ArrowUpRight,
+            IconName::Check,
+            IconName::Columns2,
+            IconName::Ellipsis,
+            IconName::Hand,
+            IconName::LayoutDashboard,
+            IconName::MessageSquare,
+            IconName::MessageSquareText,
+            IconName::Palette,
+            IconName::PanelRight,
+            IconName::PictureInPicture2,
+            IconName::Rows2,
+            IconName::Scan,
+            IconName::SquareMousePointer,
+            IconName::Undo2,
+            IconName::ZoomIn,
+            IconName::ZoomOut,
+        ] {
+            let path = icon.path();
+            assert!(matches!(AppAssets.load(&path), Ok(Some(_))), "{path}");
         }
     }
 

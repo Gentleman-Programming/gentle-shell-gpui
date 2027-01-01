@@ -37,7 +37,29 @@ pub struct Canvas {
     /// The preview size of the open artboard (`custom` for a typed width).
     pub size: String,
     pub arrangement: Option<String>,
+    pub comments: Vec<Comment>,
+    /// The comment chosen, here or by its pin.
+    pub active_comment: Option<String>,
+    /// New comments are saved without sending them.
+    pub collect: bool,
+    /// The comments list shows.
+    pub panel: bool,
     pub status: Status,
+}
+
+/// A comment on an element of an artboard.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    /// The number on its pin.
+    pub number: usize,
+    /// The artboard's file.
+    pub file: String,
+    pub text: String,
+    /// Not resolved yet.
+    pub open: bool,
+    /// The chat got it.
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -104,7 +126,7 @@ mod tests {
     use super::*;
 
     /// A state as the page sends it, with the fields this app doesn't read.
-    const STATE: &str = r#"{"type":"state","designs":[{"slug":"alpha","title":"Alpha"}],"slug":"alpha","title":"Alpha","artboards":[{"file":"01-a.html","title":"First"}],"focus":null,"tool":"comment","zoom":64,"size":"desktop","arrangement":"row","comments":[],"activeComment":null,"panel":false,"status":{"text":"Sent","error":false},"later":1}"#;
+    const STATE: &str = r#"{"type":"state","designs":[{"slug":"alpha","title":"Alpha"}],"slug":"alpha","title":"Alpha","artboards":[{"file":"01-a.html","title":"First"}],"focus":null,"tool":"comment","zoom":64,"size":"desktop","arrangement":"row","comments":[{"id":"c1","number":1,"file":"01-a.html","text":"Hi","open":true,"sent":false}],"activeComment":"c1","collect":true,"panel":false,"status":{"text":"Sent","error":false},"later":1}"#;
 
     #[test]
     fn a_state_of_the_page_is_read() {
@@ -116,6 +138,8 @@ mod tests {
         assert_eq!((canvas.tool, canvas.zoom), (Tool::Comment, 64));
         assert_eq!(canvas.focus, None);
         assert_eq!(canvas.status.text, "Sent");
+        assert_eq!(canvas.active_comment.as_deref(), Some("c1"));
+        assert_eq!((canvas.comments[0].number, canvas.collect), (1, true));
         assert_eq!(
             message(r#"{"type":"unsupported"}"#),
             Some(Message::Unsupported)
