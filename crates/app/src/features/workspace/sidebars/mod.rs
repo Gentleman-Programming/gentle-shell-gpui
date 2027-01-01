@@ -359,6 +359,12 @@ impl Workspace {
         Some(space)
     }
 
+    /// Whether a project is left without workspace `index`: the last one shown
+    /// is never removed, and Dot's hidden workspace doesn't stand in for it.
+    pub(super) fn another_project(&self, index: usize) -> bool {
+        (0..self.spaces.len()).any(|i| i != index && self.project_space(i).is_some())
+    }
+
     pub(super) fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
         // Keep real indexes without letting a hidden member place a group.
         let mut sections = project_sections((0..self.spaces.len()).map(|index| {

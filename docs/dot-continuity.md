@@ -2,7 +2,7 @@
 
 With the local backend selected, click the **gentle-dot** rose below Command center in the vertical sidebar, or choose **Gentle Dot** in the command palette. The rose stays above the scrolling projects and appears without its label in compact mode. Both routes open the same dedicated workspace, which is saved but not listed as a project. A project with the same name remains visible. Switching projects leaves Dot’s conversation and unsent draft in its own editor. Drafts are not recovered after restart.
 
-Before the first saved message, only the original live editor can be verified. After a restart, Dot requires a unique matching agent tab in its workspace, a matching session file and bookmark, and, for a server-managed tab, a current local server listing for that conversation. If verification fails, either entry reports an error instead of using the focused project.
+Until a message is saved there is no bookmark: Dot uses the agent tab of its own workspace, or opens a new one. With two saved conversations there and no bookmark, neither is used. After a restart, Dot requires a unique matching Gentle Shell tab in its workspace, a matching session file and bookmark, and, for a server-managed tab, a current local server listing for that conversation. If its tab or workspace was closed, Dot opens the bookmarked conversation again. If verification fails, either entry reports an error instead of using the focused project.
 
 ## Check in an [isolated instance](development.md#isolated-testing) with a disposable agent profile
 

@@ -61,7 +61,7 @@ impl Workspace {
             this.welcome_if_nothing_open(window, cx);
             keep(this, space, window, cx);
         };
-        if self.spaces.len() < 2 {
+        if !self.another_project(space) {
             keep(self, space, window, cx);
             return;
         }
@@ -174,7 +174,7 @@ impl Workspace {
                         // the last one: the dialog may have stayed open.
                         if let Some(space) = this.workspace_named(&close_name)
                             && this.spaces[space].tabs.is_empty()
-                            && this.spaces.len() > 1
+                            && this.another_project(space)
                         {
                             this.close_emptied_workspace(space, window, cx);
                         }

@@ -292,7 +292,7 @@ impl Workspace {
         if self.project_space(index).is_none() {
             return;
         }
-        let can_delete = self.spaces.len() >= 2;
+        let can_delete = self.another_project(index);
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "workspace-menu",

@@ -430,7 +430,10 @@ impl Workspace {
             view.drop_images(&state.command_center);
         }
         #[cfg(windows)]
-        self.save_dot_identity(cx)?;
+        if let Err(err) = self.save_dot_identity(cx) {
+            // The workspaces are saved: the next save tries the bookmark again.
+            eprintln!("gentle-shell-gpui: could not save the Gentle Dot bookmark: {err}");
+        }
         self.group_logos.saved(&state.project_groups, cx);
         Ok(())
     }

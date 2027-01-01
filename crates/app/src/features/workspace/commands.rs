@@ -255,6 +255,9 @@ impl Workspace {
                     return Err("Cannot remove the last workspace".into());
                 }
                 let index = self.workspace_index(&name)?;
+                if !self.another_project(index) {
+                    return Err("Cannot remove the last workspace".into());
+                }
                 self.delete_workspace(index, window, cx);
                 format!("Removed workspace '{name}' (files and conversations kept)")
             }

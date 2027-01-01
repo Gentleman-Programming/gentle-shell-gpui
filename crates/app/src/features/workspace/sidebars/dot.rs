@@ -165,6 +165,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_last_project_stays_when_only_dot_is_left(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::sidebars::dot::tests::the_last_project_stays_when_only_dot_is_left",
+        ) {
+            return;
+        }
+        let data = crate::shared::data_dir::app().unwrap();
+        let root = data.join("dot-workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let spaces = vec![
+            Space::new("Gentle Dot".into(), dunce::canonicalize(root).unwrap()),
+            Space::new("A".into(), data.join("a")),
+            Space::new("B".into(), data.join("b")),
+        ];
+        let (workspace, mut main) = drawn_workspaces(cx, spaces, 2, 1200., 1.);
+        workspace.update_in(&mut main, |ws, window, cx| {
+            let names = |ws: &super::Workspace| -> Vec<String> {
+                ws.spaces.iter().map(|space| space.name.clone()).collect()
+            };
+            ws.spaces[0].last_active = u64::MAX;
+            ws.delete_workspace(2, window, cx);
+            assert_eq!(names(ws), ["Gentle Dot", "A"]);
+            assert_eq!(ws.current, 1, "the next project shows, not Dot");
+            ws.delete_workspace(1, window, cx);
+            assert_eq!(names(ws), ["Gentle Dot", "A"]);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(names(ws), ["A"]);
+        });
+    }
+
+    #[gpui::test]
     fn both_roses_reopen_one_editor(cx: &mut TestAppContext) {
         if isolated("features::workspace::sidebars::dot::tests::both_roses_reopen_one_editor") {
             return;

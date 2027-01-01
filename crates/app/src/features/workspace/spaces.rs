@@ -515,7 +515,7 @@ impl Workspace {
         let Some(space) = self.spaces.get(index) else {
             return;
         };
-        if self.spaces.len() < 2 {
+        if !self.another_project(index) {
             return;
         }
         let title = format!(
@@ -559,7 +559,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.spaces.len() || self.spaces.len() < 2 {
+        if index >= self.spaces.len() || !self.another_project(index) {
             return;
         }
         self.close_popups(window, cx);
@@ -613,7 +613,12 @@ impl Workspace {
     pub(super) fn previous_workspace(&self, index: usize) -> Option<usize> {
         (0..self.spaces.len())
             .filter(|i| *i != index)
-            .max_by_key(|i| self.spaces[*i].last_active)
+            .max_by_key(|i| {
+                (
+                    self.project_space(*i).is_some(),
+                    self.spaces[*i].last_active,
+                )
+            })
     }
 
     /// Drag a workspace row in the vertical sidebar to reorder workspaces:
@@ -834,10 +839,12 @@ mod tests {
             ws.switch_workspace(other, window, cx);
             assert_eq!(ws.focused_pane(), Some(project_pane));
             assert_eq!(draft.read(cx).value().to_string(), "project draft");
-            // Without the live binding there's no proof before the first send.
+            // A restart loses the live binding: the unsent editor of Dot's own
+            // workspace is found again, and the project's is left alone.
             ws.dot = None;
-            assert!(ws.open_dot_in(&data.0, window, cx).is_none());
-            assert_eq!(ws.focused_pane(), Some(project_pane));
+            ws.open_dot_in(&data.0, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(composer.read(cx).value().to_string(), "unsent Dot draft");
             assert_eq!(draft.read(cx).value().to_string(), "project draft");
             std::fs::remove_dir(data.0.join("dot-workspace")).unwrap();
             assert_eq!(ws.spaces.len(), 2);

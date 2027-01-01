@@ -1,6 +1,6 @@
 //! The palette and sidebar share one local editor. The native workspace snapshot
 //! resumes it; the bookmark is only a check, never a path to launch.
-use super::{PaneId, PaneKind, PaneTree, TabState, Workspace};
+use super::{PaneId, PaneKind, PaneTree, Tab, TabState, Workspace};
 use crate::shared::themes;
 use gentle_core::backend::Backend;
 use gpui_kit::{App, Context, Window};
@@ -172,7 +172,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.root == root);
-        let existing = matching.next();
+        let existing = matching.next().map(|(index, _)| index);
         if matching.next().is_some() {
             return None;
         }
@@ -180,6 +180,10 @@ impl Workspace {
             && (!root.is_dir() || dunce::canonicalize(&root).ok()? != root)
         {
             return None;
+        }
+        // Its tab was closed: find the conversation again.
+        if (self.dot.as_ref()).is_some_and(|bound| self.pane_location(bound.pane).is_none()) {
+            self.dot = None;
         }
         if let Some(bound) = &self.dot {
             let (id, actual) = self.dot_identity(&root, bound.pane, cx)?;
@@ -200,62 +204,145 @@ impl Workspace {
                     return None;
                 }
                 let index = self.add_workspace(Some("Gentle Dot".into()), root.clone(), cx);
-                self.open_workspace_tab(index, PaneKind::Agent, window, cx);
-                self.spaces[index].tabs.first()?.focused()?
+                self.new_dot_tab(index, window, cx)?
             }
-            (Some((index, space)), Some(key)) => {
+            (Some(index), None) => match self.unmarked_dot_tab(index, &root, cx)? {
+                Some(tab) => self.built_dot_tab(index, tab, window, cx)?,
+                None => self.new_dot_tab(index, window, cx)?,
+            },
+            (existing, Some(key)) => {
                 // Never pick the active or newest tab. Require a unique match
                 // before building a dormant tab or changing the selection.
-                let mut candidates =
-                    space
-                        .tabs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, tab)| match &tab.state {
-                            TabState::Unbuilt(saved) => {
-                                let PaneTree::Leaf(p) = &saved.layout else {
-                                    return None;
-                                };
-                                let file = p.session.as_ref()?;
-                                (p.kind == PaneKind::Agent
-                                    && p.agent.is_none()
-                                    && p.cwd == root
-                                    && verified_server(p.served.as_deref(), &root, Some(file), cx)
-                                    && fingerprint(&root, file, None) == Some(key))
-                                .then_some(i)
-                            }
-                            TabState::Built {
-                                tree: PaneTree::Leaf(id),
-                                ..
-                            } => {
-                                let (_, actual) = self.dot_identity(&root, *id, cx)?;
-                                (actual == expected).then_some(i)
-                            }
-                            _ => None,
-                        });
-                let tab = candidates.next()?;
-                if candidates.next().is_some() {
+                let tabs = existing.map(|index| self.spaces[index].tabs.as_slice());
+                let tabs = tabs.unwrap_or_default();
+                let mut matching = (0..tabs.len())
+                    .filter(|&tab| self.dot_tab_key(&tabs[tab], &root, cx) == Some(Some(key)));
+                let tab = matching.next();
+                if matching.next().is_some() {
                     return None;
                 }
-                self.ensure_tab_built(index, tab, window, cx);
-                self.spaces[index].tabs.get(tab)?.focused()?
+                match existing.zip(tab) {
+                    Some((index, tab)) => self.built_dot_tab(index, tab, window, cx)?,
+                    None => self.resume_dot(existing, &root, key, window, cx)?,
+                }
             }
-            _ => return None,
         };
         let (conversation, actual) = self.dot_identity(&root, pane, cx)?;
         if expected.is_some() && actual != expected {
             return None;
         }
-        if expected.is_some() {
-            self.reveal_pane(pane, window, cx);
-        }
+        self.reveal_pane(pane, window, cx);
         self.dot = Some(Binding {
             root,
             pane,
             conversation,
             saved: expected,
         });
+        self.schedule_save(cx);
         Some(())
+    }
+
+    /// What `tab` is as Dot's: `None` when it can't be Dot's or its server
+    /// doesn't confirm it, `Some(None)` for a live agent with nothing sent.
+    fn dot_tab_key(&self, tab: &Tab, root: &Path, cx: &App) -> Option<Option<Fingerprint>> {
+        match &tab.state {
+            TabState::Unbuilt(saved) => {
+                let PaneTree::Leaf(pane) = &saved.layout else {
+                    return None;
+                };
+                let file = pane.session.as_ref()?;
+                if pane.kind != PaneKind::Agent
+                    || pane.agent.is_some()
+                    || pane.cwd != root
+                    || !verified_server(pane.served.as_deref(), root, Some(file), cx)
+                {
+                    return None;
+                }
+                fingerprint(root, file, None).map(Some)
+            }
+            TabState::Built {
+                tree: PaneTree::Leaf(pane),
+                ..
+            } => self.dot_identity(root, *pane, cx).map(|(_, key)| key),
+            TabState::Built { .. } => None,
+        }
+    }
+
+    /// Without a bookmark, Dot's reserved workspace still says which tab is
+    /// its own: the only one with a saved conversation, else a live one with
+    /// nothing sent. `Some(None)` when a new tab leaves nothing behind, and
+    /// `None` when a conversation is there but not certain.
+    fn unmarked_dot_tab(&self, index: usize, root: &Path, cx: &App) -> Option<Option<usize>> {
+        let tabs = &self.spaces[index].tabs;
+        let talks = |tab: &Tab| match &tab.state {
+            TabState::Unbuilt(saved) => (saved.layout.leaves().iter())
+                .any(|pane| pane.session.as_ref().is_some_and(|file| file.exists())),
+            TabState::Built { .. } => tab.leaves().iter().any(|id| {
+                let pane = self.panes.get(id);
+                pane.and_then(|pane| pane.session.as_ref())
+                    .is_some_and(|session| {
+                        let view = session.read(cx);
+                        let file = view.session_file();
+                        file.or_else(|| view.launching_session().cloned())
+                            .is_some_and(|file| file.exists())
+                    })
+            }),
+        };
+        let mut talking = (0..tabs.len()).filter(|&tab| talks(&tabs[tab]));
+        match (talking.next(), talking.next()) {
+            (Some(tab), None) => self.dot_tab_key(&tabs[tab], root, cx).map(|_| Some(tab)),
+            (None, _) => {
+                Some((0..tabs.len()).find(|&t| self.dot_tab_key(&tabs[t], root, cx).is_some()))
+            }
+            _ => None,
+        }
+    }
+
+    fn built_dot_tab(
+        &mut self,
+        index: usize,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        self.ensure_tab_built(index, tab, window, cx);
+        self.spaces[index].tabs.get(tab)?.focused()
+    }
+
+    fn new_dot_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        self.open_workspace_tab(index, PaneKind::Agent, window, cx);
+        self.spaces[index].tabs.last()?.focused()
+    }
+
+    /// The bookmarked conversation in a new tab, after its own was closed.
+    /// Only the saved session with that fingerprint will do.
+    fn resume_dot(
+        &mut self,
+        existing: Option<usize>,
+        root: &Path,
+        key: Fingerprint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        // A tab has it, but its server hasn't confirmed it: never open it twice.
+        let open = self.open_conversations(cx);
+        if (open.iter()).any(|tab| fingerprint(root, &tab.file, None) == Some(key)) {
+            return None;
+        }
+        let agent = pi_rpc::resolve_homes().agent;
+        let (sessions, _) = crate::features::sessions::project_sessions(&agent, root);
+        let session = sessions.into_iter().find(|session| {
+            session.agent.is_none() && fingerprint(root, &session.path, None) == Some(key)
+        })?;
+        let index = existing
+            .unwrap_or_else(|| self.add_workspace(Some("Gentle Dot".into()), root.into(), cx));
+        self.open_continued_session(index, session, window, cx);
+        self.spaces[index].tabs.last()?.focused()
     }
 }
 
@@ -286,7 +373,7 @@ mod tests {
 
     #[gpui::test]
     fn dot_only_resumes_the_verified_saved_session(cx: &mut gpui_kit::TestAppContext) {
-        use super::super::{SavedPane, SavedTab, Tab, tab_panel::tests::with_workspace};
+        use super::super::{SavedPane, SavedTab, tab_panel::tests::with_workspace};
         use crate::features::remote;
         use pi_rpc::remote::{Connection, Stream, plain};
         let scratch = crate::TestDir::new();
@@ -379,6 +466,120 @@ mod tests {
             );
             assert!(ws.open_dot_in(&data, window, cx).is_none());
             assert_eq!(ws.focused_pane(), Some(before));
+        });
+    }
+
+    #[gpui::test]
+    fn dot_opens_again_after_a_restart_with_nothing_sent(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::{SavedPane, SavedTab, tab_panel::tests::with_workspace};
+        let scratch = crate::TestDir::new();
+        let data = dunce::canonicalize(&scratch.0).unwrap();
+        let root = data.join("dot-workspace");
+        std::fs::create_dir(&root).unwrap();
+        with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
+            let index = ws.add_workspace(None, root.clone(), cx);
+            let saved = |id, file: PathBuf| Tab {
+                id,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    stamps: Default::default(),
+                    pinned: false,
+                    focused: 0,
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Agent,
+                        cwd: root.clone(),
+                        path: None,
+                        session: Some(file),
+                        title: None,
+                        served: None,
+                        agent: None,
+                    }),
+                }),
+            };
+            // Pi named the file, but nothing was ever written to it.
+            let unsent = saved(9001, data.join("unsent.jsonl"));
+            ws.spaces[index].tabs.push(unsent);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let first = ws.focused_pane().unwrap();
+            assert_eq!(ws.dot_identity(&root, first, cx).unwrap().1, None);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(first));
+
+            // Closing its tab before sending anything starts another.
+            let (_, tab) = ws.pane_location(first).unwrap();
+            ws.remove_built_tab(index, tab, cx);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let second = ws.focused_pane().unwrap();
+            assert_ne!(second, first);
+
+            // Two conversations and no bookmark: neither is certain.
+            let (_, tab) = ws.pane_location(second).unwrap();
+            ws.remove_built_tab(index, tab, cx);
+            for (id, name) in [(9002, "one"), (9003, "two")] {
+                let file = data.join(format!("{name}.jsonl"));
+                let header = serde_json::json!({"type":"session", "id":name, "cwd":root});
+                std::fs::write(&file, format!("{header}\n")).unwrap();
+                ws.spaces[index].tabs.push(saved(id, file));
+            }
+            assert!(ws.open_dot_in(&data, window, cx).is_none());
+            // With one left, it is Dot's.
+            ws.spaces[index].tabs.pop();
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let only = ws.focused_pane().unwrap();
+            let one = fingerprint(&root, &data.join("one.jsonl"), None);
+            assert!(one.is_some());
+            assert_eq!(ws.dot_identity(&root, only, cx).unwrap().1, one);
+        });
+    }
+
+    #[gpui::test]
+    fn dot_finds_its_bookmarked_conversation_after_its_tab_closed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{tab_panel::tests::with_workspace, view::tests::isolated};
+        if isolated(
+            "features::workspace::dot::tests::dot_finds_its_bookmarked_conversation_after_its_tab_closed",
+        ) {
+            return;
+        }
+        let data = crate::shared::data_dir::app().unwrap();
+        std::fs::create_dir_all(data.join("dot-workspace")).unwrap();
+        let data = dunce::canonicalize(data).unwrap();
+        let root = data.join("dot-workspace");
+        let sessions = pi_rpc::resolve_homes().agent.join("sessions");
+        let sessions = sessions.join(gentle_core::sessions::session_dir_name(&root));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let sessions = dunce::canonicalize(sessions).unwrap();
+        let write = |id: &str| {
+            let file = sessions.join(format!("2026-12-31T00-00-00-000Z_{id}.jsonl"));
+            let header = serde_json::json!({
+                "type":"session", "version":3, "id":id,
+                "timestamp":"2026-12-31T00:00:00.000Z", "cwd":root,
+            });
+            std::fs::write(&file, format!("{header}\n")).unwrap();
+            file
+        };
+        let file = write("one");
+        write("two");
+        let key = fingerprint(&root, &file, None).unwrap();
+        themes::write_key(&bookmark(&root), "fingerprint", serde_json::json!(key)).unwrap();
+        with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
+            let project = ws.workspace_at(data.join("project"), cx);
+            // Its workspace was closed with its last tab.
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let first = ws.focused_pane().unwrap();
+            assert_eq!(ws.dot_identity(&root, first, cx).unwrap().1, Some(key));
+            assert_eq!(ws.spaces.len(), 2);
+            // Its workspace stayed without tabs.
+            let (index, tab) = ws.pane_location(first).unwrap();
+            assert_ne!(index, project);
+            ws.remove_built_tab(index, tab, cx);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            let second = ws.focused_pane().unwrap();
+            assert_ne!(second, first);
+            assert_eq!(ws.dot_identity(&root, second, cx).unwrap().1, Some(key));
+            assert_eq!(ws.spaces[index].tabs.len(), 1);
+            assert_eq!(ws.spaces.len(), 2);
         });
     }
 
