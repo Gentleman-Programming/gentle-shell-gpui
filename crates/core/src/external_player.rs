@@ -7,6 +7,7 @@
 //! changed, so the state is reduced over them; controls go the other way as
 //! `command` messages.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -523,6 +524,9 @@ pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an added song is waited for in the queue.
 pub const ADD_TIMEOUT: Duration = SEARCH_TIMEOUT;
 
+/// How many unanswered searches are remembered.
+const OUTSTANDING_SEARCHES: usize = 16;
+
 /// What ♪ shows of the search.
 #[derive(Debug, PartialEq)]
 pub enum Searching<'a> {
@@ -535,7 +539,8 @@ pub enum Searching<'a> {
 }
 
 /// The one search of a connection. An answer that says its query is taken
-/// only for the newest search. One that doesn't is counted: the one that
+/// only for the newest search; an older one's only counts that search as
+/// answered. One that doesn't say is counted: the one that
 /// completes the count is shown, and so is one more for each search that
 /// expired, which may be the real one.
 #[derive(Debug, Default)]
@@ -544,10 +549,11 @@ pub struct Search {
     run: u64,
     /// The newest search's query, as sent.
     query: String,
-    /// Searches sent and not answered yet.
-    waiting: u32,
-    /// Searches that expired, whose answers may still come.
-    overdue: u32,
+    /// The queries sent and not answered yet, oldest first, at most
+    /// [`OUTSTANDING_SEARCHES`].
+    outstanding: VecDeque<String>,
+    /// How many of the oldest of them expired; their answers may still come.
+    overdue: usize,
     /// An answer completed the current search.
     answered: bool,
     open: bool,
@@ -563,7 +569,11 @@ impl Search {
             return None;
         }
         self.run += 1;
-        self.waiting += 1;
+        if self.outstanding.len() == OUTSTANDING_SEARCHES {
+            self.outstanding.pop_front();
+            self.overdue = self.overdue.saturating_sub(1);
+        }
+        self.outstanding.push_back(query.to_string());
         self.answered = false;
         self.open = true;
         self.found = None;
@@ -577,14 +587,27 @@ impl Search {
     pub fn answer(&mut self, query: Option<&str>, found: Vec<Found>) -> bool {
         if let Some(query) = query {
             if query != self.query {
-                return false;
+                // An older search of ours is answered; else another client's.
+                let Some(older) = self.outstanding.iter().position(|sent| sent == query) else {
+                    return false;
+                };
+                let was_waiting = older >= self.overdue;
+                self.outstanding.remove(older);
+                if !was_waiting {
+                    self.overdue -= 1;
+                    return false;
+                }
+                // It may complete the count of what came without a query.
+                self.answered = self.waiting() == 0;
+                return self.open && self.answered;
             }
-            self.waiting = 0;
+            self.outstanding.truncate(self.overdue);
             self.answered = true;
-        } else if self.waiting > 0 {
-            self.waiting -= 1;
-            self.answered = self.waiting == 0;
+        } else if self.waiting() > 0 {
+            self.outstanding.remove(self.overdue);
+            self.answered = self.waiting() == 0;
         } else if self.overdue > 0 {
+            self.outstanding.pop_front();
             self.overdue -= 1;
             if !self.answered {
                 return false;
@@ -593,18 +616,22 @@ impl Search {
             return false;
         }
         self.found = Some(found);
-        self.open && self.waiting == 0
+        self.open && self.waiting() == 0
     }
 
     /// Search `run` has had [`SEARCH_TIMEOUT`]: show what came, else that
     /// it failed. `true` when that is news.
     pub fn expire(&mut self, run: u64) -> bool {
-        if run != self.run || self.waiting == 0 {
+        if run != self.run || self.waiting() == 0 {
             return false;
         }
-        self.overdue += self.waiting;
-        self.waiting = 0;
+        self.overdue = self.outstanding.len();
         self.open
+    }
+
+    /// Searches still waited for.
+    fn waiting(&self) -> usize {
+        self.outstanding.len() - self.overdue
     }
 
     /// Back to the queue.
@@ -616,7 +643,7 @@ impl Search {
     pub fn view(&self) -> Searching<'_> {
         match &self.found {
             _ if !self.open => Searching::Closed,
-            _ if self.waiting > 0 => Searching::Loading,
+            _ if self.waiting() > 0 => Searching::Loading,
             Some(found) => Searching::Results(found),
             None => Searching::Failed,
         }
@@ -1737,6 +1764,36 @@ mod tests {
         };
         assert_eq!(saved.with_edits(&shown, &typed).url, DEFAULT_URL);
         assert_eq!(saved.with_edits(&shown, &shown).url, saved.url);
+    }
+
+    #[test]
+    fn an_older_labelled_reply_consumes_its_search_without_showing() {
+        let mut search = Search::default();
+        search.begin("a").unwrap();
+        search.begin("b").unwrap();
+        // Another client's search consumes nothing of ours.
+        assert!(!search.answer(Some("x"), Vec::new()));
+        assert!(!search.answer(Some("a"), Vec::new()));
+        assert_eq!(search.view(), Searching::Loading);
+        assert!(search.answer(None, found()));
+        assert_eq!(search.view(), Searching::Results(&found()));
+
+        // The newer one answered first: the older one's reply completes it.
+        search.begin("c").unwrap();
+        search.begin("d").unwrap();
+        assert!(!search.answer(Some("x"), Vec::new()));
+        assert!(search.answer(Some("d"), found()));
+        assert!(!search.answer(Some("c"), Vec::new()));
+        assert_eq!(search.view(), Searching::Results(&found()));
+
+        // An expired search answered by its label is owed no more.
+        let (run, _) = search.begin("e").unwrap();
+        assert!(search.expire(run));
+        search.begin("f").unwrap();
+        assert!(!search.answer(Some("e"), Vec::new()));
+        assert!(search.answer(None, found()));
+        assert!(!search.answer(None, Vec::new()));
+        assert_eq!(search.view(), Searching::Results(&found()));
     }
 
     #[test]
