@@ -346,6 +346,7 @@ h1:focus { outline: none }
 .center-plan > .subagents > li::before, .center-plan > .subagents > li::after { content: none }
 .subagent-part { display: grid; gap: 4px; min-width: 0; font-size: var(--tab-size); overflow-wrap: anywhere }
 .subagent-part h3 { font-size: var(--tab-size) }
+.thread { display: grid; gap: var(--gap); min-width: 0 }
 .subagent-part blockquote { margin: 0; padding-left: var(--gap); border-left: 2px solid var(--warning) }
 .subagent-steps { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none }
 .subagent-steps li { display: flex; justify-content: space-between; gap: var(--gap); min-width: 0; color: var(--muted) }
@@ -1005,6 +1006,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .runs { display: grid; gap: var(--gap) }
 .runs li { display: grid; gap: 3px; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge) }
 .runs li.live { border-color: color-mix(in srgb, var(--petal) 40%, transparent) }
+.runs .run-open { display: grid; gap: 3px; width: 100%; min-width: 0 }
 .runs .rh { display: flex; gap: var(--gap); align-items: center; justify-content: space-between; min-width: 0 }
 .runs .rh b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .runs .rh .st { margin-left: 0 }
