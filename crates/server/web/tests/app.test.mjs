@@ -4404,6 +4404,16 @@ function conversationOf(t, session, machine = studio([session])) {
 }
 const classed = (root, cls) => all(root).filter((n) => hasClass(n, cls));
 
+test('a long value wraps inside its sheet instead of widening it past the screen', () => {
+  // A grid's implicit column grows to its widest content; these may not.
+  assert.match(rule('.sheet-body'), /grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(rule('.kvs'), /grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(rule('.kv b'), /min-width: 0/);
+  // Details shows the folder whole, read from its start; lists still cut it.
+  assert.match(rule('.kv .path'), /direction: ltr; white-space: normal; overflow-wrap: anywhere/);
+  assert.match(rule('.path'), /text-overflow: ellipsis; white-space: nowrap; direction: rtl/);
+});
+
 test('standalone conversation Details still confirms a close and returns to the Command center', async (t) => {
   const writes = [];
   const { root, appEl, sources, go } = await phoneViews(t, 'en-AU-x-close-conversation', (path, options) => {
