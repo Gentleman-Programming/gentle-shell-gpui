@@ -291,6 +291,7 @@ impl SessionView {
         if self.backend.started {
             // Nor is its server's session followed there: it starts again.
             self.attach_served = false;
+            self.refused = false;
             self.start(window, cx);
         } else {
             self.sync_chrome(cx);
@@ -548,9 +549,10 @@ impl SessionView {
     }
 
     /// A new backend on the tab's conversation. One known only by its
-    /// server's session is followed instead: it would come back empty.
+    /// server's session is followed instead: it would come back empty. So is
+    /// one refused: another tab uses its agent.
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attach_served &= self.conversation_file().is_none();
+        self.attach_served &= self.refused || self.conversation_file().is_none();
         self.start_on_conversation(window, cx);
     }
 
@@ -868,6 +870,7 @@ impl SessionView {
                         // Refused, the session is another tab's: tried again,
                         // it is followed, never restarted.
                         this.attach_served = true;
+                        this.refused = true;
                         this.give_back_held(cx);
                         this.sync_chrome(cx);
                         cx.notify();
@@ -886,6 +889,7 @@ impl SessionView {
             let ok = this.update(cx, |this, cx| {
                 this.backend.status = BackendStatus::Ready(link);
                 this.attach_served = false;
+                this.refused = false;
                 this.backend.startup.spawned(resolved, spawned_at);
                 this.runs_on = Some(runs_on);
                 this.genui_mode = genui_mode;
@@ -2878,7 +2882,8 @@ done"#;
     }
 
     /// Refused the session another tab follows, a tab keeps its conversation:
-    /// tried again it goes on with it, and never restarts the other tab's agent.
+    /// tried again it goes on with it, and never restarts the other tab's agent,
+    /// nor does a changed setting or an update, until it follows the session.
     #[cfg(unix)]
     #[gpui::test]
     fn a_refused_tab_is_retried_on_its_conversation(cx: &mut gpui::TestAppContext) {
@@ -2917,12 +2922,26 @@ done"#;
                 view.read_with(cx, |view, _| {
                     assert_eq!(view.conversation_file(), Some(file.clone()));
                 });
+                for change in [
+                    super::SessionView::reload_models as Again,
+                    super::SessionView::restart_for_update,
+                ] {
+                    view.update_in(cx, change);
+                    fails_with(&view, "already open", cx);
+                }
                 assert!(server.try_recv().is_err(), "the other tab's was touched");
                 drop(other);
+                // Anything sent before would come first.
                 view.update_in(cx, again);
-                let asked = first_asked(&server, cx);
-                let opens = format!("open  {}", file.display());
-                assert!(asked == "attach one" || asked == opens, "{asked}");
+                assert_eq!(first_asked(&server, cx), "attach one");
+                let ready = within(|| {
+                    cx.run_until_parked();
+                    view.read_with(cx, |view, _| view.backend.is_ready())
+                });
+                assert!(ready, "the session was not followed");
+                view.update_in(cx, super::SessionView::reload_models);
+                let restarts = format!("restart one {}", file.display());
+                assert_eq!(first_asked(&server, cx), restarts);
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

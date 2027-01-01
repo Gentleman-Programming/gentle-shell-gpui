@@ -328,6 +328,9 @@ pub struct SessionView {
     /// The next start only follows `served` again (it already runs there),
     /// instead of starting it again. Kept until it is followed.
     attach_served: bool,
+    /// Another tab follows `served`: until this one does, nothing restarts
+    /// the agent that tab uses.
+    refused: bool,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -717,6 +720,7 @@ impl SessionView {
             from_outside: None,
             served: None,
             attach_served: false,
+            refused: false,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -1018,6 +1022,7 @@ impl SessionView {
     /// first start of a tab restored from the saved workspace.
     pub fn follow_served(&mut self, served: Option<String>) {
         self.attach_served = served.is_some();
+        self.refused = false;
         self.served = served;
     }
 
