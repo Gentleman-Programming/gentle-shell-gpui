@@ -4,7 +4,7 @@
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::WindowExt as _;
 use pi_rpc::remote::plain;
-use pi_rpc::remote::relay::Activity;
+use pi_rpc::remote::relay::{Activity, Agent};
 
 use super::super::super::all_sessions::tests::{listed, serve};
 use super::attaching::{UNREAD, images};
@@ -79,11 +79,213 @@ impl Home {
         assert!(self.shows("voice-recording-pulse"));
     }
 
+    fn native(&mut self, agent: Agent) {
+        let session = self.agents[TWO].clone();
+        self.cx
+            .update(|_, cx| session.update(cx, |s, _| s.run_by(Some(agent))));
+        self.cx.update(|window, cx| {
+            window.activate_window();
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-shift-space",
+                ToggleVoice,
+                Some(crate::features::session::CONTEXT),
+            )]);
+        });
+        self.at_tab(12);
+        self.redraw();
+    }
+
     fn composer(&self, n: usize) -> String {
         self.agents[n].read_with(&self.cx, |agent, cx| {
             agent.composer().read(cx).value().to_string()
         })
     }
+}
+
+#[gpui::test]
+fn native_composers_borrow_only_the_microphone(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.native(agent);
+        assert!(!home.shows("voice-button"));
+        home.offers_voice(ONE, true);
+        home.back_home();
+        home.target("command-center-target-1");
+        home.records(ONE, 3);
+        home.whole(ONE, 4, "center");
+        assert_eq!(home.message(), "center");
+        home.at_tab(12);
+        home.types("mine ");
+        assert_eq!(home.composer(TWO), "mine ");
+        assert!(home.shows("voice-button"), "{agent:?} composer");
+        home.records(ONE, 5);
+        home.partial(ONE, 6, "hello");
+        assert_eq!(home.composer(TWO), "mine hello");
+        home.back_home();
+        home.says("A session is already dictating.");
+        home.click("voice-button");
+        assert_eq!(home.asked_voice(ONE), None);
+        home.whole(ONE, 7, "hello there");
+        assert_eq!(home.message(), "center");
+        assert_eq!(home.composer(TWO), "mine hello there");
+        assert_eq!(home.composer(ONE), "");
+        home.at_tab(12);
+        home.records(ONE, 8);
+        home.partial(ONE, 9, "oops");
+        home.keys("escape");
+        home.whole(ONE, 10, "oops!");
+        home.takes_voice(ONE, "voice_cancel");
+        assert_eq!(home.composer(TWO), "mine hello there");
+        home.keys("ctrl-shift-space");
+        home.takes_voice(ONE, "voice_start");
+        home.voice_tells(ONE, told(11, status(true, true, false)));
+        home.keys("enter");
+        home.takes_voice(ONE, "voice_stop");
+        home.whole(ONE, 12, "friend");
+        assert_eq!(home.sent(TWO, 1), [json!("mine hello there friend")]);
+        assert!(home.sent(ONE, 0).is_empty());
+        assert_eq!(home.composer(ONE), "");
+    }
+}
+
+#[gpui::test]
+fn native_start_timeout_keeps_a_recovered_microphone_cancellable(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let mut home = Home::new(cx);
+        home.offers_voice(ONE, true);
+        home.native(agent);
+        home.types("mine ");
+        home.click("voice-button");
+        assert_eq!(home.asked_voice(ONE).unwrap().1, "voice_start");
+        home.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(11));
+        home.cx.run_until_parked();
+        let (id, method) = home.asked_voice(ONE).expect("reconcile after timeout");
+        assert_eq!(method, "voice_status");
+        if agent == Agent::Antigravity {
+            // Another click while the outcome is unknown must not queue a start.
+            home.click("voice-button");
+        }
+        home.voice_tells(ONE, answered(&id, status(true, true, false)));
+        assert!(home.shows("voice-recording-pulse"));
+        home.partial(ONE, 3, "heard");
+        assert_eq!(home.composer(TWO), "mine heard");
+        home.keys("escape");
+        home.takes_voice(ONE, "voice_cancel");
+        home.whole(ONE, 4, "late");
+        assert_eq!(home.composer(TWO), "mine ");
+        assert_eq!(home.composer(ONE), "");
+        assert!(home.sent(TWO, 0).is_empty());
+        assert!(home.sent(ONE, 0).is_empty());
+    }
+}
+
+#[gpui::test]
+fn a_refused_native_start_releases_the_microphone(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.types("mine");
+    home.click("voice-button");
+    home.refuses_voice(ONE, "voice_start", "internal", status(true, false, false));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.back_home();
+    home.records(ONE, 3);
+    home.whole(ONE, 4, "center");
+    assert_eq!(home.message(), "center");
+    assert_eq!(home.composer(TWO), "mine");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn native_composer_needs_consent_and_releases_voice_on_close(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, false);
+    home.native(Agent::Antigravity);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    home.click("voice-button");
+    home.redraw();
+    home.click("voice-install-confirm");
+    let (id, method) = home.asked_voice(ONE).unwrap();
+    assert_eq!(method, "voice_install");
+    home.voice_tells(ONE, answered(&id, json!({"started": true})));
+    home.voice_tells(ONE, told(3, status(true, false, false)));
+    home.records(ONE, 4);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.takes_voice(ONE, "voice_cancel");
+    home.back_home();
+    home.records(ONE, 5);
+    home.whole(ONE, 6, "here");
+    assert_eq!(home.message(), "here");
+    assert_eq!(home.composer(TWO), "");
+}
+
+#[gpui::test]
+fn closing_a_native_composer_keeps_a_refused_cancel_out_of_the_lender(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.records(ONE, 3);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.close_tab_now(1, window, cx);
+    });
+    home.refuses_voice(ONE, "voice_cancel", "internal", status(true, true, false));
+    assert_eq!(home.asked_voice(ONE), None);
+    home.partial(ONE, 4, "still live");
+    home.partial(ONE, 5, "still live here");
+    assert_eq!(home.composer(ONE), "");
+    home.takes_voice(ONE, "voice_cancel");
+    assert_eq!(home.asked_voice(ONE), None);
+    assert!(!home.shows("voice-recording-pulse"));
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn a_native_send_ends_with_the_take_even_without_a_transcript(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.native(Agent::Claude);
+    home.records(ONE, 3);
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.voice_tells(ONE, told(4, status(true, false, false)));
+    home.records(ONE, 5);
+    home.whole(ONE, 6, "not sent");
+    assert!(home.sent(TWO, 0).is_empty());
+    assert_eq!(home.composer(TWO), "not sent");
+    assert_eq!(home.composer(ONE), "");
+}
+
+#[gpui::test]
+fn native_composer_never_switches_a_take_to_another_machine(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::apart(cx);
+    home.back(FAR);
+    home.offers_voice(FAR, true);
+    home.native(Agent::Claude);
+    assert!(!home.shows("voice-button"));
+    home.cx.dispatch_action(ToggleVoice);
+    assert_eq!(home.asked_voice(FAR), None);
+    home.offers_voice(ONE, true);
+    assert!(
+        home.shows("voice-button"),
+        "the local peer became available"
+    );
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "keep");
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    home.feed(ONE, [Incoming::Exited(Some(1))]);
+    home.redraw();
+    assert!(!home.shows("voice-button"));
+    assert_eq!(home.composer(TWO), "keep");
+    assert_eq!(home.asked_voice(FAR), None);
+    assert!(home.sent(TWO, 0).is_empty());
 }
 
 /// It writes where the caret is, each time instead of what it had written,

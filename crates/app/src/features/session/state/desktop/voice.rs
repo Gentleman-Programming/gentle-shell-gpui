@@ -96,6 +96,9 @@ enum Action {
 /// state. Keep the original deadline even across intervening status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartCheck {
+    /// No start reply. The machine rolled back, but its next status may
+    /// still report an open microphone belonging to the original input.
+    Reconciling,
     Waiting(u64),
     Due,
     Reading,
@@ -166,6 +169,10 @@ impl Voice {
     /// and let the user ask for status again, never a second start.
     pub(in crate::features::session) fn start_unconfirmed(&self) -> bool {
         self.start_check == Some(StartCheck::Unconfirmed)
+    }
+
+    pub(in crate::features::session) fn reconciling_start(&self) -> bool {
+        self.start_check == Some(StartCheck::Reconciling)
     }
 
     /// Which backend and conversation it is of, as a number never used again.
@@ -445,7 +452,9 @@ impl Voice {
     }
 
     fn fail_check(&mut self) {
-        if self.start_check == Some(StartCheck::Reading) {
+        if self.reconciling_start() {
+            self.start_check = None;
+        } else if self.start_check == Some(StartCheck::Reading) {
             self.start_check = (!self.check_superseded()).then_some(StartCheck::Unconfirmed);
         }
     }
@@ -461,7 +470,7 @@ impl Voice {
             Ok(status) => {
                 self.seeded = true;
                 self.unavailable = false;
-                if checking {
+                if checking || self.reconciling_start() {
                     self.start_check = None;
                 }
                 let applied = self.apply_snapshot(status, None, None, None);
@@ -651,6 +660,9 @@ impl Voice {
         session.abandon();
         self.generation += 1;
         if self.pending.is_some() {
+            if self.pending == Some(Action::Start) && self.machine.phase() == VoicePhase::Starting {
+                self.start_check = Some(StartCheck::Reconciling);
+            }
             self.fail_pending();
             self.read_due = self.supported();
         } else {
