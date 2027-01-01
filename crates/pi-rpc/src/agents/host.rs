@@ -765,11 +765,12 @@ impl Host {
             if let Some(gentle) = &self.gentle {
                 gentle.tools.listen();
             }
-            for prompt in std::mem::take(&mut self.early_prompts) {
-                self.prompted(prompt);
-            }
+            // A peer follow-up must not make the agent busy before a waiting user prompt.
             for command in std::mem::take(&mut self.early) {
                 self.command(command)?;
+            }
+            for prompt in std::mem::take(&mut self.early_prompts) {
+                self.prompted(prompt);
             }
         }
         Ok(())

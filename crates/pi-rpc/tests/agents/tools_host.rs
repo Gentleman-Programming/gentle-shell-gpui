@@ -338,6 +338,40 @@ fn card_ends(pi: &mut Translator, folder: &Folder, id: &str) -> Value {
 }
 
 #[test]
+fn a_peer_follow_up_during_initialization_waits_for_the_users_prompt() {
+    let shell = Shell::new();
+    shell.with_peers();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        json!({"say": {"op": "prompt", "text": "Peer", "deliverAs": "followUp",
+            "customType": "orchestrator.message"}}),
+        json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
+            "id": "n", "method": "notify", "message": "peer received"}}}),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut turns = vec![json!({"file": "initialize"})];
+    turns.extend(claude::answers("First"));
+    turns.extend(claude::answers("Second"));
+    folder.script(1, &turns);
+    let mut pi = folder.start();
+    sends(&mut pi, "user", "Human");
+    pi.get(json!({"type": "get_state"}));
+    assert!(soon(|| folder.starts() == 1));
+    let mut mcp = Mcp::from_config(&folder);
+    names(&mut mcp);
+    pi.until(json!({"method": "notify", "message": "peer received"}));
+    std::fs::write(folder.dir.join("initialize"), "").unwrap();
+
+    let answer = answer_of(&mut pi, "user");
+    assert_eq!(answer["data"]["disposition"], "started", "{answer}");
+    pi.settled();
+    let sent = folder.received_users();
+    let sent: Vec<_> = sent.iter().map(|message| &message["content"]).collect();
+    assert_eq!(sent, ["Human", "Peer"]);
+    assert_eq!(pi.messages("user").len(), 1);
+}
+
+#[test]
 fn peer_sends_keep_their_name_and_details_for_command_center() {
     let name = "orchestrator_send_message";
     for kind in ["claude", "agy"] {
