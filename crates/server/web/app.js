@@ -4187,6 +4187,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     older: [], // the items of pages that came, not drawn yet
     prepended: 0, // how many of `items` came in pages
     results: new Map(), // tool results whose call is in an earlier page, by call
+    looseWake: false, // a hidden wake came before the first prompt read so far
   };
 
   function push(item) {
@@ -4357,12 +4358,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
     const shown = new Set();
     let woke = false;
+    let looseWake = false; // one whose prompt is in an earlier page
     for (const m of messages) {
       switch (m?.role) {
         case 'user': {
           const prompt = promptItem(m, items);
           woke = !prompt;
           if (prompt) items.push(prompt);
+          else looseWake ||= !items.some((x) => x.kind === 'user');
           break;
         }
         case 'assistant': {
@@ -4403,6 +4406,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     let say = at ?? -says(items) - says(c.items.slice(0, c.prepended));
     for (const item of items) if (item.kind === 'assistant') item.id = sayId(say++);
     items.woke = woke;
+    items.looseWake = looseWake;
     return items;
   }
 
@@ -4411,6 +4415,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   // surface's latest state and where it is drawn, the latest action.
   function prepend(page) {
     const items = itemsOf(Array.isArray(page?.messages) ? page.messages : [], false);
+    const prompt = items.findLast((x) => x.kind === 'user');
+    if (prompt && c.looseWake) prompt.woken = true;
+    c.looseWake = items.looseWake || (!prompt && c.looseWake);
     const { surfaces, todo } = c;
     c.surfaces = new Map();
     for (const item of items) {
@@ -4473,6 +4480,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     const items = itemsOf(messages, streaming, 0);
     woke = items.woke;
+    c.looseWake = items.looseWake;
     for (const item of items) {
       push(item);
       if (item.kind === 'tool') {

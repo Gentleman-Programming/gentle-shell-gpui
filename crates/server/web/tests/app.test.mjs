@@ -11657,6 +11657,26 @@ test('an earlier page that brings the failed turn’s prompt offers Resend, unle
   delete globalThis.Node;
 });
 
+test('a hidden wake on a page of its own still marks the prompt that a later page brings', () => {
+  fakeDom();
+  const failed = { role: 'assistant', content: [], stopReason: 'error', timestamp: 3, ...quota };
+  const paged = (...pages) => {
+    const model = transcriptModel();
+    model.loadSnapshot({ messages: pages[0], historyBefore: 'e9', state: { isStreaming: false } });
+    pages.slice(1).forEach((messages, i) => model.prepend({ messages, historyBefore: i === pages.length - 2 ? null : `e${5 - i}` }));
+    return model.c.items.filter((item) => item.resend).map((item) => item.resend.text);
+  };
+  const prompt = { role: 'user', content: 'fix it', timestamp: 1 };
+  const older = { role: 'user', content: 'older', timestamp: 0 };
+  assert.deepEqual(paged([failed], [wake()], [prompt]), [], 'three pages');
+  assert.deepEqual(paged([failed], [wake()], [wake()], [prompt]), [], 'two pages of wakes only');
+  assert.deepEqual(paged([failed], [prompt], [older, wake()]), ['fix it'], 'the wake belongs to an older turn');
+  assert.deepEqual(paged([failed], [wake()], [{ role: 'assistant', content: 'ok' }], [prompt]), [], 'a page with neither between them');
+  assert.deepEqual(paged([wake(), { role: 'assistant', content: 'ok' }, { ...prompt, content: 'again' }, failed], [older]), ['again'], 'a wake before the latest prompt');
+  delete globalThis.document;
+  delete globalThis.Node;
+});
+
 test('a turn sent again stays marked when an earlier page moves it down the transcript', () => {
   const { c, loadSnapshot, prepend, turnOf, markResent } = transcriptModel();
   loadSnapshot({ messages: [{ role: 'user', content: 'fix it', timestamp: 2 }, { role: 'assistant', content: [], stopReason: 'error', timestamp: 3, ...quota }], historyBefore: 'e9', state: { isStreaming: false } });
