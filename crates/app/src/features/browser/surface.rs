@@ -126,6 +126,11 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Gentle Design's canvas, whose controls the app draws.
+    pub(super) design: Option<super::DesignHost>,
+    /// The scripts run in the page, which a headless window doesn't have.
+    #[cfg(test)]
+    pub(super) evaluated: std::cell::RefCell<Vec<String>>,
     /// Whether the native view takes the keyboard as it is built.
     takes_keyboard: bool,
     #[cfg(target_os = "macos")]
@@ -175,6 +180,9 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            design: None,
+            #[cfg(test)]
+            evaluated: Default::default(),
             takes_keyboard: true,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
@@ -255,13 +263,32 @@ impl WebSurface {
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.profile != profile {
             self.profile = profile;
-            #[cfg(target_os = "macos")]
-            self.release_keyboard(cx);
-            self.view = None;
-            self._pump = None;
-            self.failed = None;
-            cx.notify();
+            self.drop_view(cx);
         }
+    }
+
+    /// The page is Gentle Design's canvas at `root`. The app's side goes in
+    /// as the view is built, so another canvas takes a new view.
+    pub(super) fn host_design(
+        &mut self,
+        root: String,
+        messages: async_channel::Sender<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.design.as_ref().is_none_or(|host| host.root() != root) {
+            self.design = Some(super::DesignHost::new(root, messages));
+            self.drop_view(cx);
+        }
+    }
+
+    /// The view goes; the next frame builds it again.
+    fn drop_view(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.release_keyboard(cx);
+        self.view = None;
+        self._pump = None;
+        self.failed = None;
+        cx.notify();
     }
 
     /// While live, hiding keeps the page running out of sight.
@@ -346,6 +373,8 @@ impl WebSurface {
     /// Run `script` in the page, if its view exists (nothing otherwise: a
     /// view built later loads the page afresh).
     pub fn evaluate(&self, script: &str) {
+        #[cfg(test)]
+        self.evaluated.borrow_mut().push(script.into());
         if let Some(view) = &self.view {
             view.evaluate(script);
         }
@@ -654,12 +683,15 @@ impl WebSurface {
         let url = self.url.clone();
         // A page no web view can parse opens blank; its address stays.
         let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
-        let script = self.script.clone();
+        let design = self.design.clone();
+        let hosted = || design.as_ref().map(|design| design.script(cx));
+        let script = self.script.clone().or_else(hosted);
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            design,
             takes_keyboard: self.takes_keyboard,
         };
         let background = page_background();
