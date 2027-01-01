@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn idle_child_keeps_its_number_and_tint_after_sixteen_overlays_fade() {
+    use super::super::{Cursors, badge::Badge, child_index};
+
+    let mut cursors = Cursors::default();
+    let start = |c: &mut Cursors, agent: &str| {
+        c.active.insert(agent.to_owned(), Default::default());
+        let index = child_index(c, agent).unwrap();
+        let frame = RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 255, 255]));
+        let tinted = Badge::new(index, "").apply(frame);
+        let center = tinted.width() / 2;
+        (index, tinted[(center, center)])
+    };
+    let mut previous = Vec::new();
+    for i in 0..16 {
+        let agent = format!("child-{i}");
+        previous.push(start(&mut cursors, &agent));
+        cursors.active.remove(&agent);
+    }
+    let newcomer = start(&mut cursors, "child-16");
+    let returning = start(&mut cursors, "child-0");
+    assert_eq!(returning, previous[0]);
+    assert_eq!(newcomer.0, 16);
+    assert!(previous.iter().all(|(_, tint)| *tint != newcomer.1));
+}
+
+#[test]
 fn child_badges_distinguish_simultaneous_petals_and_keep_the_hotspot() {
     let sprite = Sprite::load(Path::new(""), "petal").unwrap();
     let base = sprite.frame(&Settings::default(), Action::Idle, 0.);

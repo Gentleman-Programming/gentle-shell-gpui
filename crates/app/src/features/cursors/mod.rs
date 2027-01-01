@@ -17,6 +17,7 @@ use std::{
 use surface::Surface;
 
 const KEY: &str = "agentCursors";
+const MAX_OVERLAYS: usize = 16;
 #[derive(Default)]
 pub struct Cursors {
     prefs: Settings,
@@ -183,6 +184,14 @@ fn child_name(slot: usize, cx: &App) -> String {
     )
 }
 
+fn child_index(c: &mut Cursors, agent: &str) -> Option<usize> {
+    agent.starts_with("child-").then(|| {
+        // Only overlays expire. A child's number stays assigned for the app session.
+        let next = c.children.len();
+        *c.children.entry(agent.to_owned()).or_insert(next)
+    })
+}
+
 pub fn show(event: CursorEvent, cx: &mut App) {
     let Some(_) = cx.try_global::<Cursors>() else {
         return;
@@ -224,7 +233,7 @@ pub fn show(event: CursorEvent, cx: &mut App) {
         });
         return;
     }
-    if c.active.len() >= badge::COLORS.len() {
+    if c.active.len() >= MAX_OVERLAYS {
         return;
     }
     let Some(mut surface) = Surface::new() else {
@@ -232,26 +241,7 @@ pub fn show(event: CursorEvent, cx: &mut App) {
     };
     let pending = Rc::new(RefCell::new(VecDeque::new()));
     c.active.insert(agent.clone(), pending.clone());
-    let child = if agent.starts_with("child-") {
-        // Retain assignments between bursts. Recycle a slot only when its child is idle.
-        if !c.children.contains_key(&agent) {
-            let slot = (0..badge::COLORS.len())
-                .find(|n| !c.children.values().any(|slot| slot == n))
-                .or_else(|| {
-                    c.children
-                        .iter()
-                        .find(|(id, _)| !c.active.contains_key(*id))
-                        .map(|(_, n)| *n)
-                });
-            if let Some(slot) = slot {
-                c.children.retain(|_, n| *n != slot);
-                c.children.insert(agent.clone(), slot);
-            }
-        }
-        c.children.get(&agent).copied()
-    } else {
-        None
-    };
+    let child = child_index(c, &agent);
     let label = child.map(|slot| (slot, child_name(slot, cx)));
     cx.spawn(async move |cx| {
         let badge = if let Some((slot, name)) = label {

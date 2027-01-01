@@ -1,11 +1,24 @@
 //! A child is identified by its session, not by the tool or its last action.
 use image::{Rgba, RgbaImage};
 
-// One distinct tint for each simultaneously visible slot. Pink stays with the parent.
-pub const COLORS: [u32; 16] = [
+// Preserve the original first sixteen child tints. Pink stays with the parent.
+const COLORS: [u32; 16] = [
     0x5bcaff, 0x71e6b5, 0xffbb60, 0xbca3ff, 0xd3ec6c, 0x42e0eb, 0xff8865, 0x749afa, 0xf2da61,
     0xafebda, 0xe29cff, 0x84b9ce, 0xffdaae, 0xa0db72, 0x88aaff, 0xffffef,
 ];
+
+fn child_color(index: usize) -> u32 {
+    if let Some(&color) = COLORS.get(index) {
+        return color;
+    }
+    // An odd stride permutes all 18-bit values before repeating. Even red
+    // and blue divisible by four keep these bright tints out of the palette.
+    let bits = (index as u32).wrapping_mul(0x278dd);
+    let r = 96 + (bits & 63) * 2;
+    let g = 128 + ((bits >> 6) & 127);
+    let b = 96 + ((bits >> 13) & 31) * 4;
+    (r << 16) | (g << 8) | b
+}
 
 pub struct Badge {
     label: RgbaImage,
@@ -15,7 +28,7 @@ pub struct Badge {
 impl Badge {
     // Only the app's translated label and a number enter the SVG. Never a session id.
     pub fn new(slot: usize, name: &str) -> Self {
-        let color = COLORS[slot];
+        let color = child_color(slot);
         let svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="84" height="22"><rect width="84" height="22" rx="11" fill="#{color:06x}"/><text x="42" y="15" font-size="12" font-weight="bold" text-anchor="middle" fill="#16131d">{name}</text></svg>"##
         );
