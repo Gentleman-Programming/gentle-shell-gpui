@@ -936,15 +936,11 @@ fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
     }
 }
 
-/// A mode the tab's agent doesn't have shows in the picker, and neither a
-/// click nor Enter chooses it.
+/// Every agent has every mode: Enter and a click choose Super YOLO, which
+/// closes the picker.
 #[gpui::test]
-fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
-    for (agent, lacks) in [
-        (None, false),
-        (Some(Agent::Claude), false),
-        (Some(Agent::Antigravity), true),
-    ] {
+fn every_agent_can_choose_super_yolo(cx: &mut TestAppContext) {
+    for agent in [None, Some(Agent::Claude), Some(Agent::Antigravity)] {
         let (view, cx) = run_by(agent, cx);
         let open = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
@@ -957,10 +953,10 @@ fn a_mode_the_agent_lacks_is_disabled(cx: &mut TestAppContext) {
         open(cx);
         // From the first one, up goes to the last.
         cx.simulate_keystrokes("up enter");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: Enter");
+        assert!(!drawn(cx, "super-yolo"), "{agent:?}: Enter");
         open(cx);
         click(cx, "super-yolo");
-        assert_eq!(drawn(cx, "super-yolo"), lacks, "{agent:?}: click");
+        assert!(!drawn(cx, "super-yolo"), "{agent:?}: click");
     }
 }
 

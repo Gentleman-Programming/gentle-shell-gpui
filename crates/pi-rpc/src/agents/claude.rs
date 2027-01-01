@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::grants::{self, Guard};
+use super::guard::{self, Verdict};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
@@ -135,6 +136,16 @@ impl Claude {
     /// it would give it every tool of its MCP servers there.
     fn answers_itself(&self) -> bool {
         self.options.is_super_yolo_role() && roles::has_some_mcp(&self.options.role_tools)
+    }
+
+    /// Whether nothing is to be asked: a role of a `super-yolo` session, or a
+    /// session in it that the user isn't leaving.
+    fn is_super_yolo(&self, pi: &Pi) -> bool {
+        let leaving = self
+            .asked
+            .values()
+            .any(|asked| matches!(asked, Asked::Mode { mode, .. } if mode != "super-yolo"));
+        self.options.is_super_yolo_role() || pi.mode == "super-yolo" && !leaving
     }
 
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
@@ -273,11 +284,15 @@ impl Claude {
             deny(link, id, "Your role doesn't have this tool.");
             return;
         }
+        let args = tools::args(tool, &input);
         // Also where it runs without asking: a rule of the project's, what
         // claude guards or a policy can make it ask.
-        if self.options.is_super_yolo_role() {
-            allow(link, id, &input, &[]);
-            return;
+        if self.is_super_yolo(pi) {
+            match guard::judge(name, &args, request) {
+                Verdict::Allow => return allow(link, id, &input, &[]),
+                Verdict::Deny(why) => return deny(link, id, &why),
+                Verdict::Ask => {}
+            }
         }
         // `--strict-mcp-config`: no other server can have that name.
         if self.options.mcp_config.is_some() && memory.is_some_and(|tool| is_memory(tool, &input)) {
@@ -285,7 +300,6 @@ impl Claude {
             return;
         }
         let about = request["description"].as_str();
-        let args = tools::args(tool, &input);
         let title = permission_title(name, &args, about);
         let suggested = &request["permission_suggestions"];
         let always = for_session(suggested);
