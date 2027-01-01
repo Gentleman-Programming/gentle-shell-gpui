@@ -1248,11 +1248,15 @@ enum NotifyTarget {
 
 /// The legacy "Design canvas…" text drives the canvas only while the
 /// structured `design_canvas` events are not its source; once they are, the
-/// text would navigate a second time, so it is dropped (and never falls
-/// through to the generic loopback opener). Any other loopback URL still
-/// opens as a web app.
+/// text would navigate a second time, so it only says that the user asked for
+/// the canvas (`/gentle:design` is what notifies it; the agent's tool answers
+/// in its result) and never falls through to the generic loopback opener. Any
+/// other loopback URL still opens as a web app.
 fn notify_target(message: &str, design_events_ready: bool) -> Option<NotifyTarget> {
     match crate::features::browser::canvas_notice(message) {
+        Some(CanvasNotice::Open { url, .. }) if design_events_ready => {
+            Some(NotifyTarget::Canvas(CanvasNotice::Asked { url }))
+        }
         Some(_) if design_events_ready => None,
         Some(canvas) => Some(NotifyTarget::Canvas(canvas)),
         None => web::loopback_url(message).map(NotifyTarget::Web),
@@ -1638,9 +1642,15 @@ mod tests {
             Some(NotifyTarget::Canvas(CanvasNotice::Stopped))
         ));
 
-        // Design events are the source: the text neither navigates the canvas
-        // nor falls through to the generic loopback opener.
-        assert!(notify_target(&opened, true).is_none());
+        // Design events are the source: the text doesn't navigate the canvas
+        // nor fall through to the generic loopback opener. It only comes from
+        // the user's own command, so it says they asked for the canvas.
+        for text in [&opened, &format!("Design canvas refreshed: {url}")] {
+            assert!(matches!(
+                notify_target(text, true),
+                Some(NotifyTarget::Canvas(CanvasNotice::Asked { url: shown })) if shown == url
+            ));
+        }
         assert!(notify_target("Design canvas stopped.", true).is_none());
 
         // Other loopback URLs keep opening as web apps either way.

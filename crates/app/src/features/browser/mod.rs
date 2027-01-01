@@ -403,6 +403,12 @@ pub enum CanvasNotice {
     Reopen {
         url: String,
     },
+    /// The user asked for the canvas with `/gentle:design`: inside the app it
+    /// shows even if they closed or hid it before, which an agent's own opens
+    /// respect.
+    Asked {
+        url: String,
+    },
     Stopped,
 }
 
