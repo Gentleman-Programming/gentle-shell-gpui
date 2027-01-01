@@ -565,18 +565,33 @@ impl SessionView {
         }
     }
 
-    /// Every background job, newest first: the structured list once the
-    /// channel seeded it, the legacy records (already newest first, with no
-    /// start time) otherwise.
+    /// Only launches since the last empty snapshot can stand in for it.
+    /// Never reuse the older Shell's accumulated history after seeding.
+    fn unlisted_jobs(&self) -> Option<&[Job]> {
+        if !self.desktop.jobs_ready() {
+            Some(&self.activity.jobs)
+        } else if self.desktop.jobs().is_empty() {
+            Some(self.desktop.pending_jobs())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn can_cancel_job(&self, id: &str) -> bool {
+        self.desktop.cancel_job_supported()
+            && !self.desktop.pending_jobs().iter().any(|job| job.id == id)
+    }
+
+    /// Every background job, newest first.
     pub(super) fn job_rows(&self, cx: &App) -> Vec<JobRow> {
-        let mut rows: Vec<JobRow> = if self.desktop.jobs_ready() {
+        let mut rows: Vec<JobRow> = if let Some(jobs) = self.unlisted_jobs() {
+            jobs.iter().map(JobRow::from_legacy).collect()
+        } else {
             self.desktop
                 .jobs()
                 .iter()
                 .map(|job| JobRow::from_desktop(job, cx))
                 .collect()
-        } else {
-            self.activity.jobs.iter().map(JobRow::from_legacy).collect()
         };
         gentle_core::gentle_state::newest_first(&mut rows, |row| row.started_at);
         rows
@@ -595,17 +610,17 @@ impl SessionView {
     /// How many jobs run, of how many: the composer's Jobs chip. Counting
     /// reads the outcomes alone, so it needs no words and no reader.
     pub(super) fn job_tally(&self) -> JobTally {
-        if self.desktop.jobs_ready() {
-            JobTally::of(self.desktop.jobs().iter().map(JobRow::desktop_outcome))
+        if let Some(jobs) = self.unlisted_jobs() {
+            JobTally::of(jobs.iter().map(Job::outcome))
         } else {
-            JobTally::of(self.activity.jobs.iter().map(Job::outcome))
+            JobTally::of(self.desktop.jobs().iter().map(JobRow::desktop_outcome))
         }
     }
 
     /// What job `id`'s row shows of its output.
     pub(super) fn job_tail(&self, id: &str) -> JobTail {
         let output = self.desktop.output();
-        if !output.job_supported() || !self.desktop.jobs_ready() {
+        if !output.job_supported() || self.unlisted_jobs().is_some() {
             return JobTail::Unavailable;
         }
         match output.job().filter(|job| job.id == id) {
@@ -628,6 +643,9 @@ impl SessionView {
     pub(super) fn toggle_job_output(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.desktop.output().job().is_some_and(|job| job.id == id) {
             self.stop_job_output(cx);
+            return;
+        }
+        if self.desktop.jobs_ready() && !self.desktop.jobs().iter().any(|job| job.id == id) {
             return;
         }
         self.desktop.output_mut().watch_job(id);
@@ -857,6 +875,7 @@ pub(super) fn job_row(
             let (id, view) = (row.id.clone(), view.clone());
             d.child(
                 ActionButton::new(SharedString::from(format!("job-cancel-{id}")))
+                    .debug_selector(|| "job-cancel".into())
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::OctagonX))
@@ -1428,10 +1447,11 @@ impl SessionView {
             },
             AgentsTab::Jobs if jobs.is_empty() => empty_state(IconName::Activity, no_jobs_text),
             AgentsTab::Jobs => {
-                let (cancel, view) = (self.desktop.cancel_job_supported(), cx.entity().downgrade());
+                let view = cx.entity().downgrade();
                 v_flex()
                     .gap_0p5()
                     .children(jobs.iter().map(|job| {
+                        let cancel = self.can_cancel_job(job.id());
                         let tail = self.job_tail(job.id());
                         div()
                             .px_3()

@@ -95,7 +95,11 @@ impl SessionView {
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
                 self.extension.asked_before.clear();
-                // Nothing the dead backend said or numbered applies any more.
+                // Drop provisional launches still running, but keep finished history.
+                let pending = self.desktop.pending_jobs();
+                self.activity
+                    .jobs
+                    .retain(|job| !job.is_running() || !pending.iter().any(|p| p.id == job.id));
                 self.desktop.reset();
                 let dropped = self.permission.reset(self.desktop.session());
                 self.apply_permission(dropped, cx);
@@ -266,7 +270,7 @@ impl SessionView {
                 {
                     self.apply_todo(tasks, cx);
                 }
-                self.activity.tool_ended(event);
+                self.activity.tool_ended(event, &mut self.desktop);
                 if event["toolName"] == "gentle_design"
                     && let Some(canvas) =
                         tool_design_canvas(details, self.desktop.design_events_ready())
@@ -282,7 +286,7 @@ impl SessionView {
                 }
             }
             Some("message_end") if event["message"]["role"] == "custom" => {
-                self.activity.custom_message_ended(event);
+                self.activity.custom_message_ended(event, &mut self.desktop);
             }
             _ => {}
         }
@@ -1370,22 +1374,43 @@ impl TurnActivity {
 
     /// `tool_execution_end`: a job the call reported, labeled by the command
     /// that started it.
-    fn tool_ended(&mut self, event: &Value) {
+    fn tool_ended(&mut self, event: &Value, desktop: &mut desktop::Desktop) {
         if let Some(job) = gentle_core::gentle_state::job_from_details(&event["result"]["details"])
         {
             let label = self
                 .job_commands
                 .remove(&transcript::str_field(event, "toolCallId"));
-            gentle_core::gentle_state::upsert_job(&mut self.jobs, job, label.as_deref());
+            self.record_job(desktop, job, label.as_deref(), event["isError"] != true);
         }
     }
 
     /// `message_end` of a custom message: a job notice updates its job.
-    fn custom_message_ended(&mut self, event: &Value) {
+    fn custom_message_ended(&mut self, event: &Value, desktop: &mut desktop::Desktop) {
         if let Some(job) = gentle_core::gentle_state::job_from_details(&event["message"]["details"])
         {
-            gentle_core::gentle_state::upsert_job(&mut self.jobs, job, None);
+            self.record_job(desktop, job, None, true);
         }
+    }
+
+    fn record_job(
+        &mut self,
+        desktop: &mut desktop::Desktop,
+        job: gentle_core::gentle_state::Job,
+        command: Option<&str>,
+        allow_pending: bool,
+    ) {
+        if allow_pending
+            && desktop.jobs_ready()
+            && desktop.jobs().is_empty()
+            && !job.id.trim().is_empty()
+            && (command.is_some() || desktop.pending_jobs().iter().any(|j| j.id == job.id))
+        {
+            // Only a matched launch can add a row. A late notice must not
+            // bring back an id removed by a subsequent full list.
+            gentle_core::gentle_state::upsert_job(desktop.pending_jobs_mut(), job.clone(), command);
+        }
+        // A sequence gap can expose legacy history again until the lists re-seed.
+        gentle_core::gentle_state::upsert_job(&mut self.jobs, job, command);
     }
 }
 
@@ -1661,20 +1686,27 @@ mod tests {
         }));
         assert_eq!(activity.job_commands["call-1"], "npm run dev");
 
-        activity.tool_ended(&json!({
-            "toolName": "bash_background",
-            "toolCallId": "call-1",
-            "result": {"details": {"gentleJobs": {"jobId": 7, "status": "running"}}},
-        }));
+        let mut desktop = super::desktop::Desktop::default();
+        activity.tool_ended(
+            &json!({
+                "toolName": "bash_background",
+                "toolCallId": "call-1",
+                "result": {"details": {"gentleJobs": {"jobId": 7, "status": "running"}}},
+            }),
+            &mut desktop,
+        );
         assert!(activity.job_commands.is_empty());
         assert_eq!(activity.jobs.len(), 1);
         assert_eq!(activity.jobs[0].id, "7");
         assert_eq!(activity.jobs[0].label, "npm run dev");
 
         // A later notice updates the job and keeps its label.
-        activity.custom_message_ended(&json!({
-            "message": {"role": "custom", "details": {"gentleJobs": {"jobId": 7, "status": "exited", "exitCode": 0}}},
-        }));
+        activity.custom_message_ended(
+            &json!({
+                "message": {"role": "custom", "details": {"gentleJobs": {"jobId": 7, "status": "exited", "exitCode": 0}}},
+            }),
+            &mut desktop,
+        );
         assert_eq!(activity.jobs.len(), 1);
         assert_eq!(activity.jobs[0].status, "exited");
         assert_eq!(activity.jobs[0].label, "npm run dev");

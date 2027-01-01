@@ -609,7 +609,6 @@ impl SessionView {
         }
         let all = self.todo.panel_all;
         let rows = self.job_rows(cx);
-        let can_stop = self.desktop.cancel_job_supported();
         let now = now_ms();
         let open = language::text(cx, "session.todo.board_open");
         let stop = language::text(cx, "session.agents.stop");
@@ -668,13 +667,13 @@ impl SessionView {
                             cx.listener(move |this, _, _, cx| this.open_job(&open_id, cx)),
                         ),
                     )
-                    .when(row.is_running() && can_stop, |d| {
+                    .when(row.is_running() && self.can_cancel_job(row.id()), |d| {
                         d.child(
-                            action(format!("todo-board-job-stop-{id}"), stop.clone()).on_click(
-                                cx.listener(move |this, _, _, cx| {
+                            action(format!("todo-board-job-stop-{id}"), stop.clone())
+                                .debug_selector(|| "todo-board-job-stop".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cancel_running_job(stop_id.clone(), cx)
-                                }),
-                            ),
+                                })),
                         )
                     })
                     .into_any_element()

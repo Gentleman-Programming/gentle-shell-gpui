@@ -1535,6 +1535,219 @@ fn the_jobs_chip_hides_while_the_session_has_no_jobs(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "jobs-chip"));
 }
 
+#[gpui::test]
+fn a_background_job_stays_done_after_a_gap_and_failed_reseed(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = agents_host(cx);
+    let notice = |status: &str, exit: Option<i32>| {
+        Incoming::Event(json!({"type": "message_end", "message": {"role": "custom",
+            "customType": "gentle-jobs.notice", "details": {"gentleJobs": {
+                "jobId": "job-1", "status": status, "exitCode": exit}}}}))
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([notice("running", None)], window, cx);
+        assert_eq!(view.job_tally().running, 1);
+    });
+    seed(&view, &[], cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([notice("exited", Some(0))], window, cx);
+        assert!(view.job_rows(cx)[0].is_running(), "the list still wins");
+
+        fail_job_reseed(view);
+
+        let rows = view.job_rows(cx);
+        let tally = view.job_tally();
+        assert_eq!(rows[0].id(), "job-1");
+        assert_eq!(rows[0].status(), "done");
+        assert_eq!((rows.len(), tally.total, tally.running), (1, 1, 0));
+    });
+}
+
+fn fail_job_reseed(view: &mut SessionView) {
+    let desktop = &mut view.desktop;
+    desktop.supervision_apply(&widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": 3, "event": "jobs_update",
+        "data": {"jobs": []},
+    })));
+    assert!(!desktop.jobs_ready());
+    let snapshot = desktop.resync().remove(0);
+    desktop.ui(&response(
+        snapshot.request.request_id(),
+        json!({"schema": SCHEMA, "sequence": 3, "state": {}}),
+    ));
+    let agents = desktop.supervision_seed().sends.remove(0);
+    desktop.supervision_apply(&response(
+        agents.request.request_id(),
+        json!({"agents": []}),
+    ));
+    let jobs = desktop.supervision_seed().sends.remove(0);
+    desktop.supervision_apply(&response(jobs.request.request_id(), json!({"jobs": null})));
+    assert!(!desktop.jobs_ready());
+}
+
+fn background_launch() -> [pi_rpc::Incoming; 2] {
+    let start = json!({"type": "tool_execution_start", "toolCallId": "call-2",
+        "toolName": "bash_background", "args": {"command": "cargo test"}});
+    let end = json!({"type": "tool_execution_end", "toolCallId": "call-2",
+        "toolName": "bash_background", "isError": false,
+        "result": {"details": {"gentleJobs": {"jobId": "job-2", "kind": "command",
+            "label": "cargo test", "status": "running", "exitCode": null}}}});
+    [start, end].map(pi_rpc::Incoming::Event)
+}
+
+#[gpui::test]
+fn a_background_job_pending_after_a_gap_does_not_block_stopping_another(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    let history =
+        pi_rpc::Incoming::Event(json!({"type": "message_end", "message": {"role": "custom",
+        "customType": "gentle-jobs.notice", "details": {"gentleJobs": {
+            "jobId": "job-1", "status": "running", "exitCode": null}}}}));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([history], window, cx)
+    });
+    seed_jobs(&view, &["cancel_job"], json!([]), cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Board, cx)
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.pane_width.set(1400.);
+        view.handle_batch(background_launch(), window, cx);
+        fail_job_reseed(view);
+        assert_eq!(view.job_tally().running, 2);
+        cx.notify();
+    });
+    assert!(drawn(cx, "todo-board-job-stop"));
+    view.update(cx, |view, cx| {
+        let before = view.transcript.items.len();
+        view.cancel_running_job("job-2".into(), cx);
+        assert_eq!(view.transcript.items.len(), before);
+        view.cancel_running_job("job-1".into(), cx);
+        assert_eq!(view.transcript.items.len(), before + 1);
+        view.open_job("job-1", cx);
+    });
+    assert!(drawn(cx, "job-cancel"));
+}
+
+#[gpui::test]
+fn a_background_job_completed_before_backend_exit_stays_in_history(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = agents_host(cx);
+    seed_jobs(&view, &[], json!([]), cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(background_launch(), window, cx);
+        let notice = json!({"type": "message_end", "message": {"role": "custom",
+            "customType": "gentle-jobs.notice", "details": {"gentleJobs": {
+                "jobId": "job-2", "status": "exited", "exitCode": 0}}}});
+        view.handle_batch(
+            [Incoming::Event(notice), Incoming::Exited(None)],
+            window,
+            cx,
+        );
+        let rows = view.job_rows(cx);
+        let tally = view.job_tally();
+        assert_eq!((rows.len(), tally.total, tally.running), (1, 1, 0));
+        assert_eq!(rows[0].id(), "job-2");
+        assert_eq!(rows[0].status(), "done");
+    });
+}
+
+#[gpui::test]
+fn a_background_job_after_an_empty_desktop_list(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = agents_host(cx);
+    seed_jobs(&view, &["get_job_output", "cancel_job"], json!([]), cx);
+    let launch = background_launch;
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(launch(), window, cx);
+    });
+    assert!(drawn(cx, "jobs-chip"));
+    for (style, selector) in [
+        (gentle_core::todo_view::TodoStyle::Panel, "todo-panel-job"),
+        (gentle_core::todo_view::TodoStyle::Board, "todo-board-job"),
+    ] {
+        cx.update(|_, cx| super::todo_style::set_test_style(style, cx));
+        view.update(cx, |view, cx| {
+            view.pane_width.set(1400.);
+            cx.notify();
+        });
+        assert!(drawn(cx, selector), "missing {selector}");
+        assert!(!drawn(cx, "jobs-chip"));
+    }
+    assert!(!drawn(cx, "todo-board-job-stop"));
+    view.update(cx, |view, cx| {
+        let before = view.transcript.items.len();
+        view.cancel_running_job("job-2".into(), cx);
+        assert_eq!(view.transcript.items.len(), before);
+        view.open_job("job-2", cx);
+        assert!(view.desktop.output().job().is_none());
+    });
+    assert!(drawn(cx, "agents-overlay"));
+    assert!(!drawn(cx, "job-cancel"));
+    view.update(cx, |view, cx| view.close_agents(cx));
+
+    let updates = |seq, jobs: Value| {
+        Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "jobs_update",
+            "data": {"jobs": jobs},
+        })))
+    };
+    view.update_in(cx, |view, window, cx| {
+        let rows = view.job_rows(cx);
+        let tally = view.job_tally();
+        assert_eq!((rows.len(), tally.total, tally.running), (1, 1, 1));
+        assert_eq!((rows[0].id(), rows[0].label()), ("job-2", "cargo test"));
+        assert!(rows[0].is_running());
+        assert!(matches!(
+            view.job_tail("job-2"),
+            super::agents::JobTail::Unavailable
+        ));
+
+        let notice = json!({"type": "message_end", "message": {"role": "custom",
+            "customType": "gentle-jobs.notice", "details": {"gentleJobs": {
+                "jobId": "job-2", "status": "exited", "exitCode": 0}}}});
+        view.handle_batch([Incoming::Event(notice.clone())], window, cx);
+        assert_eq!(view.job_rows(cx)[0].status(), "done");
+        assert_eq!(view.job_tally().running, 0);
+
+        let listed = json!([{"id": "job-2", "label": "cargo test", "status": "exited",
+            "startedAt": 1, "endedAt": 2, "exitCode": 0}]);
+        view.handle_batch([updates(2, listed)], window, cx);
+        assert_eq!(view.job_rows(cx).len(), 1);
+        assert!(matches!(
+            view.job_tail("job-2"),
+            super::agents::JobTail::Folded
+        ));
+        view.handle_batch([updates(3, json!([])), Incoming::Event(notice)], window, cx);
+        assert!(view.job_rows(cx).is_empty());
+        assert_eq!(view.job_tally().total, 0);
+
+        view.handle_batch(launch(), window, cx);
+        let running = json!([{"id": "job-2", "label": "cargo test",
+            "status": "running", "startedAt": 1}]);
+        view.handle_batch([updates(4, running)], window, cx);
+        assert_eq!(view.job_tally().running, 1);
+    });
+    assert!(drawn(cx, "todo-board-job-stop"));
+    view.update(cx, |view, cx| {
+        // With no backend, a real cancel immediately reports a timeout.
+        let before = view.transcript.items.len();
+        view.cancel_running_job("job-2".into(), cx);
+        assert_eq!(view.transcript.items.len(), before + 1);
+        view.open_job("job-2", cx);
+    });
+    assert!(drawn(cx, "job-cancel"));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([updates(5, json!([]))], window, cx);
+        view.handle_batch(launch(), window, cx);
+        assert_eq!(view.job_tally().running, 1);
+        view.handle_batch([Incoming::Exited(None)], window, cx);
+        assert!(view.job_rows(cx).is_empty());
+    });
+}
+
 /// The card lists jobs newest first, each with its status and the exit code
 /// of a failure.
 #[gpui::test]

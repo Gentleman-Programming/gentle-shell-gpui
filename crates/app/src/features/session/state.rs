@@ -1149,6 +1149,18 @@ pub(in crate::features::session) mod desktop {
             self.supervision.jobs()
         }
 
+        pub(in crate::features::session) fn pending_jobs(
+            &self,
+        ) -> &[gentle_core::gentle_state::Job] {
+            &self.supervision.pending_jobs
+        }
+
+        pub(in crate::features::session) fn pending_jobs_mut(
+            &mut self,
+        ) -> &mut Vec<gentle_core::gentle_state::Job> {
+            &mut self.supervision.pending_jobs
+        }
+
         /// Whether the structured subagent list is the preferred source.
         pub(in crate::features::session) fn subagents_ready(&self) -> bool {
             self.supervision.subagents_ready()
@@ -2696,6 +2708,8 @@ pub(in crate::features::session) mod desktop {
             capabilities: Option<Capabilities>,
             subagents: Vec<DesktopAgent>,
             jobs: Vec<DesktopJob>,
+            /// Launches seen after an empty list. Display only: never desktop targets.
+            pub(super) pending_jobs: Vec<gentle_core::gentle_state::Job>,
             /// A valid `list_subagents`/`agents_update` arrived for this backend.
             subagents_fetched: bool,
             /// A valid `list_jobs`/`jobs_update` arrived for this backend.
@@ -2722,6 +2736,7 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     subagents: Vec::new(),
                     jobs: Vec::new(),
+                    pending_jobs: Vec::new(),
                     subagents_fetched: false,
                     jobs_fetched: false,
                     subagents_unavailable: false,
@@ -2927,6 +2942,7 @@ pub(in crate::features::session) mod desktop {
                 self.capabilities = None;
                 self.subagents.clear();
                 self.jobs.clear();
+                self.pending_jobs.clear();
                 self.subagents_fetched = false;
                 self.jobs_fetched = false;
                 self.subagents_unavailable = false;
@@ -3034,10 +3050,15 @@ pub(in crate::features::session) mod desktop {
                 }
             }
 
+            fn replace_jobs(&mut self, jobs: Vec<DesktopJob>) {
+                self.jobs = jobs;
+                self.pending_jobs.clear();
+            }
+
             fn apply_list_jobs(&mut self, response: DesktopResponse) -> Applied {
                 match response.list_jobs() {
                     Ok(list) => {
-                        self.jobs = list.jobs;
+                        self.replace_jobs(list.jobs);
                         self.jobs_fetched = true;
                         self.jobs_unavailable = false;
                         Applied::default()
@@ -3142,7 +3163,7 @@ pub(in crate::features::session) mod desktop {
                         }
                         match event.jobs_update() {
                             Ok(list) => {
-                                self.jobs = list.jobs;
+                                self.replace_jobs(list.jobs);
                                 Applied::default()
                             }
                             Err(error) => Applied {

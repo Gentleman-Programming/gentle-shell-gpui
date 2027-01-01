@@ -811,6 +811,9 @@ impl SessionView {
     /// start method and no restart: only the running job the user picked is
     /// affected, and the server's answer is the truth.
     pub(super) fn cancel_running_job(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.can_cancel_job(&id) {
+            return;
+        }
         let applied = self.desktop.cancel_job(id);
         self.apply_supervision(applied, cx);
     }
