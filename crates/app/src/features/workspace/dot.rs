@@ -19,17 +19,15 @@ pub(super) struct Binding {
 
 /// Either side can miss a file nothing was written to: the server doesn't
 /// announce the first one it learns of, and a restored tab drops its own.
-/// That only contradicts a conversation already written.
+/// That only contradicts a conversation already written. Which agent runs it
+/// doesn't matter: choosing another one's model keeps the session and its file.
 fn matches_session(info: &SessionInfo, root: &Path, file: Option<&Path>) -> bool {
     let listed = info.session_file.as_deref().map(Path::new);
     let unsent = match (listed, file) {
         (Some(only), None) | (None, Some(only)) => !only.exists(),
         _ => false,
     };
-    !info.closed
-        && info.agent.is_none()
-        && info.cwd.as_deref().map(Path::new) == Some(root)
-        && (listed == file || unsent)
+    !info.closed && info.cwd.as_deref().map(Path::new) == Some(root) && (listed == file || unsent)
 }
 
 // Local tabs can attach by server ID instead of resuming from the file.
@@ -110,7 +108,6 @@ impl Workspace {
             || item.item.kind != PaneKind::Agent
             || view.cwd() != root
             || view.is_remote()
-            || view.agent().is_some()
             || view.credential_backend() != Backend::Local
         {
             return None;
@@ -260,7 +257,6 @@ impl Workspace {
                 };
                 let file = pane.session.as_deref();
                 if pane.kind != PaneKind::Agent
-                    || pane.agent.is_some()
                     || pane.cwd != root
                     || !verified_server(pane.served.as_deref(), root, file, cx)
                 {
@@ -347,9 +343,8 @@ impl Workspace {
         }
         let agent = pi_rpc::resolve_homes().agent;
         let (sessions, _) = crate::features::sessions::project_sessions(&agent, root);
-        let session = sessions.into_iter().find(|session| {
-            session.agent.is_none() && fingerprint(root, &session.path, None) == Some(key)
-        })?;
+        let session = (sessions.into_iter())
+            .find(|session| fingerprint(root, &session.path, None) == Some(key))?;
         let index = existing
             .unwrap_or_else(|| self.add_workspace(Some("Gentle Dot".into()), root.into(), cx));
         self.open_continued_session(index, session, window, cx);
@@ -389,8 +384,7 @@ mod tests {
         assert!(!matches_session(&listed, root, None));
         listed.session_file = Some(file.display().to_string());
         listed.agent = Some(Agent::Claude);
-        assert!(!matches_session(&listed, root, Some(file)));
-        listed.agent = None;
+        assert!(matches_session(&listed, root, Some(file)));
         listed.cwd = Some(r"C:\project".into());
         assert!(!matches_session(&listed, root, Some(file)));
     }
@@ -456,25 +450,17 @@ mod tests {
             let mut listed = SessionInfo::named("local-dot", "Dot");
             listed.cwd = Some(root.display().to_string());
             listed.session_file = Some(file.display().to_string());
+            // A Claude model was chosen in it: the same conversation goes on.
+            listed.agent = Some(Agent::Claude);
             let _peer = serve(listed, cx);
-            // A tab saved for another agent is never Dot, whatever file it names.
-            let run_by = |ws: &mut Workspace, agent| {
-                let TabState::Unbuilt(saved) = &mut ws.spaces[index].tabs[0].state else {
-                    panic!("the tab was built");
-                };
-                let PaneTree::Leaf(pane) = &mut saved.layout else {
-                    panic!("the tab was split");
-                };
-                pane.agent = agent;
-            };
-            run_by(ws, Some(Agent::Claude));
-            assert!(ws.open_dot_in(&data, window, cx).is_none());
-            assert_eq!(ws.focused_pane(), Some(before));
-            run_by(ws, None);
             ws.open_dot_in(&data, window, cx).unwrap();
             let active = ws.focused_pane().unwrap();
             assert_ne!(active, before);
             assert_eq!(ws.dot_identity(&root, active, cx).unwrap().1, Some(key));
+            ws.run_pane_by(active, Some(Agent::Claude), cx);
+            ws.open_dot_in(&data, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(active));
+            ws.run_pane_by(active, None, cx);
             // Activation took the pending path; the asynchronous launch hasn't finished.
             let agent = ws.pane_agent(active, cx).unwrap();
             assert_eq!(agent.read(cx).session_file(), None);
