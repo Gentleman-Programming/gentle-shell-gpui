@@ -102,6 +102,9 @@ pub(super) struct Map {
     boxes: Vec<Place>,
     tall: f32,
     wide: f32,
+    /// Space to the right of the map, as drawn and at rest.
+    pub(super) push: f32,
+    push_to: f32,
     /// What folds or unfolds, comes or leaves.
     pub(super) folding: Option<Folding>,
     /// Where the pointer was as that began, and on what: what goes by under
@@ -180,6 +183,8 @@ impl Map {
             boxes: Vec::new(),
             tall: 0.,
             wide: 0.,
+            push: 0.,
+            push_to: 0.,
             folding: None,
             pointed_at: None,
             reveal: None,
@@ -573,12 +578,14 @@ impl CommandCenter {
     pub(super) fn render_map(
         &mut self,
         width: f32,
+        push: f32,
         column: Option<f32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let unit = unit(window);
-        let width = width - RIGHT;
+        let wide = width - RIGHT;
+        let width = wide - push;
         let across = columns(width);
         let query = self.map.search.read(cx).value().to_string();
         if !query.trim().is_empty() {
@@ -692,17 +699,25 @@ impl CommandCenter {
         let items = map.items.iter().map(|item| &item.spot);
         let before = self.map.drawn.iter().map(|row| (&row.spot, &row.rests));
         let changed = !before.eq(items.zip(&rests));
-        let there = !self.map.drawn.is_empty() && self.map.wide == width;
-        if changed && there && !cx.reduce_motion() {
-            self.map.changed(now);
-            window.request_animation_frame();
+        let slides = self.map.push_to != push;
+        if self.map.wide != wide || column.is_some() && slides {
+            // A resize or a switch to the single column takes effect at once.
+            self.map.folding = None;
+        } else if !cx.reduce_motion() {
+            if slides {
+                self.map.slide(push > 0., now);
+                window.request_animation_frame();
+            } else if changed && !self.map.drawn.is_empty() {
+                self.map.changed(now);
+                window.request_animation_frame();
+            }
         }
-        self.map.wide = width;
+        self.map.wide = wide;
+        self.map.push_to = push;
         self.map.pointed_at = Some((pointer, pointed.clone()));
         let folding = self.map.folding.as_ref();
-        if let Some(folding) = folding {
-            folding.place(&mut map, now);
-        }
+        self.map.push = folding.map_or(push, |motion| motion.place(&mut map, push, now));
+        let width = wide - self.map.push;
         let Layout {
             items,
             boxes,
@@ -813,7 +828,7 @@ impl CommandCenter {
                 let line = Place {
                     left: SPINE_LINE,
                     top: above,
-                    width: machine.left - SPINE_LINE,
+                    width: (machine.left - SPINE_LINE).max(0.),
                     height: turn - above,
                 };
                 let line = placed(elbow(SPINE_TURN), line);
@@ -1254,6 +1269,29 @@ impl CommandCenter {
                         }
                     })),
             )
+            .when(self.beside == Some(true), |row| {
+                let open = self.panel_visible();
+                let tip = if open {
+                    "command_center.context.hide"
+                } else {
+                    "command_center.context.show"
+                };
+                row.child(
+                    reached(ActionButton::new("command-center-drawer"))
+                        .debug_selector(|| "command-center-drawer".into())
+                        .small()
+                        .ghost()
+                        .icon(IconName::PanelRight)
+                        .tooltip(language::text(cx, tip))
+                        .selected(open)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.pressed() {
+                                this.drawer.toggle(&this.for_you, this.chosen.is_some());
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
     }
 
     fn render_nothing_found(&self, query: &str, cx: &mut Context<Self>) -> Div {

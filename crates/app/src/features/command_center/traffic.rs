@@ -762,7 +762,7 @@ impl CommandCenter {
     /// Whether what they say goes in the panel, which shows no session, and not
     /// over the cards.
     fn notes_beside(&self) -> bool {
-        self.beside == Some(true) && self.chosen.is_none()
+        self.beside == Some(true) && self.panel_visible() && self.chosen.is_none()
     }
 
     /// What each message says, under all the panel has: the newest on top, as

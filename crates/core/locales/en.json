@@ -3158,6 +3158,8 @@
   "command_center.list.hint_none": "Choose any session in the map to read what is going on there.",
   "command_center.position": "{} of {} for you",
   "command_center.context": "Context",
+  "command_center.context.show": "Show context panel",
+  "command_center.context.hide": "Hide context panel",
   "command_center.see_all": "See all {}",
   "command_center.close": "Close",
   "command_center.later": "Later",

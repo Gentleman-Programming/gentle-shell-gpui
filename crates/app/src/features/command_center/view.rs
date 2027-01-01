@@ -295,15 +295,44 @@ impl Render for CommandCenter {
             ),
             None => (talk, screen),
         };
-        let panel = self.render_panel(cx);
         let loads = self.follow_load(window, cx);
         let latest = self.render_latest(cx);
         if beside {
             self.map_at.set(None);
-            let width = available.width - PANEL_WIDTH - 3. * GAP;
-            let map = self.render_map(width, None, window, cx);
-            // The map says first what is told now.
-            let panel = panel.children(self.render_noted(window, cx));
+            let open = self.panel_visible();
+            if !open && self.panel_focus.contains_focused(window, cx) {
+                self.focus_message(window, cx);
+            }
+            let width = available.width - 2. * GAP;
+            let push = if open { PANEL_WIDTH + GAP } else { 0. };
+            let map = self.render_map(width, push, None, window, cx);
+            // Clip the whole column, including its gap, without squeezing its text.
+            let side = (open || self.map.push > 0.).then(|| {
+                let panel = self
+                    .render_panel(cx)
+                    .children(self.render_noted(window, cx));
+                div()
+                    .flex_none()
+                    .w(rems(self.map.push / 16.))
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .ml_4()
+                            .w(rems(PANEL_WIDTH / 16.))
+                            .h_full()
+                            .child(
+                                div()
+                                    .id("command-center-side")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.panel_scroll)
+                                    .child(panel),
+                            )
+                            .vertical_scrollbar(&self.panel_scroll),
+                    )
+            });
             return screen
                 .gap_4()
                 .p_4()
@@ -313,32 +342,17 @@ impl Render for CommandCenter {
                         .flex_1()
                         .min_h_0()
                         .items_stretch()
-                        .gap_4()
                         .child(map)
-                        .child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .w(rems(PANEL_WIDTH / 16.))
-                                .min_h_0()
-                                .child(
-                                    div()
-                                        .id("command-center-side")
-                                        .size_full()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.panel_scroll)
-                                        .child(panel),
-                                )
-                                .vertical_scrollbar(&self.panel_scroll),
-                        ),
+                        .children(side),
                 )
                 // It has the room over it.
                 .children(latest.map(|latest| div().flex_none().mt(rems(-1.)).child(latest)))
                 .children(veil);
         }
+        let panel = self.render_panel(cx);
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
-            let map = self.render_map(width, Some(available.height), window, cx);
+            let map = self.render_map(width, 0., Some(available.height), window, cx);
             let map = map.relative();
             map.child(self.hold_map(loads, window, cx))
         });

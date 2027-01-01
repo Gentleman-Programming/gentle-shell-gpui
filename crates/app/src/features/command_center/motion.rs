@@ -50,6 +50,7 @@ enum Way {
 /// Something of the map folded or unfolded, came or left.
 pub(super) struct Folding {
     before: Before<SessionKey>,
+    from_push: f32,
     /// How many subagents each session had under it, and whether a line that
     /// folds the rest.
     under: Vec<(Spot<SessionKey>, usize, bool)>,
@@ -99,8 +100,10 @@ impl Folding {
         ease_out_quint()(part(now, self.began, self.long))
     }
 
-    pub(super) fn place(&self, map: &mut Layout<SessionKey>, now: u64) {
-        self.before.on_the_way(map, self.at(now));
+    pub(super) fn place(&self, map: &mut Layout<SessionKey>, push: f32, now: u64) -> f32 {
+        let part = self.at(now);
+        self.before.on_the_way(map, part);
+        self.from_push + (push - self.from_push) * part
     }
 }
 
@@ -217,6 +220,11 @@ impl CommandCenter {
 }
 
 impl Map {
+    /// A reversal uses the last drawn frame, just like an interrupted fold.
+    pub(super) fn slide(&mut self, opens: bool, now: u64) {
+        self.goes_from_here(None, if opens { UNFOLDS } else { FOLDS }, now);
+    }
+
     /// Something of the map changed since it was last drawn: it goes from
     /// there, unless it is what the user just pressed.
     pub(super) fn changed(&mut self, now: u64) {
@@ -230,6 +238,7 @@ impl Map {
         self.folding = Some(Folding {
             pressed: pressed.is_some(),
             before: self.before(pressed),
+            from_push: self.push,
             under: self.under(),
             began: now,
             long,

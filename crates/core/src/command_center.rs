@@ -276,6 +276,42 @@ fn own_end<'a>(at: &'a str, others: &[&str]) -> &'a str {
         .unwrap_or(at)
 }
 
+/// Wide layout only. Dismissing context doesn't leave the chosen session or
+/// put off a question. A manually opened idle summary stays until dismissed.
+#[derive(Default)]
+pub enum Drawer {
+    #[default]
+    Auto,
+    Hidden,
+    Summary,
+}
+
+impl Drawer {
+    pub fn open<K>(&self, list: &ForYou<K>, chosen: bool) -> bool {
+        match self {
+            Self::Auto => chosen || !list.waiting.is_empty(),
+            Self::Hidden => false,
+            Self::Summary => true,
+        }
+    }
+
+    pub fn toggle<K>(&mut self, list: &ForYou<K>, chosen: bool) {
+        *self = if self.open(list, chosen) {
+            Self::Hidden
+        } else if Self::Auto.open(list, chosen) {
+            Self::Auto
+        } else {
+            Self::Summary
+        };
+    }
+
+    pub fn follow(&mut self, new_question: bool) {
+        if new_question && matches!(self, Self::Hidden) {
+            *self = Self::Auto;
+        }
+    }
+}
+
 /// The sessions that need the user, in the order to answer them.
 #[derive(Clone, Debug)]
 pub struct ForYou<K> {
@@ -304,7 +340,8 @@ impl<K: Clone + PartialEq> ForYou<K> {
     /// Follows the open sessions: oldest question first, then the ones with
     /// an unknown arrival in the order given, then the ones put off. A new
     /// question takes a session out of the put off ones.
-    pub fn update(&mut self, sessions: &[SessionEntry<K>]) {
+    /// Returns whether a question arrived, independent of queue order.
+    pub fn update(&mut self, sessions: &[SessionEntry<K>]) -> bool {
         let asking = sessions
             .iter()
             .filter(|session| session.state == SessionState::NeedsYou);
@@ -323,7 +360,9 @@ impl<K: Clone + PartialEq> ForYou<K> {
             let later = self.put_off.iter().position(|old| old == new);
             (later, new.asked_at.is_none(), new.asked_at)
         });
+        let arrived = waiting.iter().any(|new| !self.waiting.contains(new));
         self.waiting = waiting;
+        arrived
     }
 
     /// Moves a session to the end until it asks something new.
@@ -1000,6 +1039,8 @@ impl<K: PartialEq> Before<K> {
             }
         }
         for (machine, was) in map.boxes.iter_mut().zip(&self.boxes) {
+            go(&mut machine.left, was.left);
+            go(&mut machine.width, was.width);
             go(&mut machine.top, was.top);
             go(&mut machine.height, was.height);
         }
@@ -3080,6 +3121,34 @@ mod tests {
         let mut list = ForYou::default();
         list.update(sessions);
         list
+    }
+
+    #[test]
+    fn drawer_follows_decisions_without_undoing_dismissal_or_changing_the_queue() {
+        let mut list = for_you(&[]);
+        let mut drawer = Drawer::default();
+        assert!(!drawer.open(&list, false));
+        assert!(drawer.open(&list, true));
+        drawer.toggle(&list, true);
+        assert!(!drawer.open(&list, true));
+        let waiting = [asking(1, Some(10)), asking(2, None)];
+        drawer.follow(list.update(&waiting));
+        assert!(drawer.open(&list, false));
+        drawer.toggle(&list, false);
+        drawer.follow(list.update(&waiting));
+        assert!(!drawer.open(&list, false));
+        assert_eq!(order(&list), [1, 2]);
+        drawer.follow(list.update(&waiting[..1]));
+        assert!(!drawer.open(&list, false));
+        drawer.follow(list.update(&[asking(1, Some(20))]));
+        assert!(drawer.open(&list, false));
+        drawer.follow(list.update(&[]));
+        assert!(!drawer.open(&list, false));
+        drawer.toggle(&list, false);
+        assert!(drawer.open(&list, false));
+        drawer.follow(list.update(&waiting));
+        drawer.follow(list.update(&[]));
+        assert!(drawer.open(&list, false));
     }
 
     fn order(list: &ForYou<u32>) -> Vec<u32> {
@@ -5533,6 +5602,35 @@ mod tests {
         let there = TRAVEL + ARRIVAL;
         traffic.tell(message(140, 141, "14"), None, false, there);
         assert_eq!(pairs(&traffic), ["9", "10", "11", "12", "13", "14"]);
+    }
+
+    #[test]
+    fn drawer_reflow_keeps_the_box_and_cards_together_even_when_reversed() {
+        let sessions = all::<3>(SessionState::Working);
+        let boxes = Folds::default().boxes(&sessions, "", None, &[]);
+        let layout = |width| lay_out(&boxes, width, |_| Carries::default());
+        let snapshot = |map: &Layout<u32>| Before {
+            items: map
+                .items
+                .iter()
+                .map(|item| (item.spot.clone(), item.place, item.hangs))
+                .collect(),
+            boxes: map.boxes.clone(),
+            height: map.height,
+            pressed: None,
+        };
+        let mut full = layout(900.);
+        let mut pushed = layout(484.);
+        let last = |map: &Layout<u32>| map.items.last().unwrap().place;
+        let (from, to) = (last(&full), last(&pushed));
+        assert!(to.top > from.top);
+        let half = (full.boxes[0].width + pushed.boxes[0].width) / 2.;
+        snapshot(&full).on_the_way(&mut pushed, 0.5);
+        assert_eq!(pushed.boxes[0].width, half);
+        assert_eq!(last(&pushed).top, (from.top + to.top) / 2.);
+        snapshot(&pushed).on_the_way(&mut full, 0.);
+        assert_eq!(full.boxes, pushed.boxes);
+        assert_eq!(last(&full), last(&pushed));
     }
 
     /// What is unfolded comes out of its line, and what is under it makes

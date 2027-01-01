@@ -172,7 +172,9 @@ impl CommandCenter {
                     *held = says;
                 }
                 says = held.clone();
-                if let Some(notice) = notice {
+                if self.panel_visible()
+                    && let Some(notice) = notice
+                {
                     self.seen_notices.insert(entry.key.clone(), notice.seen());
                 }
             } else {
