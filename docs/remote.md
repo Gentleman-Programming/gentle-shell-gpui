@@ -473,7 +473,7 @@ sequenceDiagram
 - **Another agent.** A session runs Gentle Shell unless its `open` says `"agent":"claude"` or `"agent":"antigravity"`. The server then starts its own program instead of `gentle-shell` (`gentle-shell-server agent-rpc claude|agy --mode rpc --sessions <dir> --harness <dir>`), which speaks the same RPC for that agent: the conversations go in `agent-sessions` and what the agent runs with in `harness`, both in the server's state folder. Everything else is as in any session. The list says the session's `agent`, and a restart, a sleep, a wake and a restart of the server keep it; a `restart` that says `agent` changes it, except in a bot's session or with `ifIdle`. A name the server doesn't know is refused. A server says it can with `"agents": true` in its `hello`; an older one would start Gentle Shell, so it is never asked. `{"type":"agents","id":"a1"}` asks which of them its machine has now (`claude` and `agy` on the PATH), answered `{"type":"agents","id":"a1","agents":["claude"]}`; whether one is signed in, its own session says.
 - **Close.** The server stops the agent; with `undo` (seconds, at most 600), it first keeps it running that long, listed `closed` (no client shows it) and no longer saved for a restart, and an `attach` meanwhile undoes the close. While another client is attached to it, a close with `undo` only detaches the closing client (answered `detached`): the agent runs on for the other.
 - **Ids.** A session id is 64 random bits in hex and survives restarts. It is never reused, so a tab still following a session that is gone gets "there is no such session" and never picks up another session.
-- **Restarts.** A server saves its sessions (folder, title, conversation file) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. What was running at the restart, and its open questions, are lost: a session that was working says so ("interrupted") in its conversation and in the lists, on the desktop, the phone and the terminal, until it runs again, and nothing is run again by itself; tabs following the session reattach to it. When only the app restarts, the agent goes on: the snapshot says whether its turn runs (`state.isStreaming`), and then the calls of its last answer with no result yet, a question among them, show as running; with no turn running they were cut and show as failed (`Transcript::resume`).
+- **Restarts.** A server saves its sessions (folder, title, conversation file) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. A bot's session comes back asleep instead: its agent starts, with its conversation, when you open it or write to it. What was running at the restart, and its open questions, are lost: a session that was working says so ("interrupted") in its conversation and in the lists, on the desktop, the phone and the terminal, until it runs again, and nothing is run again by itself; tabs following the session reattach to it. When only the app restarts, the agent goes on: the snapshot says whether its turn runs (`state.isStreaming`), and then the calls of its last answer with no result yet, a question among them, show as running; with no turn running they were cut and show as failed (`Transcript::resume`).
 - **Answers.** A question (confirm, select, input) goes to every client; the first fitting answer wins, from any client, and everyone sees it resolved.
 - **Activity.** A server's list says what each agent does: `working`, `waiting` (a question is open), `idle`, or `error` (it exited failing; the session stays listed with why until it is closed), and since when. The sidebar shows a spinner, an amber dot or a red dot; while the machine is unreachable its sessions read "last seen <time>", never as still working.
 - **When an agent stops.** Its tab shows the "gentle-shell stopped" card with its exit code (or `unknown` when it had none) and its last stderr lines (at most 12, each at most 240 characters); **Restart** attaches again, with a fresh snapshot, when the session is still listed. A client that may not run programs on that machine gets the exit code without the lines.
@@ -723,6 +723,23 @@ gentle-shell-server status                  # lists its sessions, and whether it
 Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-shell-gpui/main/packaging/server/install.ps1 | iex`. Gentle Shell and its sign-ins must be set up on that machine: the server starts agents the way the app does (`$GENTLE_SHELL_BIN`, the self-contained install, else `gentle-shell` on the login PATH).
 
 Then in the app: Configuration → Remote access → Machines → **Add a machine** → `ssh://user@host` or `tailscale://host` → **Add**.
+
+### Slow bot starts
+
+A bot's agent has 60 seconds to start; past that, its assignment ends as not delivered and the server's log says `gentle-shell did not answer within 60s`. It then has as long again to accept the work, with its session already listed, so you can open it and answer what it asks; past that, the assignment reads as unconfirmed, though the agent may still do it. On a machine that needs longer, set `GENTLE_SHELL_SERVER_BOT_START_TIMEOUT` (whole seconds) in the server's environment and restart the server:
+
+- **Linux, WSL included (systemd):** `systemctl --user edit gentle-shell-server`, add the two lines below, then `systemctl --user restart gentle-shell-server`.
+
+  ```ini
+  [Service]
+  Environment=GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180
+  ```
+
+- **macOS (launchd):** `launchctl setenv GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then `launchctl kickstart -k gui/$UID/dev.gentle-shell.server`. It lasts until the Mac restarts.
+- **Windows:** `setx GENTLE_SHELL_SERVER_BOT_START_TIMEOUT 180`, then sign out and in.
+- **Started by hand (Linux and macOS):** `gentle-shell-server stop && GENTLE_SHELL_SERVER_BOT_START_TIMEOUT=180 gentle-shell-server start`. `start` leaves a server already running as it is.
+
+If you start bots from your phone, set it on the phone's host too, at least as high as on the machine that runs the bot: the host waits by its own value. A longer timeout also means a longer wait for an agent that hangs.
 
 ### Terminals on the server
 

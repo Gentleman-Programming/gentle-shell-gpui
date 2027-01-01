@@ -7100,10 +7100,16 @@ export function botsOverview(root, texts) {
           !data.bots.every((bot) => typeof bot?.id === 'string' && typeof bot.name === 'string')) throw new Error();
       entry.bots = await Promise.all(data.bots.map(async (bot) => {
         try {
+          // One may end before the list, already read as queued, arrives.
+          const starts = new Map(startingBots);
           const list = await request(`api/bot-assignments?machine=${id}&botId=${encodeURIComponent(bot.id)}`);
           if (list?.machine !== machine.id || list.botId !== bot.id || !Array.isArray(list.assignments) ||
               !list.assignments.every((item) => queuedFor(item, bot.id))) throw new Error();
           const last = list.assignments.at(-1);
+          // The list doesn't wait for a start: read again when one sent here ends.
+          const start = last && JSON.stringify([machine.id, bot.id, last.id]);
+          const starting = starts.get(start) ?? startingBots.get(start);
+          if (starting) starting.then(() => { if (current()) read(machine); });
           return { ...bot, last, run: last && list.runs?.[last.id] };
         } catch {
           return { ...bot, failed: true };
@@ -7280,6 +7286,8 @@ export function botsScreen(root, texts, target) {
       items = data.assignments;
       runs = data.runs && typeof data.runs === 'object' ? data.runs : {};
       listError = '';
+      // The list confirms a start whose answer was lost: its run has a session.
+      for (const id of notes.keys()) if (validRun(runs[id]) && runs[id].sessionId !== null) notes.delete(id);
       // The list confirms a submission whose answer was lost.
       const attempt = pendingBots.get(scope);
       if (attempt && !attempt.sending && items.some((item) => item.submissionId === attempt.submissionId)) {

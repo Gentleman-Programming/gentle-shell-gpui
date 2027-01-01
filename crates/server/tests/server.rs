@@ -235,6 +235,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
+[ ! -f slow-start ] || sleep 7
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -251,7 +252,9 @@ while IFS= read -r line; do
       touch "$file"
       [ ! -f lost-ack ] || exit 3
       if [ -f slow-assignment ]; then
+        [ ! -f ask-first ] || printf '{"type":"extension_ui_request","id":"consent","method":"confirm","title":"Approve?","message":"Continue?"}\n'
         ( sleep 8
+          while [ -f ask-first ] && [ ! -f bot-answers ]; do sleep .05; done
           printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
           printf '{"type":"agent_start"}\n'
         ) &
@@ -770,7 +773,12 @@ fn bot_run_delivers_only_on_owner_start_and_resumes_as_a_normal_session() {
     again.send(&json!({"type": "list"})).unwrap();
     let listed = next(&again, "sessions");
     assert_eq!(listed["sessions"][0]["id"], sid);
-    assert_eq!(listed["sessions"][0]["restored"], true);
+    // Asleep: its agent starts for the first client that opens it.
+    assert_eq!(listed["sessions"][0]["hibernated"], true);
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
     again.send(&relay::attach(sid)).unwrap();
     assert_eq!(next(&again, "snapshot")["questions"], json!([]));
     assert_eq!(
@@ -780,6 +788,254 @@ fn bot_run_delivers_only_on_owner_start_and_resumes_as_a_normal_session() {
     assert_eq!(
         std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
         commands
+    );
+}
+
+#[test]
+fn bot_run_waits_for_an_agent_that_starts_slowly() {
+    let scratch = Scratch::new("br-slow");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Longer than the 5 s an agent has to name its conversation file once
+    // it runs: a cold start on Windows or WSL takes that long.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let start = bot_run("bot_assignment_start", &bot, &assignment);
+    let started = run_request(&client, &start);
+    let session = started["sessionId"].clone();
+    assert_eq!(started, bot_run_status(&start, "delivered", &session));
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+/// S5.1: a cold agent may also take longer than 5 s to answer its first
+/// prompt: that is still a delivery. Its session is there meanwhile, to open
+/// and to answer what the agent asks before it takes the prompt.
+#[test]
+fn bot_run_waits_for_a_slow_answer_to_its_prompt() {
+    let scratch = Scratch::new("br-ack");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let project = scratch.0.join("project");
+    std::fs::write(project.join("slow-assignment"), "").unwrap();
+    std::fs::write(project.join("ask-first"), "").unwrap();
+    let other = scratch.client();
+    client
+        .send(&bot_run("bot_assignment_start", &bot, &assignment))
+        .unwrap();
+    let status = bot_run("bot_assignment_status", &bot, &assignment);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let waiting = loop {
+        let run = run_request(&other, &status);
+        if run["state"] == "unconfirmed" {
+            break run;
+        }
+        assert!(std::time::Instant::now() < deadline, "{run}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let session = waiting["sessionId"].as_str().unwrap();
+    other.send(&json!({"type": "list"})).unwrap();
+    entry_where(&other, session, |entry| entry["state"] == "waiting");
+    let waiting = run_request(&other, &status);
+    assert_eq!(waiting["state"], "unconfirmed", "{waiting}");
+    assert_eq!(waiting["sessionAvailable"], true, "{waiting}");
+    other.send(&relay::attach(session)).unwrap();
+    let snapshot = next(&other, "snapshot");
+    assert_eq!(snapshot["questions"][0]["id"], "consent", "{snapshot}");
+    let answer = relay::answer_to(session, "consent", &pi_rpc::UiAnswer::Confirmed(true));
+    other.send(&answer).unwrap();
+
+    let run = next(&client, "bot_assignment_run");
+    assert_eq!(run["state"], "delivered", "{run}");
+    assert_eq!(run["sessionAvailable"], true, "{run}");
+    assert_eq!(run["sessionId"], session, "{run}");
+    let lines = |file: &str| {
+        let text = std::fs::read_to_string(project.join(file)).unwrap();
+        text.lines().count()
+    };
+    let agents = (lines("bot-launches"), lines("bot-prompts"));
+    assert_eq!((agents, lines("bot-answers")), ((1, 1), 1));
+}
+
+#[test]
+fn bot_run_gives_up_on_a_slow_agent_after_the_configured_timeout() {
+    let scratch = Scratch::new("br-limit");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    // Slower than the timeout set here, well within the default one.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "1")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["type"], "error", "{run}");
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "notDelivered", "{status}");
+    assert!(!project.join("bot-prompts").exists());
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(log.contains("did not answer within 1s"), "{log}");
+}
+
+/// S4.1: a saved bot whose agent starts slowly doesn't keep a client from the
+/// server's other sessions, and still resumes its own conversation, once.
+#[test]
+fn a_slow_saved_bot_does_not_hold_back_the_other_sessions_at_start() {
+    let scratch = Scratch::new("br-boot");
+    let project = scratch.0.join("project");
+    let other = scratch.0.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let bot_session = run["sessionId"].as_str().unwrap();
+    let opened = run_request(&client, &relay::open("open", other.to_str().unwrap()));
+    let session = opened["session"].as_str().unwrap();
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+
+    // Its agent now takes 7 s to start.
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let begun = std::time::Instant::now();
+    let client = scratch.client();
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    let waited = begun.elapsed();
+    let ids: Vec<_> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|listed| listed["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&session), "{listed}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "the other session was reachable only after {waited:?}"
+    );
+
+    client.send(&relay::attach(bot_session)).unwrap();
+    assert_eq!(next(&client, "snapshot")["session"], bot_session);
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\nlaunch\nresume\n"
+    );
+}
+
+/// S4.3: while one bot's agent starts, the same client's other requests are
+/// answered: a second bot's assignment is confirmed before the start ends.
+#[test]
+fn a_second_assignment_is_confirmed_while_another_bot_starts() {
+    let scratch = Scratch::new("br-second");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let create = bot_create(&scratch, "create-second");
+    let second = created_bot(&bot_request(&client, &create), &create)["id"].clone();
+    // The first bot's agent takes 7 s to start.
+    std::fs::write(scratch.0.join("project/slow-start"), "").unwrap();
+    let start = bot_run("bot_assignment_start", &bot, &assignment);
+    let submit = assignment_submit(&second, "submit-second", "manual", "other work");
+    client.send(&start).unwrap();
+    client.send(&submit).unwrap();
+    let mut answered = Vec::new();
+    while answered.len() < 2 {
+        let reply = plain::first_message(&client, Duration::from_secs(30)).unwrap();
+        if reply["id"] == start["id"] {
+            assert_eq!(reply["state"], "delivered", "{reply}");
+        } else if reply["id"] == submit["id"] {
+            assert_eq!(reply["type"], "bot_assignment_submitted", "{reply}");
+        } else {
+            continue;
+        }
+        answered.push(reply["id"].clone());
+    }
+    assert_eq!(answered, [submit["id"].clone(), start["id"].clone()]);
+}
+
+/// However many clients, or requests of one, start the same assignment while
+/// its agent starts, one agent runs and it gets one prompt.
+#[test]
+fn an_assignment_started_again_while_it_starts_launches_once() {
+    let scratch = Scratch::new("br-double");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let project = scratch.0.join("project");
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    let other = scratch.client();
+    let start = |id: &str| {
+        let mut start = bot_run("bot_assignment_start", &bot, &assignment);
+        start["id"] = json!(id);
+        start
+    };
+    client.send(&start("first")).unwrap();
+    // Reserved, its agent starting: still queued to whoever lists it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !project.join("bot-launches").exists() {
+        assert!(std::time::Instant::now() < deadline, "nothing started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listed = run_request(&other, &assignment_list(&bot));
+    let queued = json!({"state": "queued", "sessionId": null, "sessionAvailable": false});
+    assert_eq!(listed["runs"][assignment["id"].as_str().unwrap()], queued);
+    client.send(&start("again")).unwrap();
+    other.send(&start("elsewhere")).unwrap();
+    let runs = [&client, &client, &other].map(|client| next(client, "bot_assignment_run"));
+    // One started it; the others read the run it reserved.
+    let delivered = runs.iter().filter(|run| run["state"] == "delivered");
+    assert_eq!(delivered.count(), 1, "{runs:?}");
+    for run in &runs {
+        assert_eq!(run["sessionId"], runs[0]["sessionId"], "{runs:?}");
+    }
+    let lines = |file: &str| {
+        let text = std::fs::read_to_string(project.join(file)).unwrap();
+        text.lines().count()
+    };
+    assert_eq!((lines("bot-launches"), lines("bot-prompts")), (1, 1));
+}
+
+#[test]
+fn an_invalid_bot_start_timeout_is_logged_and_the_default_applies() {
+    let scratch = Scratch::new("br-bad");
+    bot_launcher(&scratch);
+    std::fs::write(scratch.0.join("project/slow-start"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "90s")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let assignment = submitted_assignment(
+        &client,
+        &assignment_submit(&bot, "submit", "manual", "do work"),
+    );
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(run["state"], "delivered", "{run}");
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    assert!(
+        log.contains("=90s: not a number of seconds above 0; using 60"),
+        "{log}"
     );
 }
 
@@ -879,6 +1135,9 @@ fn bot_run_resumes_a_saved_legacy_profile_conversation_without_replay() {
         run_request(&client, &status),
         bot_run_status(&status, "delivered", &json!(sid))
     );
+    assert!(!project.join("bot-launches").exists());
+    client.send(&relay::attach(sid)).unwrap();
+    assert_eq!(next(&client, "snapshot")["session"], sid);
     assert_eq!(
         std::fs::read_to_string(project.join("bot-launches")).unwrap(),
         "launch\nresume\n"
@@ -1219,6 +1478,20 @@ fn stop_server(scratch: &Scratch, client: Connection) {
     drop(client);
 }
 
+/// `bot`'s assignment list once `ready` says so: the server's first check for
+/// due activations doesn't hold back its clients.
+fn until_assignments(client: &Connection, bot: &Value, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let history = run_request(client, &assignment_list(bot));
+        if ready(&history) {
+            return history;
+        }
+        assert!(std::time::Instant::now() < deadline, "{history}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn restart_activation_server(scratch: &Scratch, client: Connection) -> (Connection, Value) {
     stop_server(scratch, client);
     scratch.client_greeted()
@@ -1278,6 +1551,9 @@ fn private_bot_activation_event_replays_after_restart_and_leaves_follow_up_possi
         run_request(&client, &start),
         bot_run_status(&start, "delivered", &session)
     );
+    assert_eq!(launches(), "launch\n");
+    client.send(&relay::attach(sid)).unwrap();
+    assert_eq!(next(&client, "snapshot")["session"], sid);
     assert_eq!(launches(), "launch\nlaunch\nresume\n");
     assert_eq!(prompts(), first_prompt);
 
@@ -1369,7 +1645,13 @@ fn private_bot_activation_daily_catches_up_at_startup_without_repeating_event_wo
     record["nextDay"] = json!(first);
     std::fs::write(&checkpoint, record.to_string()).unwrap();
     let client = scratch.client();
-    let history = bot_request(&client, &assignment_list(&bot));
+    let reason = "the bot session did not report a conversation in this account's sessions folder";
+    // The catch-up goes on beside its clients, oldest first.
+    let history = until_assignments(&client, &bot, |history| {
+        let assignments = history["assignments"].as_array().unwrap();
+        let last = assignments.last().unwrap()["id"].as_str().unwrap();
+        assignments.len() >= 3 && history["runs"][last]["reason"] == reason
+    });
     let assignments = history["assignments"].as_array().unwrap();
     assert_eq!(assignments[0], event);
     let last = SystemTime::now()
@@ -1391,7 +1673,6 @@ fn private_bot_activation_daily_catches_up_at_startup_without_repeating_event_wo
     // Each was started once, automatically, and refused because its
     // conversation is outside the account's sessions folder: it stays not
     // delivered, with its reason, unretried.
-    let reason = "the bot session did not report a conversation in this account's sessions folder";
     let refused: Vec<Value> = assignments
         .iter()
         .map(|assignment| {
@@ -1419,6 +1700,8 @@ fn private_bot_activation_daily_catches_up_at_startup_without_repeating_event_wo
         json!({"type":"bot_activation_daily", "id":"daily", "botId":bot, "daily":null})
     );
     let (client, _) = restart_activation_server(&scratch, client);
+    // Time for its first check, which clients don't wait for.
+    std::thread::sleep(Duration::from_millis(500));
     assert_assignment_list(&client, &bot, assignments);
     for (assignment, run) in assignments.iter().zip(&refused) {
         let status = bot_run("bot_assignment_status", &bot, assignment);
@@ -1430,6 +1713,56 @@ fn private_bot_activation_daily_catches_up_at_startup_without_repeating_event_wo
         bot_request(&client, &json!({"type":"list"})),
         json!({"type":"sessions", "sessions":[]})
     );
+}
+
+/// A due activation whose agent starts slowly holds back neither the clients
+/// of a server that just started nor its stop, and isn't started again.
+#[test]
+fn a_slow_activation_at_startup_holds_back_neither_clients_nor_a_stop() {
+    let scratch = Scratch::new("activate-slow");
+    let project = scratch.0.join("project");
+    bot_launcher(&scratch);
+    let client = scratch.client();
+    let bot = assignment_bot(&scratch, &client);
+    let daily = json!({"workKey":"notes", "text":"Review the daily notes."});
+    bot_request(&client, &activation_daily(&bot, daily));
+    stop_server(&scratch, client);
+    // One day missed; the agent now takes 7 s to start.
+    let checkpoint = scratch
+        .0
+        .join("state")
+        .join(format!("bot-{}-daily.json", bot.as_str().unwrap()));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+    record["nextDay"] = json!(record["nextDay"].as_u64().unwrap() - 1);
+    std::fs::write(&checkpoint, record.to_string()).unwrap();
+    std::fs::write(project.join("slow-start"), "").unwrap();
+
+    let begun = std::time::Instant::now();
+    let client = scratch.client();
+    let deadline = begun + Duration::from_secs(5);
+    while !project.join("bot-launches").exists() {
+        assert!(std::time::Instant::now() < deadline, "nothing started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop_server(&scratch, client);
+    let waited = begun.elapsed();
+    assert!(waited < Duration::from_secs(5), "stopped after {waited:?}");
+    // S5.2: nor does its agent outlive the server.
+    let pids = std::fs::read_to_string(project.join("bot-pids")).unwrap();
+    assert!(!running(pids.trim()), "agent {pids} is still running");
+
+    let client = scratch.client();
+    std::thread::sleep(Duration::from_millis(500));
+    let history = bot_request(&client, &assignment_list(&bot));
+    let assignments = history["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 1, "{history}");
+    let run = &history["runs"][assignments[0]["id"].as_str().unwrap()];
+    assert_eq!(run["state"], "notDelivered", "{history}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
+    assert!(!project.join("bot-prompts").exists());
 }
 
 #[test]
@@ -1488,8 +1821,13 @@ fn private_bot_activation_schedule_catches_up_its_chosen_days_once_on_the_machin
         json!(format!("activation:notes:local-{first}")),
         json!(format!("activation:notes:local-{today}")),
     ];
+    until_assignments(&client, &bot, |history| {
+        history["assignments"].as_array().unwrap().len() >= ran.len()
+    });
     assert_eq!(submissions(&client), ran);
     let (client, _) = restart_activation_server(&scratch, client);
+    // Time for its first check, which clients don't wait for.
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(submissions(&client), ran, "each day runs once");
     assert_eq!(read_rule(&client, &bot), activation_rule(&bot, &daily));
 }
@@ -1943,7 +2281,14 @@ fn private_bot_assignments_rotate_out_the_oldest_unprotected_work_from_every_sou
     record["nextDay"] = json!(today - 2);
     std::fs::write(&checkpoint, record.to_string()).unwrap();
     let client = scratch.client();
-    let history = run_request(&client, &assignment_list(&bot));
+    // The catch-up goes on beside its clients, up to today's work or later.
+    let history = until_assignments(&client, &bot, |history| {
+        let last = history["assignments"].as_array().unwrap().last().unwrap();
+        let day = last["submissionId"].as_str().unwrap();
+        let day = day.strip_prefix("activation:notes:utc-");
+        day.is_some_and(|day| day.parse::<u64>().unwrap() >= today)
+            && history["runs"][last["id"].as_str().unwrap()]["state"] == "delivered"
+    });
     let listed = history["assignments"].as_array().unwrap();
     assert_eq!(listed.len(), 128, "{history}");
     let days = listed
@@ -5437,6 +5782,33 @@ fn stop_ends_the_server_and_its_sessions() {
     assert_eq!(detached["reason"], "the server stopped");
     let status = scratch.command("status").output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
+}
+
+/// A server that listens but doesn't greet yet (restoring slow bots, say) is
+/// running: `stop` fails saying so, never "not running". One that holds no
+/// server lock is some other program at a stale endpoint, not a server.
+#[test]
+fn stop_fails_when_the_server_listens_but_does_not_answer() {
+    let scratch = Scratch::new("stopmute");
+    let state = scratch.project().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // With nothing listening it isn't running, as before.
+    let idle = scratch.command("stop").output().unwrap();
+    assert!(idle.status.success(), "{idle:?}");
+    assert_eq!(String::from_utf8_lossy(&idle.stdout), "not running\n");
+    // Connections wait in its backlog, never accepted or greeted.
+    let listener = std::os::unix::net::UnixListener::bind(state.join("server.sock")).unwrap();
+    let stale = scratch.command("stop").output().unwrap();
+    assert!(stale.status.success(), "{stale:?}");
+    assert_eq!(String::from_utf8_lossy(&stale.stdout), "not running\n");
+    let lock = std::fs::File::create(state.join("server.endpoint.lock")).unwrap();
+    lock.lock().unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(!stopped.status.success(), "{stopped:?}");
+    assert_eq!(String::from_utf8_lossy(&stopped.stdout), "");
+    assert!(stderr.contains("the server did not answer"), "{stderr}");
+    drop(listener);
 }
 
 /// The server run by the test itself, which can kill it; stopped with it.
@@ -14569,6 +14941,8 @@ fn private_bot_delete_leaves_no_pending_schedule_or_event_behind() {
     record["nextDay"] = json!(today - 2);
     std::fs::write(&checkpoint, record.to_string()).unwrap();
     let (client, _) = restart_activation_server(&scratch, client);
+    // Time for its first check, which clients don't wait for.
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(listed_bots(&client), Vec::<Value>::new());
     assert_eq!(
         bot_files(&scratch, &bot),
@@ -15833,7 +16207,14 @@ fn idle_sweep_keeps_a_bot_assignment_after_its_ack_deadline() {
     let scratch = Scratch::new("islatebot");
     bot_launcher(&scratch);
     let project = scratch.0.join("project");
+    // Its agent answers the prompt after 8 s, past the 3 s allowed here.
     std::fs::write(project.join("slow-assignment"), "").unwrap();
+    let started = scratch
+        .command("start")
+        .env("GENTLE_SHELL_SERVER_BOT_START_TIMEOUT", "3")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
     let client = scratch.client();
     assert_idle_timeout(&client, Some(1), 1);
     let bot = assignment_bot(&scratch, &client);
@@ -16233,6 +16614,39 @@ fn close_asleep_counts_from_the_sleep_across_a_restart_and_a_hold_ends_with_its_
     assert_eq!(listed_ids(&client), [held.as_str()]);
     drop(app);
     until_listed(&client, &[]);
+}
+
+/// A bot awake when the server stopped comes back asleep, which counts from
+/// then: its conversation, written days ago, doesn't close it at once. Stopped
+/// again, it is saved as it was.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_counts_an_awake_bot_from_the_restart() {
+    let scratch = Scratch::new("cabr");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let session = run["sessionId"].as_str().unwrap().to_owned();
+    assert_close_asleep(&client, Some(DAY), DAY);
+    stop_server(&scratch, client);
+    let saved = || -> Value { serde_json::from_str(&saved_sessions(&scratch)).unwrap() };
+    let file = std::fs::File::options()
+        .write(true)
+        .open(saved()[0]["sessionFile"].as_str().unwrap())
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * DAY))
+        .unwrap();
+    let before = now_ms();
+    let client = scratch.client();
+    sweeps();
+    assert_eq!(listed_ids(&client), [session.as_str()]);
+    let asleep = saved();
+    assert_eq!(asleep[0]["hibernated"], true, "{asleep}");
+    assert!(asleep[0]["asleepSince"].as_u64().unwrap() >= before);
+    stop_server(&scratch, client);
+    assert_eq!(saved(), asleep);
+    let client = scratch.client();
+    assert_eq!(listed_ids(&client), [session.as_str()]);
+    assert_eq!(saved(), asleep);
 }
 
 /// Two days asleep by what the list says, though its conversation was written

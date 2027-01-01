@@ -48,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -246,6 +246,44 @@ const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its prov
 
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long a bot's new agent has to start and say which conversation file
+/// it writes: a cold start loads every Pi package and can take far longer
+/// than [`FILE_DEADLINE`] (#987). One whose output ends (it exits and
+/// nothing it started keeps its stdout open) fails at once.
+/// Its first prompt's receipt has as long again: a cold agent is slow there
+/// too. [`BOT_START_TIMEOUT`] changes both.
+const DEFAULT_BOT_START: Duration = Duration::from_secs(60);
+
+/// The variable that sets [`bot_start_deadline`], in whole seconds.
+const BOT_START_TIMEOUT: &str = "GENTLE_SHELL_SERVER_BOT_START_TIMEOUT";
+
+/// How long a bot's new agent has to start here: what
+/// [`BOT_START_TIMEOUT`] says, read once, else [`DEFAULT_BOT_START`].
+pub(crate) fn bot_start_deadline() -> Duration {
+    static DEADLINE: OnceLock<Duration> = OnceLock::new();
+    *DEADLINE.get_or_init(|| {
+        let Some(given) = std::env::var_os(BOT_START_TIMEOUT).filter(|given| !given.is_empty())
+        else {
+            return DEFAULT_BOT_START;
+        };
+        parse_bot_start(&given.to_string_lossy()).unwrap_or_else(|| {
+            eprintln!(
+                "{BOT_START_TIMEOUT}={}: not a number of seconds above 0; using {}",
+                given.display(),
+                DEFAULT_BOT_START.as_secs()
+            );
+            DEFAULT_BOT_START
+        })
+    })
+}
+
+/// A timeout in whole seconds, above 0; `u32` keeps the sums made with it
+/// in range.
+fn parse_bot_start(given: &str) -> Option<Duration> {
+    let seconds = given.trim().parse::<u32>().ok().filter(|s| *s > 0)?;
+    Some(Duration::from_secs(seconds.into()))
+}
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
@@ -500,10 +538,6 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         }),
     });
     server.restore();
-    // Recover due intake before admitting clients, after the restore so a
-    // session it starts is not started again. What it queues starts once,
-    // through the owner's start path.
-    server.reconcile_activations();
     if let Err(error) = server.ensure_idle_worker(&mut server.state.lock().unwrap()) {
         eprintln!("could not start the idle session sweep: {error}");
     }
@@ -526,9 +560,13 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     }
     let (activation_stop, activation_wait) = mpsc::channel::<()>();
     let activation_server = server.clone();
-    let activation_task = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("bot-activations".into())
         .spawn(move || {
+            // Due intake first, after the restore so a session it starts is
+            // not started again. What it queues starts once, through the
+            // owner's start path. Clients don't wait for those agents.
+            activation_server.reconcile_activations();
             while activation_wait.recv_timeout(Duration::from_secs(60))
                 == Err(mpsc::RecvTimeoutError::Timeout)
             {
@@ -550,9 +588,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 drop(stop);
                 let _ = task.join();
             }
-            if let Ok(task) = activation_task {
-                let _ = task.join();
-            }
+            // The activations thread isn't waited for: `stop` ends the agent
+            // it is starting.
             server.stop();
             break;
         }
@@ -851,6 +888,9 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+    /// Bots' agents that may still be starting, no session's yet: a stop ends
+    /// them too.
+    starting: Vec<Weak<PiProcess>>,
     /// The saved sessions are being brought back: nothing is saved until all
     /// were, or a server killed meanwhile would lose the ones to come.
     restoring: bool,
@@ -1938,9 +1978,11 @@ impl Server {
         self.paths.dir.join("sessions.json")
     }
 
-    /// Start again the sessions saved by a previous run, with their ids and
+    /// Bring back the sessions saved by a previous run, with their ids and
     /// conversations. A failed ordinary restore is dropped as before. A bot
-    /// conversation is retained so a later server run can still resume it.
+    /// comes back asleep, since its agent may take long to start; one whose
+    /// conversation is gone is retained so a later server run can still
+    /// resume it.
     fn restore(self: &Arc<Self>) {
         let saved = match saved::read(&self.saved_path()) {
             Ok(saved) => saved,
@@ -1976,12 +2018,11 @@ impl Server {
                 )
             } else if !cwd.is_dir() {
                 Err(format!("its folder {} is gone", entry.cwd))
-            } else if entry.hibernated {
-                // Asleep when the server stopped: listed, and nothing of it
-                // starts until a client attaches to it or writes to it —
-                // unless it is a bot whose conversation is gone, which is not
-                // brought back either, on the rule the awake restore applies
-                // by starting it.
+            } else if entry.hibernated || entry.bot_id.is_some() {
+                // Asleep when the server stopped, or a bot: listed, and
+                // nothing of it starts until a client attaches to it or
+                // writes to it — unless it is a bot whose conversation is
+                // gone, which is not brought back.
                 if let Some(bot_id) = &entry.bot_id
                     && !resume.as_deref().is_some_and(|file| {
                         bot_conversation(self.legacy_bot_sessions(bot_id).as_deref(), file, true)
@@ -2011,7 +2052,7 @@ impl Server {
                 })
             };
             match started {
-                Ok(()) if entry.hibernated => {
+                Ok(()) if entry.hibernated || entry.bot_id.is_some() => {
                     eprintln!("session {}: restored, hibernated", entry.id)
                 }
                 Ok(()) => eprintln!("session {}: restored", entry.id),
@@ -2045,17 +2086,21 @@ impl Server {
         crate::uploads::sweep(&self.paths.dir, |id| known.iter().any(|known| known == id));
     }
 
-    /// List the saved session `entry` without starting its agent: it was
-    /// hibernated when this server last stopped, so it comes back asleep,
+    /// List the saved session `entry` without starting its agent: hibernated
+    /// when this server last stopped, or a bot's, it comes back asleep,
     /// its conversation ready and nothing of it running, until a client
     /// attaches to it or writes to it ([`Self::wake_locked`]).
     fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
         let mut state = self.state.lock().unwrap();
-        // A list from before `asleepSince`: a session sleeps once it has been
+        // Awake until the server stopped, it sleeps since now. A list from
+        // before `asleepSince`: a session sleeps once it has been
         // quiet for the idle timeout, so that long after its conversation was
         // last written. Without a conversation, all that is known is that it
         // sleeps now.
         let asleep_since = entry.asleep_since.unwrap_or_else(|| {
+            if !entry.hibernated {
+                return now_ms();
+            }
             let written = resume.as_ref().and_then(|file| {
                 let written = std::fs::metadata(file).ok()?.modified().ok()?;
                 written.duration_since(UNIX_EPOCH).ok()
@@ -2104,7 +2149,7 @@ impl Server {
             last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
-            // Nothing of it ran when the server stopped: it was asleep.
+            // That marks an agent this server started again.
             restored: false,
             interrupted: entry.interrupted,
             named: false,
@@ -2844,31 +2889,38 @@ impl Server {
                 eprintln!("could not save the sessions: {error:#}");
             }
         };
-        let saved = {
+        let (saved, starting) = {
             let mut state = self.state.lock().unwrap();
             state.ending = true;
+            let starting: Vec<_> = state.starting.iter().filter_map(Weak::upgrade).collect();
+            for process in &starting {
+                process.shutdown(STOP_GRACE);
+            }
             for session in &state.sessions {
                 if let Some(process) = &session.process {
                     process.shutdown(STOP_GRACE);
                 }
             }
-            state.saved()
+            (state.saved(), starting)
         };
         write(&saved);
         // Wait for them, so a service manager stopping the server next finds
         // nothing left to kill, and then for all they said to be heard. Each
         // is killed once its grace ends, which on a busy machine starts late.
-        let wait = |most: Duration, done: fn(&Session) -> bool| {
+        let wait = |most: Duration, done: &dyn Fn(&State) -> bool| {
             let until = Instant::now() + most;
-            while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(done) {
+            while Instant::now() < until && !done(&self.state.lock().unwrap()) {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        wait(STOP_GRACE * 3, |session| {
-            session.process.as_ref().is_none_or(|it| it.exited())
+        wait(STOP_GRACE * 3, &|state| {
+            let mut agents = state.sessions.iter().filter_map(|it| it.process.as_ref());
+            agents.all(|it| it.exited()) && starting.iter().all(|it| it.exited())
         });
-        wait(STOP_GRACE, |session| {
-            session.process.is_none() || session.closing || session.ended.is_some()
+        wait(STOP_GRACE, &|state| {
+            state.sessions.iter().all(|session| {
+                session.process.is_none() || session.closing || session.ended.is_some()
+            })
         });
         let mut state = self.state.lock().unwrap();
         let last = state.saved();
@@ -3197,11 +3249,17 @@ impl Server {
                 let assignments = crate::assignments::list(&path, &bot_id)?;
                 // Only read: a run that can't be read is left out, not the list.
                 let runs: Vec<_> = {
-                    let _read = self.assignment_writes.lock().unwrap();
+                    let launching = self.assignment_writes.lock().unwrap();
                     assignments
                         .iter()
                         .filter_map(|record| {
-                            Some((&record.id, assignments::run(&path, &record.id).ok()?))
+                            let run = assignments::run(&path, &record.id).ok()?;
+                            // Reserved, its agent still starting: it waits.
+                            let starting = launching.contains_key(&record.id)
+                                && run.as_ref().is_some_and(|run| {
+                                    matches!(run.outcome, Outcome::NotDelivered(_))
+                                });
+                            Some((&record.id, run.filter(|_| !starting)))
                         })
                         .collect()
                 };
@@ -3231,13 +3289,27 @@ impl Server {
                 } else {
                     "read a private bot assignment run"
                 })?;
-                let run = self.assignment_run(&bot_id, &assignment_id, start)?;
-                let (mut reply, _) = run_summary(&self.state.lock().unwrap(), run.as_ref());
-                reply["type"] = json!("bot_assignment_run");
-                reply["id"] = json!(id);
-                reply["botId"] = json!(bot_id);
-                reply["assignmentId"] = json!(assignment_id);
-                Ok(Some(reply))
+                let asked = json!({"type": "bot_assignment_start", "id": id});
+                let server = self.clone();
+                let answer = move || {
+                    let run = server.assignment_run(&bot_id, &assignment_id, start)?;
+                    let (mut reply, _) = run_summary(&server.state.lock().unwrap(), run.as_ref());
+                    reply["type"] = json!("bot_assignment_run");
+                    reply["id"] = json!(id);
+                    reply["botId"] = json!(bot_id);
+                    reply["assignmentId"] = json!(assignment_id);
+                    Ok::<_, String>(reply)
+                };
+                if !start {
+                    return Ok(Some(answer()?));
+                }
+                // On a thread of its own: its agent may take a minute to
+                // start, and the client's other requests don't wait for it.
+                self.answer_apart(number, "bot-start", move |_| {
+                    answer().unwrap_or_else(|reason| wire::error(&asked, &reason))
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not start the assignment: {error}")))
             }
             DeviceMessage::BotAssignmentReplyAppend { id, reply } => {
                 owner("append a private bot assignment reply")?;
@@ -4969,7 +5041,8 @@ impl Server {
             );
             (assignment, run, cwd, spec)
         };
-        // Until it is a session or has failed, rotation keeps it.
+        // Until its launch ends, its prompt's receipt included, rotation
+        // keeps it.
         let result = self.launch_assignment(bot, &history, assignment, &mut run, cwd, spec);
         self.assignment_writes.lock().unwrap().remove(assignment_id);
         result.map(|()| Some(run))
@@ -5031,32 +5104,32 @@ impl Server {
         let mut work = Work::track(&process);
         let (sink, receipts) = async_channel::unbounded();
         process.tap(sink);
-        let delivered: Result<bool, String> = work
-            .relay(&process, json!({"type":"prompt", "message":message}))
-            .map_or(Ok(false), |id| {
-                // The assignment API has its own deadline, but letting it
-                // expire must not consume the session's eventual reply.
-                let (send, wait) = mpsc::channel();
-                let records = receipts.clone();
-                let task = std::thread::Builder::new()
-                    .name("assignment-receipt".into())
-                    .spawn(move || {
-                        while let Ok(record) = records.recv_blocking() {
-                            if record["type"] == "response" && record["id"] == id {
-                                let _ = send.send(record["success"] == true);
-                                break;
-                            }
-                        }
-                    })
-                    .map_err(|error| format!("could not start the assignment receipt: {error}"))?;
-                let delivered = wait.recv_timeout(FILE_DEADLINE) == Ok(true);
-                receipts.close();
-                let _ = task.join();
-                Ok(delivered)
-            });
-        // A receipt failure doesn't undo the send: list the session before
-        // returning that error, and leave the delivery unconfirmed.
+        let sent = work.relay(&process, json!({"type":"prompt", "message":message}));
+        // Listed before the receipt, which may take a minute: its owner can
+        // open it and answer what its agent asks first. A receipt that never
+        // comes doesn't undo the send, and leaves the delivery unconfirmed.
         self.register(start, process, incoming, work)?;
+        let delivered: Result<bool, String> = sent.map_or(Ok(false), |id| {
+            // The assignment API has its own deadline, but letting it
+            // expire must not consume the session's eventual reply.
+            let (send, wait) = mpsc::channel();
+            let records = receipts.clone();
+            let task = std::thread::Builder::new()
+                .name("assignment-receipt".into())
+                .spawn(move || {
+                    while let Ok(record) = records.recv_blocking() {
+                        if record["type"] == "response" && record["id"] == id {
+                            let _ = send.send(record["success"] == true);
+                            break;
+                        }
+                    }
+                })
+                .map_err(|error| format!("could not start the assignment receipt: {error}"))?;
+            let delivered = wait.recv_timeout(bot_start_deadline()) == Ok(true);
+            receipts.close();
+            let _ = task.join();
+            Ok(delivered)
+        });
         if delivered? {
             save_outcome(run, Outcome::Delivered)?;
         }
@@ -5121,11 +5194,22 @@ impl Server {
             spec.args.extend(["--session".into(), file.to_owned()]);
         }
         let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stopping {
+                return Err("the server is stopping".into());
+            }
+            state.starting.retain(|agent| agent.strong_count() > 0);
+            state.starting.push(Arc::downgrade(&process));
+        }
         let file_error =
             "the bot session did not report a conversation in this account's sessions folder";
         let state = process
-            .request_blocking(json!({"type":"get_state"}), FILE_DEADLINE)
-            .map_err(|_| file_error)?;
+            .request_blocking(json!({"type":"get_state"}), bot_start_deadline())
+            .map_err(|error| {
+                eprintln!("bot {bot_id}: could not read its conversation file: {error:#}");
+                file_error
+            })?;
         let file = state.data["sessionFile"]
             .as_str()
             .filter(|file| {
@@ -5241,25 +5325,16 @@ impl Server {
         Ok(())
     }
 
-    /// Start a session's agent as `start` says, then list and save it and
-    /// follow its agent.
-    fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
-        let (process, incoming) = if let Some(bot_id) = &start.bot_id {
-            retry_failed_login_path();
-            let spec = bot_backend(&start.cwd)?;
-            let (process, incoming, file) =
-                self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
-            start.resume = Some(file);
-            (process, incoming)
-        } else {
-            self.spawn_agent(
-                &start.cwd,
-                start.launch.as_ref(),
-                start.agent,
-                start.resume.as_deref(),
-                None,
-            )?
-        };
+    /// Start an ordinary session's agent as `start` says, then list and save
+    /// it and follow its agent. A bot's starts with its assignment or wakes.
+    fn start(self: &Arc<Self>, start: Start) -> Result<(), String> {
+        let (process, incoming) = self.spawn_agent(
+            &start.cwd,
+            start.launch.as_ref(),
+            start.agent,
+            start.resume.as_deref(),
+            None,
+        )?;
         let work = Work::track(&process);
         self.register(start, process, incoming, work)
     }
@@ -6642,6 +6717,15 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_start_timeout_is_whole_seconds_above_zero() {
+        assert_eq!(parse_bot_start("180"), Some(Duration::from_secs(180)));
+        assert_eq!(parse_bot_start(" 1 "), Some(Duration::from_secs(1)));
+        for bad in ["0", "-5", "1.5", "90s", "soon", "4294967296"] {
+            assert_eq!(parse_bot_start(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn a_prompt_of_files_alone_titles_its_session_by_their_names() {

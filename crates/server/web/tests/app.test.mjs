@@ -1864,6 +1864,22 @@ test('a start the server does not confirm says so on its card and never retries 
   assert.equal(reads(calls), 2, 'the list was read again');
 });
 
+test('a start whose answer was lost stops saying so once the list shows its session', async (t) => {
+  let run = { state: 'queued', sessionId: null, sessionAvailable: false };
+  const { root, view } = openBot(t, {
+    list: ({ machine, botId }) => answer({ machine, botId, assignments: [work(3)], runs: { [work(3).id]: run } }),
+    other: () => Promise.reject(new Error('lost')),
+  });
+  await settle();
+  await buttonNamed(root, 'Start').click();
+  await settle();
+  assert.match(cardsOf(root)[0].textContent, /Couldn’t confirm the start\./, 'a list still without a session keeps it');
+  run = { state: 'delivered', sessionId: session(3), sessionAvailable: true, activity: 'working' };
+  view.revive();
+  await settle();
+  assert.doesNotMatch(cardsOf(root)[0].textContent, /Couldn’t confirm the start\./);
+});
+
 test('the composer queues the work and starts it, keeping the text and the submission when it is not confirmed', async (t) => {
   // A non-loopback HTTP origin has getRandomValues, but not randomUUID.
   const httpCrypto = { getRandomValues: crypto.getRandomValues.bind(crypto) };
@@ -2033,6 +2049,53 @@ function openOverview(t, fetch) {
 const overviewRows = (root) => byTag(root, 'A').filter((a) => a.className.split(' ').includes('card')).map((a) => [a.getAttribute('href'), [
   ofClass(a, 'ct')[0].textContent, ofClass(a, 'ca')[0].textContent, ofClass(a, 'chip')[0].textContent,
 ]]);
+
+test('the Bots tab reads a bot again once a start sent from this page ends', async (t) => {
+  let run = { state: 'queued', sessionId: null, sessionAvailable: false };
+  let started;
+  const bot = openBot(t, {
+    list: ({ machine, botId }) => answer({ machine, botId, assignments: machine === two ? [work(2)] : [], runs: { [work(2).id]: run } }),
+    other: () => new Promise((resolve) => { started = resolve; }),
+  });
+  await settle();
+  buttonNamed(bot.root, 'Start').click();
+  bot.view.leave();
+  const root = new FakeElement('div');
+  app.botsOverview(root, botCatalog).machines(machinesForBots.filter((m) => m.id === two));
+  await settle();
+  assert.equal(overviewRows(root)[0][1][1], 'Queued');
+  run = { state: 'delivered', sessionId: session(2), sessionAvailable: true, activity: 'idle' };
+  started(await answer({ machine: two, botId: thisBot, assignmentId: work(2).id, ...run }));
+  await settle();
+  await settle();
+  assert.equal(overviewRows(root)[0][1][1], 'Idle');
+});
+
+test('the Bots tab reads a bot again when its start ended before the list said it was queued', async (t) => {
+  let run = { state: 'queued', sessionId: null, sessionAvailable: false };
+  let started, listed;
+  const bot = openBot(t, {
+    list: ({ machine, botId }) => {
+      const reply = answer({ machine, botId, assignments: [work(2)], runs: { [work(2).id]: run } });
+      return listed === null ? new Promise((resolve) => { listed = () => resolve(reply); }) : reply;
+    },
+    other: () => new Promise((resolve) => { started = resolve; }),
+  });
+  await settle();
+  buttonNamed(bot.root, 'Start').click();
+  bot.view.leave();
+  listed = null; // the overview's first list is answered only when told
+  const root = new FakeElement('div');
+  app.botsOverview(root, botCatalog).machines(machinesForBots.filter((m) => m.id === two));
+  await settle();
+  run = { state: 'delivered', sessionId: session(2), sessionAvailable: true, activity: 'idle' };
+  started(await answer({ machine: two, botId: thisBot, assignmentId: work(2).id, ...run }));
+  await settle();
+  listed();
+  await settle();
+  await settle();
+  assert.equal(overviewRows(root)[0][1][1], 'Idle');
+});
 
 test('a Bots tab right after Spaces lists every connected machine’s bots as session cards with their latest state, only reading', async (t) => {
   fakeDom();
