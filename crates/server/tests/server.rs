@@ -5976,6 +5976,49 @@ fn an_interruption_stays_with_its_conversation() {
     }
 }
 
+/// An open by another launch ends the agent a conversation came back with:
+/// whoever opened it is told of its interruption all the same.
+#[test]
+fn an_interruption_stays_with_a_conversation_opened_by_another_launch() {
+    let scratch = Scratch::new("cut-launch");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let conversation = |name: &str| {
+        let folder = scratch.0.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation.jsonl");
+        (folder, file)
+    };
+    let both = [("cut", true), ("whole", false)];
+    let list = both.map(|(name, interrupted)| {
+        let (folder, file) = conversation(name);
+        std::fs::write(&file, "").unwrap();
+        json!({"id": name, "title": "t", "cwd": folder, "sessionFile": file,
+            "interrupted": interrupted})
+    });
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::write(&saved, json!(list).to_string()).unwrap();
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    for (name, interrupted) in both {
+        let (folder, file) = conversation(name);
+        let session = opened_file(&client, &folder, &chosen_launch(), &file);
+        assert_ne!(session, name);
+        client.send(&json!({"type": "list"})).unwrap();
+        let entry = entry_where(&client, &session, |_| true);
+        assert_eq!(entry["interrupted"] == true, interrupted, "{entry}");
+        client.send(&relay::attach(&session)).unwrap();
+        let snapshot = next(&client, "snapshot");
+        assert_eq!(snapshot["interrupted"] == true, interrupted, "{name}");
+    }
+    server.kill();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let saved = saved.as_array().unwrap();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    for (entry, (name, interrupted)) in saved.iter().zip(both) {
+        assert_eq!(entry["interrupted"] == true, interrupted, "{name}: {entry}");
+    }
+}
+
 /// `/new` starts a conversation without a run: the stop asks which one each
 /// session has, so that one comes back and not the one it left.
 #[test]

@@ -5096,26 +5096,31 @@ impl Server {
         let asked = Instant::now();
         let lock = resume.as_deref().map(|file| self.file_lock(file));
         let _opening = lock.as_ref().map(|lock| lock.lock().unwrap());
-        if let Some(file) = &resume
-            && let Some(id) = self.kept_running(number, &cwd, launch.as_ref(), agent, file, asked)
-        {
-            eprintln!("session {id}: opened again by its file");
-            return Ok(id);
+        let mut interrupted = false;
+        if let Some(file) = &resume {
+            let (given, cut) = self.kept_running(number, &cwd, launch.as_ref(), agent, file, asked);
+            if let Some(id) = given {
+                eprintln!("session {id}: opened again by its file");
+                return Ok(id);
+            }
+            interrupted = cut;
         }
-        let id = self.open_new(cwd, launch, resume, agent)?;
+        let id = self.open_new(cwd, launch, resume, agent, interrupted)?;
         if let Some(session) = self.state.lock().unwrap().session(&id) {
             session.awaited.push(number);
         }
         Ok(id)
     }
 
-    /// [`Self::open`] a session of its own.
+    /// [`Self::open`] a session of its own, whose conversation was left
+    /// `interrupted` ([`Session::interrupted`]) or not.
     fn open_new(
         self: &Arc<Self>,
         cwd: PathBuf,
         launch: Option<Launch>,
         resume: Option<String>,
         agent: Option<Agent>,
+        interrupted: bool,
     ) -> Result<String, String> {
         let title = folder_title(&cwd);
         let id = saved::new_id();
@@ -5145,7 +5150,7 @@ impl Server {
             restored: false,
             permissions: Permissions::default(),
             profile: None,
-            interrupted: false,
+            interrupted,
         })?;
         if let Some(session) = self.state.lock().unwrap().session(&id) {
             session.notice = notice;
@@ -5210,8 +5215,9 @@ impl Server {
     /// so the caller has the only agent on the file: an idle one, one still on
     /// its way to or from it ([`Switch`]), and one ending already. One that
     /// keeps files sent to it is put to sleep instead, on the conversation it
-    /// was last known on, and wakes as asked. The caller holds the file's lock
-    /// ([`Self::file_lock`]).
+    /// was last known on, and wakes as asked. Whether one it ended had been
+    /// interrupted there goes with it, for the session that takes its place.
+    /// The caller holds the file's lock ([`Self::file_lock`]).
     fn kept_running(
         self: &Arc<Self>,
         number: u64,
@@ -5220,8 +5226,8 @@ impl Server {
         agent: Option<Agent>,
         file: &str,
         asked: Instant,
-    ) -> Option<String> {
-        let (mut given, mut decided) = (None, Vec::new());
+    ) -> (Option<String>, bool) {
+        let (mut given, mut decided, mut interrupted) = (None, Vec::new(), false);
         while let [(id, gate, known), doubled @ ..] = &*self.running(file, asked, &decided) {
             // Its wake lock until this is decided: it isn't attached to, put
             // to sleep, woken or restarted meanwhile.
@@ -5308,6 +5314,7 @@ impl Server {
                 continue;
             }
             session.closing = true;
+            interrupted |= session.interrupted && same_file(session.session_file.as_deref(), file);
             // Nobody hears again that one that was only tried ended.
             let died = session.change.as_ref().is_some_and(|change| change.died);
             let process = session.process.clone().filter(|_| !died);
@@ -5319,7 +5326,7 @@ impl Server {
                 None => self.unlist(id),
             }
         }
-        given
+        (given, interrupted)
     }
 
     /// The sessions an `open` made at `asked` may be given ([`Session::free`])
@@ -8190,7 +8197,9 @@ mod tests {
             .unwrap()
             .session_file = Some("/a.jsonl".into());
         let open = |folder: &str| {
-            server.kept_running(1, Path::new(folder), None, None, "/a.jsonl", Instant::now())
+            server
+                .kept_running(1, Path::new(folder), None, None, "/a.jsonl", Instant::now())
+                .0
         };
         let sent = json!({"name": "notes.txt", "data": "aGVsbG8="});
         let sent = crate::uploads::save(server.dir(), "work", &sent).unwrap();
@@ -8242,8 +8251,11 @@ mod tests {
                 command: json!({"type": "switch_session", "sessionPath": "/b.jsonl"}),
             });
         }
-        let open =
-            |file: &str| server.kept_running(1, Path::new(""), None, None, file, Instant::now());
+        let open = |file: &str| {
+            server
+                .kept_running(1, Path::new(""), None, None, file, Instant::now())
+                .0
+        };
         assert_eq!(open("/b.jsonl"), None);
         assert!(process.exited(), "it would go to that conversation");
         let state = server.state.lock().unwrap();
@@ -8266,14 +8278,16 @@ mod tests {
             state.clients.iter().map(|client| client.number).collect()
         };
         let open = |number, asked| {
-            server.kept_running(
-                numbers[number],
-                Path::new(""),
-                None,
-                None,
-                "/a.jsonl",
-                asked,
-            )
+            server
+                .kept_running(
+                    numbers[number],
+                    Path::new(""),
+                    None,
+                    None,
+                    "/a.jsonl",
+                    asked,
+                )
+                .0
         };
         let asked = Instant::now();
         assert_eq!(open(0, asked).as_deref(), Some("work"));
