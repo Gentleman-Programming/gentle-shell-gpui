@@ -249,8 +249,10 @@ impl BrowserPanel {
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .gap_2()
                             .overflow_hidden()
-                            .child(self.design_picker(cx)),
+                            .child(self.design_picker(cx))
+                            .children(self.canvas().map(|canvas| self.design_status(canvas))),
                     )
                     .child(
                         ui::header_actions()
@@ -484,12 +486,12 @@ impl BrowserPanel {
                 Some(_) => self.size_tools(canvas, cx).into_any_element(),
                 None => self.zoom_tools(canvas, cx).into_any_element(),
             })
-            .child(self.design_status(canvas))
+            .child(div().flex_1())
             .child(self.comments_button(canvas, cx))
     }
 
-    /// What the canvas did last, or why it couldn't. The whole text is in the
-    /// tooltip: the line gives way to the tools.
+    /// What the canvas did last, or why it couldn't. Beside the title, where
+    /// there is room for it; the whole text is in the tooltip.
     fn design_status(&self, canvas: &Canvas) -> AnyElement {
         let text = canvas.status.text.clone();
         let line = div()
@@ -900,6 +902,25 @@ mod tests {
         let sent = json!([{"id": "a", "number": 1, "file": "gone.html", "text": "x", "open": true, "sent": true}]);
         say(&panel, &state(json!({"comments": sent, "panel": true})), cx);
         assert!(cx.debug_bounds("design-comments-send").is_none());
+    }
+
+    /// What to do next reads beside the title, and no message moves the tools or the designs.
+    #[gpui::test]
+    fn the_status_reads_beside_the_title(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
+        cx.simulate_resize(size(px(640.), px(600.)));
+        say(&panel, &state(json!({})), cx);
+        let tools = cx.debug_bounds("design-tools").unwrap();
+        let status = json!({"text": "Click an element to comment on it", "error": false});
+        say(&panel, &state(json!({"status": status})), cx);
+        let status = cx.debug_bounds("design-status").unwrap();
+        let implement = cx.debug_bounds("design-implement").unwrap();
+        assert!(status.size.width > px(150.), "{status:?}");
+        assert!(status.right() <= implement.left(), "{status:?}");
+        assert!(status.bottom() <= tools.top(), "{status:?} {tools:?}");
+        assert_eq!(cx.debug_bounds("design-tools").unwrap(), tools);
     }
 
     /// In a narrow card the list goes under the designs, and nothing of the
