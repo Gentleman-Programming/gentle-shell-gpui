@@ -3,6 +3,8 @@
 //! "requires TUI mode". The app routes the ones it has a native screen for and
 //! marks unavailable user commands SOON in both menus.
 
+use std::ops::Range;
+
 use crate::skill_source::SkillSource;
 
 /// A native screen a slash command opens instead of reaching the backend.
@@ -313,6 +315,30 @@ pub fn slash_matches(commands: Vec<SlashCommand>, query: &str) -> Vec<SlashComma
     matches
 }
 
+pub fn slash_query_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let before = &text[..cursor.min(text.len())];
+    let start = before.rfind('/')?;
+    let word = before[..start].chars().next_back();
+    (!before[start..].contains(char::is_whitespace) && word.is_none_or(char::is_whitespace))
+        .then_some(start..before.len())
+}
+
+pub fn slash_menu_matches(
+    commands: Vec<SlashCommand>,
+    text: &str,
+    cursor: usize,
+) -> Vec<SlashCommand> {
+    let Some(query) = slash_query_at(text, cursor) else {
+        return Vec::new();
+    };
+    let whole = query.start == 0 && query.end == text.len();
+    let rows = commands
+        .into_iter()
+        .filter(|command| whole || command.name.starts_with("skill:"))
+        .collect();
+    slash_matches(rows, &text[query.start + 1..query.end])
+}
+
 /// What submitting a Pi built-in the feed lists does in the app, once the
 /// app's own built-ins had their turn. Pi runs none of them over RPC: a
 /// `prompt` would hand the text to the model.
@@ -383,6 +409,68 @@ mod tests {
             names(slash_matches(vec![pi("mcp", false), pi("", false)], "")),
             ["mcp", ""]
         );
+    }
+
+    fn names(rows: Vec<SlashCommand>) -> Vec<String> {
+        rows.into_iter().map(|command| command.name).collect()
+    }
+
+    fn at_end(commands: &[SlashCommand], text: &str) -> Vec<String> {
+        names(slash_menu_matches(commands.to_vec(), text, text.len()))
+    }
+
+    #[test]
+    fn a_query_is_the_token_at_the_caret() {
+        assert_eq!(slash_query_at("/sk", 3), Some(0..3));
+        assert_eq!(slash_query_at("summarize /sk", 13), Some(10..13));
+        assert_eq!(slash_query_at("/sk and more", 3), Some(0..3));
+        assert_eq!(slash_query_at("/skill:a /code", 14), Some(9..14));
+        assert_eq!(slash_query_at("see/sk", 6), None);
+        assert_eq!(slash_query_at("/sk and more", 12), None);
+        assert_eq!(slash_query_at("", 0), None);
+    }
+
+    #[test]
+    fn a_draft_that_is_only_a_slash_query_offers_every_command() {
+        let commands = vec![
+            pi("skill:a", false),
+            pi("compact", false),
+            pi("model", false),
+        ];
+        assert_eq!(at_end(&commands, "/comp"), ["compact"]);
+        assert_eq!(at_end(&commands, "/model"), ["model"]);
+        assert_eq!(at_end(&commands, "/"), ["skill:a", "compact", "model"]);
+        assert!(at_end(&commands, "summarize").is_empty());
+        assert!(slash_menu_matches(commands, "/comp and more", 13).is_empty());
+    }
+
+    #[test]
+    fn a_query_after_text_offers_only_skills() {
+        let commands = vec![
+            pi("skill:architecture-docs", false),
+            pi("compact", false),
+            pi("skill:code-review", false),
+            pi("gentle:profiles", false),
+        ];
+        assert_eq!(
+            at_end(&commands, "summarize /arch"),
+            ["skill:architecture-docs"]
+        );
+        assert_eq!(
+            at_end(&commands, "/skill:architecture-docs then /code"),
+            ["skill:code-review"]
+        );
+        assert_eq!(
+            at_end(&commands, "fix /skill"),
+            ["skill:architecture-docs", "skill:code-review"]
+        );
+        assert_eq!(
+            names(slash_menu_matches(commands.clone(), "Review /sk this", 10)),
+            ["skill:architecture-docs", "skill:code-review"]
+        );
+        assert!(at_end(&commands, "summarize /comp").is_empty());
+        assert!(at_end(&commands, "/skill:architecture-docs /gentle:pro").is_empty());
+        assert!(at_end(&commands, "summarize /zzz").is_empty());
     }
 
     #[test]

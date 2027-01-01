@@ -18,7 +18,7 @@ use super::message::{Attached, Message};
 use super::state::Link;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
-use gentle_core::commands::PiBuiltin;
+use gentle_core::commands::{PiBuiltin, slash_query_at};
 use gentle_core::composer_rows;
 
 /// How long a machine has to keep a file: up to 15 MB must reach it first, over
@@ -665,12 +665,10 @@ impl SessionView {
         if !name.contains(&text[query.start + 1..query.end]) {
             return;
         }
-        let mut reference = format!("/{name}");
-        // The space after it is the one already there, when there is one.
-        if !text[query.end..].starts_with(char::is_whitespace) {
-            reference.push(' ');
-        }
-        let caret = query.start + reference.len();
+        let rest = &text[query.end..];
+        let space = rest.chars().next().filter(|c| c.is_whitespace());
+        let reference = format!("/{name}{}", if space.is_some() { "" } else { " " });
+        let caret = query.start + reference.len() + space.map_or(0, char::len_utf8);
         let text = format!("{}{reference}{}", &text[..query.start], &text[query.end..]);
         self.set_composer_text(text, caret, window, cx);
         self.composer
@@ -1275,17 +1273,6 @@ pub(super) const SKILL_TOKEN_ID: &str = "skill-reference";
 /// kept as one editing unit and labeled as itself.
 fn skill_reference(command: &str) -> InlineToken {
     InlineToken::new(SKILL_TOKEN_ID, command)
-}
-
-/// The `/query` the caret ends, from its `/`; None when the caret left it.
-fn slash_query_at(text: &str, cursor: usize) -> Option<Range<usize>> {
-    let caret = cursor.min(text.len());
-    let before = &text[..caret];
-    let start = before.rfind('/')?;
-    let query = &before[start..];
-    let word = before[..start].chars().next_back();
-    (!query.contains(char::is_whitespace) && word.is_none_or(char::is_whitespace))
-        .then_some(start..caret)
 }
 
 /// The editor position (line, UTF-16 column) of byte `offset` in `text`.

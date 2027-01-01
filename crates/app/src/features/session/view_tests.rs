@@ -6523,6 +6523,10 @@ fn type_in_composer(view: &Entity<SessionView>, cx: &mut VisualTestContext, text
     cx.run_until_parked();
 }
 
+fn slash_open(tab: &SlashTab, cx: &mut VisualTestContext) -> bool {
+    tab.view.read_with(cx, |view, cx| view.slash_menu_open(cx))
+}
+
 /// The prompts the conversation holds: what a send would have added.
 fn sent_prompts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
     view.read_with(cx, |view, _| {
@@ -7042,6 +7046,166 @@ fn picking_a_skill_replaces_only_the_query_at_the_caret(cx: &mut TestAppContext)
     let completed = format!("{name} ");
     assert_eq!(composer_text(&tab.view, cx), completed);
     assert_eq!(composer_tokens(&tab.view, cx).len(), 1);
+}
+
+#[gpui::test]
+fn a_second_skill_completes_after_text_without_touching_the_first(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(
+        &[
+            "skill:architecture-docs",
+            "skill:code-review",
+            "gentle:profiles",
+        ],
+        cx,
+    );
+    type_in_composer(&tab.view, cx, "/skill:architecture-docs then /code");
+    assert!(slash_open(&tab, cx));
+    assert!(drawn(cx, "slash-command-0"));
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let completed = "/skill:architecture-docs then /skill:code-review ";
+    assert_eq!(composer_text(&tab.view, cx), completed);
+    let tokens = composer_tokens(&tab.view, cx);
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.1.as_str())
+            .collect::<Vec<_>>(),
+        ["/skill:architecture-docs", "/skill:code-review"]
+    );
+    for token in &tokens {
+        assert_eq!(&completed[token.2.clone()], token.1);
+    }
+    assert!(tab.opened().is_empty());
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+    assert!(!slash_open(&tab, cx));
+
+    type_in_composer(&tab.view, cx, "Summarize /gentle:pro");
+    assert!(!slash_open(&tab, cx));
+    assert!(!drawn(cx, "slash-command-0"));
+}
+
+#[gpui::test]
+fn a_skill_completes_at_the_caret_between_existing_text(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(&["skill:architecture-docs", "skill:code-review"], cx);
+    type_in_composer(&tab.view, cx, "Review /sk this");
+    let caret = "Review /sk".len() as u32;
+    tab.view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, caret), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(slash_open(&tab, cx));
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&tab.view, cx),
+        "Review /skill:architecture-docs this"
+    );
+    assert_eq!(composer_tokens(&tab.view, cx).len(), 1);
+    let cursor = tab
+        .view
+        .read_with(cx, |view, cx| view.composer.read(cx).cursor());
+    assert_eq!(cursor, "Review /skill:architecture-docs ".len());
+    assert!(!slash_open(&tab, cx));
+    assert!(tab.opened().is_empty());
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+}
+
+#[gpui::test]
+fn three_skills_complete_in_any_order(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(
+        &[
+            "skill:architecture-docs",
+            "skill:code-review",
+            "skill:release-notes",
+        ],
+        cx,
+    );
+    for (draft, completed) in [
+        ("Fix /cod", "Fix /skill:code-review "),
+        (
+            "Fix /skill:code-review /rel",
+            "Fix /skill:code-review /skill:release-notes ",
+        ),
+        (
+            "Fix /skill:code-review /skill:release-notes /arch",
+            "Fix /skill:code-review /skill:release-notes /skill:architecture-docs ",
+        ),
+    ] {
+        type_in_composer(&tab.view, cx, draft);
+        assert!(slash_open(&tab, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(composer_text(&tab.view, cx), completed);
+    }
+    let completed = "Fix /skill:code-review /skill:release-notes /skill:architecture-docs ";
+    let tokens = composer_tokens(&tab.view, cx);
+    assert_eq!(
+        tokens
+            .iter()
+            .map(|token| token.1.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/skill:code-review",
+            "/skill:release-notes",
+            "/skill:architecture-docs"
+        ]
+    );
+    for token in &tokens {
+        assert_eq!(&completed[token.2.clone()], token.1);
+    }
+    assert!(tab.opened().is_empty());
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+    assert!(!slash_open(&tab, cx));
+}
+
+#[gpui::test]
+fn esc_and_no_match_leave_the_mid_draft_menu_closed(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(&["skill:architecture-docs", "gentle:profiles"], cx);
+    type_in_composer(&tab.view, cx, "Use /skill:arch");
+    assert!(slash_open(&tab, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!slash_open(&tab, cx));
+    assert!(!drawn(cx, "slash-command-0"));
+    assert_eq!(composer_text(&tab.view, cx), "Use /skill:arch");
+
+    type_in_composer(&tab.view, cx, "Use /skill:arch /zzz");
+    assert!(!slash_open(&tab, cx));
+    assert!(!drawn(cx, "slash-command-0"));
+    assert_eq!(composer_text(&tab.view, cx), "Use /skill:arch /zzz");
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
+    assert!(tab.opened().is_empty());
+}
+
+#[gpui::test]
+fn a_plain_slash_at_the_start_is_unchanged(cx: &mut TestAppContext) {
+    let (tab, cx) = slash_tab(&["skill:architecture-docs", "gentle:profiles"], cx);
+    type_in_composer(&tab.view, cx, "/");
+    assert!(slash_open(&tab, cx));
+    assert!(drawn(cx, "slash-command-0"));
+
+    type_in_composer(&tab.view, cx, "/gentle:pro");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&tab.view, cx), "/gentle:profiles ");
+    assert!(tab.opened().is_empty());
+
+    type_in_composer(&tab.view, cx, "/gentle:pro");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(tab.opened(), vec![Screen::Profiles]);
+    assert_eq!(composer_text(&tab.view, cx), "");
+
+    type_in_composer(&tab.view, cx, "/comp");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(composer_text(&tab.view, cx), "/compact ");
+    assert_eq!(sent_prompts(&tab.view, cx), 0);
 }
 
 /// S3: the reference keeps its marking when the composer is rebuilt from its
