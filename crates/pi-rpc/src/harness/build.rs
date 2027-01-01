@@ -43,7 +43,8 @@ Agent/Task mechanism and the table of worker assignments above, which don't know
 
 The rest stays as said above: when to delegate, and who does any other task. If `run_agent` isn't \
 there or fails, use the native mechanism and say so. One that failed may have changed files: look \
-at what it did first, and delegate only what is left.
+at what it did first, and delegate only what is left. What the user denied isn't left to do: \
+don't try it again, yourself or with another agent, and say that it wasn't done.
 ";
 
 /// The plugin of Engram, beside them, when the base has it.
