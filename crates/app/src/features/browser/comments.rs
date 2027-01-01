@@ -8,9 +8,11 @@ use serde_json::json;
 use super::*;
 
 /// How wide the list is beside the designs, and the card's width under which
-/// it goes below them, in rems at 16 px.
+/// it goes below them, in rems at 16 px: less in a card wider than tall,
+/// where below them there is no room for a comment.
 const WIDTH: f32 = 264.;
 const BESIDE: f32 = 620.;
+const BESIDE_LOW: f32 = 440.;
 
 impl BrowserPanel {
     /// The designs with their comments beside them, when they show.
@@ -19,10 +21,13 @@ impl BrowserPanel {
         let Some(canvas) = self.canvas().filter(|canvas| canvas.panel) else {
             return body;
         };
-        let beside =
-            self.geometry.card.get().is_none_or(|card| {
-                card.size.width >= rems(BESIDE / 16.).to_pixels(window.rem_size())
-            });
+        let beside = self.geometry.card.get().is_none_or(|card| {
+            let least = match card.size.width > card.size.height {
+                true => BESIDE_LOW,
+                false => BESIDE,
+            };
+            card.size.width >= rems(least / 16.).to_pixels(window.rem_size())
+        });
         let comments = self.comments(canvas, cx);
         div()
             .flex()

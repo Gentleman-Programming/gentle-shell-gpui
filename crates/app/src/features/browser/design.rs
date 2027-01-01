@@ -217,7 +217,9 @@ impl BrowserPanel {
         v_flex()
             .flex_shrink_0()
             .child(
+                // In a card too narrow for both, the buttons go under the title.
                 self.header_row(IconName::Palette, cx)
+                    .flex_wrap()
                     .child(
                         h_flex()
                             .flex_1()
@@ -227,6 +229,7 @@ impl BrowserPanel {
                     )
                     .child(
                         ui::header_actions()
+                            .ml_auto()
                             .gap_0p5()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children(self.take_over(cx))
@@ -809,6 +812,8 @@ mod tests {
     fn a_narrow_card_keeps_every_control_inside(cx: &mut TestAppContext) {
         use gpui_kit::{px, size};
         let (panel, cx) = design_card(cx);
+        // The card fills the window, so each width is the card's.
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
         for (width, scale) in [(320., 1.), (420., 1.5), (900., 1.)] {
             cx.simulate_resize(size(px(width), px(600.)));
             cx.update(|window, _| window.set_rem_size(px(16. * scale)));
@@ -836,5 +841,18 @@ mod tests {
             let list = cx.debug_bounds("design-comment-list").unwrap();
             assert_eq!(list.left() > px(width / 2.), width > 800., "{list:?}");
         }
+        // Low as well as narrow (a card under its chat): under the designs
+        // the list would have no room for a comment.
+        cx.update(|window, _| window.set_rem_size(px(16.)));
+        cx.simulate_resize(size(px(500.), px(350.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let list = cx.debug_bounds("design-comment-list").unwrap();
+        let first = cx.debug_bounds("design-comment-1").unwrap();
+        assert!(list.left() > px(200.), "{list:?}");
+        assert!(
+            first.bottom() < list.bottom() - px(40.),
+            "{first:?} {list:?}"
+        );
     }
 }
