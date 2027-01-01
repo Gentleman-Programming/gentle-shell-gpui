@@ -1450,15 +1450,20 @@ impl SessionView {
             .gap_3()
             .child(tabs)
             .child(if tab == AgentsTab::Activity {
-                // The thread's auto-follow needs the scroll it can pin: an
-                // area that keeps one, as `ui` spells it (issue #622).
+                // Keep the bar on the stationary parent, outside the content
+                // that auto-follow scrolls (issue #1862).
                 div()
-                    .id("agents-left")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.agents_panel.follow.scroll)
-                    .child(left_body)
+                    .child(
+                        div()
+                            .id("agents-left")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agents_panel.follow.scroll)
+                            .child(left_body),
+                    )
                     .vertical_scrollbar(&self.agents_panel.follow.scroll)
                     .into_any_element()
             } else {
@@ -1471,25 +1476,29 @@ impl SessionView {
                     .into_any_element()
             });
 
-        let right = v_flex()
-            .id("agents-detail")
+        let right = div()
+            .relative()
             .debug_selector(|| "agents-detail".into())
             .w(relative(0.36))
             .min_w(rems(240. / 16.))
             .max_w(rems(420. / 16.))
             .flex_shrink_0()
             .h_full()
-            .p_5()
-            .gap_3()
             .border_l_1()
             .border_color(ui::border())
-            // The pane scrolls itself: `scroll_y` would wrap it in an area
-            // whose content shrinks to its own width, leaving the cards in a
-            // strip of the pane (issue #1485).
-            .overflow_y_scroll()
-            .track_scroll(&self.agents_panel.detail_scroll)
-            .vertical_scrollbar(&self.agents_panel.detail_scroll)
-            .children(selected.map(|helper| self.render_agent_detail(&helper, now, cx)));
+            // Keep the scroller full-width so the cards don't shrink to
+            // their content (issue #1485).
+            .child(
+                v_flex()
+                    .id("agents-detail")
+                    .size_full()
+                    .p_5()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agents_panel.detail_scroll)
+                    .children(selected.map(|helper| self.render_agent_detail(&helper, now, cx))),
+            )
+            .vertical_scrollbar(&self.agents_panel.detail_scroll);
 
         let stop_text = language::text(cx, "session.agents.stop");
         let stop_tip = language::text(cx, "session.agents.stop.tooltip");
