@@ -350,16 +350,19 @@ fn it_can_always_be_cancelled() {
     }
     folder.signs_in(&steps);
     let mut login = SignIn::start(&folder, "claude", "--login");
+    eprintln!("Waiting for the initial prompt with unread input");
     let mut id = login.asked(PAGE);
     let answer = |id: &Value, length: usize| {
         let code = "c".repeat(length);
         json!({"type": "response", "id": id, "value": code})
     };
     login.send(answer(&id, 8 * 1024 + 1));
+    eprintln!("Waiting for the prompt after an oversized answer");
     id = login.asked_code();
     for n in 0..20 {
         login.send(answer(&id, 8 * 1024));
         std::fs::write(folder.dir.join(format!("ask-{n}")), "").unwrap();
+        eprintln!("Waiting for prompt ask-{n} with unread input");
         id = login.asked_code();
     }
     login.send(cancel.clone());
@@ -371,6 +374,7 @@ fn it_can_always_be_cancelled() {
     let folder = Folder::of("claude");
     folder.signs_in(&[json!({"print": format!("visit: {PAGE}\n")}), json!("flood")]);
     let mut login = SignIn::start(&folder, "claude", "--login");
+    eprintln!("Waiting for the initial prompt during the output flood");
     login.asked(PAGE);
     std::thread::sleep(Duration::from_secs(1));
     login.send(cancel);
