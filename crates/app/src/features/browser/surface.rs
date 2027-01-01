@@ -10,6 +10,8 @@
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
@@ -54,6 +56,20 @@ fn shared_pump(cx: &App) -> Rc<Task<()>> {
     })
 }
 
+/// How long the page stays once its picture is taken: a couple of frames, so
+/// the picture is on screen before the page leaves and nothing blinks.
+const PICTURE_LEAD: Duration = Duration::from_millis(50);
+
+/// Windows 11 rounds the page's window by this much (see `windows.rs`).
+const PAGE_CORNER: f32 = 8.;
+
+/// A picture of the page, drawn in its place while something covers it.
+struct Still {
+    image: Arc<RenderImage>,
+    /// Hides the page once the picture had time to show.
+    leaving: Option<Task<()>>,
+}
+
 pub struct WebSurface {
     url: String,
     /// Runs before the page's own scripts, on every load.
@@ -67,6 +83,11 @@ pub struct WebSurface {
     live: bool,
     /// A screen covers the window: the native view must not show over it.
     covered: bool,
+    /// What shows in the page's place while it is covered (Windows).
+    still: Option<Still>,
+    /// The size of the picture a headless window would take of the page.
+    #[cfg(test)]
+    pub(crate) test_picture: Option<(u32, u32)>,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
@@ -133,6 +154,9 @@ impl WebSurface {
             profile: Profile::Shared,
             live: false,
             covered: false,
+            still: None,
+            #[cfg(test)]
+            test_picture: None,
             hidden: false,
             card: vec![ui::panel()],
             view: None,
@@ -395,6 +419,82 @@ impl WebSurface {
         }
     }
 
+    /// Something draws over the page (a menu, a dialog) while the card stays
+    /// in sight: the page hides, and a picture of it holds its place.
+    pub fn cover_drawn(&mut self, cx: &mut Context<Self>) {
+        if self.covered {
+            return;
+        }
+        if self.leave_picture(cx) {
+            self.covered = true;
+            cx.notify();
+        } else {
+            self.set_covered(true, cx);
+        }
+    }
+
+    /// Put a picture of the page in its place and hide the page just after.
+    /// False when there is none to take: no page in sight, or a system where
+    /// the page needs none.
+    fn leave_picture(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.still.is_some() {
+            return true;
+        }
+        let Some(image) = self.picture() else {
+            return false;
+        };
+        let leaving = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PICTURE_LEAD).await;
+            let _ = this.update(cx, |surface, _| {
+                if let Some(still) = &mut surface.still {
+                    still.leaving = None;
+                    if let Some(view) = &mut surface.view {
+                        view.conceal();
+                    }
+                }
+            });
+        });
+        self.still = Some(Still {
+            image,
+            leaving: Some(leaving),
+        });
+        true
+    }
+
+    /// The page as it looks now. Only Windows needs it: macOS draws over the
+    /// page, and Linux cuts it around a toast.
+    fn picture(&self) -> Option<Arc<RenderImage>> {
+        #[cfg(test)]
+        if let Some((width, height)) = self.test_picture {
+            let frame = image::Frame::new(image::RgbaImage::new(width, height));
+            return Some(Arc::new(RenderImage::new(vec![frame])));
+        }
+        #[cfg(target_os = "windows")]
+        return self.view.as_ref()?.picture();
+        #[cfg(not(target_os = "windows"))]
+        None
+    }
+
+    /// The page is back in sight, or gone: its picture isn't needed.
+    fn drop_picture(&mut self, window: &mut Window) {
+        if let Some(still) = self.still.take() {
+            let _ = window.drop_image(still.image);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_picture(&self) -> bool {
+        self.still.is_some()
+    }
+
+    /// The page is still in sight, until its picture had time to show.
+    #[cfg(test)]
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.still
+            .as_ref()
+            .is_some_and(|still| still.leaving.is_some())
+    }
+
     /// Host a page with no web view in it, as a headless window can; its
     /// focus is what a click in the page takes.
     #[cfg(all(test, target_os = "macos"))]
@@ -489,7 +589,7 @@ impl WebSurface {
     /// a task instead: that runs outside GPUI's update, which matters because
     /// WebView2 pumps the thread's messages while it starts and GPUI's window
     /// procedure would re-enter a borrowed window and abort the app.
-    fn place(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    fn place(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
@@ -499,6 +599,13 @@ impl WebSurface {
         let toasts = super::toasts::toasts_over(bounds, window, cx);
         #[cfg(any(test, not(target_os = "macos")))]
         let visible = !self.covered && (!cfg!(target_os = "windows") || toasts.is_empty());
+        #[cfg(any(test, not(target_os = "macos")))]
+        if visible {
+            self.drop_picture(window);
+        } else if !self.covered && self.leave_picture(cx) {
+            // A toast came over the page.
+            cx.notify();
+        }
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
@@ -514,6 +621,10 @@ impl WebSurface {
         if let Some(view) = &mut self.view {
             #[cfg(target_os = "linux")]
             let visible = visible && (toasts.is_empty() || native::can_clip());
+            // Its picture isn't on screen yet: the page hides in a moment.
+            if self.still.as_ref().is_some_and(|s| s.leaving.is_some()) {
+                return;
+            }
             view.place(window, bounds, visible);
             #[cfg(target_os = "linux")]
             view.clip(window.scale_factor(), bounds, &toasts);
@@ -633,6 +744,8 @@ impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._window_moves.is_none() {
             self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+            cx.on_release_in(window, |surface, window, _| surface.drop_picture(window))
+                .detach();
             #[cfg(target_os = "macos")]
             cx.on_release(|surface, cx| surface.release_keyboard(cx))
                 .detach();
@@ -688,10 +801,31 @@ impl Render for WebSurface {
             // (or a host error) notifies the element to render the result.
             canvas(place, |_, _, _, _| {})
         };
+        let still = self.still.as_ref().map(|still| {
+            let image = still.image.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let scale = window.scale_factor();
+                    let size = image.size(0).map(|side| px(i32::from(side) as f32 / scale));
+                    let _ = window.paint_image(
+                        bounds,
+                        Bounds::new(bounds.origin, size),
+                        Corners::all(px(PAGE_CORNER)),
+                        image,
+                        0,
+                        false,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         div()
             .size_full()
             .relative()
             .child(placement.absolute().inset_0())
+            .children(still)
             .children(page)
             .when_some(note, |d, note| {
                 d.child(

@@ -847,7 +847,7 @@ impl Workspace {
                     drawn.push(stage);
                 } else {
                     // Its last bounds (including its tooltip) are stale.
-                    panel.set_covered(true, cx);
+                    panel.set_undrawn(cx);
                 }
             });
         }
@@ -2439,6 +2439,53 @@ mod tests {
             "nothing touches the floating page"
         );
         assert!(placements.get().1, "and it stays visible on every system");
+    }
+
+    /// A dialog over a page never blanks it: where the page has to hide, a
+    /// picture of it takes its place first, and goes once the page is back.
+    #[gpui::test]
+    fn a_covered_page_leaves_its_picture_until_it_is_back(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (mut cx, panel, placements) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        surface.update(&mut cx, |s, _| s.test_picture = Some((40, 30)));
+        let pictured = |cx: &gpui_kit::VisualTestContext| {
+            surface.read_with(cx, |s, _| (s.shows_picture(), s.is_leaving()))
+        };
+        assert_eq!(pictured(&cx), (false, false), "a page in sight is itself");
+
+        cx.update(|window, cx| window.open_alert_dialog(cx, |alert, _, _| alert.title("Over it")));
+        cx.run_until_parked();
+        assert_eq!(
+            pictured(&cx),
+            (true, true),
+            "the page stays until the picture is on screen"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(pictured(&cx), (true, false), "then only the picture shows");
+
+        let before = placements.get().0;
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        assert_revealed_then_idle(&mut cx, &placements, before);
+        assert_eq!(pictured(&cx), (false, false), "the page is back");
+    }
+
+    /// A page that is not drawn (another tab is) hides at once: a picture
+    /// would cost time on every tab change, for nobody to see.
+    #[gpui::test]
+    fn a_page_out_of_the_shown_tab_takes_no_picture(cx: &mut TestAppContext) {
+        let (mut cx, panel, _) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        surface.update(&mut cx, |s, _| s.test_picture = Some((40, 30)));
+        cx.update(|_, cx| {
+            panel.update(cx, |p, cx| p.set_undrawn(cx));
+            let surface = surface.read(cx);
+            assert!(surface.is_covered() && !surface.shows_picture());
+        });
     }
 
     #[gpui::test]

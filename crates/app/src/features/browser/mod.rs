@@ -1101,12 +1101,27 @@ impl BrowserPanel {
         self.cover(cx);
     }
 
-    /// The page's native view hides under a screen and under the profile
-    /// chooser (it would draw over both).
-    fn cover(&mut self, cx: &mut Context<Self>) {
-        let covered = self.screen_covered || self.choosing.is_some();
+    /// The card isn't drawn (another tab is, or another card fills the
+    /// window): its page hides with it.
+    pub fn set_undrawn(&mut self, cx: &mut Context<Self>) {
+        self.screen_covered = true;
         self.surface
-            .update(cx, |surface, cx| surface.set_covered(covered, cx));
+            .update(cx, |surface, cx| surface.set_covered(true, cx));
+    }
+
+    /// The page's native view hides under a screen and under the profile
+    /// chooser (it would draw over both). The chooser takes the page's place;
+    /// under anything else a picture of the page stays.
+    fn cover(&mut self, cx: &mut Context<Self>) {
+        let chosen = self.choosing.is_some();
+        let covered = self.screen_covered || chosen;
+        self.surface.update(cx, |surface, cx| {
+            if covered && !chosen {
+                surface.cover_drawn(cx);
+            } else {
+                surface.set_covered(covered, cx);
+            }
+        });
     }
 
     fn choose(&mut self, choosing: Option<Choosing>, cx: &mut Context<Self>) {

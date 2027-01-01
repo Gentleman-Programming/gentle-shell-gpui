@@ -7,10 +7,10 @@
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use gentle_core::browser::Profile;
-use gpui_kit::{Bounds, Pixels, Window};
+use gpui_kit::{Bounds, Pixels, RenderImage, Window};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
@@ -18,7 +18,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
@@ -67,6 +71,9 @@ unsafe extern "system" fn popup_proc(
 ) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
+
+/// `PrintWindow` also draws what the system composites (WebView2's page).
+const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
 const CLASS: windows::core::PCWSTR = w!("GentleShellBrowserPopup");
 
@@ -296,6 +303,53 @@ impl NativeView {
         if let Some(webview) = &self.webview {
             let _ = webview.clear_all_browsing_data();
         }
+    }
+
+    /// The page as it is on screen, or nothing while it isn't.
+    pub(super) fn picture(&self) -> Option<Arc<RenderImage>> {
+        let (_, _, width, height, true) = self.placed? else {
+            return None;
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // Negative: the top row comes first.
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        // SAFETY: the bitmap's memory holds `width * height` BGRA pixels and
+        // is copied before the bitmap is deleted.
+        let mut bytes = unsafe {
+            let canvas = CreateCompatibleDC(None);
+            let Ok(bitmap) =
+                CreateDIBSection(Some(canvas), &info, DIB_RGB_COLORS, &mut pixels, None, 0)
+            else {
+                let _ = DeleteDC(canvas);
+                return None;
+            };
+            let before = SelectObject(canvas, bitmap.into());
+            let drawn = PrintWindow(self.popup, canvas, PW_RENDERFULLCONTENT).as_bool();
+            let bytes = drawn.then(|| {
+                let length = width as usize * height as usize * 4;
+                std::slice::from_raw_parts(pixels.cast::<u8>(), length).to_vec()
+            });
+            SelectObject(canvas, before);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(canvas);
+            bytes?
+        };
+        // The system leaves the alpha empty; GPUI reads BGRA as it is.
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        let picture = image::RgbaImage::from_raw(width as u32, height as u32, bytes)?;
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
     }
 
     /// Hide the popup now; the next `place` shows it again.
