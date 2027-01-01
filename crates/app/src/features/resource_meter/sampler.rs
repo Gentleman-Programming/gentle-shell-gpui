@@ -579,7 +579,15 @@ mod tests {
         drop(input);
 
         assert_ne!(its.parent, Some(roots.app));
-        assert_eq!(counted.expect("its terminal's").memory, its.rss);
+        // With what it has of its own: Windows gives a console program another
+        // process, for its window.
+        let its_own: Vec<_> = table
+            .iter()
+            .filter(|process| process.pid == left || process.parent == Some(left))
+            .collect();
+        let memory: u64 = its_own.iter().map(|process| process.rss).sum();
+        let counted = counted.expect("its terminal's").memory;
+        assert_eq!(counted, memory, "{its_own:?}");
         assert!(again.is_some());
         assert!(asked > 0 && known == asked);
         assert!(copys.is_none(), "another copy's");
