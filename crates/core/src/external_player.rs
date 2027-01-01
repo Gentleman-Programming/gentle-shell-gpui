@@ -24,7 +24,21 @@ const RESTART_AFTER: f64 = 3.;
 pub enum Source {
     #[default]
     GentleStream,
+    /// The player the app carries and runs itself.
+    BuiltIn,
     External,
+}
+
+impl Source {
+    /// The source when nobody chose one, on `os` (`std::env::consts::OS`);
+    /// `backend`: agents, and gentle-stream with them, run in one (WSL).
+    pub fn default_for(os: &str, backend: bool) -> Self {
+        if os == "windows" && !backend {
+            Source::BuiltIn
+        } else {
+            Source::GentleStream
+        }
+    }
 }
 
 /// The `music` key of the app's `settings.json`.
@@ -50,8 +64,9 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The saved key; a missing or unreadable field takes its default.
-    pub fn from_json(value: Option<&Value>) -> Self {
+    /// The saved key; a missing or unreadable field takes its default,
+    /// the source `source` ([`Source::default_for`]).
+    pub fn from_json(value: Option<&Value>, source: Source) -> Self {
         let defaults = Self::default();
         let text = |key: &str| {
             value
@@ -62,7 +77,9 @@ impl Settings {
         Self {
             source: match text("source") {
                 Some("external") => Source::External,
-                _ => defaults.source,
+                Some("built-in") => Source::BuiltIn,
+                Some("gentle-stream") => Source::GentleStream,
+                _ => source,
             },
             url: text("url").map_or(defaults.url, str::to_string),
             token: text("token").map_or(defaults.token, str::to_string),
@@ -92,6 +109,7 @@ impl Settings {
     pub fn to_json(&self) -> Value {
         let source = match self.source {
             Source::GentleStream => "gentle-stream",
+            Source::BuiltIn => "built-in",
             Source::External => "external",
         };
         json!({
@@ -105,7 +123,41 @@ impl Settings {
 
 /// Whether going from one source to another must stop gentle-stream.
 pub fn stops_gentle_stream(was: Source, now: Source) -> bool {
-    was == Source::GentleStream && now == Source::External
+    was == Source::GentleStream && now != Source::GentleStream
+}
+
+/// The arguments the app's Node runs the built-in player with: a port of the
+/// system's choosing, so nothing clashes, and it ends when its input does,
+/// which is when the app is gone.
+pub fn builtin_args(script: &str) -> [String; 4] {
+    [script, "--port", "0", "--exit-with-stdin"].map(str::to_string)
+}
+
+/// The address in the line the built-in player prints once it listens.
+pub fn listening_url(line: &str) -> Option<String> {
+    let url = line.trim().strip_prefix("Listening on ")?;
+    let port = url.strip_prefix("ws://127.0.0.1:")?.strip_suffix("/ws")?;
+    (port.parse::<u16>().ok()? != 0).then(|| url.to_string())
+}
+
+/// A program the built-in player can't run without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needed {
+    Node,
+    Mpv,
+    YtDlp,
+}
+
+/// What is missing, in the order it gets installed.
+pub fn needed(node: bool, mpv: bool, ytdlp: bool) -> Vec<Needed> {
+    [
+        (Needed::Node, node),
+        (Needed::Mpv, mpv),
+        (Needed::YtDlp, ytdlp),
+    ]
+    .into_iter()
+    .filter_map(|(tool, there)| (!there).then_some(tool))
+    .collect()
 }
 
 /// The program and arguments that run a start command through the system's
@@ -785,17 +837,23 @@ mod tests {
 
     #[test]
     fn reads_the_settings_and_keeps_defaults_for_what_is_missing() {
-        assert_eq!(Settings::from_json(None), Settings::default());
+        assert_eq!(
+            Settings::from_json(None, Source::GentleStream),
+            Settings::default()
+        );
         let only_source = json!({"source": "external"});
         assert_eq!(
-            Settings::from_json(Some(&only_source)),
+            Settings::from_json(Some(&only_source), Source::GentleStream),
             Settings {
                 source: Source::External,
                 ..Settings::default()
             }
         );
         let odd = json!({"source": "radio", "url": "  ", "token": 3});
-        assert_eq!(Settings::from_json(Some(&odd)), Settings::default());
+        assert_eq!(
+            Settings::from_json(Some(&odd), Source::GentleStream),
+            Settings::default()
+        );
     }
 
     #[test]
@@ -808,7 +866,7 @@ mod tests {
     fn a_saved_address_is_kept() {
         let saved = json!({"source": "external", "url": "ws://127.0.0.1:8080/ws"});
         assert_eq!(
-            Settings::from_json(Some(&saved)).url,
+            Settings::from_json(Some(&saved), Source::GentleStream).url,
             "ws://127.0.0.1:8080/ws"
         );
     }
@@ -821,12 +879,16 @@ mod tests {
             token: "secret".into(),
             start_command: r#"run "C:\My Player\start.ps1" -Port 8097"#.into(),
         };
-        assert_eq!(Settings::from_json(Some(&settings.to_json())), settings);
+        assert_eq!(
+            Settings::from_json(Some(&settings.to_json()), Source::GentleStream),
+            settings
+        );
     }
 
     #[test]
     fn reads_the_start_command_trimmed_and_none_when_blank() {
-        let read = |value: Value| Settings::from_json(Some(&value)).start_command;
+        let read =
+            |value: Value| Settings::from_json(Some(&value), Source::GentleStream).start_command;
         assert_eq!(Settings::default().start_command, "");
         assert_eq!(
             read(json!({"startCommand": "  player start  "})),
@@ -1102,6 +1164,74 @@ mod tests {
         }
     }
 
+    /// Nobody chose: ♪ works on Windows, where gentle-stream can't run, with
+    /// the built-in player; elsewhere it stays gentle-stream.
+    #[test]
+    fn the_default_source_per_system() {
+        use Source::{BuiltIn, GentleStream};
+        assert_eq!(Source::default_for("windows", false), BuiltIn);
+        // A backend (WSL) runs gentle-stream.
+        assert_eq!(Source::default_for("windows", true), GentleStream);
+        for os in ["macos", "linux"] {
+            assert_eq!(Source::default_for(os, false), GentleStream, "{os}");
+        }
+        assert_eq!(Settings::from_json(None, BuiltIn).source, BuiltIn);
+        let odd = json!({"source": "other"});
+        assert_eq!(Settings::from_json(Some(&odd), BuiltIn).source, BuiltIn);
+    }
+
+    #[test]
+    fn a_saved_source_is_kept_whatever_the_default() {
+        use Source::{BuiltIn, External, GentleStream};
+        for source in [BuiltIn, External, GentleStream] {
+            let saved = Settings {
+                source,
+                ..Settings::default()
+            }
+            .to_json();
+            for default in [BuiltIn, GentleStream] {
+                assert_eq!(Settings::from_json(Some(&saved), default).source, source);
+            }
+        }
+    }
+
+    /// The built-in player takes a port of the system's choosing, and dies
+    /// with the app.
+    #[test]
+    fn how_the_built_in_player_is_started() {
+        assert_eq!(
+            builtin_args("/data/player/player.mjs"),
+            [
+                "/data/player/player.mjs",
+                "--port",
+                "0",
+                "--exit-with-stdin"
+            ]
+        );
+        assert_eq!(
+            listening_url("Listening on ws://127.0.0.1:50123/ws\n").as_deref(),
+            Some("ws://127.0.0.1:50123/ws")
+        );
+        for other in [
+            "",
+            "Port 0 is not available",
+            "Listening on ws://10.0.0.1:5/ws",
+            "Listening on ws://127.0.0.1:0/ws",
+            "Listening on ws://127.0.0.1:abc/ws",
+        ] {
+            assert_eq!(listening_url(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn what_the_built_in_player_is_missing() {
+        use Needed::{Mpv, Node, YtDlp};
+        assert_eq!(needed(true, true, true), []);
+        assert_eq!(needed(false, false, false), [Node, Mpv, YtDlp]);
+        assert_eq!(needed(true, false, true), [Mpv]);
+        assert_eq!(needed(true, true, false), [YtDlp]);
+    }
+
     #[test]
     fn an_odd_music_key_keeps_gentle_stream() {
         for v in [
@@ -1112,7 +1242,7 @@ mod tests {
             json!({"source": null}),
         ] {
             assert_eq!(
-                Settings::from_json(Some(&v)).source,
+                Settings::from_json(Some(&v), Source::GentleStream).source,
                 Source::GentleStream,
                 "{v}"
             );

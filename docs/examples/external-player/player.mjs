@@ -12,8 +12,18 @@ import { parseArgs } from 'node:util';
 import { accept } from './websocket.mjs';
 
 const { values: options } = parseArgs({
-  options: { port: { type: 'string', default: '8765' }, volume: { type: 'string', default: '50' } },
+  options: {
+    port: { type: 'string', default: '8765' },
+    volume: { type: 'string', default: '50' },
+    'exit-with-stdin': { type: 'boolean' },
+  },
 });
+// Gentle Shell GPUI's built-in player: the app holds the other end of its
+// input, so the player and its mpv end when the app does, however it ends.
+if (options['exit-with-stdin']) {
+  const gone = () => process.exit();
+  process.stdin.on('end', gone).on('error', gone).resume();
+}
 const NAME = 'gentle-shell external-player example';
 // mpv.exe by name: on Windows a bare `mpv` finds the mpv.com wrapper first.
 const MPV = process.env.MPV || (process.platform === 'win32' ? 'mpv.exe' : 'mpv');

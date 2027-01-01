@@ -16,10 +16,11 @@ use gpui_kit::*;
 use std::path::Path;
 use std::sync::Arc;
 
+use gentle_core::external_player::Source;
 use gentle_core::text::elapsed_clock;
 
 use super::library::Tab;
-use super::{Job, Music, remote};
+use super::{Job, Music, builtin, remote};
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -267,15 +268,23 @@ impl Music {
             None if connected => language::text(cx, "music.external.nothing"),
             None => language::text(cx, "music.title"),
         };
+        // The built-in player, while there is nothing to control yet.
+        let own = external.source() == Source::BuiltIn;
+        let player = (own && !connected).then(|| builtin::state(cx));
         let details = match track {
             Some(track) => track.artist_line(),
+            None if own => language::text(cx, "music.builtin.subtitle"),
             None => language::text(cx, "music.external.subtitle"),
         };
-        let note = external.note(cx);
-        let waiting = if external.starting(cx) {
+        let panel = player
+            .as_ref()
+            .and_then(|state| self.render_builtin(state, cx));
+        let note = external.note(cx).filter(|_| panel.is_none());
+        let starting = external.starting(cx) || matches!(player, Some(builtin::State::Starting));
+        let waiting = if starting {
             Some("music.job.starting")
         } else {
-            (!connected && note.is_none()).then_some("music.external.connecting")
+            (!connected && note.is_none() && panel.is_none()).then_some("music.external.connecting")
         };
         let cover = external.cover(track.and_then(|track| track.thumbnail.as_deref()));
         // The queue, or the open search's results in its place.
@@ -287,7 +296,10 @@ impl Music {
             header(title, details, cover).when(connected, |d| d.child(video_toggle(external, cx)));
         let body = v_flex()
             .gap_3()
-            .child(self.render_equalizer(playing, cx))
+            .when(panel.is_none(), |d| {
+                d.child(self.render_equalizer(playing, cx))
+            })
+            .children(panel)
             .children(self.render_progress(external, cx))
             .when(connected, |d| {
                 d.child(

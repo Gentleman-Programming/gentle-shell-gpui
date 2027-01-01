@@ -2,10 +2,12 @@
 
 A small [external player](../../integrations.md#external-player) for the ♪ button of Gentle Shell GPUI: a WebSocket on this computer in front of [mpv](https://mpv.io) (which plays) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) (which searches YouTube and finds the streams). It is an example to try the protocol with and to start your own player from, not a product. MIT, like the rest of the repository. OnAir is another player implementing this protocol.
 
+**This is also the app's Built-in player.** `player.mjs` and `websocket.mjs` are compiled into Gentle Shell GPUI, which writes them to its data folder and runs them itself ([details](../../integrations.md#built-in-player)): to listen to music you need none of the steps below, which are for running it yourself as an external player. A change here changes what every user runs, so keep it free of npm packages and of files beyond those two (or add them to `features/music/builtin.rs`).
+
 ## Prerequisites
 
 - **Node.js 22 or newer**, which Gentle Shell already needs. There are no npm packages to install.
-- **mpv** and a current **yt-dlp**. The app can install both: choose **External player** in Configuration → Music and use **Player tools** there ([details](../../integrations.md#player-tools)).
+- **mpv** and a current **yt-dlp**. The app can install both: use **Player tools** in Configuration → Music, with the built-in or the external source chosen, ([details](../../integrations.md#player-tools)).
 
 ### Where the player finds them
 
@@ -34,7 +36,7 @@ YouTube makes yt-dlp run JavaScript, and on its own yt-dlp only looks for [Deno]
 node docs/examples/external-player/player.mjs
 ```
 
-It prints `Listening on ws://127.0.0.1:8765/ws`. `--port <n>` changes the port and `--volume <0-100>` the starting volume (50). Ctrl+C stops it and its mpv.
+It prints `Listening on ws://127.0.0.1:8765/ws`. `--port <n>` changes the port (`0` takes a free one) and `--volume <0-100>` the starting volume (50). `--exit-with-stdin` ends it when its standard input closes, which is how the app stops the one it runs. Ctrl+C stops it and its mpv.
 
 ## Set up ♪
 

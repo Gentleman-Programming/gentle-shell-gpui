@@ -14,7 +14,7 @@ use gentle_core::external_player::{
 };
 use gpui_kit::*;
 
-use super::{Music, MusicChanged, VOLUME_SETTLE, covers, external, start};
+use super::{Music, MusicChanged, VOLUME_SETTLE, builtin, covers, external, start};
 use crate::shared::{language, themes};
 
 /// The chosen source, shared by every window.
@@ -24,7 +24,13 @@ impl Global for Chosen {}
 
 fn load() -> Settings {
     let value = themes::store_path().and_then(|path| themes::read_key(&path, SETTINGS_KEY));
-    Settings::from_json(value.as_ref())
+    Settings::from_json(value.as_ref(), default_source())
+}
+
+/// The source when the user never chose one.
+fn default_source() -> Source {
+    let backend = crate::features::backend::saved() != gentle_core::backend::Backend::Local;
+    Source::default_for(std::env::consts::OS, backend)
 }
 
 pub fn settings(cx: &App) -> Settings {
@@ -89,6 +95,10 @@ pub(super) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn source(&self) -> Source {
+        self.settings.source
+    }
+
     pub(super) fn connected(&self) -> bool {
         self.connected
     }
@@ -195,6 +205,8 @@ impl Remote {
         }
         match &self.problem {
             Some(Problem::Address(error)) => Some(language::text(cx, address_problem(*error))),
+            // The app runs that one: it is connecting, or says why not itself.
+            Some(Problem::Unreachable) if self.settings.source == Source::BuiltIn => None,
             Some(Problem::Unreachable) => Some(format!(
                 "{} {}",
                 language::text(cx, "music.external.problem.unreachable"),
@@ -234,8 +246,19 @@ impl Music {
         if !cx.has_global::<Chosen>() {
             cx.set_global(Chosen(load()));
         }
-        let settings = settings(cx);
-        if settings.source != Source::External {
+        let mut settings = settings(cx);
+        match settings.source {
+            // Its address is the one it took; it asks for no token or command.
+            Source::BuiltIn => {
+                settings = Settings {
+                    source: Source::BuiltIn,
+                    url: builtin::url(cx).unwrap_or_default(),
+                    ..Settings::default()
+                };
+            }
+            Source::GentleStream | Source::External => builtin::stop(cx),
+        }
+        if settings.source == Source::GentleStream {
             if self.external.take().is_none() {
                 return;
             }
@@ -258,6 +281,9 @@ impl Music {
         let Some(external) = &self.external else {
             return;
         };
+        if external.settings.source == Source::BuiltIn {
+            builtin::open(cx);
+        }
         // Nothing starts for an address that can't be used.
         if let Some(client) = &external.client {
             if !external.connected {
@@ -534,7 +560,10 @@ impl Music {
 
 fn connect(settings: Settings, window: &mut Window, cx: &mut Context<Music>) -> Remote {
     let (tx, rx) = async_channel::unbounded();
+    // The built-in player has no address until it runs.
+    let waiting = settings.source == Source::BuiltIn && settings.url.is_empty();
     let (client, problem) = match connect_url(&settings.url, &settings.token) {
+        _ if waiting => (None, None),
         Ok(url) => match external::Client::start(url, tx) {
             Ok(client) => (Some(client), None),
             Err(_) => (None, Some(Problem::Unreachable)),
@@ -568,10 +597,12 @@ fn connect(settings: Settings, window: &mut Window, cx: &mut Context<Music>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Chosen, Music, external};
+    use super::{Chosen, Music, builtin, external};
     use crate::features::music::title_button;
+    use crate::features::setup::Fix;
     use crate::features::workspace::isolate_test_homes;
     use crate::shared::themes;
+    use gentle_core::external_player::Needed;
     use gentle_core::external_player::{Settings, Source, parse};
     use gpui_kit::{
         AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
@@ -602,6 +633,62 @@ mod tests {
                 let _ = window.draw(cx);
             });
         }
+    }
+
+    /// The built-in player without its yt-dlp: ♪ says what is missing and
+    /// offers to install it, inside the smallest window.
+    #[gpui::test]
+    fn a_missing_tool_is_offered_in_the_player(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::music::remote::tests::a_missing_tool_is_offered_in_the_player",
+        ) {
+            return;
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            themes::init(cx);
+            crate::features::browser::init(cx);
+            cx.set_global(Chosen(Settings {
+                source: Source::BuiltIn,
+                ..Settings::default()
+            }));
+        });
+        let made = Arc::new(Mutex::new(None));
+        let make = made.clone();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let music = cx.new(|cx| Music::new(window, cx));
+                *make.lock().unwrap() = Some(music.clone());
+                cx.new(|_| Bar(music))
+            })
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let cx = &mut cx;
+        let music = made.lock().unwrap().take().unwrap();
+        draw(cx);
+        // Without `set_open`: nothing of this computer is looked at.
+        music.update(cx, |music, cx| {
+            music.watching = true;
+            let missing = vec![builtin::Missing {
+                tool: Needed::YtDlp,
+                fix: Fix::Auto,
+            }];
+            let error = None;
+            builtin::set_state(builtin::State::Missing { missing, error }, cx);
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(720.), px(480.)));
+        draw(cx);
+        let install = cx
+            .debug_bounds("music-builtin-install")
+            .expect("the install button");
+        assert!(install.bottom() <= px(480.), "{install:?}");
+        // It is the built-in one, with no connection until it runs.
+        music.read_with(cx, |music, _| {
+            let external = music.external.as_ref().expect("a player");
+            assert!(external.client.is_none() && external.problem.is_none());
+        });
     }
 
     /// As with gentle-stream: the island never goes past the window, and what

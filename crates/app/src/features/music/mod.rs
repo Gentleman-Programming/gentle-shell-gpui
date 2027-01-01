@@ -22,8 +22,10 @@
 //! ([`external`], [`remote`]): it pushes its state over a WebSocket, so
 //! nothing is polled and gentle-stream's gating (macOS and Linux) doesn't
 //! apply. Its optional start command runs when ♪ opens without a connection
-//! ([`start`]).
+//! ([`start`]). Its built-in source is such a player too, one the app carries
+//! and runs itself ([`builtin`]): the default on Windows.
 
+mod builtin;
 pub mod client;
 mod covers;
 mod external;
@@ -173,7 +175,7 @@ pub struct Music {
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
-    _subscriptions: [Subscription; 7],
+    _subscriptions: [Subscription; 8],
 }
 
 impl EventEmitter<MusicChanged> for Music {}
@@ -248,6 +250,12 @@ impl Music {
             }),
             // The start command began or ended, here or in another window.
             cx.observe_global::<start::Starting>(|this, cx| this.follow_start(cx)),
+            // The built-in player started, stopped or needs something: its
+            // address is new, or ♪ shows something else.
+            cx.observe_global_in::<builtin::BuiltIn>(window, |this, window, cx| {
+                this.follow_source(window, cx);
+                cx.notify();
+            }),
         ];
         let mut this = Self {
             status: None,
@@ -348,10 +356,9 @@ impl Music {
 
     /// The source this window's ♪ is following.
     fn source(&self) -> Source {
-        match self.external {
-            Some(_) => Source::External,
-            None => Source::GentleStream,
-        }
+        self.external
+            .as_ref()
+            .map_or(Source::GentleStream, remote::Remote::source)
     }
 
     pub fn playing(&self) -> bool {

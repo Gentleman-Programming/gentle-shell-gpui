@@ -1,4 +1,4 @@
-//! The external ♪ player's tools, on the computer the app runs on (never in
+//! The tools of ♪'s built-in and external players, on the computer the app runs on (never in
 //! the backend agents run in): mpv, installed by the system's package
 //! manager, and yt-dlp, the official release binary in the app's toolchain.
 
@@ -10,7 +10,7 @@ use gentle_core::player_tools::{
     tool_version,
 };
 
-use super::probe::{Answer, DEADLINE, FIRST_RUN, ask, run_logged};
+use super::probe::{Answer, DEADLINE, FIRST_RUN, ask, output_of, parse_version, run_logged};
 use super::{
     Fix, Log, Status, Words, apply_toolchain_path, extras, fetch, refresh_paths, toolchain_dir,
 };
@@ -45,6 +45,47 @@ impl ToolStatus {
         };
         buttons(found, installer)
     }
+}
+
+/// The oldest Node the built-in player runs on.
+const PLAYER_NODE: (u64, u64, u64) = (22, 0, 0);
+
+/// Blocking: the Node the built-in player runs on: the app's own, else the
+/// one it runs Gentle Shell with.
+pub fn node() -> Option<PathBuf> {
+    apply_toolchain_path();
+    let app = toolchain_dir().map(|toolchain| {
+        super::prefix_bin(&toolchain.join("node"), cfg!(windows)).join(if cfg!(windows) {
+            "node.exe"
+        } else {
+            "node"
+        })
+    });
+    app.filter(|path| path.is_file())
+        .into_iter()
+        .chain(pi_rpc::resolve_node(&std::env::temp_dir()).ok())
+        .find(|path| {
+            output_of(path, &["--version"])
+                .and_then(|version| parse_version(&version))
+                .is_some_and(|version| version >= PLAYER_NODE)
+        })
+}
+
+/// Blocking: download the app's own Node.
+pub fn install_node(log: &Log, words: &Words) -> Result<(), String> {
+    fetch::install_node(log, words)?;
+    refresh_paths();
+    Ok(())
+}
+
+/// mpv itself: on Windows a `PATH` search finds the `mpv.com` console wrapper
+/// first.
+pub fn not_the_wrapper(mpv: PathBuf) -> PathBuf {
+    let exe = mpv.with_extension("exe");
+    let wrapper = mpv
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("com"));
+    if wrapper && exe.is_file() { exe } else { mpv }
 }
 
 /// Blocking: mpv and yt-dlp on the app's PATH.
@@ -290,6 +331,19 @@ mod tests {
             (tool, met.is_ok())
         });
         assert_eq!(seen, [(PlayerTool::Mpv, true), (PlayerTool::YtDlp, true)]);
+    }
+
+    #[test]
+    fn mpvs_console_wrapper_gives_way_to_mpv() {
+        let dir = std::env::temp_dir().join(format!("gs-mpv-wrapper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (com, exe) = (dir.join("mpv.com"), dir.join("mpv.exe"));
+        let alone = not_the_wrapper(com.clone());
+        std::fs::write(&exe, "x").unwrap();
+        let beside = not_the_wrapper(com.clone());
+        let other = not_the_wrapper(dir.join("mpv"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((alone, beside, other), (com, exe, dir.join("mpv")));
     }
 
     #[test]

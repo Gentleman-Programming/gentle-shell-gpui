@@ -209,6 +209,14 @@ try {
   app.command('PAUSE');
   await app.until((s) => !s.isPlaying);
 
+  // Run by an app: it ends, and its mpv with it, when the app's end of its
+  // input goes.
+  const owned = spawn(process.execPath, [here('player.mjs'), '--port', '0', '--exit-with-stdin'], { env });
+  const ownedExit = exit(owned);
+  assert.match(await Promise.race([output(owned), ownedExit.then((code) => `exit ${code}`)]), /^Listening on /);
+  owned.stdin.end();
+  assert.equal(await Promise.race([ownedExit, new Promise((resolve) => setTimeout(resolve, 3000, 'still running').unref())]), 0);
+
   // A second start says it is already running.
   assert.equal(await exit(start(port)), 0);
 

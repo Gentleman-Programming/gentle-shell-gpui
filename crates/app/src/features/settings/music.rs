@@ -1,5 +1,5 @@
-//! Music: which player the title bar's ♪ drives, gentle-stream or an
-//! external one. gentle-stream is found or installed here: Install (uv,
+//! Music: which player the title bar's ♪ drives: the built-in one (nothing
+//! to set up but its player tools), gentle-stream or an external one. gentle-stream is found or installed here: Install (uv,
 //! Python 3.13 and the player in the app's own folder), the sampled
 //! instruments, and Remove; that work is `setup::music`. An external player
 //! needs its address, and may have a command that starts it. Playing is the
@@ -208,7 +208,9 @@ impl SettingsView {
 
     pub(super) fn music_section(&self, cx: &mut Context<Self>) -> Div {
         let source = player::settings(cx).source;
+        const SOURCES: [Source; 3] = [Source::BuiltIn, Source::GentleStream, Source::External];
         let sources = [
+            language::text(cx, "settings.integrations.music.source.built_in"),
             language::text(cx, "settings.integrations.music.source.gentle_stream"),
             language::text(cx, "settings.integrations.music.source.external"),
         ];
@@ -224,17 +226,11 @@ impl SettingsView {
                 "music-source",
                 language::text(cx, "settings.integrations.music.source.title"),
                 &sources,
-                Some(match source {
-                    Source::GentleStream => 0,
-                    Source::External => 1,
-                }),
+                SOURCES.iter().position(|offered| *offered == source),
                 cx.listener(|this, index: &usize, _, cx| {
-                    let source = if *index == 1 {
-                        Source::External
-                    } else {
-                        Source::GentleStream
-                    };
-                    this.choose_music_source(source, cx)
+                    if let Some(source) = SOURCES.get(*index) {
+                        this.choose_music_source(*source, cx)
+                    }
                 }),
             ),
         ));
@@ -245,8 +241,18 @@ impl SettingsView {
             .child(choice)
             .child(match source {
                 Source::GentleStream => self.gentle_stream_section(cx),
+                Source::BuiltIn => self.built_in_section(cx),
                 Source::External => self.external_player_section(cx),
             })
+    }
+
+    fn built_in_section(&self, cx: &mut Context<Self>) -> Div {
+        section_described(
+            IconName::Music,
+            language::text(cx, "settings.integrations.music.built_in.section"),
+            language::text(cx, "settings.integrations.music.built_in.description"),
+        )
+        .child(self.player_tools_block(cx))
     }
 
     fn external_player_section(&self, cx: &mut Context<Self>) -> Div {
