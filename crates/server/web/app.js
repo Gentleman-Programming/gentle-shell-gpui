@@ -192,6 +192,9 @@ export function serverError(message) {
 useLanguage(savedLanguage());
 // Surfaces drawn inside markdown (a Mermaid diagram) and its own labels.
 useWords(ui);
+// The permission modes, from the one that asks the most, in the app's words.
+const MODES = ['normal', 'auto', 'yolo', 'super-yolo'];
+const modeText = (mode, what = '') => (words || botTexts)?.[`session.permissions.mode_${mode.replace('-', '_')}${what}`] ?? mode;
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -503,7 +506,7 @@ function showBanner() {
 // POSTs and GETs, with the host's refusal as the error
 
 // `why` something failed, with what to do when the session couldn't start in
-// its permission mode: the phone never chooses one.
+// its permission mode: it doesn't run, so it takes none from here.
 const withMode = (why) => (/\bit was put to sleep again:/.test(why) ? `${sentence(why)} ${ui('mode_refused')}` : why);
 
 async function request(url, body) {
@@ -830,7 +833,7 @@ function joined(texts) {
 }
 
 // Whether a subagent or a background process is still going.
-const isLiveAgent = (a) => /run|queue|start|active/i.test(String(a?.status || ''));
+const isLiveAgent = (a) => /run|queue|start|active|wait/i.test(String(a?.status || ''));
 const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');
@@ -1159,8 +1162,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
         const drawn = [];
         if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) drawn.push(h('p', { class: 'line warn' }, ui('profiles_no_rdd')));
         if (keys.some((name) => rules.takesEffort(config, name))) {
-          const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
-          const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
+          const offered = rules.offeredLevels(config, edit.base.config, keys, levels);
           const takes = model === rules.MIXED ? null : levels(model);
           const level = takes && thinking && thinking !== rules.MIXED ? rules.clampLevel(thinking, takes) : thinking ?? null;
           const choice = (value, text) => h('button', { type: 'button', 'aria-pressed': String(value === level), 'data-key': `effort ${value}`, onclick: () => set(rules.setThinking(edit.draft.config, keys, value, levels)) }, text);
@@ -5784,7 +5786,7 @@ export function conversation(machineId, sessionId) {
         row(ui('details_folder'), session?.cwd ? pathView(session.cwd) : ''),
         row(ui('details_model'), model ? modelName(model) : ''),
         row(ui('details_next'), session?.nextModel ? listedName(session.nextModel) || withNames(session.nextModel) : ''),
-        row(ui('details_permissions'), bar.mode)),
+        row(ui('details_permissions'), bar.mode && modeText(bar.mode))),
       c.ended || c.gone ? null
         : h('button', { class: 'btn sec warn', type: 'button', onclick: () => {
           sheet.close();
@@ -5892,7 +5894,11 @@ export function conversation(machineId, sessionId) {
     }
     if (said?.event === 'profile_binding_changed') readProfile();
     else if (said?.event === 'profile_applied') refreshAgent();
-    else if (said?.event === 'permission_mode_changed') bar.mode = said.data?.mode || null;
+    else if (said?.event === 'permission_mode_changed') {
+      bar.mode = said.data?.mode || null;
+      bar.modeSaid = said;
+      drawBar();
+    }
   }
 
   let profileChip = null;
@@ -5909,6 +5915,7 @@ export function conversation(machineId, sessionId) {
       items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, ui('bar_model', { model: name }), showModels));
     }
     if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, ui('bar_effort', { level: thinking }), showLevels));
+    if (bar.mode && offers('set_permission_mode')) items.push(chip('shield', modeText(bar.mode), ui('mode_chip', { mode: modeText(bar.mode) }), showModes, bar.mode === 'super-yolo' ? 'warn' : ''));
     if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), ui('bar_context', { percent: percentText(bar.percent) }), showStats, bar.percent >= 80 ? 'warn' : ''));
     profileChip = null;
     if (offers('get_config')) {
@@ -6089,7 +6096,11 @@ export function conversation(machineId, sessionId) {
     try {
       levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
     } catch { /* the defaults */ }
-    levels = Array.isArray(levels) && levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high'];
+    if (!Array.isArray(levels) || !levels.length) {
+      const model = bar.model || c.state?.model;
+      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
+      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
+    }
     const current = bar.thinking ?? c.state?.thinkingLevel;
     const sheet = openSheet(ui('effort'), h('div', { class: 'levels', role: 'group', 'aria-label': ui('effort') }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),
@@ -6104,6 +6115,31 @@ export function conversation(machineId, sessionId) {
         }
       },
     }, level))));
+  }
+
+  function showModes() {
+    const antigravity = (bar.model || c.state?.model)?.provider === 'antigravity';
+    const sheet = openSheet(ui('details_permissions'), [
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => {
+        const lacks = antigravity && mode === 'super-yolo';
+        return h('button', {
+          class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
+          onclick: async () => {
+            try {
+              const said = bar.modeSaid;
+              await ask('set_permission_mode', { mode });
+              if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
+              sheet.close();
+              drawBar();
+            } catch (error) {
+              sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+            }
+          },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, lacks ? '_lacks' : '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null);
+      })),
+      h('p', { class: 'hint' }, ui('mode_hint')),
+    ]);
   }
 
   async function showStats() {
