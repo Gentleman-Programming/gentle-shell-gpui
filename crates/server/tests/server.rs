@@ -235,7 +235,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
-[ ! -f slow-start ] || sleep 7
+[ ! -f slow-start ] || sleep 12
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -968,6 +968,14 @@ fn a_bot_session_whose_agent_is_slow_to_start_comes_back_after_a_server_restart(
     let prompts = std::fs::read_to_string(project.join("bot-prompts")).unwrap();
     stop_server(&scratch, client);
     std::fs::write(project.join("slow-start"), "").unwrap();
+    assert!(scratch.command("start").output().unwrap().status.success());
+    // Clients are answered once it is back: a command given meanwhile waits.
+    let shown = scratch.command("status").output().unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.starts_with("running") && shown.contains("; 1 session(s)"),
+        "{shown}"
+    );
     let client = scratch.client();
     let status = run_request(
         &client,
