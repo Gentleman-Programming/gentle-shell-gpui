@@ -5519,6 +5519,7 @@ function phoneStorage(t, kept = new Map()) {
     : { getItem: refuse, setItem: refuse, removeItem: refuse } });
   t.after(() => {
     app.showThoughts(true);
+    app.showMinimal(false);
     if (before) Object.defineProperty(globalThis, 'localStorage', before);
     else delete globalThis.localStorage;
   });
@@ -5536,6 +5537,20 @@ test('Settings has a switch for the thoughts, on unless it was turned off on thi
   assert.deepEqual([...kept.values()], ['hidden']);
   await toggle.click();
   assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(kept.size, 0, 'the default keeps nothing');
+});
+
+test('Settings has a switch for the minimal view of the Command center, off unless it was turned on on this phone', async (t) => {
+  const kept = phoneStorage(t);
+  const { root } = await openSettings(t);
+  const toggle = all(root).filter((n) => n.getAttribute?.('role') === 'switch').find((n) => textOf(byTag(n, 'B')[0]) === 'Minimal view');
+  assert.ok(toggle, 'the switch is there');
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  await toggle.click();
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.deepEqual([...kept], [['gentle-shell.center', 'minimal']]);
+  await toggle.click();
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
   assert.equal(kept.size, 0, 'the default keeps nothing');
 });
 
@@ -10856,6 +10871,29 @@ test('Command center: a session starts in the folder chosen, and with no place f
   assert.deepEqual(c.posts, [['api/open', { machine: 'far', cwd: '/w/y' }],
     ['api/command', { machine: 'far', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
 });
+
+test('Command center: in the minimal view a row is only its name, project, time and state, and its card still says the rest', async (t) => {
+  const sessions = [boxed([doing('w', 'working', { state: 'working', since: Date.now() - 120000, todo: plan, ...crew(three, { more: 2 }) }), doing('b', 'idle'), asks('a', 1, { id: 'q' })])];
+  phoneStorage(t);
+  app.showMinimal(true);
+  const c = centerOf(t, sessions);
+  c.view.messages([tells(here('w'), here('b'), 'message', 'Hi')]);
+  assert.deepEqual(hanging(c), []);
+  assert.equal(classed(c.root, 'subagents').length, 0);
+  assert.equal(textOf(c.row('w')), 'Talk wproj-w · 2mWorking');
+  assert.equal(c.queue().length, 1, 'who needs you stays');
+  c.details.w = { ...card, todo: tasks, subagents: three };
+  await c.tap(c.row('w'));
+  for (const part of ['Its to-do', 'Its subagents']) assert.ok(parts(c.panel()).includes(part), part);
+});
+
+for (const [on, shown] of [[false, 3], [true, 0]]) {
+  test(`Command center: with the minimal view ${on ? 'on' : 'off'}, ${shown} subagents hang, even when the phone keeps nothing`, (t) => {
+    phoneStorage(t, null);
+    app.showMinimal(on);
+    assert.equal(hanging(centerOf(t, [boxed([doing('w', 'working', crew(three))])])).length, shown);
+  });
+}
 
 // A session's card, as its details say it.
 const card = { asked: 'Fix the build', said: 'One line is **missing**.', model: 'big-1', effort: 'high',

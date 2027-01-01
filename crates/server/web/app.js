@@ -3375,12 +3375,13 @@ export function center(was) {
     const { title } = shownCard(session.question || {});
     const k = key(machine.id, session.id);
     const kind = question ? 'ask' : why ? 'failed' : 'row';
-    const todo = kind === 'row' && todoOf(session);
+    const whole = kind === 'row' && !centerMinimal.get();
+    const todo = whole && todoOf(session);
     // What it did last, or how it stopped, unless its reason is said above.
-    const line = kind === 'row' && !todo && stateOf(session) !== 'failed' && actionLine(machine, session);
+    const line = whole && !todo && stateOf(session) !== 'failed' && actionLine(machine, session);
     const facts = [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
     // On the line of the facts, so no row grows for it.
-    const words = kind === 'row' && wroteOf(machine, session);
+    const words = whole && wroteOf(machine, session);
     return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
       'data-key': `${kind}-${k}`, onclick: () => toggle(x) },
     h('span', { class: `state-tile ${group}`, 'aria-hidden': 'true' }, icon('bot')),
@@ -3399,7 +3400,7 @@ export function center(was) {
     return agoText(session.since);
   };
   const rows = (items, options) => h('ul', { class: 'cards session-rows' }, items.map((x) => {
-    const crew = !options && crewOf(x.session);
+    const crew = !options && !centerMinimal.get() && crewOf(x.session);
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
   const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
@@ -3892,31 +3893,42 @@ function toolRow(item, expanded, reveal, fetchImage) {
   return row;
 }
 
-// Whether conversations show the thoughts: chosen in Settings, for this phone
-// alone. Kept only when they are hidden; without storage, until the page goes.
-const THOUGHTS_KEY = 'gentle-shell.thoughts';
-let thoughtsHidden = null; // null: not read yet
-
-function thoughtsShown() {
-  if (thoughtsHidden == null) {
-    try {
-      thoughtsHidden = globalThis.localStorage?.getItem(THOUGHTS_KEY) === 'hidden';
-    } catch {
-      thoughtsHidden = false;
-    }
-  }
-  return !thoughtsHidden;
+// Something chosen in Settings for this phone alone. Kept, as `value` under
+// `name`, only when it isn't the default; without storage, until the page goes.
+function phoneChoice(name, value) {
+  let chosen = null; // null: not read yet
+  return {
+    get() {
+      if (chosen == null) {
+        try {
+          chosen = globalThis.localStorage?.getItem(name) === value;
+        } catch {
+          chosen = false;
+        }
+      }
+      return chosen;
+    },
+    set(on) {
+      chosen = on;
+      try {
+        if (on) globalThis.localStorage?.setItem(name, value);
+        else globalThis.localStorage?.removeItem(name);
+      } catch {
+        // Storage refused: it lasts until the page is loaded again.
+      }
+    },
+  };
 }
 
-export function showThoughts(shown) {
-  thoughtsHidden = !shown;
-  try {
-    if (shown) globalThis.localStorage?.removeItem(THOUGHTS_KEY);
-    else globalThis.localStorage?.setItem(THOUGHTS_KEY, 'hidden');
-  } catch {
-    // Storage refused: it lasts until the page is loaded again.
-  }
-}
+// Whether conversations show the thoughts.
+const thoughtsHidden = phoneChoice('gentle-shell.thoughts', 'hidden');
+const thoughtsShown = () => !thoughtsHidden.get();
+export const showThoughts = (shown) => thoughtsHidden.set(!shown);
+
+// Whether the Command center is in its minimal view, as the app's: each
+// session is only its name, its project and its state.
+const centerMinimal = phoneChoice('gentle-shell.center', 'minimal');
+export const showMinimal = (on) => centerMinimal.set(on);
 
 // What the agent thinks, or says between its tools (providers send both as a
 // thought): whole while it is being written (`live`), then its first lines,
@@ -7777,24 +7789,30 @@ export function settingsScreen() {
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
       lookSection(),
       h('div', {}, h('h2', { class: 'label eyebrow' }, ui('conversation')), h('div', { class: 'sgroup' }, thoughts)),
+      h('div', {}, h('h2', { class: 'label eyebrow' }, ui('center_title')), h('div', { class: 'sgroup' }, minimal)),
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
-  // The thoughts, shown or hidden in this phone's conversations.
-  const shownMark = h('span', { 'aria-hidden': 'true' });
-  const thoughts = h('button', { class: 'srow', type: 'button', role: 'switch', onclick: () => {
-    showThoughts(!thoughtsShown());
-    drawThoughts();
-  } },
-  h('span', { class: 'ci' }, icon('brain')),
-  h('b', {}, ui('thoughts')),
-  h('span', { class: 'd' }, ui('thoughts_note')),
-  shownMark);
-  const drawThoughts = () => {
-    thoughts.setAttribute('aria-checked', String(thoughtsShown()));
-    shownMark.setAttribute('class', `toggle${thoughtsShown() ? ' on' : ''}`);
-  };
-  drawThoughts();
+  // A switch of this phone's own: whether it is `on()`, and how to `set` it.
+  function choice(name, mark, on, set) {
+    const shown = h('span', { 'aria-hidden': 'true' });
+    const row = h('button', { class: 'srow', type: 'button', role: 'switch', onclick: () => {
+      set(!on());
+      drawChoice();
+    } },
+    h('span', { class: 'ci' }, icon(mark)),
+    h('b', {}, ui(name)),
+    h('span', { class: 'd' }, ui(`${name}_note`)),
+    shown);
+    const drawChoice = () => {
+      row.setAttribute('aria-checked', String(on()));
+      shown.setAttribute('class', `toggle${on() ? ' on' : ''}`);
+    };
+    drawChoice();
+    return row;
+  }
+  const thoughts = choice('thoughts', 'brain', thoughtsShown, showThoughts);
+  const minimal = choice('minimal', 'grid', centerMinimal.get, showMinimal);
   // This phone's theme: the host's, another machine's, one of the presets the
   // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
   const look = globalThis.gentleTheme;

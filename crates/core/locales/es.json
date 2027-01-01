@@ -2786,6 +2786,8 @@
   "phone.ui.question": "Pregunta",
   "phone.ui.thinking": "Pensando…",
   "phone.ui.thought": "Pensamiento",
+  "phone.ui.minimal": "Vista mínima",
+  "phone.ui.minimal_note": "Cada sesión es solo su nombre, su proyecto y su estado, para que quepan más. Toca una para ver lo demás.",
   "phone.ui.thoughts": "Pensamiento en el chat",
   "phone.ui.thoughts_note": "Lo que piensa el agente mientras trabaja. Algunos modelos también mandan aquí lo que dicen entre un paso y otro.",
   "phone.ui.conversation": "Conversación",
