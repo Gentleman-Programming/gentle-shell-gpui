@@ -1,5 +1,6 @@
-//! Open once through the same relay as Desktop. Dropping this client leaves
-//! the session running, even if its agent hasn't finished starting.
+//! `gentle-shell-server new`: open one empty session through the same relay as
+//! Desktop. Dropping this client leaves the session running, even if its agent
+//! hasn't finished starting.
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -10,7 +11,7 @@ use crate::{bridge, host::is_question, paths::Paths, service};
 
 const USAGE: &str = "usage: gentle-shell-server new --cwd <folder> [--title <title>] --json";
 const QUESTION: &str = "its agent asks a question first; answer it in the app";
-/// How long the server and the agent may take in all.
+/// How long the session may take once the server has answered.
 const DEADLINE: Duration = Duration::from_secs(30);
 
 pub fn create(paths: &Paths, args: &[String]) -> Result<()> {
