@@ -69,17 +69,12 @@ impl Jobs {
 
     /// Keep the last `most` that ended.
     fn keep(&mut self, most: usize) {
-        let mut ends: Vec<_> = self.list.iter().filter_map(|job| job.ended).collect();
-        ends.sort_unstable();
-        let mut old = ends.len().saturating_sub(most);
-        let Some(&last) = old.checked_sub(1).and_then(|at| ends.get(at)) else {
-            return;
-        };
-        self.list.retain(|job| {
-            let goes = old > 0 && job.ended.is_some_and(|ended| ended <= last);
-            old -= usize::from(goes);
-            !goes
-        });
+        let ends = self.list.iter().filter(|job| job.ended.is_some());
+        let mut ends: Vec<_> = ends.collect();
+        ends.sort_by_key(|job| job.ended);
+        let old = ends.len().saturating_sub(most);
+        let old: Vec<_> = ends[..old].iter().map(|job| job.id.clone()).collect();
+        self.list.retain(|job| !old.contains(&job.id));
     }
 
     /// How `id` ended, in claude's words. Claude says it before it lists what
@@ -119,4 +114,28 @@ impl Jobs {
 
 fn now() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Those that end at once tie, and the list goes by when each began.
+    #[test]
+    fn the_oldest_ends_go_first_whatever_the_order_they_began_in() {
+        let mut jobs = Jobs::default();
+        for (id, ended) in [("a", 20), ("b", 20), ("c", 10), ("d", 30)] {
+            jobs.list.push(Job {
+                id: id.into(),
+                label: id.into(),
+                status: "exited",
+                started: 1,
+                ended: Some(ended),
+                code: None,
+            });
+        }
+        jobs.keep(2);
+        let left: Vec<_> = jobs.list.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(left, ["b", "d"]);
+    }
 }
