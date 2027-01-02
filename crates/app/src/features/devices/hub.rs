@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gentle_core::devices::{Device, Platform};
 use serde_json::json;
 
-use crate::features::setup::devices as setup;
+use crate::features::setup::{Words, devices as setup};
 
 /// The hub answers `/readyz` within a few seconds; Node's first run can take
 /// longer on a cold disk.
@@ -116,7 +116,10 @@ pub struct HubProcess {
 
 impl HubProcess {
     /// Start the hub on a free loopback port and wait until it answers.
-    pub fn start() -> Result<Self, String> {
+    pub fn start(words: &Words) -> Result<Self, String> {
+        // "Use devices" installed the hub this app pinned then; an update can
+        // pin another one. Nothing to do when it's already there.
+        setup::install_hub(&|_| {}, words)?;
         let (node, entry) =
             setup::hub_command().ok_or("Turn on Use devices in Configuration → Devices first.")?;
         stop_orphan();
@@ -345,9 +348,22 @@ pub fn viewer_script(device: &Device) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_camera_probe;
+    use super::{HubProcess, apply_camera_probe};
+    use crate::features::setup::Words;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    /// "Use devices" is already on after an app update that pins another hub:
+    /// starting installs it instead of asking to turn the switch on. Tests
+    /// have no app folder, so the install stops before it downloads anything.
+    #[test]
+    fn a_hub_that_is_not_installed_is_installed_before_it_starts() {
+        if crate::shared::data_dir::overridden() {
+            return;
+        }
+        let error = HubProcess::start(&Words::english()).err().unwrap();
+        assert!(!error.contains("Turn on Use devices"), "{error}");
+    }
 
     /// A scratch directory of its own, removed whenever the test ends.
     struct Scratch(PathBuf);

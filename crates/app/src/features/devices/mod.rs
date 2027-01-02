@@ -229,10 +229,11 @@ impl Hub {
         }
         self.status = HubStatus::Starting;
         cx.notify();
+        let words = crate::features::setup::Words::read(cx);
         self._start = cx.spawn(async move |this, cx| {
             let started = cx
                 .background_executor()
-                .spawn(async { hub::HubProcess::start() })
+                .spawn(async move { hub::HubProcess::start(&words) })
                 .await;
             let _ = this.update(cx, |hub, cx| {
                 match started {
