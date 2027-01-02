@@ -1285,11 +1285,21 @@ mod capture_tests {
         );
         click(&mut cx, "shortcut-unbind-gentle::FocusFiles");
         let unbound = entries();
-        assert!(
-            unbound
-                .iter()
-                .any(|(keys, action)| keys == "cmd-shift-b" && action.is_none()),
-            "{unbound:?}"
+        // Spelled as this platform binds them (a command chord is Ctrl off macOS).
+        let defaults: Vec<String> = cx
+            .update(|_, cx| crate::app::live_keymap(cx).defaults)
+            .into_iter()
+            .filter(|d| d.action == "gentle::FocusFiles")
+            .map(|d| d.keys)
+            .collect();
+        assert!(!defaults.is_empty(), "the action has defaults");
+        assert_eq!(
+            unbound,
+            defaults
+                .into_iter()
+                .map(|keys| (keys, None))
+                .collect::<Vec<_>>(),
+            "every default key of the action is nulled, once"
         );
     }
 }
