@@ -18,6 +18,10 @@ import {
   transcriptModel,
 } from '../app.js';
 
+// The phone's own words, as the page gives them: English, the catalogs' source.
+const english = JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8'));
+app.useTexts(english);
+
 test('testSummary sums cargo crates and reads node and plain summaries', () => {
   const cargo = 'test result: ok. 3 passed; 0 failed; 0 ignored\n…\ntest result: FAILED. 4 passed; 2 failed; 0 ignored';
   assert.deepEqual(testSummary(cargo), { passed: 7, failed: 2 });
@@ -2717,7 +2721,7 @@ function page(t, machines = [], route) {
   t.after(() => {
     for (const leave of leaves) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
-    app.useTexts(null);
+    app.useTexts(english);
     Object.assign(app.state, { machines: null, linked: false, tried: false });
   });
   return { root, appEl, bar, sources, leaves };
@@ -2823,6 +2827,7 @@ async function phoneViews(t, language, request = (path) => {
   const tab = tabHistory((name) => listeners[name]?.(), at);
   Object.assign(globalThis, tab);
   const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+  document.documentElement = {};
   document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
     'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
   t.mock.method(globalThis, 'setInterval', () => 0);
@@ -2851,6 +2856,70 @@ async function phoneViews(t, language, request = (path) => {
     else await nextTurn();
   } };
 }
+
+const languages = (root) => byTag(root, 'BUTTON').filter((b) => String(b.getAttribute('data-key')).startsWith('lang-'));
+const languageButton = (root, code) => languages(root).find((b) => b.getAttribute('data-key') === `lang-${code}`);
+const languageMarked = (root) => languages(root).filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.getAttribute('data-key'));
+
+test('changing the language keeps no Command center action in the previous one', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-latest', () => answer({}));
+  const row = () => ofClass(root, 'center-row')[0] ?? ofClass(root, 'center-card')[0];
+  sources[0].fire('machines', [boxed([doing('busy', 'working', { title: 'Review' })])]);
+  go('#/s/m/busy');
+  sources[1].fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  sources[1].fire('record', { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'cargo test' } });
+  await settle();
+  go('#/');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
+  // Choosing what it already reads in changes no words, so the action stays.
+  go('#/settings');
+  await languageButton(root, 'system').click();
+  await languageButton(root, 'en').click();
+  go('#/');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.equal(root.getAttribute('lang'), 'es');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), []);
+});
+
+test('Command center: a question just asked waits for no time in Spanish too', async (t) => {
+  const { root, sources } = await phoneViews(t, 'es-x-center-just-asked');
+  const question = { id: 'q1', method: 'confirm', title: 'Deploy?', asked: Date.now() };
+  sources[0].fire('machines', [boxed([doing('a', 'needs_you', { state: 'waiting', question })])]);
+  await ofClass(root, 'center-ask')[0].click();
+  assert.match(textOf(ofClass(root, 'center-panel')[0]), /proj-a/);
+  assert.doesNotMatch(textOf(ofClass(root, 'center-panel')[0]), /espera desde hace/);
+});
+
+test('dates follow the language chosen, not the phone’s', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-dates', () => answer({}));
+  sources[0].fire('machines', [{ ...studio([{ id: 'far', state: 'idle', title: 'Far' }]), status: 'unreachable', lastSeen: Date.UTC(2025, 0, 15, 12) }]);
+  const seen = () => textOf(ofClass(root, 'center-box')[0]);
+  assert.match(seen(), /Jan 15/);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.match(seen(), /15 ene/);
+});
+
+test('a language the phone could not keep is still the one marked while it is in use', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-unsaved', () => answer({}));
+  const setItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('full'); };
+  sources[0].fire('machines', []);
+  go('#/settings');
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
+  assert.deepEqual(languageMarked(root), ['lang-system']);
+  await languageButton(root, 'es').click();
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Ajustes');
+  assert.deepEqual(languageMarked(root), ['lang-es']);
+  assert.match(textOf(root), /No se pudo guardar el idioma/);
+  localStorage.setItem = setItem;
+  await languageButton(root, 'en').click();
+  assert.doesNotMatch(textOf(root), /couldn’t be saved/);
+});
 
 test('Command center: a session’s latest action supersedes the restored hint and stays when its machine goes', async (t) => {
   const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-activity');
@@ -2935,7 +3004,7 @@ test('phone views: one Sections landmark in Spanish routes to every page', async
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
   checkMenu('#/', 'Centro de mando');
-  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
+  for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
@@ -2969,7 +3038,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
     ['#/', 'Centro', 'Centro de mando'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
-    ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
+    ['#/machines', 'Máquinas', 'Máquinas'], ['#/stats', 'Uso', 'Uso'], ['#/settings', 'Ajustes', 'Ajustes'],
   ];
   const checkSections = () => {
     const navs = byTag(root, 'NAV').filter((nav) => !nav.hidden);
@@ -4633,7 +4702,7 @@ test('the interruption is said until the session runs again, whoever asked, and 
       await settle();
     }
     assert.equal(following().length, 6);
-    assert.match(textOf(classed(root, 'ended')[0]), /Studio did not send the session/);
+    assert.match(textOf(classed(root, 'ended')[0]), /Studio didn’t send the session\./);
   });
 }
 
@@ -6243,7 +6312,7 @@ test('the approval trail renders for every way of answering', () => {
   assert.match(said(answered(q('confirm', 'npm publish'), { confirmed: false }, at)), /^Denied · /);
   assert.match(said(answered(q('select', 'pick'), { value: 'All projects' }, at)), /^Answered · .* All projects$/);
   assert.match(said(answered(q('select', 'pick'), { cancelled: true }, at)), /^Dismissed · /);
-  app.useTexts(null);
+  app.useTexts(english);
   delete globalThis.document; delete globalThis.Node;
 });
 
@@ -8879,7 +8948,7 @@ test('when the themes can’t be read, Settings still offers the host’s, the c
   const env = await openSettings(t, { custom: mine, choice: { kind: 'preset', ...PRESETS[3] } }, { themes: () => answer({ error: 'no such API' }, 404), machines: null });
   assert.deepEqual(env.names(), ['Follow the host', 'Nord', 'Mine'], 'even before the host lists its machines');
   assert.deepEqual(env.checked(), ['Nord']);
-  assert.match(textOf(env.root), /no such API/);
+  assert.match(textOf(env.root), /The host has nothing there/);
   await env.pick('Mine');
   assert.equal(env.look.bg(), '#123456');
 });
@@ -10449,7 +10518,7 @@ test('a conversation’s subagents say their cost only when it is known', async 
   await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
   await settled();
   const said = byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]);
-  assert.deepEqual(said, ['1 turns', '1 turns', '1 turns · $0.000', '1 turns · $0.270']);
+  assert.deepEqual(said, ['1 turn', '1 turn', '1 turn · $0.000', '1 turn · $0.270']);
 });
 
 test('a conversation’s subagents are listed, and can be stopped, before their tasks arrive', async (t) => {
@@ -10488,7 +10557,7 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   });
   const chip = () => all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
   const count = () => chip().getAttribute('aria-label');
-  const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(running|completed|cancelled)/)?.slice(1).join(' '));
+  const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(working|completed|cancelled)/)?.slice(1).join(' '));
   const stops = () => all(sheetBodyOf(env)).filter((n) => n.tagName === 'BUTTON' && textOf(n) === 'Cancel');
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
@@ -10498,7 +10567,7 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   assert.equal(count(), 'Subagents: 3');
   await chip().click();
   await settled();
-  assert.deepEqual(rows(), ['worker running', 'reviewer running', 'reviewer completed']);
+  assert.deepEqual(rows(), ['worker working', 'reviewer working', 'reviewer completed']);
   assert.equal(stops().length, 2);
   await stops()[1].click();
   await settled();
@@ -10508,7 +10577,7 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   // It says so once it stopped.
   env.stream.fire('record', runAgentsSay(['agent-1', 'cancelled'], ['agent-2', 'completed']));
   await settled();
-  assert.deepEqual(rows(), ['worker running', 'reviewer cancelled', 'reviewer completed']);
+  assert.deepEqual(rows(), ['worker working', 'reviewer cancelled', 'reviewer completed']);
   // Another conversation has none.
   env.stream.fire('record', runAgentsSay());
   await settled();

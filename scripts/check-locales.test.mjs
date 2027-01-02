@@ -271,3 +271,47 @@ test("a clean project passes and says so", () => {
   assert.equal(code, 0);
   assert.match(out, /Catalogs in step: 1 keys in en, es/);
 });
+
+const WEB_APP = "crates/server/web/app.js";
+const WEB_SW = "crates/server/web/sw.js";
+
+test("the phone client asking for a phone.ui text nobody wrote fails; uiCount needs both forms", () => {
+  const root = project({ [WEB_APP]: "ui('a'); word(ctx, 'b'); uiCount('c', n);\n" });
+  writeFileSync(join(root, "crates/core/locales/en.json"), JSON.stringify({ "a.b": "A", "phone.ui.a": "A", "phone.ui.c_one": "C" }));
+  writeFileSync(join(root, "crates/core/locales/es.json"), JSON.stringify({ "a.b": "Uno", "phone.ui.a": "A", "phone.ui.c_one": "C" }));
+  const { code, err } = check(root);
+  assert.equal(code, 1);
+  assert.match(err, /app\.js asks for `phone\.ui\.b`/);
+  assert.match(err, /app\.js asks for `phone\.ui\.c_many`/);
+  assert.doesNotMatch(err, /`phone\.ui\.a`/);
+});
+
+test("both texts of a condition are asked for", () => {
+  const root = project({ [WEB_APP]: "ui(n === 1 ? 'a' : 'b', { n }); word(ctx, c.id === card.column ? 'c' : 'd'); word(done ? 'e' : 'f'); ui(j.kind === 'monitor' ? 'g' : 'h'); ui(away(m.id) ? 'i' : 'j', { t }); ui('a', { x: y ? 'no' : 'nor' });\n" });
+  const { code, err } = check(root);
+  assert.equal(code, 1);
+  for (const name of ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]) assert.match(err, new RegExp(`asks for \`phone\\.ui\\.${name}\``));
+  assert.doesNotMatch(err, /phone\.ui\.nor?`/);
+});
+
+test("a worker whose texts can't be found fails instead of passing unchecked", () => {
+  const { code, err } = check(project({ [WEB_SW]: "const TEXTS={ en: { deny: 'Deny' } };\n" }));
+  assert.equal(code, 1);
+  assert.match(err, /sw\.js: no `const TEXTS = \{…\};` table/);
+});
+
+test("the worker's notification texts must equal the catalogs' in every language", () => {
+  const root = project({ [WEB_SW]: "const TEXTS = {\n  en: { deny: 'Deny' },\n  es: { deny: 'Rechazar' },\n};\n" });
+  writeFileSync(join(root, "crates/core/locales/en.json"), JSON.stringify({ "a.b": "A", "phone.ui.deny": "Deny" }));
+  writeFileSync(join(root, "crates/core/locales/es.json"), JSON.stringify({ "a.b": "Uno", "phone.ui.deny": "Denegar" }));
+  const drift = check(root);
+  assert.equal(drift.code, 1);
+  assert.match(drift.err, /TEXTS\.es\.deny is not the text of `phone\.ui\.deny` in es\.json/);
+  writeFileSync(join(root, WEB_SW), "const TEXTS = {\n  en: { deny: 'Deny' },\n};\n");
+  const missing = check(root);
+  assert.match(missing.err, /TEXTS has no `es`/);
+  writeFileSync(join(root, WEB_SW), "const TEXTS = {\n  en: { deny: 'Deny' },\n  es: { deny: 'Denegar' },\n};\n");
+  const clean = check(root);
+  assert.equal(clean.code, 0, clean.err);
+  assert.match(clean.out, /1 notification texts in sw\.js/);
+});
