@@ -95,7 +95,12 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::features) fn start_rename(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.workspaces.iter().find(|w| w.id == id) else {
             return;
         };

@@ -144,6 +144,10 @@ impl Workspace {
         match local {
             Some(local) if shown_remote => self.activate(local, window, cx),
             _ if self.home.is_some() => self.switch_workspace(index, window, cx),
+            // A guarded selection leaves restored tabs dormant.
+            _ if space.tabs.get(space.active).is_some_and(|t| !t.is_built()) => {
+                self.activate(space.active, window, cx)
+            }
             _ => self.focus_active(window, cx),
         }
         self.selected_machine = None;
