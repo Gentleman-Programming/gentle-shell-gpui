@@ -222,7 +222,7 @@ impl ForkView {
                         Ok(_) => Err(language::text(cx, "session.fork.cancelled")),
                         Err(error) => Err(format!("{error:#}")),
                     };
-                    agent.identity.answered(asked, response.is_ok());
+                    let was_pending = agent.identity.answered(asked, response.is_ok());
                     match response {
                         Ok(data) => {
                             let text = data["text"].as_str().unwrap_or_default().to_owned();
@@ -242,6 +242,12 @@ impl ForkView {
                             cx.emit(SessionEvent::ForkCreated { original });
                         }
                         Err(error) => {
+                            // The tab stays where it was: a name given
+                            // meanwhile is that conversation's, sent now.
+                            if was_pending {
+                                agent.pending_name.move_to(asked, agent.identity.current());
+                            }
+                            agent.send_pending_name(cx);
                             agent.note(error.clone(), cx);
                             let _ = target.update(cx, |view, cx| {
                                 view.creating = false;

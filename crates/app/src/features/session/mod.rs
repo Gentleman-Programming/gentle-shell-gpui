@@ -342,6 +342,16 @@ pub struct SessionView {
     /// of its session id and them (`rpc::conversation_key`). `None` until the
     /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
+    /// The same snapshot's start, as [`Self::remote_shown`] hashes it but
+    /// counting its first message even when it is the last: only to tell
+    /// another conversation in a state without a session id, never whether
+    /// the view continues.
+    remote_start: Option<(usize, u64)>,
+    /// The session id the latest state (`get_state`, a snapshot's) said,
+    /// with the conversation count it was said in: a snapshot of another
+    /// session is another conversation, unless the tab already counted one
+    /// on its own since (`/new`, `/clone`, a fork, a switch).
+    session_seen: Option<(u64, String)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -427,6 +437,13 @@ pub struct SessionView {
     /// Where each skill comes from, by command name (`skill:…`).
     skill_sources: HashMap<String, SkillSource>,
     session_name: Option<String>,
+    /// A name given here that its agent hasn't answered yet: shown over
+    /// `session_name`, and sent once the agent is up ([`Self::rename`]).
+    pending_name: gentle_core::session_name::PendingName,
+    /// Who waits for the agent's answer to `pending_name`
+    /// ([`Self::rename_answered`]), until the request that sends it takes it.
+    /// Dropped, it tells them that no answer comes.
+    pending_answer: Option<async_channel::Sender<Result<(), String>>>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
     /// The saved conversation the tab was opened for, until its Shell goes
@@ -726,6 +743,8 @@ impl SessionView {
             keep_running: false,
             end_remote: false,
             remote_shown: None,
+            remote_start: None,
+            session_seen: None,
             composer,
             composer_focused: false,
             voice_provisional: Default::default(),
@@ -768,6 +787,8 @@ impl SessionView {
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
             session_name: None,
+            pending_name: Default::default(),
+            pending_answer: None,
             session_file: None,
             fork_pending: false,
             awaited: None,
@@ -1079,6 +1100,14 @@ impl SessionView {
         self.reconnecting
     }
 
+    /// The name the agent itself answered with, not one still on its way
+    /// (which [`Self::title`] shows at once): a test waits on it to know the
+    /// agent answered everything asked before.
+    #[cfg(all(test, unix))]
+    pub(crate) fn answered_name(&self) -> Option<&str> {
+        self.session_name.as_deref()
+    }
+
     /// What the tab is called: "<session> · <machine>" for another
     /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
@@ -1089,12 +1118,21 @@ impl SessionView {
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }
 
-    /// What the conversation is about, when something says so: the session's
-    /// name (`/name`, the one a model wrote from the first prompt, or the one
-    /// Gentle Shell gives it from the task the agent declared), the title an
-    /// extension set, the title a restored tab had, else the first prompt's
-    /// first line until one of those arrives.
+    /// What the conversation is about, when something says so: a name given
+    /// here its agent hasn't answered yet, the session's name (`/name`, the
+    /// one a model wrote from the first prompt, or the one Gentle Shell gives
+    /// it from the task the agent declared), the title an extension set, the
+    /// title a restored tab had, else the first prompt's first line until one
+    /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
+        self.pending_name
+            .shown(self.conversation())
+            .map(str::to_string)
+            .or_else(|| self.title_had())
+    }
+
+    /// [`Self::named_title`] without a name still waiting for its agent.
+    fn title_had(&self) -> Option<String> {
         self.session_name
             .clone()
             .or_else(|| self.title.clone())

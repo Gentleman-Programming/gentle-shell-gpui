@@ -204,7 +204,8 @@ impl SessionView {
     }
 
     /// Whether `error` says that the connection to the session went before it
-    /// answered.
+    /// answered: the tab says it reconnects, and what is safe to repeat may be
+    /// asked again once it has.
     fn disconnected(&self, error: &anyhow::Error) -> bool {
         matches!(self.link(), Some(Link::Remote(_)))
             && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -218,7 +219,7 @@ impl SessionView {
     pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
         let error = result.as_ref().err()?;
         let unknown =
-            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+            self.disconnected(error) || error.to_string() == pi_rpc::EXITED_BEFORE_ANSWERING;
         (!unknown).then(|| format!("{error:#}"))
     }
 
@@ -1232,7 +1233,8 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
+        let asked = self.conversation();
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
@@ -1240,9 +1242,20 @@ impl SessionView {
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
-                this.apply_state(&state);
-                this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                // An answer that arrives after the tab moved on to another
+                // conversation names the one before: neither its state nor
+                // its file is this one's. While a switch is on its way, the
+                // one before is still shown (and kept should it fail).
+                if asked == this.conversation() || asked == this.identity.shown() {
+                    this.apply_state(&state);
+                    this.state_answered_in(asked, &state);
+                    this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                }
             }
+            // A name given while the agent wasn't up goes now, after the
+            // conversation it names is the one shown, and before the message
+            // that waits: a command may open another conversation.
+            this.send_pending_name(cx);
             // One with images waited for its model.
             if up && !this.awaiting_workspace_snapshot && !this.reconnecting {
                 this.run_pending_prompt(cx);
@@ -1311,6 +1324,18 @@ impl SessionView {
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
         self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+    }
+
+    /// The session a state names, as the one the conversation counted when
+    /// it was asked knows. An answer that arrives after the tab moved on to
+    /// another conversation (its own /new, /clone, fork or switch) names the
+    /// one before: it is not recorded.
+    pub(super) fn state_answered_in(&mut self, asked: u64, state: &Value) {
+        if asked == self.conversation() {
+            self.session_seen = state["sessionId"]
+                .as_str()
+                .map(|id| (self.conversation(), id.to_string()));
+        }
     }
 
     /// A remote session's snapshot, on attaching or attaching again: its
@@ -1389,6 +1414,46 @@ impl SessionView {
             let count = |row: QueuedMessage| (known.then(|| self.times_shown(&row.text)), row);
             queue.into_iter().map(count).collect::<Vec<_>>()
         });
+        // Without a session id, another conversation is told by its start:
+        // the first message counts even when it was the only one (a
+        // one-message view and another one-message conversation share no
+        // settled message). An empty view starts any conversation.
+        let start = |messages: &[Value]| settled(messages).max(messages.len().min(1));
+        let same_first = all
+            .zip(self.remote_start)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let start_before = std::mem::replace(
+            &mut self.remote_start,
+            all.map(|messages| {
+                let count = start(messages);
+                (
+                    count,
+                    conversation_key(session, omitted, &messages[..count]),
+                )
+            }),
+        );
+        // Another session than the one the tab knew, in the conversation it
+        // counts now: what the tab asked of that one (a name still waiting
+        // included) is not this one's. The same session's newest page moved
+        // on, or compacted, is still the same conversation. A state that
+        // doesn't say which session it is leaves only the messages to tell:
+        // another start than the snapshot shown before. That start is told
+        // apart even where the view continues (a one-message view, whose
+        // only message wasn't settled): the count moves, the view doesn't.
+        let another = !starting
+            && match (&self.session_seen, session.as_str()) {
+                (Some((counted, known)), Some(id)) => {
+                    !continues && *counted == self.conversation() && known != id
+                }
+                _ => start_before.is_some() && all.is_some() && !same_first,
+            };
+        if another {
+            let id = self.identity.ask(false);
+            self.identity.answered(id, true);
+        }
         // A prompt still in flight, and how many times in a row the user had
         // said it already: the snapshot may have it, and its reply.
         let in_flight = self.live.pending.take().map(|prompt| {
@@ -1408,7 +1473,8 @@ impl SessionView {
             let capture = self.capture.take();
             // A long one can come back without its first prompt.
             let is_same = session.is_string() && session.as_str() == self.identity.session_id();
-            let title = self.named_title().filter(|_| is_same);
+            // Not a name given here still waiting: that one may be refused.
+            let title = self.title_had().filter(|_| is_same);
             self.reset_conversation();
             self.capture = capture;
             self.restored_title = title;
@@ -1427,6 +1493,7 @@ impl SessionView {
         // What was launched before isn't news.
         self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
+        self.state_answered_in(self.conversation(), &snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
@@ -1491,10 +1558,15 @@ impl SessionView {
         if let Some(waited) = unseen {
             self.unseen_after_snapshot(waited, cx);
         }
+        // A name given while the agent wasn't up, or whose request the
+        // connection lost, goes now: the snapshot shows the conversation it
+        // names (another one counted as such above). It goes before the
+        // message that waits: a command may open another conversation.
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
         } else {
+            self.send_pending_name(cx);
             self.run_pending_prompt(cx);
         }
         self.settle_held(cx);
@@ -2039,6 +2111,9 @@ impl SessionView {
     pub(super) fn replace_session(&mut self, command: Value, cx: &mut Context<Self>) {
         self.switch(command, false, cx, |this, replaced, cx| {
             if replaced {
+                // The file is the new session's, which its state read names:
+                // never the one it replaced, should that read fail.
+                this.session_file = None;
                 this.refresh_git(cx);
             }
         });
@@ -2093,7 +2168,7 @@ impl SessionView {
             let switched = this
                 .report(result)
                 .is_some_and(|data| data["cancelled"] != true);
-            this.identity.answered(asked, switched);
+            let was_pending = this.identity.answered(asked, switched);
             then(this, switched, cx);
             if switched {
                 let left = this.hold_unseen_queue();
@@ -2101,6 +2176,14 @@ impl SessionView {
                 this.reset_conversation();
                 this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
+            } else {
+                // The tab stays where it was: a name given meanwhile (shown
+                // over it the whole time) is that conversation's, sent now
+                // that the agent answered.
+                if was_pending {
+                    this.pending_name.move_to(asked, this.identity.current());
+                }
+                this.send_pending_name(cx);
             }
         });
         Some(asked)
@@ -2116,37 +2199,150 @@ impl SessionView {
         });
     }
 
-    /// RPC `set_session_name`; the tab title follows.
+    /// Name the conversation (RPC `set_session_name`): the tab title shows
+    /// the name at once. An agent not up yet gets it once it is
+    /// ([`Self::send_pending_name`]); a refusal puts the name it had back.
+    /// The name is this conversation's: another one shown later on the same
+    /// backend neither shows nor gets it.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
         self.rename_answered(name, cx);
     }
 
-    /// [`Self::rename`], and what the agent answers: named, or why not. The
-    /// channel closes without an answer when nothing was asked, or the agent
-    /// or the tab went before it answered. An answer is sent while this tab
-    /// is being updated: whoever waits for it reads it in a task of its own.
+    /// [`Self::rename`], and what the agent answers: named, or why not, once
+    /// it does, however long the name waits to be sent and whatever the tab
+    /// shows by then. The channel closes without an answer when nothing was
+    /// asked, a later name replaced one not sent yet, or the agent or the tab
+    /// went before it answered. An answer is sent while this tab is being
+    /// updated: whoever waits for it reads it in a task of its own.
     pub(crate) fn rename_answered(
         &mut self,
         name: String,
         cx: &mut Context<Self>,
     ) -> async_channel::Receiver<Result<(), String>> {
         let (answer, answered) = async_channel::bounded(1);
-        let name = name.trim().to_string();
-        if name.is_empty() {
+        if !self.pending_name.choose(self.conversation(), &name) {
             return answered;
         }
+        // Whoever waited for an earlier name not sent yet is let go.
+        self.pending_answer = Some(answer);
+        self.send_pending_name(cx);
+        self.sync_chrome(cx);
+        cx.notify();
+        answered
+    }
+
+    /// Whether the conversation has a name, its agent's or one given here
+    /// still on its way: a model-written title doesn't replace it.
+    fn has_name(&self) -> bool {
+        self.session_name.is_some() || self.pending_name.shown(self.conversation()).is_some()
+    }
+
+    /// Send the name given here that waits for the agent, when it is up and
+    /// none is on its way.
+    pub(super) fn send_pending_name(&mut self, cx: &mut Context<Self>) {
+        // A server's agent takes requests once its snapshot is here
+        // (`apply_snapshot` sends it then). While a switch is on its way the
+        // agent still holds the session before: the name goes once it
+        // answers (the state read after it, or the failure). A connection
+        // that is down takes nothing: the snapshot of the next one sends it.
+        if self.link().is_none()
+            || self.awaiting_workspace_snapshot
+            || self.reconnecting
+            || self.identity.switching()
+        {
+            return;
+        }
+        let conversation = self.conversation();
+        let Some((generation, name)) = self.pending_name.take_to_send(conversation) else {
+            return;
+        };
         let command = json!({"type": "set_session_name", "name": name});
-        self.request(command, cx, move |this, result, _| {
-            let refusal = this.refusal(&result);
+        // It goes with its request: a later name has its own.
+        let answer = self.pending_answer.take();
+        self.request(command, cx, move |this, result, cx| {
+            // Lost on the way, unanswered: it waits for the snapshot of the
+            // attachment that comes back (`apply_snapshot` sends it again),
+            // or goes now when that snapshot landed before this failure.
+            // A request that never left, the connection already down, waits
+            // the same way, whether or not the tab heard of it yet. Whoever
+            // waits for its answer goes on waiting with it, unless a later
+            // name took its place.
+            if let Err(error) = &result
+                && (this.disconnected(error) || this.never_left(error))
+            {
+                if answer.is_some() && this.pending_name.is_latest(generation) {
+                    this.pending_answer = answer;
+                }
+                this.pending_name.resend();
+                if this.attached_again() {
+                    this.send_pending_name(cx);
+                }
+                return;
+            }
+            // This computer's agent (a WSL or container one too) exited with
+            // it unanswered, or before it got it: it waits for the next
+            // agent, whose start sends it. Whoever waits for its answer is
+            // let go, as when the agent exits before it was sent: nothing
+            // answered it.
+            if let Err(error) = &result
+                && this.exited_unanswered(error)
+            {
+                this.pending_name.resend();
+                return;
+            }
+            // Only the answer to the latest choice ends its wait; an earlier
+            // one's still names the agent, hidden under the latest choice.
+            this.pending_name.answered(conversation, generation);
+            // Whoever waits asked about the conversation it named, whatever
+            // the tab shows now.
+            let outcome = match &result {
+                Ok(_) => Some(Ok(())),
+                Err(_) => this.refusal(&result).map(Err),
+            };
+            if let Some((answer, outcome)) = answer.zip(outcome) {
+                let _ = answer.try_send(outcome);
+            }
+            // The tab shows another conversation now: the answer, taken or
+            // refused, was about the one it named. While a switch is on its
+            // way that one is still shown, and kept should the switch fail
+            // (one that lands clears the name with the rest of its state).
+            if conversation != this.conversation() && conversation != this.identity.shown() {
+                return;
+            }
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
-                let _ = answer.try_send(Ok(()));
-            } else if let Some(why) = refusal {
-                let _ = answer.try_send(Err(why));
             }
         });
-        answered
+    }
+
+    /// Whether `error` is a request that never left for the other machine,
+    /// its connection down: nothing answered it.
+    fn never_left(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.to_string() == pi_rpc::remote::NOT_CONNECTED
+    }
+
+    /// Whether `error` is a request this computer's own agent left
+    /// unanswered when it exited (it may not have taken it), or never got
+    /// because it had: its end seen, or the write to it a broken pipe.
+    fn exited_unanswered(&self, error: &anyhow::Error) -> bool {
+        use std::io::ErrorKind;
+        matches!(self.link(), Some(Link::Local(_)))
+            && (error.to_string() == pi_rpc::BACKEND_ENDED
+                || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    error.kind() == ErrorKind::BrokenPipe
+                        || error.kind() == ErrorKind::ConnectionAborted
+                            && error.to_string() == pi_rpc::EXITED_BEFORE_ANSWERING
+                }))
+    }
+
+    /// Whether the snapshot the tab applied last is its server session's
+    /// live attachment's: the connection a request lost was replaced and the
+    /// tab is following the new one. Never while disconnected (the lost
+    /// attachment, and no snapshot yet for the next).
+    fn attached_again(&self) -> bool {
+        !self.reconnecting && !self.awaiting_workspace_snapshot && self.conversation_known()
     }
 
     /// The first prompt of a conversation without a name: ask the tab's
@@ -2164,7 +2360,7 @@ impl SessionView {
             || text.starts_with('/')
             || text.starts_with('!')
             || !first
-            || self.session_name.is_some()
+            || self.has_name()
             || self.remote.is_some()
             // Gentle Shell writes the title, on its own account.
             || self.agent.is_some()
@@ -2190,7 +2386,7 @@ impl SessionView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.conversation() == conversation && this.session_name.is_none() {
+                if this.conversation() == conversation && !this.has_name() {
                     this.rename(title, cx);
                 }
             });

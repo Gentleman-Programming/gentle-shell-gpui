@@ -158,7 +158,7 @@ impl SessionView {
 
     /// Whether the conversation shown is the current attachment's. A request
     /// lost was sent before that attachment, so its snapshot came after it.
-    fn conversation_known(&self) -> bool {
+    pub(super) fn conversation_known(&self) -> bool {
         match (self.link(), self.shown_attachment) {
             (Some(Link::Remote(session)), Some(attachment)) => {
                 session.current_snapshot(&json!({"attachment": attachment}))

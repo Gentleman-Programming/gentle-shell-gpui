@@ -279,6 +279,9 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        // So does a name given here the old folder's agent never took.
+        self.pending_name.forget();
+        self.pending_answer = None;
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -554,6 +557,20 @@ impl SessionView {
         true
     }
 
+    /// The backend is gone: a switch asked of it is never answered, and the
+    /// tab is still on the conversation it was leaving, counted again as that
+    /// one. A name given meanwhile is that one's too when `keep_name` (the
+    /// tab stays there, as when a switch fails), sent once the next backend
+    /// is up.
+    pub(super) fn drop_pending_switches(&mut self, keep_name: bool) {
+        let asked = self.identity.current();
+        self.identity.backend_gone();
+        let stays = self.identity.current();
+        if keep_name && asked != stays {
+            self.pending_name.move_to(asked, stays);
+        }
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Setup installs Gentle Shell: another agent doesn't wait for it.
         if self.remote.is_none()
@@ -581,7 +598,24 @@ impl SessionView {
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
-        self.identity.backend_gone();
+        // Launched on the conversation the old backend was yet to go to, the
+        // tab is on it from here on: a name given meanwhile is its, and one
+        // still on its way to the conversation left isn't. A tab of another
+        // machine learns from its snapshot which one it is on.
+        if self.remote.is_none()
+            && let Some((asked, file)) = &self.opening
+            && self.backend.pending_session.as_ref() == Some(file)
+        {
+            self.identity.answered(*asked, true);
+        }
+        // A name given during a switch the old backend never answered is the
+        // conversation left's too when this start resumes it; one that asks
+        // for the switch again leaves the name waiting for where it goes.
+        let resumes = self.backend.pending_session == self.session_file();
+        self.drop_pending_switches(resumes);
+        // Whoever waits for the replaced agent to take a name is let go; the
+        // name itself goes to the next one.
+        self.pending_answer = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -617,6 +651,8 @@ impl SessionView {
         self.activity.phase = None;
         self.todo.apply(Vec::new());
         self.session_name = None;
+        // A name the old backend never answered goes to this one.
+        self.pending_name.resend();
         self.title = None;
         self.capture = None;
         self.usage.compacting = false;
@@ -914,6 +950,7 @@ impl SessionView {
         if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
             self.awaiting_workspace_snapshot = true;
             self.remote_shown = None;
+            self.remote_start = None;
             return;
         }
         self.sync_genui_mode(cx);
@@ -938,6 +975,9 @@ impl SessionView {
 
     pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
         self.open_pending_session(cx);
+        // After the switch, which it waits for, and before the message: a
+        // command may open another conversation than the one it names.
+        self.send_pending_name(cx);
         self.run_pending_prompt(cx);
     }
 

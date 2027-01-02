@@ -89,7 +89,10 @@ impl SessionView {
             Incoming::Exited(code) => {
                 self.hold_unseen_queue();
                 self.backend.status = BackendStatus::Exited(code);
-                self.identity.backend_gone();
+                // The restart that follows resumes the conversation left.
+                self.drop_pending_switches(true);
+                // The name still waits for the next agent; its answer doesn't.
+                self.pending_answer = None;
                 self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();

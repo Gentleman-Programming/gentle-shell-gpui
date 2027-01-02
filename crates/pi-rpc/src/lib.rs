@@ -82,6 +82,14 @@ type Pending = Arc<Mutex<HashMap<String, async_channel::Sender<Response>>>>;
 /// it open for hours, and on Windows any process it started does.
 const HELD: Duration = Duration::from_millis(500);
 
+/// Why a request got no answer: the backend exited first, and may have
+/// taken it.
+pub const EXITED_BEFORE_ANSWERING: &str = "gentle-shell exited before answering";
+
+/// Why a request never left: the backend had ended. One written just before
+/// its end is seen fails as a broken pipe instead.
+pub const BACKEND_ENDED: &str = "the backend ended";
+
 /// A running Pi RPC child process.
 pub struct PiProcess {
     stdin: Mutex<Option<ChildStdin>>,
@@ -308,7 +316,7 @@ impl PiProcess {
             let response = sent?.recv().await.map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
-                    "gentle-shell exited before answering",
+                    EXITED_BEFORE_ANSWERING,
                 )
             })?;
             if response.success {
@@ -344,7 +352,7 @@ impl PiProcess {
                     "{}",
                     response.error.unwrap_or_else(|| "command failed".into())
                 )),
-                Err(_) => Err(anyhow!("gentle-shell exited before answering")),
+                Err(_) => Err(anyhow!(EXITED_BEFORE_ANSWERING)),
             };
             let _ = tx.send(response);
         });
@@ -368,7 +376,7 @@ impl PiProcess {
         self.pending.lock().unwrap().insert(id.clone(), tx);
         // Looked at once it is there: its end fails all it finds.
         let written = match self.ended() {
-            true => Err(anyhow!("the backend ended")),
+            true => Err(anyhow!(BACKEND_ENDED)),
             false => self.write(&command),
         };
         if let Err(error) = written {
@@ -828,6 +836,30 @@ done"#;
             bundled: None,
         };
         PiProcess::spawn(&spec).unwrap()
+    }
+
+    /// A request to a backend that exited never leaves: written before its
+    /// end is seen (what it left still holds its output open), it fails as a
+    /// broken pipe; after, as [`BACKEND_ENDED`].
+    #[cfg(unix)]
+    #[test]
+    fn a_request_to_a_backend_that_exited_never_leaves() {
+        let (process, _rx) = sh("sleep 2 </dev/null & exit 0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !process.exited() {
+            assert!(Instant::now() < deadline, "it never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process.ended(), "its output is still open");
+        let error = pollster::block_on(process.request(json!({"type": "x"}))).unwrap_err();
+        let kind = error.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        assert_eq!(kind, Some(std::io::ErrorKind::BrokenPipe), "{error:#}");
+        while !process.ended() {
+            assert!(Instant::now() < deadline, "its end was never seen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = pollster::block_on(process.request(json!({"type": "x"}))).unwrap_err();
+        assert_eq!(error.to_string(), BACKEND_ENDED);
     }
 
     /// Without a tap, requests, events, dialogs and unowned failures reach

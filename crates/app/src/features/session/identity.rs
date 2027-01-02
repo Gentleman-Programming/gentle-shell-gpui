@@ -34,7 +34,8 @@ impl Identity {
     }
 
     /// The conversation the backend shows, which a switch it is yet to answer
-    /// doesn't change.
+    /// doesn't change: the one being left while one is pending, else
+    /// [`Self::current`].
     pub fn shown(&self) -> u64 {
         self.shown
     }
@@ -47,6 +48,11 @@ impl Identity {
         asked
     }
 
+    /// Whether a switch is on its way: asked and not yet answered.
+    pub fn switching(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Whether the switch `asked` still waits for its answer.
     pub fn awaits(&self, asked: u64) -> bool {
         self.pending.iter().any(|(id, _)| *id == asked)
@@ -54,9 +60,10 @@ impl Identity {
 
     /// The answer to the switch `asked`: whether it happened. One that is no
     /// longer pending ([`Self::identified`] came first) changes nothing.
-    pub fn answered(&mut self, asked: u64, happened: bool) {
+    /// Returns whether `asked` was still pending.
+    pub fn answered(&mut self, asked: u64, happened: bool) -> bool {
         let Some(at) = self.pending.iter().position(|(id, _)| *id == asked) else {
-            return;
+            return false;
         };
         let switch = self.pending.remove(at);
         if happened {
@@ -64,6 +71,7 @@ impl Identity {
             self.session_id = None;
             self.native = None;
         }
+        true
     }
 
     /// The conversation a switch leads to: the one shown when it is to that
@@ -131,6 +139,44 @@ mod tests {
     use std::collections::HashSet;
 
     use super::Identity;
+
+    #[test]
+    fn answered_tells_whether_the_switch_was_still_pending() {
+        let mut tab = Identity::default();
+        let asked = tab.ask(false);
+        assert!(tab.answered(asked, false), "pending");
+        assert!(!tab.answered(asked, true), "already answered");
+        assert_eq!(tab.current(), 0, "a late answer changes nothing");
+
+        tab.identified("a");
+        let superseded = tab.ask(false);
+        tab.identified("b");
+        assert!(
+            !tab.answered(superseded, true),
+            "another session came first"
+        );
+    }
+
+    #[test]
+    fn shown_is_the_one_left_while_a_switch_is_pending() {
+        let mut tab = Identity::default();
+        assert!(!tab.switching());
+        assert_eq!(tab.shown(), tab.current());
+        let asked = tab.ask(false);
+        assert!(tab.switching());
+        assert_eq!((tab.shown(), tab.current()), (0, asked));
+        tab.answered(asked, true);
+        assert!(!tab.switching());
+        assert_eq!((tab.shown(), tab.current()), (asked, asked));
+
+        let cancelled = tab.ask(false);
+        tab.answered(cancelled, false);
+        assert_eq!((tab.shown(), tab.current()), (asked, asked));
+
+        tab.ask(false);
+        tab.backend_gone();
+        assert!(!tab.switching(), "the backend answers nothing asked before");
+    }
 
     #[test]
     fn overlapping_switches_all_cancelled_leave_the_original() {
