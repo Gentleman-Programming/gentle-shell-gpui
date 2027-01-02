@@ -5267,7 +5267,7 @@ test('a drag that began before a resize keeps scrolling, and its momentum too', 
 
 // A conversation compacted before what its snapshot holds, in a 700 px box
 // where each row is 100 px tall. `pages` answers the reads, in order.
-async function compacted(t, { rows = 30, pages = [] } = {}) {
+async function compacted(t, { rows = 30, pages = [], file = null } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
   const asked = [];
   const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])], async (path, request) => {
@@ -5295,7 +5295,7 @@ async function compacted(t, { rows = 30, pages = [] } = {}) {
     },
   });
   const prompts = (n, name) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `${name}${i}` }));
-  const snapshot = (historyBefore = 'e90') => stream.fire('snapshot', { messages: prompts(rows, 'kept'), state: { isStreaming: true }, questions: [], ...(historyBefore ? { historyBefore } : {}) });
+  const snapshot = (historyBefore = 'e90') => stream.fire('snapshot', { messages: prompts(rows, 'kept'), state: { isStreaming: true, ...(file ? { sessionFile: file } : {}) }, questions: [], ...(historyBefore ? { historyBefore } : {}) });
   resize();
   t.mock.timers.tick(1000);
   snapshot();
@@ -5439,6 +5439,122 @@ test('without a cursor the transcript ends where the snapshot does', async (t) =
   await rest();
   assert.deepEqual(asked, []);
   assert.equal(ofClass(tx, 'earlier').length, 0);
+});
+
+function fakeIdle(t) {
+  const pending = new Map();
+  let next = 1;
+  globalThis.requestIdleCallback = (fn) => { const id = next++; pending.set(id, fn); return id; };
+  globalThis.cancelIdleCallback = (id) => { pending.delete(id); };
+  t.after(() => { delete globalThis.requestIdleCallback; delete globalThis.cancelIdleCallback; });
+  return {
+    size: () => pending.size,
+    async tick() {
+      const [id, fn] = pending.entries().next().value ?? [];
+      if (!fn) return false;
+      pending.delete(id);
+      fn({ timeRemaining: () => 20 });
+      await settle();
+      return true;
+    },
+  };
+}
+
+const talk = (n, prefix) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `${prefix}${i}` }));
+const promptsOf = (root) => ofClass(ofClass(root, 'tx')[0], 'prompt').map(textOf);
+
+test('a long conversation draws its latest messages first and the rest in later ticks', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: talk(100, 'm'), state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.deepEqual(promptsOf(root), talk(40, 'm').map((m, i) => `m${i + 60}`));
+  const composer = ofClass(root, 'composer')[0];
+  assert.equal(composer.hidden, false);
+  assert.equal(byTag(composer, 'TEXTAREA')[0].disabled, false);
+  let ticks = 0;
+  while (ticks < 20 && await idle.tick()) ticks++;
+  assert.ok(ticks > 1, 'older messages take more than one idle tick');
+  assert.deepEqual(promptsOf(root), talk(100, 'm').map((m, i) => `m${i}`));
+});
+
+test('older messages arrive in idle batches without moving what the reader sees', async (t) => {
+  const idle = fakeIdle(t);
+  const { tx, scrollTo, place } = await compacted(t, { rows: 100 });
+  assert.equal(tx.scrollTop, 3300, 'first paint is at the end');
+  await scrollTo(1000);
+  assert.equal(place(), 'kept70+0');
+  let ticks = 0;
+  while (ticks < 20 && await idle.tick()) {
+    ticks++;
+    assert.equal(place(), 'kept70+0');
+  }
+  assert.ok(ticks > 1);
+  assert.equal(ofClass(tx, 'prompt').length, 100);
+  assert.equal(place(), 'kept70+0');
+});
+
+test('a snapshot of the same long conversation keeps the reader’s place as older messages arrive', async (t) => {
+  const idle = fakeIdle(t);
+  const { stream, scrollTo, place } = await compacted(t, { rows: 100, file: '/a.jsonl' });
+  while (await idle.tick());
+  await scrollTo(5000);
+  assert.equal(place(), 'kept50+0');
+  stream.fire('snapshot', { messages: talk(100, 'kept'), state: { sessionFile: '/a.jsonl' }, questions: [] });
+  await settle();
+  let ticks = 0;
+  while (ticks < 20 && await idle.tick()) {
+    ticks++;
+    assert.equal(place(), 'kept50+0');
+  }
+  assert.ok(ticks > 1);
+  assert.equal(place(), 'kept50+0');
+});
+
+test('without an idle callback the older messages come in later timers', async (t) => {
+  const { tx } = await compacted(t, { rows: 100 });
+  assert.equal(ofClass(tx, 'prompt').length, 40);
+  t.mock.timers.tick(0);
+  await settle();
+  assert.equal(ofClass(tx, 'prompt').length, 100);
+});
+
+test('a reader at the top still gets the rest of the snapshot when idle callbacks never run', async (t) => {
+  const idle = fakeIdle(t); // stored, never called: an idle callback starved by the browser
+  const { tx, asked, scrollTo, rest } = await compacted(t, { rows: 100, pages: [pageOf([{ role: 'user', content: 'old' }], null)] });
+  assert.equal(ofClass(tx, 'prompt').length, 40, 'first paint holds its last 40 rows');
+  assert.ok(idle.size() > 0);
+  await scrollTo(0);
+  assert.equal(ofClass(tx, 'prompt').length, 100, 'the rest of the snapshot does not wait for an idle callback');
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, ['e90'], 'and earlier history can still be read');
+});
+
+test('leaving cancels the older messages still to come', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, view, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: talk(100, 'm'), state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.equal(promptsOf(root).length, 40);
+  assert.ok(idle.size() > 0);
+  view.leave();
+  assert.equal(idle.size(), 0);
+  assert.equal(promptsOf(root).length, 40);
+});
+
+test('a new snapshot cancels the older batches of the one it replaces', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: talk(100, 'm'), state: { isStreaming: false }, questions: [] });
+  await settle();
+  stream.fire('snapshot', { messages: talk(100, 'n'), state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.equal(idle.size(), 1);
+  assert.deepEqual(promptsOf(root), talk(40, 'n').map((m, i) => `n${i + 60}`));
+  let ticks = 0;
+  while (ticks < 20 && await idle.tick()) ticks++;
+  assert.deepEqual(promptsOf(root), talk(100, 'n').map((m, i) => `n${i}`));
 });
 
 test('a folded run of calls stays folded when its first ones come from an earlier page', async (t) => {
@@ -5609,6 +5725,26 @@ test('a reconnection keeps the thought opened and focused, unless the session ho
   await says('other', '/b.jsonl');
   assert.deepEqual(thoughtsOf(root), [['other', 'false']]);
   assert.notEqual(document.activeElement, thoughtRows(root)[0]);
+});
+
+test('a focused thought in an older message keeps the focus when a same-file snapshot fills it in later', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const state = { sessionFile: '/a.jsonl' };
+  stream.fire('snapshot', { messages: [thinking('old')], state, questions: [] });
+  await settle();
+  const [opened] = thoughtRows(root);
+  opened.focus();
+  await opened.click();
+  assert.equal(document.activeElement, opened);
+  stream.fire('snapshot', { messages: [thinking('old'), ...talk(99, 'm')], state, questions: [] });
+  await settle();
+  assert.equal(thoughtRows(root).length, 0, 'the thought is older than the first paint');
+  let ticks = 0;
+  while (ticks < 10 && await idle.tick()) ticks++;
+  assert.equal(thoughtRows(root).length, 1);
+  assert.equal(thoughtRows(root)[0].getAttribute('aria-expanded'), 'true', 'still open');
+  assert.equal(document.activeElement, thoughtRows(root)[0], 'and still focused');
 });
 
 test('a thought written whole folds at once, and keeps the focus while its message goes on', async (t) => {
