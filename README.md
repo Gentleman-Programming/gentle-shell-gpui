@@ -247,6 +247,12 @@ Everything Gentle Shell lets you decide in the terminal, on native screens.
 - **Usage & stats**: subscription windows and local token and cost stats.
 - **Where agents run**: keep the app native and run agents, terminals and git on WSL2, a Linux VM or a container.
 
+### Gentle Momentum — When a tab stops with work left
+
+If you see a **Gentle Momentum** reminder, the agent is checking whether it can finish newly started work without another prompt. The connected Gentle Shell backend provides this feature. With Gentle Todo enabled, it is on by default for the primary agent. It can run once within ten minutes of your prompt, skips blocked plans and does not change permissions. A reassessment can use extra tokens.
+
+In the tab’s composer, enter `/gentle:momentum status` to check the setting, `/gentle:momentum off` to disable it for this session or `/gentle:momentum on` to restore it. Starting, resuming or reloading a session restores the default. If the command is missing, check that the tab uses a [Gentle Shell version with Momentum](https://github.com/Gentleman-Programming/gentle-shell/pull/4161) and has Gentle Todo enabled.
+
 **[Docs →](docs/features.md#agents-and-control)**
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
