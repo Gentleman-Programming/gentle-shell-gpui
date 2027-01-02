@@ -1498,11 +1498,59 @@ struct AgentState {
 }
 
 impl AgentState {
+    /// The state an agent's `get_state` answered with, in `data`.
+    fn of(data: &Value) -> Self {
+        Self {
+            file: data["sessionFile"].as_str().map(str::to_string),
+            name: data["sessionName"].as_str().map(str::to_string),
+            busy: data["isStreaming"] == true || data["isCompacting"] == true,
+            data: data.clone(),
+        }
+    }
+
     /// Why its agent can't be stopped: a turn or a compaction, which may have
     /// said nothing.
     fn refusal(&self) -> Option<&'static str> {
         self.busy.then_some("that session is running a turn")
     }
+}
+
+/// The agent state in the `get_state` response with id `asked` among
+/// `records`, waited for until it comes or the tap closes (its agent ended).
+/// `records` is dropped as this returns, so the next record the agent writes
+/// finds its sink closed and prunes the tap (`Taps::publish`).
+fn read_agent_state_answer(
+    id: &str,
+    records: async_channel::Receiver<Value>,
+    asked: &str,
+) -> Option<AgentState> {
+    loop {
+        let record = match records.recv_blocking() {
+            Ok(record) => record,
+            Err(_) => {
+                eprintln!(
+                    "session {id}: could not read its conversation file: gentle-shell exited before answering"
+                );
+                return None;
+            }
+        };
+        if record["type"] != "response" || record["id"] != asked {
+            continue;
+        }
+        if record["success"] != true {
+            let error = record["error"].as_str().unwrap_or("command failed");
+            eprintln!("session {id}: could not read its conversation file: {error}");
+            return None;
+        }
+        return Some(AgentState::of(&record["data"]));
+    }
+}
+
+/// The `get_state` a follower snapshot already asked: the tap that hears its
+/// answer and the agent's request id.
+struct SnapshotStateRead {
+    records: async_channel::Receiver<Value>,
+    asked: String,
 }
 
 /// What starting a session's agent takes.
@@ -2145,15 +2193,18 @@ impl Server {
     }
 
     /// Ask session `id`'s agent for its conversation file, on a thread of
-    /// its own, and save it when it changed.
-    fn remember_file_later(self: &Arc<Self>, id: &str) {
+    /// its own, and save it when it changed. `starting`: its agent has just
+    /// been started (spawned, restarted or woken), so its `get_state` is
+    /// waited for as long as the process runs: an agent starting on a slow
+    /// machine answers later than [`FILE_DEADLINE`].
+    fn remember_file_later(self: &Arc<Self>, id: &str, starting: bool) {
         let server = Arc::downgrade(self);
         let id = id.to_string();
         let _ = std::thread::Builder::new()
             .name("session-file".into())
             .spawn(move || {
                 if let Some(server) = server.upgrade() {
-                    server.remember_file(&id);
+                    server.remember_file(&id, starting);
                     server.ask_context(&id);
                 }
             });
@@ -2169,14 +2220,53 @@ impl Server {
         }
     }
 
-    /// [`Self::remember_file_later`], waiting for the answer here.
-    fn remember_file(self: &Arc<Self>, id: &str) {
-        let Some(AgentState {
-            file, name, data, ..
-        }) = self.read_agent_state(id)
-        else {
+    /// [`Self::remember_file_later`], waiting for the answer here, `starting`
+    /// as there.
+    fn remember_file(self: &Arc<Self>, id: &str, starting: bool) {
+        let Some(remembered) = self.read_agent_state(id, starting) else {
             return;
         };
+        self.remember_state(id, remembered);
+    }
+
+    /// Remember session `id`'s conversation file from the answer to the
+    /// `get_state` that its followers' snapshot already asked, on a thread of
+    /// its own; then ask context, as [`Self::remember_file_later`]. `records`
+    /// is the dedicated tap that hears the answer; it is dropped as soon as
+    /// the answer comes (or the read fails), so the next record prunes the
+    /// tap. Should its thread not start, the separate read is asked instead.
+    fn remember_file_from_snapshot(
+        self: &Arc<Self>,
+        id: &str,
+        records: async_channel::Receiver<Value>,
+        asked: String,
+    ) {
+        let server = Arc::downgrade(self);
+        let session = id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("session-file".into())
+            .spawn(move || {
+                let Some(server) = server.upgrade() else {
+                    return;
+                };
+                let Some(remembered) = read_agent_state_answer(&session, records, &asked) else {
+                    return;
+                };
+                server.remember_state(&session, remembered);
+                server.ask_context(&session);
+            });
+        if let Err(error) = spawned {
+            eprintln!("session {id}: could not watch its snapshot's state: {error}");
+            self.remember_file_later(id, true);
+        }
+    }
+
+    /// Apply `remembered`, its agent's answer to `get_state`, to session
+    /// `id`, saving and announcing what changed.
+    fn remember_state(self: &Arc<Self>, id: &str, remembered: AgentState) {
+        let AgentState {
+            file, name, data, ..
+        } = remembered;
         let mut state = self.state.lock().unwrap();
         if state.ending {
             return;
@@ -2221,18 +2311,21 @@ impl Server {
 
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
-    fn read_agent_state(&self, id: &str) -> Option<AgentState> {
+    /// `starting`: its agent has just been started and is waited for until it
+    /// answers or its process ends, instead of [`FILE_DEADLINE`].
+    fn read_agent_state(&self, id: &str, starting: bool) -> Option<AgentState> {
         let process = {
             let mut state = self.state.lock().unwrap();
             state.session(id)?.process.clone()
         }?;
-        match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
-            Ok(response) => Some(AgentState {
-                file: response.data["sessionFile"].as_str().map(str::to_string),
-                name: response.data["sessionName"].as_str().map(str::to_string),
-                busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
-                data: response.data,
-            }),
+        let asked = json!({"type": "get_state"});
+        let read = if starting {
+            process.request_blocking_until_ended(asked)
+        } else {
+            process.request_blocking(asked, FILE_DEADLINE)
+        };
+        match read {
+            Ok(response) => Some(AgentState::of(&response.data)),
             Err(error) => {
                 eprintln!("session {id}: could not read its conversation file: {error:#}");
                 None
@@ -2864,7 +2957,7 @@ impl Server {
         // All at once: one that doesn't answer holds up no other.
         std::thread::scope(|scope| {
             for id in &ids {
-                scope.spawn(|| self.remember_file(id));
+                scope.spawn(|| self.remember_file(id, false));
             }
         });
         let write = |saved: &[Saved]| {
@@ -4468,17 +4561,34 @@ impl Server {
         }
         tell(id, process, first);
         // Each of them is told another agent answers now: a snapshot of it,
-        // as an attach gets, asked once every tap is in place (#1173).
+        // as an attach gets, asked once every tap is in place (#1173). The
+        // same `get_state` answer remembers its conversation file (#2110).
+        let mut snapshot_state: Option<SnapshotStateRead> = None;
         let snapshot = if following.is_empty() {
             None
         } else {
+            let (sink, records) = async_channel::unbounded();
+            // Installed before the relays so the tap hears the `get_state` answer.
+            process.tap(sink);
             let asked = (|| {
                 let messages = process.relay(json!({"type": "get_messages"}))?;
                 anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
             })();
-            asked
-                .map_err(|error| eprintln!("session {id}: could not ask for a snapshot: {error:#}"))
-                .ok()
+            match asked {
+                Ok((messages, state_request)) => {
+                    snapshot_state = Some(SnapshotStateRead {
+                        records,
+                        asked: state_request.clone(),
+                    });
+                    Some((messages, state_request))
+                }
+                Err(error) => {
+                    // Dropped so the next record prunes the tap.
+                    drop(records);
+                    eprintln!("session {id}: could not ask for a snapshot: {error:#}");
+                    None
+                }
+            }
         };
         state.refresh(id);
         state.persist(&self.saved_path());
@@ -4500,7 +4610,12 @@ impl Server {
             engines::stop_and_wait(Some(process.clone()));
             return Err(why);
         }
-        self.remember_file_later(id);
+        match snapshot_state {
+            Some(SnapshotStateRead { records, asked }) => {
+                self.remember_file_from_snapshot(id, records, asked);
+            }
+            None => self.remember_file_later(id, true),
+        }
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
         for (number, serial, connection, pending, paging, gate, records) in following {
@@ -4744,7 +4859,7 @@ impl Server {
         // is never slept on, since resuming a stale one would bring back the
         // wrong conversation.
         let probe_started = Instant::now();
-        let now = match self.read_agent_state(id) {
+        let now = match self.read_agent_state(id, false) {
             Some(remembered) => remembered,
             None => {
                 // The RPC helper reports errors without a typed timeout;
@@ -5377,7 +5492,7 @@ impl Server {
             self.sleeps_again(&id, 0, &why);
             return Err(why);
         }
-        self.remember_file_later(&id);
+        self.remember_file_later(&id, true);
         if let Some(trial) = trial {
             self.watch(&id, trial);
         }
@@ -5449,7 +5564,7 @@ impl Server {
         };
         let now = if as_it_is.is_some() && awake() {
             Some(
-                self.read_agent_state(id)
+                self.read_agent_state(id, false)
                     .ok_or("could not read the session's conversation; it was not restarted")?,
             )
         } else {
@@ -5621,7 +5736,7 @@ impl Server {
                 self.sleeps_again(id, generation, &why);
                 return Err(why);
             }
-            self.remember_file_later(id);
+            self.remember_file_later(id, true);
         }
         if let Some(trial) = trial {
             self.watch(id, trial);
@@ -5646,7 +5761,7 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if std::mem::take(&mut session.unasked) {
-                            self.remember_file_later(id);
+                            self.remember_file_later(id, false);
                         }
                         if !request.method.is_dialog() {
                             let allows =
@@ -5740,7 +5855,7 @@ impl Server {
                                 }
                                 // A run may have started its conversation
                                 // file, or another one (`/new`, `/resume`).
-                                self.remember_file_later(id);
+                                self.remember_file_later(id, false);
                             }
                             // The agent has no use for that answer any more.
                             Some("extension_ui_response") => {
@@ -6478,7 +6593,7 @@ impl Forwarder {
         if let Some(server) = self.server.upgrade()
             && !server.knows_file(&self.session, file)
         {
-            server.remember_file(&self.session);
+            server.remember_file(&self.session, false);
         }
     }
 
@@ -6562,7 +6677,7 @@ impl Forwarder {
                         state.touched(&self.session);
                     }
                     if left {
-                        server.remember_file_later(&self.session);
+                        server.remember_file_later(&self.session, false);
                     }
                     if let Some(Chosen { order, model, .. }) = before {
                         drop(state);
