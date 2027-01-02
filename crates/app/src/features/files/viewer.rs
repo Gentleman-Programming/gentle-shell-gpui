@@ -33,7 +33,8 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{content_language, file_icon, human_size, mermaid};
+use super::picture::{self, Refused};
+use super::{ImageKind, content_language, file_icon, human_size, image_kind, mermaid};
 use crate::features::git::{self, Folder};
 use crate::shared::language;
 use crate::shared::pane::{CloseViewer, ShowInPane};
@@ -58,6 +59,8 @@ enum Body {
     Loading,
     Code(Entity<EditorState>),
     Diff(Entity<DiffState>),
+    /// An image file, shown as its picture.
+    Image(Arc<Image>),
     Notice {
         icon: IconName,
         title: SharedString,
@@ -97,9 +100,18 @@ pub struct FileView {
     edit: Option<Editing>,
     /// A Markdown file's view mode and rendered preview; `None` otherwise.
     markdown: Option<Markdown>,
+    /// An SVG file's view mode (picture or source); `None` otherwise.
+    svg: Option<Svg>,
     focus: FocusHandle,
     /// The header's width in the last frame, for fitting its facts.
     header_width: Rc<Cell<f32>>,
+    /// Following writes to the picture shown; `None` without one.
+    picture_poll: Option<Task<()>>,
+    /// The stamp of the picture shown when it was read.
+    picture_stamp: Option<Stamp>,
+    /// The notice shown stands where a picture was: a reread failed, as for
+    /// a write caught half-done. The file is still followed.
+    picture_notice: bool,
     /// How a diff shows its two sides (Unified until the header's toggle or
     /// [`Self::set_diff_mode`] picks another).
     diff_mode: DiffMode,
@@ -165,6 +177,57 @@ impl MdMode {
 /// [`MdMode::index`] of the mode last picked; files open rendered until then.
 static LAST_MD_MODE: AtomicU8 = AtomicU8::new(2);
 
+/// How an SVG pane shows its file: rendered, or its XML source in the
+/// editor, as before pictures were shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SvgMode {
+    Source,
+    Preview,
+}
+
+impl SvgMode {
+    /// In header order.
+    const ALL: [SvgMode; 2] = [SvgMode::Preview, SvgMode::Source];
+    const LABELS: [&'static str; 2] = ["Preview", "Source"];
+
+    /// The mode last picked this session, which new SVG panes open in.
+    fn last() -> Self {
+        Self::ALL
+            .get(usize::from(LAST_SVG_MODE.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or(SvgMode::Preview)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
+/// [`SvgMode::index`] of the mode last picked; SVGs open as pictures until then.
+static LAST_SVG_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// An SVG file's view state.
+struct Svg {
+    mode: SvgMode,
+    /// The editor parked while the picture shows, with its [`Editing`] and
+    /// unsaved edits, so a switch back to the source loses nothing.
+    editor: Option<Entity<EditorState>>,
+    /// The text key of why its picture couldn't be shown, said in a banner
+    /// above the source it opened as instead.
+    refused: Option<&'static str>,
+}
+
+impl Svg {
+    /// The state for a file that is an SVG, opened in the mode last picked.
+    fn for_file(path: &Path) -> Option<Self> {
+        (image_kind(path) == Some(ImageKind::Svg)).then(|| Self {
+            mode: SvgMode::last(),
+            editor: None,
+            refused: None,
+        })
+    }
+}
+
 /// A Markdown file's rendered side.
 struct Markdown {
     mode: MdMode,
@@ -218,6 +281,7 @@ struct Editing {
 }
 
 /// A non-blocking notice above the buffer.
+#[derive(Clone)]
 enum Banner {
     /// The file changed on disk under unsaved edits; holds the disk text.
     Conflict(String),
@@ -225,6 +289,9 @@ enum Banner {
     Deleted,
     /// The last save failed with this error.
     SaveFailed(SharedString),
+    /// An SVG shown as its source because its picture couldn't be; holds
+    /// the text key that says why.
+    Picture(&'static str),
 }
 
 impl FileView {
@@ -247,12 +314,24 @@ impl FileView {
             body: Body::Loading,
             edit: None,
             markdown: None,
+            svg: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
         };
+        this.svg = Svg::for_file(&this.path);
+        // An SVG opens in the mode last picked: its picture, or its source as
+        // any text file does.
+        if let Some(kind) = image_kind(&this.path).filter(|_| this.shows_picture()) {
+            Self::drop_picture_with_the_pane(cx);
+            this.load_image(kind, false, window, cx);
+            return this;
+        }
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
         match read_text(&this.path, false) {
@@ -287,8 +366,12 @@ impl FileView {
             body: Body::Loading,
             edit: None,
             markdown: None,
+            svg: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: Some(Remote {
@@ -297,6 +380,8 @@ impl FileView {
                 _poll: Task::ready(()),
             }),
         };
+        this.svg = Svg::for_file(&this.path);
+        Self::drop_picture_with_the_pane(cx);
         this.load_there(false, window, cx);
         this
     }
@@ -321,18 +406,36 @@ impl FileView {
             return;
         };
         let path = self.path.clone();
-        self.body = Body::Loading;
+        let kind = image_kind(&path);
+        self.release_picture(cx);
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_there(&root, &path, asked) })
+                .spawn(async move {
+                    match kind {
+                        Some(kind) => match read_image_there(&root, &path, kind, asked) {
+                            // As here: an SVG that can't be rendered is its source.
+                            Err(notice) if falls_back_to_source(kind, &notice) => {
+                                read_there(&root, &path, asked).map(|(text, size, stamp)| {
+                                    Shown::Text(text, size, Some(stamp), source_banner_key(&notice))
+                                })
+                            }
+                            read => read.map(|(image, size, _)| Shown::Image(image, size)),
+                        },
+                        None => read_there(&root, &path, asked)
+                            .map(|(text, size, stamp)| Shown::Text(text, size, Some(stamp), None)),
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let focused = this.focus.contains_focused(window, cx);
                 match read {
-                    Ok((text, size, stamp)) => {
-                        this.show_text(text, size, Some(stamp), asked, window, cx)
+                    Ok(Shown::Text(text, size, stamp, why)) => {
+                        if !this.fell_back_to_source(why, cx) {
+                            this.show_text(text, size, stamp, asked, window, cx);
+                        }
                     }
+                    Ok(Shown::Image(image, size)) => this.show_image(image, size),
                     Err(notice) => this.show_notice(notice, cx),
                 }
                 this.refocus(focused, window, cx);
@@ -344,6 +447,10 @@ impl FileView {
 
     /// The file past its soft size limit: read off the UI thread, then shown.
     fn load_file_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(kind) = image_kind(&self.path).filter(|_| self.shows_picture()) {
+            self.load_image(kind, true, window, cx);
+            return;
+        }
         self.body = Body::Loading;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -362,6 +469,229 @@ impl FileView {
             });
         })
         .detach();
+    }
+
+    /// An image file read and decoded here, off the UI thread, then shown.
+    fn load_image(
+        &mut self,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.release_picture(cx);
+        self.picture_poll = None;
+        self.picture_notice = false;
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (stamp, read) = cx
+                .background_executor()
+                .spawn(async move {
+                    let stamp = stamp_of(&path);
+                    let read = match read_image(&path, kind, asked) {
+                        // An SVG that can't be rendered opens as its source.
+                        Err(notice) if falls_back_to_source(kind, &notice) => {
+                            read_text(&path, asked).map(|(text, size)| {
+                                Shown::Text(text, size, stamp, source_banner_key(&notice))
+                            })
+                        }
+                        read => read.map(|(image, size)| Shown::Image(image, size)),
+                    };
+                    (stamp, read)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let focused = this.focus.contains_focused(window, cx);
+                match read {
+                    Ok(Shown::Image(image, size)) => {
+                        this.show_image(image, size);
+                        this.follow_picture(stamp, kind, asked, window, cx);
+                    }
+                    Ok(Shown::Text(text, size, stamp, why)) => {
+                        if !this.fell_back_to_source(why, cx) {
+                            this.show_text(text, size, stamp, asked, window, cx);
+                        }
+                    }
+                    Err(notice) => this.show_notice(notice, cx),
+                }
+                this.refocus(focused, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the pane shows its file as a picture: every image but an SVG
+    /// in source mode.
+    fn shows_picture(&self) -> bool {
+        self.svg
+            .as_ref()
+            .is_none_or(|svg| svg.mode == SvgMode::Preview)
+    }
+
+    /// Which way an SVG pane shows its file; `None` for any other file.
+    fn svg_mode(&self) -> Option<SvgMode> {
+        self.svg.as_ref().map(|svg| svg.mode)
+    }
+
+    /// The editor whose buffer is the file's: the one shown, or an SVG's
+    /// parked while its picture shows. Its edits still save and follow the
+    /// file there.
+    fn code(&self) -> Option<Entity<EditorState>> {
+        match &self.body {
+            Body::Code(editor) => Some(editor.clone()),
+            _ => self.svg.as_ref().and_then(|svg| svg.editor.clone()),
+        }
+    }
+
+    /// An SVG that couldn't render opens as its source, `why` (a text key)
+    /// said in a banner above it: the pane says so, and its parked editor,
+    /// edits included, returns; `false` without one.
+    fn fell_back_to_source(&mut self, why: Option<&'static str>, cx: &mut Context<Self>) -> bool {
+        if let Some(svg) = self.svg.as_mut() {
+            svg.mode = SvgMode::Source;
+            svg.refused = why;
+        }
+        self.picture_poll = None;
+        self.picture_notice = false;
+        if let Some(editor) = self.svg.as_ref().and_then(|svg| svg.editor.clone()) {
+            self.body = Body::Code(editor);
+            self.refresh_dirty(cx);
+            return true;
+        }
+        false
+    }
+
+    /// Switch an SVG pane between its picture and its source; new SVG panes
+    /// open in the mode picked last.
+    fn set_svg_mode(&mut self, mode: SvgMode, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(svg) = self.svg.as_mut() else {
+            return;
+        };
+        LAST_SVG_MODE.store(mode.index() as u8, Ordering::Relaxed);
+        if svg.mode == mode {
+            return;
+        }
+        svg.mode = mode;
+        match mode {
+            SvgMode::Source => {
+                self.release_picture(cx);
+                if !self.fell_back_to_source(None, cx) {
+                    self.read_source(window, cx);
+                }
+                if let Some(editor) = self.code() {
+                    editor.update(cx, |editor, cx| editor.focus(window, cx));
+                }
+            }
+            SvgMode::Preview => {
+                if let Body::Code(editor) = &self.body {
+                    svg.editor = Some(editor.clone());
+                }
+                self.load_image(ImageKind::Svg, false, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The file as text in the editor, as [`Self::open`] reads it.
+    fn read_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stamp = stamp_of(&self.path);
+        match read_text(&self.path, false) {
+            Ok((text, size)) => self.show_text(text, size, stamp, false, window, cx),
+            Err(notice) => self.show_notice(notice, cx),
+        }
+    }
+
+    /// Show `image`, the file's `size` bytes, in place of content.
+    fn show_image(&mut self, image: Arc<Image>, size: u64) {
+        self.meta.size = Some(size);
+        self.body = Body::Image(image);
+    }
+
+    /// Follow writes to the picture's file while the pane shows it: as a
+    /// pane's text does ([`Self::watch`]), a cheap stat off the UI thread
+    /// every so often while the window is in front, and a read only when the
+    /// file's `stamp` changed. A file that is gone or no longer a picture
+    /// shows its notice in its place.
+    fn follow_picture(
+        &mut self,
+        stamp: Option<Stamp>,
+        kind: ImageKind,
+        asked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picture_stamp = stamp;
+        let path = self.path.clone();
+        self.picture_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let Ok(shown) = this.update_in(cx, |this, window, _| {
+                    (window.is_window_active() && this.follows_picture())
+                        .then_some(this.picture_stamp)
+                }) else {
+                    break;
+                };
+                let Some(shown) = shown else {
+                    continue;
+                };
+                let job_path = path.clone();
+                let (stamp, read) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let stamp = stamp_of(&job_path);
+                        let read = (stamp != shown).then(|| read_image(&job_path, kind, asked));
+                        (stamp, read)
+                    })
+                    .await;
+                let Some(read) = read else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| this.picture_changed(stamp, read, cx));
+            }
+        }));
+    }
+
+    /// Show what a reread of the picture's file, stamped `stamp` now, found:
+    /// the new picture in the old one's place, or the reason there is none.
+    fn picture_changed(
+        &mut self,
+        stamp: Option<Stamp>,
+        read: Result<(Arc<Image>, u64), Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        self.picture_stamp = stamp;
+        self.release_picture(cx);
+        match read {
+            Ok((image, size)) => {
+                self.picture_notice = false;
+                self.show_image(image, size)
+            }
+            Err(notice) => {
+                self.picture_notice = true;
+                self.show_notice(notice, cx)
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the pane follows its file for a picture: one is shown, or a
+    /// notice stands in for one. A notice for anything else isn't followed.
+    fn follows_picture(&self) -> bool {
+        self.picture_notice || matches!(self.body, Body::Image(_))
+    }
+
+    /// Forget the picture shown, and have GPUI drop its decoded bitmap: it
+    /// keeps one until told, for as long as the app runs.
+    fn release_picture(&mut self, cx: &mut App) {
+        if let Body::Image(image) = std::mem::replace(&mut self.body, Body::Loading) {
+            image.remove_asset(cx);
+        }
+    }
+
+    /// GPUI drops a pane's decoded bitmap when the pane goes away.
+    fn drop_picture_with_the_pane(cx: &mut Context<Self>) {
+        cx.on_release(|this, cx| this.release_picture(cx)).detach();
     }
 
     /// Content replaced the notice while the pane had focus: give it to
@@ -596,8 +926,12 @@ impl FileView {
             body: Body::Loading,
             edit: None,
             markdown: None,
+            svg: None,
             focus: cx.focus_handle(),
             header_width: Rc::default(),
+            picture_poll: None,
+            picture_stamp: None,
+            picture_notice: false,
             diff_mode: DiffMode::Unified,
             diff_wrap: None,
             remote: None,
@@ -649,6 +983,17 @@ impl FileView {
             self.load_file_anyway(window, cx);
         }
         cx.notify();
+    }
+
+    /// What the header names the content as; a picture isn't plain text.
+    fn kind(&self) -> Kind {
+        match &self.body {
+            Body::Image(_) => Kind::Image,
+            _ => match self.meta.language.filter(|_| !self.meta.plain) {
+                Some(name) => Kind::Language(name),
+                None => Kind::Plain,
+            },
+        }
     }
 
     /// The tab title: the file name, marked for diffs and unsaved edits.
@@ -794,7 +1139,7 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.code(), self.edit.as_mut()) else {
             return;
         };
         // A save started meanwhile: its own stamp wins.
@@ -815,7 +1160,7 @@ impl FileView {
                     Outside::Same => {}
                     Outside::Adopt => edit.saved = buffer.clone(),
                     Outside::Reload => {
-                        replace_buffer(editor, text, window, cx);
+                        replace_buffer(&editor, text, window, cx);
                         edit.saved = editor.read(cx).text().clone();
                     }
                     Outside::Conflict => edit.banner = Some(Banner::Conflict(text)),
@@ -918,7 +1263,7 @@ impl FileView {
 
     /// Recompute the dirty flag and line count from the buffer.
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.code(), self.edit.as_mut()) else {
             return;
         };
         let buffer = editor.read(cx).text();
@@ -929,7 +1274,7 @@ impl FileView {
 
     /// Write the buffer to disk off the UI thread.
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
-        let (Body::Code(editor), Some(edit)) = (&self.body, self.edit.as_mut()) else {
+        let (Some(editor), Some(edit)) = (self.code(), self.edit.as_mut()) else {
             return;
         };
         if edit.saving || !edit.dirty {
@@ -1016,7 +1361,25 @@ impl FileView {
         if let Some(edit) = self.edit.as_mut() {
             edit.banner = None;
         }
+        if let Some(svg) = self.svg.as_mut() {
+            svg.refused = None;
+        }
         cx.notify();
+    }
+
+    /// The notice above the buffer: the buffer's own, or why an SVG shows
+    /// as its source.
+    fn banner(&self) -> Option<Banner> {
+        self.edit
+            .as_ref()
+            .and_then(|edit| edit.banner.clone())
+            .or_else(|| {
+                self.svg
+                    .as_ref()?
+                    .refused
+                    .filter(|_| self.svg_mode() == Some(SvgMode::Source))
+                    .map(Banner::Picture)
+            })
     }
 
     /// Re-render the preview once typing pauses; nothing while it is hidden.
@@ -1243,11 +1606,13 @@ impl FileView {
         let saving = edit.is_some_and(|e| e.saving);
         let just_saved = edit.is_some_and(|e| e.just_saved) && !dirty;
         let mode = self.markdown.as_ref().map(|m| m.mode);
+        let svg_mode = self.svg_mode();
         let diff_mode = matches!(self.body, Body::Diff(_)).then_some(self.diff_mode);
-        let toggle_labels: &[&str] = match (mode, diff_mode) {
-            (Some(_), _) => &MdMode::LABELS,
-            (None, Some(_)) => &DIFF_LABELS,
-            (None, None) => &[],
+        let toggle_labels: &[&str] = match (mode, svg_mode, diff_mode) {
+            (Some(_), _, _) => &MdMode::LABELS,
+            (None, Some(_), _) => &SvgMode::LABELS,
+            (None, None, Some(_)) => &DIFF_LABELS,
+            (None, None, None) => &[],
         };
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
@@ -1267,14 +1632,15 @@ impl FileView {
             .sum::<f32>()
             + 14.;
         let full_mode = has_mode && !stacked && budget.take((full_mode_width - 28.).max(0.));
-        // The chip: the language's own name, else the app's text for plain
-        // text (no language claims the file, or it is over the color limit).
+        // The chip: an image, else the language's own name, else the app's
+        // text for plain text (no language claims the file, or it is over
+        // the color limit).
         let plain_text = language::text(cx, "files.viewer.plain_text");
-        let language_chip = self
-            .meta
-            .language
-            .filter(|_| !self.meta.plain)
-            .map(str::to_string);
+        let language_chip = match self.kind() {
+            Kind::Image => Some(language::text(cx, "files.viewer.image")),
+            Kind::Language(name) => Some(name.to_string()),
+            Kind::Plain => None,
+        };
         let plain_chip = language_chip.is_none();
         let chip_label = language_chip.unwrap_or_else(|| plain_text.clone());
         let colors_off = format!(
@@ -1459,6 +1825,21 @@ impl FileView {
                     },
                 ))
             })
+            .when_some(svg_mode, |d, current| {
+                let view = cx.entity().downgrade();
+                d.child(ui::adaptive_segmented(
+                    "file-view-svg-mode",
+                    language::text(cx, "files.viewer.view_mode"),
+                    &SvgMode::LABELS,
+                    Some(current.index()),
+                    !full_mode,
+                    move |ix, window, cx| {
+                        if let Some(&mode) = SvgMode::ALL.get(*ix) {
+                            let _ = view.update(cx, |this, cx| this.set_svg_mode(mode, window, cx));
+                        }
+                    },
+                ))
+            })
             .when_some(diff_mode, |d, current| {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
@@ -1576,10 +1957,10 @@ impl FileView {
             })
     }
 
-    /// The outside-write or save-error notice above the buffer, tinted, with
-    /// its answers.
+    /// The outside-write, save-error or picture notice above the buffer,
+    /// tinted, with its answers.
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let banner = self.edit.as_ref()?.banner.as_ref()?;
+        let banner = self.banner()?;
         let action = |id: &'static str, label: String, tooltip: String| {
             ActionButton::new(id)
                 .secondary()
@@ -1588,7 +1969,7 @@ impl FileView {
                 .tooltip(tooltip)
         };
         let (tint, icon, title, detail, actions): (_, _, _, String, Vec<ActionButton>) =
-            match banner {
+            match &banner {
                 Banner::Conflict(_) => (
                     ui::warning(),
                     IconName::TriangleAlert,
@@ -1639,6 +2020,20 @@ impl FileView {
                     IconName::CircleAlert,
                     language::text(cx, "files.viewer.banner.save_failed"),
                     err.to_string(),
+                    vec![
+                        action(
+                            "file-view-dismiss",
+                            language::text(cx, "files.viewer.banner.dismiss"),
+                            language::text(cx, "files.viewer.banner.dismiss_why"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx))),
+                    ],
+                ),
+                Banner::Picture(why) => (
+                    ui::warning(),
+                    IconName::TriangleAlert,
+                    language::text(cx, "files.viewer.notice.image_refused"),
+                    language::text(cx, why),
                     vec![
                         action(
                             "file-view-dismiss",
@@ -1741,6 +2136,22 @@ impl Render for FileView {
                     _ => code().into_any_element(),
                 }
             }
+            Body::Image(image) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    // The id keeps GPUI's animation state across frames, so an
+                    // animated GIF or WebP plays past its first frame.
+                    img(image.clone())
+                        .id("file-view-picture")
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element(),
             Body::Diff(state) => Diff::new(state)
                 .header_visible(false)
                 .hover_highlight(DiffHoverHighlight::Line)
@@ -1812,6 +2223,22 @@ impl Render for FileView {
             })
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
+}
+
+/// What the header's chip names a file's content as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Image,
+    Language(&'static str),
+    /// No language claims the file, or it is over the color limit.
+    Plain,
+}
+
+/// Another machine's file once read there: its text (last: why its picture
+/// couldn't be shown, when it opened as text instead), or its picture.
+enum Shown {
+    Text(String, u64, Option<Stamp>, Option<&'static str>),
+    Image(Arc<Image>, u64),
 }
 
 /// Why a file or diff shows a notice instead of content.
@@ -1894,6 +2321,12 @@ impl Notice {
 /// The file as text with its size, or the reason it cannot be previewed;
 /// `asked` reads it past its soft size limit.
 fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
+    text_of(read_bytes(path, asked)?)
+}
+
+/// The file's bytes, or the reason they cannot be read: a folder, not a
+/// regular file, unreadable, or (unless `asked`) over its soft size limit.
+fn read_bytes(path: &Path, asked: bool) -> Result<Vec<u8>, Notice> {
     let unreadable = |e: std::io::Error| {
         Notice::new(
             IconName::CircleAlert,
@@ -1919,7 +2352,7 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
     fits(meta.len(), preview::FILE, asked)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes).map_err(unreadable)?;
-    text_of(bytes)
+    Ok(bytes)
 }
 
 /// The file opened for reading, waiting for no writer: a named pipe's
@@ -1958,20 +2391,63 @@ fn fits(len: u64, limits: Limits, asked: bool) -> Result<(), Notice> {
 /// A file's bytes as text with their size, or the notice for a binary one.
 fn text_of(bytes: Vec<u8>) -> Result<(String, u64), Notice> {
     let size = bytes.len() as u64;
-    let binary = || Notice {
-        size: Some(size),
-        ..Notice::new(
-            IconName::File,
-            "files.viewer.notice.binary",
-            Detail::Key("files.viewer.notice.binary_why"),
-        )
-    };
     if looks_binary(&bytes) {
-        return Err(binary());
+        return Err(binary_notice(size));
     }
     String::from_utf8(bytes)
         .map(|t| (t, size))
-        .map_err(|_| binary())
+        .map_err(|_| binary_notice(size))
+}
+
+/// The image file `path`, of its name's `kind`, as GPUI shows it with its
+/// size, or the reason it can't be: those of [`read_text`], then the binary
+/// notice for bytes that are no image. SVG is taken as it is, by its name
+/// alone; a format GPUI takes is kept; BMP, TIFF and ICO become PNG, as an
+/// attachment's BMP and TIFF do.
+fn read_image(path: &Path, kind: ImageKind, asked: bool) -> Result<(Arc<Image>, u64), Notice> {
+    let bytes = read_bytes(path, asked)?;
+    let size = bytes.len() as u64;
+    let image = picture::decode(bytes, kind).map_err(|reason| refused(reason, size))?;
+    Ok((image, size))
+}
+
+/// Why an image file's `size` bytes aren't shown, each by its own reason:
+/// no image or one that doesn't decode; an SVG that would read files here;
+/// one too large to decode under the allocation cap.
+fn refused(reason: Refused, size: u64) -> Notice {
+    let why = match reason {
+        Refused::NotAnImage => "files.viewer.notice.image_corrupt_why",
+        Refused::ReadsFiles => "files.viewer.notice.image_refused_why",
+        Refused::TooLarge => "files.viewer.notice.image_too_large_why",
+    };
+    Notice {
+        size: Some(size),
+        ..Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.image_refused",
+            Detail::Key(why),
+        )
+    }
+}
+
+/// Whether an image file that can't be shown opens as its source instead:
+/// an SVG that doesn't render. Its text is the file itself, as it opened
+/// before pictures. Any other failure keeps its notice: a raster's refusal,
+/// and a file that can't be read or is over a size limit ("Load anyway"
+/// reads the picture, as for any image).
+fn falls_back_to_source(kind: ImageKind, notice: &Notice) -> bool {
+    kind == ImageKind::Svg
+        && !notice.load_anyway
+        && notice.title == "files.viewer.notice.image_refused"
+}
+
+/// The text key saying why an SVG that opens as its source has no picture:
+/// [`falls_back_to_source`]'s reason, for the banner above it.
+fn source_banner_key(notice: &Notice) -> Option<&'static str> {
+    falls_back_to_source(ImageKind::Svg, notice).then_some(match &notice.detail {
+        Detail::Key(key) => *key,
+        _ => return None,
+    })
 }
 
 /// `path` relative to `root`, with `/` (all of it outside `root`): on
@@ -1991,6 +2467,31 @@ fn relative_text(root: &Folder, path: &Path) -> String {
 /// [`read_text`] gives it. It reads at most [`FS_READ_LIMIT`]: past that
 /// nothing loads (no Load anyway). Nothing is read from this computer.
 fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, Stamp), Notice> {
+    let file = fetch_there(root, path, asked)?;
+    let stamp = stamp_of_there(&file);
+    let (text, size) = text_of(file.data)?;
+    Ok((text, size, stamp))
+}
+
+/// The image file `path`, of its name's `kind`, on another machine: read
+/// there as [`read_there`] reads, shown as here ([`image_of`]).
+fn read_image_there(
+    root: &Folder,
+    path: &Path,
+    kind: ImageKind,
+    asked: bool,
+) -> Result<(Arc<Image>, u64, Stamp), Notice> {
+    let file = fetch_there(root, path, asked)?;
+    let stamp = stamp_of_there(&file);
+    let image = picture::decode(file.data, kind).map_err(|reason| refused(reason, file.len))?;
+    Ok((image, file.len, stamp))
+}
+
+/// Another machine's file `path` read there through `root`'s machine, or
+/// the reason it can't be, as [`read_text`] gives it. It reads at most
+/// [`FS_READ_LIMIT`]: past that nothing loads (no Load anyway). Nothing is
+/// read from this computer.
+fn fetch_there(root: &Folder, path: &Path, asked: bool) -> Result<FsFile, Notice> {
     let unreadable = |why: String| {
         Notice::new(
             IconName::CircleAlert,
@@ -2008,9 +2509,7 @@ fn read_there(root: &Folder, path: &Path, asked: bool) -> Result<(String, u64, S
     let limit = if asked { limits.hard } else { limits.soft };
     let file = machine.read(path, limit).map_err(unreadable)?;
     fits(file.len, limits, asked)?;
-    let stamp = stamp_of_there(&file);
-    let (text, size) = text_of(file.data)?;
-    Ok((text, size, stamp))
+    Ok(file)
 }
 
 /// Another machine's file `path`'s stamp there; `None` when it can't be read.
@@ -2048,6 +2547,18 @@ fn image_there(embedded: &EmbeddedImages, uri: &SharedUri) -> ImageSource {
     match local_target(Path::new(""), uri) {
         Some(_) => ImageSource::Image(Arc::new(Image::from_bytes(ImageFormat::Png, Vec::new()))),
         None => uri.clone().into(),
+    }
+}
+
+/// The notice for `size` bytes that are no text and no image this shows.
+fn binary_notice(size: u64) -> Notice {
+    Notice {
+        size: Some(size),
+        ..Notice::new(
+            IconName::File,
+            "files.viewer.notice.binary",
+            Detail::Key("files.viewer.notice.binary_why"),
+        )
     }
 }
 
@@ -2614,14 +3125,20 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
-        EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        EmbeddedImages, ImageKind, Notice, Outside, Refused, Rope, SvgMode, atomic_write,
+        data_image, falls_back_to_source, has_scheme, is_markdown, local_target, looks_binary,
+        offline_image, outside_write, parse_patch, percent_decode, read_image, read_text, refused,
+        rope_lines, save_rope, scroll_share, source_banner_key, status_key, untracked_patch,
     };
+
+    /// The SVG mode last picked is one value for the whole process: tests
+    /// that open an SVG, or change it, take turns.
+    static SVG_MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2827,6 +3344,123 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(outside_write("v1", &saved, &edited), Outside::Same);
         assert_eq!(outside_write("v1", &saved, &clean), Outside::Adopt);
         assert_eq!(outside_write("v1 + mine", &saved, &edited), Outside::Adopt);
+    }
+
+    /// PR #1987, S5: an SVG that can't be rendered opens as its source
+    /// instead of its notice; any other refusal keeps its notice.
+    #[test]
+    fn an_svg_opens_as_its_source_only_when_it_cant_render() {
+        let refused_notice = |reason| refused(reason, 10);
+        for reason in [Refused::ReadsFiles, Refused::TooLarge, Refused::NotAnImage] {
+            assert!(
+                falls_back_to_source(ImageKind::Svg, &refused_notice(reason)),
+                "{reason:?}"
+            );
+        }
+        for kind in [ImageKind::Raster, ImageKind::Ico] {
+            assert!(!falls_back_to_source(
+                kind,
+                &refused_notice(Refused::NotAnImage)
+            ));
+        }
+        // Not a rendering failure: unreadable, or over a size limit.
+        let unreadable = Notice::new(
+            gpui_kit::assets::IconName::CircleAlert,
+            "files.viewer.notice.unreadable",
+            super::Detail::Text("gone".into()),
+        );
+        assert!(!falls_back_to_source(ImageKind::Svg, &unreadable));
+        use gentle_core::preview::{FILE, Fit};
+        for fit in [Fit::Ask, Fit::Refuse] {
+            let large = Notice::too_large(
+                "files.viewer.notice.too_large_preview",
+                "a",
+                "b",
+                10,
+                FILE,
+                fit,
+            );
+            assert!(!falls_back_to_source(ImageKind::Svg, &large), "{fit:?}");
+        }
+    }
+
+    /// PR #1987, S7: a picture that can't be shown names its own reason —
+    /// not an image, one that would read files here, one too large to
+    /// decode — never the generic binary-file notice.
+    #[test]
+    fn each_picture_refusal_names_its_reason() {
+        let shown = |reason| {
+            let notice = refused(reason, 10);
+            (
+                notice.title,
+                notice.detail.clone(),
+                notice.load_anyway,
+                notice.size,
+            )
+        };
+        assert_eq!(
+            shown(Refused::NotAnImage),
+            (
+                "files.viewer.notice.image_refused",
+                super::Detail::Key("files.viewer.notice.image_corrupt_why"),
+                false,
+                Some(10),
+            )
+        );
+        assert_eq!(
+            shown(Refused::ReadsFiles),
+            (
+                "files.viewer.notice.image_refused",
+                super::Detail::Key("files.viewer.notice.image_refused_why"),
+                false,
+                Some(10),
+            )
+        );
+        assert_eq!(
+            shown(Refused::TooLarge),
+            (
+                "files.viewer.notice.image_refused",
+                super::Detail::Key("files.viewer.notice.image_too_large_why"),
+                false,
+                Some(10),
+            )
+        );
+        // A file that can't be read keeps the read error, as any file does.
+        let dir = temp_dir("image-unreadable");
+        let missing = read_image(&dir.join("gone.png"), ImageKind::Raster, false).unwrap_err();
+        assert_eq!(missing.title, "files.viewer.notice.unreadable");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PR #1987, S7: an SVG that falls back to its source says why above it.
+    #[test]
+    fn an_svg_refusal_selects_the_source_and_its_banner_reason() {
+        for (reason, key) in [
+            (Refused::NotAnImage, "files.viewer.notice.image_corrupt_why"),
+            (Refused::ReadsFiles, "files.viewer.notice.image_refused_why"),
+            (Refused::TooLarge, "files.viewer.notice.image_too_large_why"),
+        ] {
+            let notice = refused(reason, 10);
+            assert_eq!(source_banner_key(&notice), Some(key), "{reason:?}");
+        }
+        assert_eq!(
+            source_banner_key(&super::binary_notice(10)),
+            None,
+            "a text file's binary notice is no picture refusal"
+        );
+    }
+
+    /// PR #1987, S5: the SVG mode last picked is the one new SVG panes open
+    /// in, the picture until one is picked.
+    #[test]
+    fn the_svg_mode_last_picked_opens_new_panes() {
+        let _turn = SVG_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(SvgMode::last(), SvgMode::Preview);
+        super::LAST_SVG_MODE.store(SvgMode::Source.index() as u8, Ordering::Relaxed);
+        assert_eq!(SvgMode::last(), SvgMode::Source);
+        super::LAST_SVG_MODE.store(SvgMode::Preview.index() as u8, Ordering::Relaxed);
     }
 
     #[test]
@@ -3042,6 +3676,412 @@ Binary files a/logo.png and b/logo.png differ
             });
         }
         let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A file pane's image once loaded; its format, or `None` for other content.
+    fn image(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<gpui_kit::ImageFormat> {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.body {
+            super::Body::Image(image) => Some(image.format),
+            _ => None,
+        })
+    }
+
+    /// A 2×2 picture in `format`, as the `image` crate writes it.
+    fn picture(format: image::ImageFormat) -> Vec<u8> {
+        use std::io::Cursor;
+
+        let pixel = image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 160, 220, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixel)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// An image file selected here shows its picture, each format GPUI takes
+    /// as it is and BMP and TIFF as the PNG they become; a file named as an
+    /// image that doesn't decode one shows the binary notice, and a text
+    /// file with an image's extension among its letters is still text.
+    #[gpui::test]
+    fn image_files_show_their_picture(cx: &mut gpui_kit::TestAppContext) {
+        use base64::Engine as _;
+        use gpui_kit::ImageFormat;
+
+        let _turn = SVG_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-file");
+        let shown = [
+            ("logo.png", image::ImageFormat::Png, ImageFormat::Png),
+            ("PHOTO.JPG", image::ImageFormat::Jpeg, ImageFormat::Jpeg),
+            ("a.gif", image::ImageFormat::Gif, ImageFormat::Gif),
+            ("a.webp", image::ImageFormat::WebP, ImageFormat::Webp),
+            ("a.bmp", image::ImageFormat::Bmp, ImageFormat::Png),
+            ("a.tiff", image::ImageFormat::Tiff, ImageFormat::Png),
+        ];
+        for (name, written, format) in shown {
+            let path = dir.join(name);
+            fs::write(&path, picture(written)).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+            assert_eq!(image(&view, cx), Some(format), "{name}");
+            assert_eq!(
+                view.read_with(cx, |view, _| view.kind()),
+                super::Kind::Image
+            );
+        }
+        // Chosen by extension: SVG has no magic number, and ICO isn't one
+        // GPUI takes, so it shows as the PNG it becomes.
+        let svg = dir.join("logo.svg");
+        fs::write(
+            &svg,
+            b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'/>",
+        )
+        .unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(svg, window, cx));
+        assert_eq!(image(&view, cx), Some(ImageFormat::Svg));
+        // An SVG's reference to a file on this computer is never followed: the
+        // picture isn't shown and the file opens as its source (PR #1987,
+        // S5). A fragment, inline data or a web address reads nothing here
+        // and still shows.
+        let nested = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/svg+xml;base64,{}'/></svg>",
+            super::BASE64.encode(
+                b"<svg xmlns='http://www.w3.org/2000/svg'><image href='/etc/hosts'/></svg>"
+            )
+        );
+        let refused = [
+            (
+                "file.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><image href='/dev/zero'/></svg>",
+            ),
+            (
+                "xlink.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'><image xlink:href='logo.png'/></svg>",
+            ),
+            ("relative.svg", &nested),
+        ];
+        for (name, svg) in refused {
+            let path = dir.join(name);
+            fs::write(&path, svg).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+            assert_eq!(image(&view, cx), None, "{name}");
+            assert_eq!(text(&view, cx).as_deref(), Some(svg), "{name}: its source");
+            view.read_with(cx, |view, _| {
+                assert!(view.edit.is_some(), "{name}: editable");
+                assert_eq!(view.svg_mode(), Some(super::SvgMode::Source), "{name}");
+                // The reason is the banner above the source, not the pane's notice.
+                assert!(matches!(view.banner(), Some(super::Banner::Picture(_))));
+                assert!(view.refused().is_none(), "{name}: it shows the file");
+            });
+        }
+        let shown_svg = [
+            (
+                "fragment.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><use href='#a'/><g id='a'/></svg>",
+            ),
+            (
+                "data.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><image href='data:image/png;base64,AAAA'/></svg>",
+            ),
+            (
+                "link.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg'><a href='https://example.com/'><text>x</text></a></svg>",
+            ),
+        ];
+        for (name, svg) in shown_svg {
+            let path = dir.join(name);
+            fs::write(&path, svg).unwrap();
+            let (view, cx) =
+                cx.add_window_view(|window, cx| super::FileView::open(path, window, cx));
+            assert_eq!(image(&view, cx), Some(ImageFormat::Svg), "{name}");
+        }
+        let icon = dir.join("favicon.ico");
+        fs::write(&icon, picture(image::ImageFormat::Ico)).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(icon, window, cx));
+        assert_eq!(image(&view, cx), Some(ImageFormat::Png));
+        let broken = dir.join("broken.png");
+        fs::write(&broken, b"not a picture at all").unwrap();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| super::FileView::open(broken.clone(), window, cx));
+        assert_eq!(image(&view, cx), None);
+        view.read_with(cx, |view, cx| match &view.body {
+            super::Body::Notice { title, detail, .. } => {
+                assert_eq!(
+                    title.to_string(),
+                    crate::shared::language::text(cx, "files.viewer.notice.image_refused")
+                );
+                assert_eq!(
+                    detail.to_string(),
+                    crate::shared::language::text(cx, "files.viewer.notice.image_corrupt_why"),
+                    "its own reason, not the binary notice"
+                );
+            }
+            _ => panic!("a file named as an image that isn't one is a notice"),
+        });
+        let text = dir.join("image.png.md");
+        fs::write(&text, "# image.png\n").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(text, window, cx));
+        assert_eq!(image(&view, cx), None);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.kind()),
+            super::Kind::Language("Markdown")
+        );
+        let plain = dir.join("LICENSE");
+        fs::write(&plain, "Do as you like.\n").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| super::FileView::open(plain, window, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.kind()),
+            super::Kind::Plain
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// PR #1987, S5: an SVG pane switches between its picture and its
+    /// source, which opens in the editor and saves; the mode last picked is
+    /// the one a new SVG pane opens in; and edits made in the source are
+    /// still there after a round trip through the picture.
+    #[gpui::test]
+    fn an_svg_switches_between_its_picture_and_its_source(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::ImageFormat;
+
+        let _turn = SVG_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        super::LAST_SVG_MODE.store(SvgMode::Preview.index() as u8, Ordering::Relaxed);
+        let dir = temp_dir("svg-mode");
+        let path = dir.join("logo.svg");
+        let source = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'/>";
+        fs::write(&path, source).unwrap();
+        let (view, window) =
+            cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+        assert_eq!(image(&view, window), Some(ImageFormat::Svg));
+        assert_eq!(
+            view.read_with(window, |view, _| view.svg_mode()),
+            Some(SvgMode::Preview)
+        );
+
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_mode(SvgMode::Source, window, cx)
+            })
+        });
+        assert_eq!(image(&view, window), None);
+        assert_eq!(text(&view, window).as_deref(), Some(source));
+        // Its picture is dropped with the switch, as with the pane.
+        assert!(view.read_with(window, |view, _| !view.follows_picture()
+            && view.picture_poll.is_none()));
+        // An edit saves from the source.
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let editor = view.code().expect("the editor");
+                super::replace_buffer(&editor, format!("{source} <!-- mine -->"), window, cx);
+                view.refresh_dirty(cx);
+                assert!(view.has_unsaved());
+                view.save(&super::Save, window, cx);
+            })
+        });
+        window.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{source} <!-- mine -->")
+        );
+
+        // A write outside while the picture shows reaches the parked source.
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_mode(SvgMode::Preview, window, cx)
+            })
+        });
+        assert_eq!(image(&view, window), Some(ImageFormat::Svg));
+        fs::write(&path, "<svg id='theirs'/>").unwrap();
+        let outside = ("<svg id='theirs'/>".to_string(), 20_u64);
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.on_disk_change(super::stamp_of(&path), Some(Ok(outside)), window, cx)
+            })
+        });
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_mode(SvgMode::Source, window, cx)
+            })
+        });
+        assert_eq!(text(&view, window).as_deref(), Some("<svg id='theirs'/>"));
+
+        // Unsaved edits survive the round trip through the picture.
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let editor = view.code().expect("the editor");
+                super::replace_buffer(&editor, "<svg id='mine'/>".into(), window, cx);
+                view.refresh_dirty(cx);
+                view.set_svg_mode(SvgMode::Preview, window, cx);
+            })
+        });
+        assert_eq!(image(&view, window), Some(ImageFormat::Svg));
+        assert!(view.read_with(window, |view, _| view.has_unsaved()));
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_mode(SvgMode::Source, window, cx)
+            })
+        });
+        assert_eq!(text(&view, window).as_deref(), Some("<svg id='mine'/>"));
+        view.read_with(window, |view, _| {
+            assert!(view.has_unsaved());
+            assert!(!view.follows_picture());
+        });
+        // The mode last picked opens the next SVG pane.
+        let other = dir.join("other.svg");
+        fs::write(&other, source).unwrap();
+        let (second, cx_second) =
+            cx.add_window_view(|window, cx| super::FileView::open(other, window, cx));
+        assert_eq!(text(&second, cx_second).as_deref(), Some(source));
+        super::LAST_SVG_MODE.store(SvgMode::Preview.index() as u8, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The picture a file pane shows, once loaded; `None` for other content.
+    fn shown_picture(
+        view: &gpui_kit::Entity<super::FileView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<std::sync::Arc<gpui_kit::Image>> {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.body {
+            super::Body::Image(image) => Some(image.clone()),
+            _ => None,
+        })
+    }
+
+    /// GPUI keeps a picture's decoded bitmap until told to drop it. A file
+    /// pane drops its picture when the pane goes away.
+    #[gpui::test]
+    fn a_panes_picture_is_dropped_when_the_pane_goes_away(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::ImageSource;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-release");
+        fs::write(dir.join("a.png"), picture(image::ImageFormat::Png)).unwrap();
+        let (view, window) =
+            cx.add_window_view(|window, cx| super::FileView::open(dir.join("a.png"), window, cx));
+        let shown = shown_picture(&view, window).expect("a picture");
+        let source = ImageSource::Image(shown);
+        assert!(
+            window.update(|_, cx| source.is_asset_cached(cx)),
+            "GPUI holds it while shown"
+        );
+        window.update(|window, _| window.remove_window());
+        drop(view);
+        // Removing the window and releasing the view are each deferred
+        // until effects are flushed.
+        for _ in 0..2 {
+            cx.update(|_| ());
+            cx.run_until_parked();
+        }
+        assert!(
+            !cx.update(|cx| source.is_asset_cached(cx)),
+            "dropped with the pane"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A local picture follows writes to its file, as a pane's text does: the
+    /// pane shows the picture the file holds now.
+    #[gpui::test]
+    fn a_local_picture_follows_writes_to_its_file(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("image-follow");
+        let path = dir.join("a.png");
+        fs::write(&path, picture(image::ImageFormat::Png)).unwrap();
+        let (view, window) =
+            cx.add_window_view(|window, cx| super::FileView::open(path.clone(), window, cx));
+        let first = shown_picture(&view, window).expect("a picture");
+        fs::write(&path, picture(image::ImageFormat::Gif)).unwrap();
+        // What the poll finds once the file changed, given to the pane as the
+        // poll gives it.
+        let stamp = super::stamp_of(&path);
+        let read = super::read_image(&path, super::ImageKind::Raster, false);
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(stamp != view.picture_stamp, "written since shown");
+                view.picture_changed(stamp, read, cx);
+                assert!(stamp == view.picture_stamp, "shown as it is now");
+            })
+        });
+        let second = shown_picture(&view, window).expect("a picture still");
+        assert_eq!(second.format, gpui_kit::ImageFormat::Gif);
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &second),
+            "the pane shows the new picture"
+        );
+        // A write caught half-done shows the notice in the picture's place.
+        // The pane keeps following the file, and the finished write brings
+        // the picture back.
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let half = super::read_image(&path, super::ImageKind::Raster, false);
+        assert!(half.is_err(), "not a picture yet");
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.picture_changed(super::stamp_of(&path), half, cx);
+                assert!(matches!(view.body, super::Body::Notice { .. }));
+                assert!(view.follows_picture(), "the file is still followed");
+            })
+        });
+        fs::write(&path, picture(image::ImageFormat::Jpeg)).unwrap();
+        let done = super::read_image(&path, super::ImageKind::Raster, false);
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.picture_changed(super::stamp_of(&path), done, cx);
+                assert!(view.follows_picture());
+            })
+        });
+        assert_eq!(
+            shown_picture(&view, window)
+                .expect("the picture is back")
+                .format,
+            gpui_kit::ImageFormat::Jpeg
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another machine's image file (a remote tab's Files) shows its picture
+    /// from the bytes read there, as here: nothing of it is read from this
+    /// computer, whose disk has no such path.
+    #[gpui::test]
+    fn another_machines_image_shows_its_picture(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::git::{self, Folder};
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let here = temp_dir("machine-image");
+        fs::write(here.join("logo.png"), picture(image::ImageFormat::Png)).unwrap();
+        fs::write(here.join("icon.ico"), picture(image::ImageFormat::Ico)).unwrap();
+        let there = PathBuf::from(format!(
+            "/gs-viewer-image-nowhere-{}/app",
+            std::process::id()
+        ));
+        assert!(!there.exists());
+        let (machine, _heard) = git::tests::machine_at(&there, &here);
+        let root = Folder::on(machine, &there);
+        for (name, format) in [
+            ("logo.png", gpui_kit::ImageFormat::Png),
+            ("icon.ico", gpui_kit::ImageFormat::Png),
+        ] {
+            let (root, path) = (root.clone(), root.join(name));
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                super::FileView::machine_file(root, path, window, cx)
+            });
+            assert_eq!(image(&view, cx), Some(format), "{name}");
+        }
+        let _ = fs::remove_dir_all(&here);
     }
 
     /// A pane's notice once loaded: its title and detail.

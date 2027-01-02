@@ -6,6 +6,7 @@ mod changes;
 mod listing;
 mod mermaid;
 mod ops;
+mod picture;
 mod refs;
 mod tree;
 mod viewer;
@@ -129,11 +130,43 @@ pub(crate) fn file_icon(name: &str) -> (IconName, Hsla) {
             (IconName::Settings2, ui::muted())
         }
         (_, "md" | "mdx" | "txt" | "rst") => (IconName::FileText, ui::muted()),
-        (_, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp") => {
-            (IconName::Image, ui::accent_icon())
-        }
+        (_, ext) if ImageKind::of_extension(ext).is_some() => (IconName::Image, ui::accent_icon()),
         _ => (IconName::File, ui::muted()),
     }
+}
+
+/// How the viewer shows an image file, by its extension. The tree's icon
+/// and the viewer's decoding agree on which extensions are images.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ImageKind {
+    /// PNG, JPEG, GIF or WebP as GPUI decodes them; BMP and TIFF, which it
+    /// re-encodes to PNG first.
+    Raster,
+    /// Vector, shown rendered rather than as its XML source.
+    Svg,
+    /// An icon's container of sizes, re-encoded to PNG first.
+    Ico,
+}
+
+impl ImageKind {
+    /// The kind for a lower-cased `extension`; `None` for any other file.
+    fn of_extension(extension: &str) -> Option<Self> {
+        match extension {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" => Some(Self::Raster),
+            "svg" => Some(Self::Svg),
+            "ico" => Some(Self::Ico),
+            _ => None,
+        }
+    }
+}
+
+/// The kind of image `path` names, or `None` for a file that is not one.
+pub(crate) fn image_kind(path: &Path) -> Option<ImageKind> {
+    path.file_name()?
+        .to_string_lossy()
+        .to_lowercase()
+        .rsplit_once('.')
+        .and_then(|(_, extension)| ImageKind::of_extension(extension))
 }
 
 /// `(highlighter token, the language's own name)` for a path. The token goes
@@ -206,7 +239,8 @@ fn status_color(status: char) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_language, human_size};
+    use super::{ImageKind, content_language, file_icon, human_size, image_kind};
+    use gpui_kit::assets::IconName;
     use std::path::Path;
 
     /// `.dart` is Dart (#671), and its neighbors keep their language.
@@ -241,5 +275,31 @@ mod tests {
         assert_eq!(human_size(12), "12 B");
         assert_eq!(human_size(2048), "2.0 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn image_kinds_come_from_the_extension_case_insensitively() {
+        for name in [
+            "a.png",
+            "PHOTO.JPG",
+            "pic.jpeg",
+            "a.gif",
+            "a.webp",
+            "a.bmp",
+            "a.tif",
+            "a.tiff",
+        ] {
+            assert_eq!(
+                image_kind(Path::new(name)),
+                Some(ImageKind::Raster),
+                "{name}"
+            );
+        }
+        assert_eq!(image_kind(Path::new("logo.svg")), Some(ImageKind::Svg));
+        assert_eq!(image_kind(Path::new("favicon.ico")), Some(ImageKind::Ico));
+        assert_eq!(image_kind(Path::new("notes.txt")), None);
+        assert_eq!(image_kind(Path::new("image.png.md")), None);
+        assert_eq!(image_kind(Path::new("noext")), None);
+        assert_eq!(file_icon("diagram.tiff").0, IconName::Image);
     }
 }
