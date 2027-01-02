@@ -106,6 +106,16 @@ pub enum Role {
 /// record (`instance.json`).
 pub const AGENT_ENV: &str = "GENTLE_SHELL_GPUI_INSTANCE";
 
+/// Set to this app's record too, for its agents, its terminals and its
+/// server, only to tell whose a process is once its parent ended
+/// (`features/resource_meter`). Not [`AGENT_ENV`], which would make what the
+/// user types in a terminal an agent's ([`run_by_agent`]).
+pub const STARTED_BY_ENV: &str = "GENTLE_SHELL_GPUI_STARTED_BY";
+
+/// Set in each terminal to a mark of its own: which of them started a
+/// process, for the same.
+pub const TERMINAL_ENV: &str = "GENTLE_SHELL_GPUI_TERMINAL";
+
 /// Whether an agent this app started runs this command.
 pub fn run_by_agent() -> bool {
     std::env::var_os(AGENT_ENV).is_some_and(|record| !record.is_empty())

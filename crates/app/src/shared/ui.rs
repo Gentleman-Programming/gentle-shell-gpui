@@ -683,6 +683,39 @@ pub fn apply_theme(cx: &mut App) {
     }
 }
 
+// ── The main window ────────────────────────────────────────────────────────
+
+/// The windows that show one piece of the main one (the meter's detail).
+#[derive(Default)]
+struct SideWindows(std::collections::HashSet<gpui_kit::WindowId>);
+
+impl gpui_kit::Global for SideWindows {}
+
+/// `window` shows a piece of the main one from now on (`false`: it's gone).
+pub fn set_side_window(window: gpui_kit::WindowId, side: bool, cx: &mut App) {
+    let windows = &mut cx.default_global::<SideWindows>().0;
+    if side {
+        windows.insert(window);
+    } else {
+        windows.remove(&window);
+    }
+}
+
+pub fn is_side_window(window: gpui_kit::WindowId, cx: &App) -> bool {
+    cx.try_global::<SideWindows>()
+        .is_some_and(|side| side.0.contains(&window))
+}
+
+/// The window that has the workspace: what isn't an answer to a key or a
+/// click goes there, not to the one that happens to be in front.
+pub fn main_window(cx: &App) -> Option<gpui_kit::AnyWindowHandle> {
+    let main = |window: &gpui_kit::AnyWindowHandle| !is_side_window(window.window_id(), cx);
+    let open = cx.windows();
+    // The system still names a window that has just closed as the one in front.
+    let front = cx.active_window().filter(|window| open.contains(window));
+    front.filter(main).or_else(|| open.into_iter().find(main))
+}
+
 // ── Building blocks ────────────────────────────────────────────────────────
 
 /// The standard card: tool calls, rail sections, settings groups.
@@ -1162,7 +1195,19 @@ pub fn island(cx: &App) -> Div {
 /// not blend into what it covers. Use it with `.tooltip(|window, cx|
 /// ui::tooltip(text).build(window, cx))`.
 pub fn tooltip(text: impl Into<SharedString>) -> Tooltip {
-    Tooltip::new(text.into())
+    off_the_ui(Tooltip::new(text.into()))
+}
+
+/// A [`tooltip`] of what `content` gives each time it is drawn: what it
+/// reads may change while it is open, where a text stays as it was.
+pub fn live_tooltip<E: IntoElement>(
+    content: impl Fn(&mut Window, &mut App) -> E + 'static,
+) -> Tooltip {
+    off_the_ui(Tooltip::element(content))
+}
+
+fn off_the_ui(tooltip: Tooltip) -> Tooltip {
+    tooltip
         .border_color(border_strong().opacity(0.8))
         .shadow(vec![BoxShadow {
             color: backdrop().opacity(0.3),

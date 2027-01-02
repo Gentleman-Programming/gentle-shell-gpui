@@ -12,7 +12,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
 | [Build, test and preview](#build-test-and-preview) | Gentle Design, the in-app browser, devices, Maestro and architecture docs. |
-| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music and the water reminder. |
+| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, CPU and memory usage, music and the water reminder. |
 | [Known gaps](#known-gaps) | What is missing or not tested yet. |
 
 <p align="center">
@@ -875,6 +875,21 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 **Decorations** (Configuration › Appearance › Theme, for a theme with a backdrop): Hide drops the theme's sky, picture, scene and picture effects and keeps its colors; the scene stops, so it costs nothing. Show brings the same backdrop back. The choice applies to every theme and is kept across restarts (`themeDecorations` in `settings.json`).
 
 **Your own background** (Configuration › Appearance › Themes › Background): Image or Video picks a file (PNG, JPEG, GIF, WebP; MP4, MOV, M4V, and WebM where the system decodes it), or drop one on the Themes page; Theme goes back to the theme's own. It shows behind any theme, with **Animate the picture** (its waterfalls, leaves, sky and lamps are found in the image itself and move, under a slow camera; nothing to draw or mark), **Fit** (Cover, Contain, Center, Tile), a **Position** anchor, **Dim**, **Parallax** (the background drifts a little against the pointer for depth; 0 is off) and **Keep the theme's scene on top** (rain over your video, say). A video plays silently in a loop at the chosen **Speed**, follows the same rules as scenes (it rests behind other apps, after two minutes without input, with reduced motion or while saving power) and, with **Pause on battery**, holds its frame on battery. Videos are decoded by the system: AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux (with the codec's plugin installed, e.g. `gstreamer1.0-libav` for H.264). Saved as `customBackground` in `settings.json`. Themes can carry a video too (`video`, `fit`, `position`, `parallax`; see the GUIDE).
+
+</details>
+
+---
+
+### CPU and memory usage — What Gentle Shell takes of your computer
+
+Two figures in the title bar, for the whole of Gentle Shell on this computer: the app, its server, your agents with their subagents and everything they run, and your terminals. Off until you turn it on in Configuration › Appearance › Workspace › **CPU and memory usage** or from the palette; each figure can be off by itself. A figure turns orange over half of the computer and red over three quarters; the tooltip says both in words, as they change, and, on Windows and Linux, that shared memory counts in each process. A press opens the detail: a line of the last minutes (five at most), and who takes what, the heaviest in memory first; a press on a conversation or a terminal goes to its tab. **Open in a window** keeps the detail beside your work, and **Remove from the bar** turns it off.
+
+<details>
+<summary><kbd>More</kbd> <strong>What is counted, and when</strong></summary>
+
+<br>
+
+CPU is a share of all the cores together (0 to 100%). Memory is what Activity Monitor calls Memory on macOS, and the resident memory on Windows and Linux, where what several processes share counts in each of them; 1 GB is 1024 MB. Each process counts once, for the nearest conversation or terminal it runs under, whichever agent runs it. What a script or a command leaves running after it ends counts too, and so does an app first opened from an agent or a terminal (an editor, with `code .`), until it closes: for the conversation or terminal it was seen under or that its environment names, and in a row of its own, **Left running**, when nobody can tell which (a `!command` that ended between two readings, a terminal already closed). Not counted: agents on another machine or inside WSL, a VM or a container, what was left running with an environment of its own or by a script that ended between two readings and only runs programs that can't tell who started them (Git Bash's own on Windows, the system's on macOS), and on macOS the pages of the in-app browser, which the system runs in processes of its own, and what runs as another user (`sudo`). With a server from before the detail its agents share one row. It measures every 5 seconds with only the figures in sight and every 2 with the detail open; while it is off, the window is too narrow to show it, or nobody sees it (its window minimized or, on macOS, covered whole, and the detail's own window too if it is open), nothing is measured. Where there is little room the figures give way first and the icons stay; then they go too, before the tabs or any button lose their place. Saved in the app's `settings.json` (`resourceMeter`).
 
 </details>
 

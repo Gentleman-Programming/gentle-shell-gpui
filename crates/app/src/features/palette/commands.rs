@@ -411,6 +411,21 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             ),
             PaletteAction::ToggleSidebar,
         ),
+        if crate::features::resource_meter::setting(cx).show {
+            row(
+                IconName::Cpu,
+                t("palette.commands.meter_hide"),
+                t("palette.commands.meter_hide_why"),
+                PaletteAction::ShowResourceMeter(false),
+            )
+        } else {
+            row(
+                IconName::Cpu,
+                t("palette.commands.meter_show"),
+                t("palette.commands.meter_show_why"),
+                PaletteAction::ShowResourceMeter(true),
+            )
+        },
         row(
             IconName::MessageSquare,
             t("palette.commands.focus_composer"),

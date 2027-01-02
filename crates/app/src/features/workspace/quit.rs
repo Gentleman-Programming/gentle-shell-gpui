@@ -88,6 +88,11 @@ impl Workspace {
         } else {
             ("workspace.quit.ok_continuing", ButtonVariant::Primary)
         };
+        // Asked from the meter's own window: the question is in this one.
+        let front = cx.active_window();
+        if front.is_some_and(|front| ui::is_side_window(front.window_id(), cx)) {
+            window.activate_window();
+        }
         let asking = cx.try_global::<Asking>().is_some_and(|asking| asking.0);
         // A question closed by something other than its buttons left the
         // flag set: no dialog up means it isn't asking any more.

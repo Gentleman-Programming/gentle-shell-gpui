@@ -29,6 +29,10 @@ pub(super) enum Choice {
 /// while a screen is open is the screen's, whichever part of it handles it.
 pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
+        // The meter's own window has no panes: its keys aren't this one's.
+        if crate::shared::ui::is_side_window(window.window_handle().window_id(), cx) {
+            return;
+        }
         let _ = weak.update(cx, |this, cx| {
             this.escape_over_screen(&event.keystroke, cx);
             this.leader_key(&event.keystroke, window, cx)

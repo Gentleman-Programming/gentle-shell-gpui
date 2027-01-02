@@ -63,6 +63,7 @@ mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
+mod measured;
 mod menu;
 #[cfg(test)]
 mod other_agents_tests;
@@ -74,6 +75,8 @@ mod picked_session_tests;
 mod quit;
 pub(crate) mod remote_close;
 mod render;
+#[cfg(test)]
+mod resource_meter;
 mod responsive;
 mod right_sidebar;
 mod shell_watch;

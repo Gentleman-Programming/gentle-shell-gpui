@@ -1834,6 +1834,10 @@ impl State {
                 // Its extras say it.
                 question: None,
                 agent: s.agent,
+                // One that stopped was reaped: its pid is free again.
+                pid: (s.process.as_ref())
+                    .filter(|_| s.ended.is_none())
+                    .map(|process| process.pid()),
             })
             .collect();
         let mut message = wire::sessions(&list);
@@ -7428,6 +7432,36 @@ mod tests {
         assert!(!follows());
         drop(client);
         task.join().unwrap();
+        let _ = std::fs::remove_dir_all(server.dir());
+    }
+
+    /// The list says which process each agent is, for the app on this
+    /// computer to measure it by; one asleep or stopped has none.
+    #[cfg(unix)]
+    #[test]
+    fn the_list_says_each_awake_agents_process() {
+        let server = test_server("agent-pids", None);
+        work_fixture(&server);
+        let (process, _incoming) = PiProcess::spawn(&LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec cat".into()],
+            cwd: "/".into(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        })
+        .unwrap();
+        let listed = |change: &dyn Fn(&mut Session)| {
+            let mut state = server.state.lock().unwrap();
+            change(state.session("work").unwrap());
+            state.sessions()["sessions"][0].get("pid").cloned()
+        };
+        assert_eq!(listed(&|_| ()), None, "asleep");
+        let awake = listed(&|session| session.process = Some(process.clone()));
+        assert_eq!(awake, Some(json!(process.pid())));
+        let stopped = listed(&|session| session.ended = Some("it crashed".into()));
+        assert_eq!(stopped, None, "its pid may be another program's by now");
+        process.shutdown(Duration::ZERO);
         let _ = std::fs::remove_dir_all(server.dir());
     }
 

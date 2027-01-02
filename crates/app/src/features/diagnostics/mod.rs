@@ -10,6 +10,7 @@
 //! machine; `--diagnostics-report [FILE]` ranks a recording.
 
 pub mod crash;
+pub mod processes;
 pub mod report;
 
 use std::cell::{Cell, RefCell};
@@ -22,11 +23,11 @@ use gentle_core::diagnostics::{
     self as model, AppSample, Header, HeaderLine, LoginPath, Sample, Startup, TabSample,
 };
 use gpui_kit::{App, Global, Task, WeakEntity};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::features::session::SessionView;
 use crate::shared::diagnostics::{enabled, set_enabled};
 use crate::shared::language;
+use processes::ProcessTable;
 
 /// Prints the ranking of a recording (the newest without a path) and exits.
 pub const REPORT_FLAG: &str = "--diagnostics-report";
@@ -307,11 +308,11 @@ fn rate_tab(
 }
 
 struct Recorder {
-    system: System,
+    processes: ProcessTable,
     file: std::fs::File,
     path: PathBuf,
     written: u64,
-    pid: Pid,
+    pid: u32,
 }
 
 impl Recorder {
@@ -330,25 +331,22 @@ impl Recorder {
             .create(true)
             .append(true)
             .open(&path)?;
-        let pid = sysinfo::get_current_pid().map_err(std::io::Error::other)?;
-        let mut system = System::new();
-        system.refresh_memory();
         let mut recorder = Self {
-            system,
+            processes: ProcessTable::new(),
             file,
             path,
             written: 0,
-            pid,
+            pid: std::process::id(),
         };
         // CPU use is measured between two refreshes: this is the first.
-        recorder.refresh();
+        recorder.processes.refresh();
         let header = HeaderLine {
             header: Header {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
                 cores: std::thread::available_parallelism().map_or(0, |n| n.get()),
-                memory_mb: model::mb(recorder.system.total_memory()),
+                memory_mb: model::mb(processes::total_memory()),
                 interval_ms: INTERVAL.as_millis() as u64,
             },
         };
@@ -356,36 +354,16 @@ impl Recorder {
         Ok(recorder)
     }
 
-    fn refresh(&mut self) {
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            ProcessRefreshKind::new().with_cpu().with_memory(),
-        );
-    }
-
     /// Measure the processes and append one sample; false once the
     /// recording is full or can't be written.
     fn record(&mut self, mut app: AppSample, tabs: Vec<(TabSample, Option<u32>)>) -> bool {
-        self.refresh();
-        let table: Vec<model::Process> = self
-            .system
-            .processes()
-            .values()
-            // Linux lists threads as tasks; they are counted in their process.
-            .filter(|p| p.thread_kind().is_none())
-            .map(|p| model::Process {
-                pid: p.pid().as_u32(),
-                parent: p.parent().map(Pid::as_u32),
-                name: p.name().to_string_lossy().into_owned(),
-                cpu: p.cpu_usage(),
-                rss: p.memory(),
-            })
-            .collect();
-        if let Some(own) = self.system.process(self.pid) {
-            app.cpu = (own.cpu_usage() * 10.).round() / 10.;
-            app.rss_mb = model::mb(own.memory());
+        self.processes.refresh();
+        let table = self.processes.list();
+        if let Some(own) = table.iter().find(|process| process.pid == self.pid) {
+            app.cpu = (own.cpu * 10.).round() / 10.;
+            app.rss_mb = model::mb(own.rss);
         }
-        let mut trees = model::trees(&table, self.pid.as_u32());
+        let mut trees = model::trees(&table, self.pid);
         let tabs = tabs
             .into_iter()
             .map(|(mut tab, pid)| {
@@ -457,5 +435,29 @@ pub fn print_report(file: Option<PathBuf>) -> i32 {
             eprintln!("gentle-shell-gpui: {}: {error}", file.display());
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recording says which computer it is from and, of each sample, what
+    /// this process holds.
+    #[test]
+    fn a_recording_has_the_computer_and_this_process() {
+        let dir = crate::TestDir::new();
+        let mut recorder = Recorder::open(&dir.0).unwrap();
+        assert!(recorder.record(AppSample::default(), Vec::new()));
+        let text = std::fs::read_to_string(&recorder.path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let more = |value: &serde_json::Value, than: f64| value.as_f64().unwrap() > than;
+        assert!(more(&lines[0]["header"]["cores"], 0.), "{text}");
+        assert!(more(&lines[0]["header"]["memory_mb"], 1024.), "{text}");
+        assert!(more(&lines[1]["app"]["rss_mb"], 1.), "{text}");
     }
 }

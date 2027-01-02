@@ -97,6 +97,17 @@ pub(crate) fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
     ]
 }
 
+/// Run `quit` once `main` is closed: the meter's own window shows something of
+/// it, so it neither keeps the app running nor ends it.
+fn quit_with(main: AnyWindowHandle, quit: impl Fn(&mut App) + 'static, cx: &mut App) {
+    cx.on_window_closed(move |cx, closed| {
+        if closed == main.window_id() {
+            quit(cx);
+        }
+    })
+    .detach();
+}
+
 /// Sticky pane mode bindings: active while the workspace root carries the
 /// `pane_mode` context flag.
 fn pane_mode_bindings() -> Vec<KeyBinding> {
@@ -119,7 +130,7 @@ fn pane_mode_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Runs the app until its last window closes. `requests` carries later
+/// Runs the app until its main window closes. `requests` carries later
 /// launches' folders and prompts to this window.
 pub fn run(
     folder: Option<PathBuf>,
@@ -151,6 +162,7 @@ pub fn run(
         crate::platform::icons::set_dock_icon();
         app_update::init(cx);
         crate::features::hydration::init(cx);
+        crate::features::resource_meter::init(cx);
         crate::features::remote::init(cx);
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
@@ -179,13 +191,6 @@ pub fn run(
         // fixes them, so it runs again whenever the language changes.
         cx.observe_global::<language::InterfaceLanguage>(set_menus)
             .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
             window_min_size: Some(size(px(720.), px(480.))),
@@ -252,6 +257,7 @@ pub fn run(
             // arrives while the window is busy dispatching it: ask after.
             let quitting = workspace.clone();
             cx.update(|cx| {
+                quit_with(handle, |cx| cx.quit(), cx);
                 // The last run crashed: offer to report it.
                 crate::features::diagnostics::report::offer(handle, cx);
                 cx.on_action(move |_: &Quit, cx| {
@@ -851,6 +857,32 @@ mod tests {
                 assert_eq!(row.keys.iter().map(|k| k.keys.as_str()).collect::<Vec<_>>(), [keys]);
             }
         });
+    }
+
+    /// The app quits with its main window, whatever other windows are open,
+    /// and goes on when one of those closes.
+    #[gpui::test]
+    fn the_app_quits_with_its_main_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let open = || {
+            let opening = cx.update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                    gpui_kit::AppContext::new(cx, |_| gpui_kit::Empty)
+                })
+            });
+            cx.foreground_executor().block_test(opening).unwrap().0
+        };
+        let (main, one, two) = (open(), open(), open());
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = quits.clone();
+        cx.update(|cx| super::quit_with(main, move |_| count.set(count.get() + 1), cx));
+        for (window, expected) in [(one, 0), (main, 1), (two, 1)] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(quits.get(), expected);
+        }
     }
 
     fn count(cx: &mut TestAppContext) -> usize {
