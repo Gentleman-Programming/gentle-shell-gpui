@@ -15,7 +15,7 @@ use image::RgbImage;
 use serde_json::{Value, json};
 
 use super::elements::{self, Place};
-use super::{NO_ELEMENTS, native, numbers, waiting};
+use super::{Birth, NO_ELEMENTS, native, numbers, started_by, waiting};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -91,7 +91,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             with_elements(json!({ "window": w.id }), &w).map(ok)
         }
         Op::Quit { pid } => {
-            if !launched.pids.contains(&pid) {
+            if !launched.has(pid) {
                 return Err(error(
                     "not_allowed",
                     "gentle-screen only quits apps it launched",
@@ -101,7 +101,7 @@ fn answer(op: Op) -> Result<Value, Value> {
                 numbers::forget(&dir, |_, of| may_drive(of, &[pid], native::parent));
             }
             stop(pid);
-            launched.pids.retain(|p| *p != pid);
+            launched.grants.retain(|grant| grant.pid != pid);
             launched.save();
             Ok(ok(json!({ "quit": pid })))
         }
@@ -619,7 +619,7 @@ fn launch(
         .as_deref()
         .and_then(|dir| waiting::Waiting::start(dir, child.id()).ok());
     let pid = child.id();
-    launched.pids.push(pid);
+    launched.add(pid);
     launched.save();
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
@@ -639,7 +639,8 @@ fn launch(
         let found = new.find(|w| {
             // Another launch's app opened it: this one's only when its
             // command ended, handing off to that app, and the other launch
-            // has its own.
+            // has its own. The parent as the OS names it, even one that ended:
+            // this only keeps windows out.
             if let Some(other) = other_launch(w.pid, pid, &others, native::parent)
                 && !(matches(w, app, None)
                     && matches!(child.try_wait(), Ok(Some(_)))
@@ -658,8 +659,8 @@ fn launch(
                 let _ = waiting.answer(w.id);
             }
             // Even a child of the process started, which may end before it.
-            if !launched.pids.contains(&w.pid) {
-                launched.pids.push(w.pid);
+            if !launched.has(w.pid) {
+                launched.add(w.pid);
                 launched.save();
             }
             if let Some(answer) = opened(launched, pid, w) {
@@ -743,10 +744,25 @@ fn stop(pid: u32) {
     native::close(pid);
 }
 
+/// One process input may reach. Not by its pid alone: once it ends, the OS
+/// gives that pid to another process, which may be the user's.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Grant {
+    pid: u32,
+    born: Birth,
+}
+
+impl Grant {
+    /// Whether its pid is still that process's.
+    fn holds(&self) -> bool {
+        native::birth(self.pid).as_ref() == Some(&self.born)
+    }
+}
+
 /// The processes `launch` started (`<data dir>/screen/launched.json`),
 /// the only ones input may reach.
 struct Launched {
-    pids: Vec<u32>,
+    grants: Vec<Grant>,
 }
 
 impl Launched {
@@ -758,15 +774,17 @@ impl Launched {
         )
     }
 
-    /// The list, without processes that ended.
     fn load() -> Self {
-        let pids: Vec<u32> = Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Self {
-            pids: pids.into_iter().filter(|p| native::alive(*p)).collect(),
-        }
+        let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok());
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    /// The list, without processes that ended. One of bare pids, as older
+    /// versions wrote it, can't tell whose they are now: it allows nothing.
+    fn parse(text: &str) -> Self {
+        let mut grants: Vec<Grant> = serde_json::from_str(text).unwrap_or_default();
+        grants.retain(|grant| native::alive(grant.pid) && grant.holds());
+        Self { grants }
     }
 
     fn save(&self) {
@@ -774,10 +792,119 @@ impl Launched {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
+        let _ = std::fs::write(
+            path,
+            serde_json::to_string(&self.grants).unwrap_or_default(),
+        );
+    }
+
+    /// Let input reach the process that has `pid` now, unless the OS doesn't
+    /// tell which one it is.
+    fn add(&mut self, pid: u32) {
+        self.grants.retain(|grant| grant.pid != pid);
+        if let Some(born) = native::birth(pid) {
+            self.grants.push(Grant { pid, born });
+        }
+    }
+
+    /// Whether `pid` itself is on the list, not a process it started.
+    fn has(&self, pid: u32) -> bool {
+        self.grants.iter().any(|g| g.pid == pid && g.holds())
     }
 
     fn allows(&self, pid: u32) -> bool {
-        may_drive(pid, &self.pids, native::parent)
+        // Checked each time: a wait or a plan can outlast a process.
+        let held = self.grants.iter().filter(|grant| grant.holds());
+        let pids: Vec<u32> = held.map(|grant| grant.pid).collect();
+        may_drive(pid, &pids, |pid| {
+            native::parent(pid).filter(|parent| started_by(pid, *parent))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command};
+
+    use super::*;
+
+    /// A process that ends with the test.
+    struct Running(Child);
+
+    impl Running {
+        fn start() -> Self {
+            let mut command = if cfg!(windows) {
+                let mut ping = Command::new("ping");
+                ping.args(["-n", "30", "127.0.0.1"]);
+                ping
+            } else {
+                let mut sleep = Command::new("sleep");
+                sleep.arg("30");
+                sleep
+            };
+            Self(command.stdout(Stdio::null()).spawn().unwrap())
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn list(grants: Vec<Grant>) -> String {
+        serde_json::to_string(&grants).unwrap()
+    }
+
+    #[test]
+    fn a_launched_process_and_its_children_stay_allowed_between_commands() {
+        let child = Running::start();
+        let mut launched = Launched::parse("");
+        launched.add(std::process::id());
+        let read = Launched::parse(&list(launched.grants));
+        assert!(read.has(std::process::id()) && read.allows(std::process::id()));
+        assert!(!read.has(child.pid()) && read.allows(child.pid()));
+    }
+
+    #[test]
+    fn a_process_with_the_pid_of_one_that_ended_is_not_allowed() {
+        let user = Running::start();
+        let pid = user.pid();
+        let mut born = native::birth(pid).unwrap();
+        // The launched one had this pid before.
+        born.at -= 1;
+        let old = || Grant {
+            pid,
+            born: born.clone(),
+        };
+        assert!(Launched::parse(&list(vec![old()])).grants.is_empty());
+        // Nor when it ended while a command runs, with the list already read.
+        let mut launched = Launched {
+            grants: vec![old()],
+        };
+        assert!(!launched.has(pid) && !launched.allows(pid));
+        // Launching the one that has it now does allow it.
+        launched.add(pid);
+        assert!(launched.has(pid) && launched.allows(pid));
+        assert_eq!(launched.grants.len(), 1);
+    }
+
+    #[test]
+    fn a_list_of_bare_pids_allows_nothing() {
+        let pid = std::process::id();
+        let read = Launched::parse(&format!("[{pid}]"));
+        assert!(read.grants.is_empty() && !read.has(pid) && !read.allows(pid));
+    }
+
+    #[test]
+    fn a_process_the_os_tells_nothing_about_is_not_added() {
+        let mut launched = Launched::parse("");
+        launched.add(u32::MAX);
+        assert!(launched.grants.is_empty());
     }
 }

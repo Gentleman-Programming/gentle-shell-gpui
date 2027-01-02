@@ -120,6 +120,36 @@ struct ShortBsdInfo {
 }
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
 
+/// `proc_pidinfo`'s `PROC_PIDTBSDINFO` answer (`struct proc_bsdinfo`,
+/// `<sys/proc_info.h>`): the one with the time the process started.
+#[repr(C)]
+#[derive(Default)]
+struct BsdInfo {
+    flags: u32,
+    status: u32,
+    xstatus: u32,
+    pid: u32,
+    ppid: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+    comm: [u8; 16],
+    name: [u8; 32],
+    nfiles: u32,
+    pgid: u32,
+    pjobc: u32,
+    tdev: u32,
+    tpgid: u32,
+    nice: i32,
+    start_sec: u64,
+    start_usec: u64,
+}
+const PROC_PIDTBSDINFO: i32 = 3;
+
 /// On-screen app windows (layer 0), frontmost first, as the window server
 /// orders them.
 pub fn windows() -> Result<Vec<Window>, String> {
@@ -286,6 +316,20 @@ pub fn parent(pid: u32) -> Option<u32> {
     let read =
         unsafe { proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
     (read == size).then_some(info.ppid)
+}
+
+/// When `pid` started, in microseconds. The kernel tells it only for this
+/// user's processes, which are the ones `launch` can start.
+pub fn birth(pid: u32) -> Option<super::Birth> {
+    let pid = i32::try_from(pid).ok()?;
+    let mut info = BsdInfo::default();
+    let size = size_of::<BsdInfo>() as i32;
+    // SAFETY: the buffer is a `proc_bsdinfo` of exactly `size` bytes.
+    let read = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then(|| super::Birth {
+        boot: String::new(),
+        at: info.start_sec * 1_000_000 + info.start_usec,
+    })
 }
 
 pub fn alive(pid: u32) -> bool {

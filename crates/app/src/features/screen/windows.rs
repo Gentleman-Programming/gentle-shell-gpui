@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::screen::{Button, Chord, Key, Window};
 use image::RgbImage;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -21,8 +21,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -302,6 +302,22 @@ pub fn parent(pid: u32) -> Option<u32> {
         .find_map(|(p, parent)| (p == pid).then_some(parent))
 }
 
+/// When `pid` was created. An ended process still answers while someone
+/// holds a handle to it, as `launch` does with the one it started.
+pub fn birth(pid: u32) -> Option<super::Birth> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut created = FILETIME::default();
+    let (mut exited, mut kernel, mut user) = Default::default();
+    let read =
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    Some(super::Birth {
+        boot: String::new(),
+        at: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+    })
+}
+
 /// Every process and its parent, from one Toolhelp snapshot.
 fn processes() -> Vec<(u32, u32)> {
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
@@ -330,7 +346,7 @@ pub fn close(pid: u32) {
     let mut at = 0;
     while let Some(&p) = tree.get(at) {
         for (child, _) in all.iter().filter(|(c, parent)| *parent == p && *c != p) {
-            if !tree.contains(child) {
+            if !tree.contains(child) && super::started_by(*child, p) {
                 tree.push(*child);
             }
         }

@@ -11,7 +11,8 @@
 //!   (`cli` scales a window's to its size, so its pixels are click points,
 //!   and writes the JPEG).
 //! - `parent(pid)`: a process's parent, for `may_drive`, from the OS (no
-//!   process spawned); `alive(pid)`.
+//!   process spawned); `alive(pid)`; `birth(pid)`: when it was created, which
+//!   tells it from a later process with the same pid.
 //! - `input_ready()`: Ok, or why input can't be sent (a permission).
 //! - `focus(&Window, point)`: its app in front and, for input at a point,
 //!   no other app's window over that point (`gentle_core::screen::in_front`),
@@ -118,7 +119,53 @@ fn owner(_: u64) -> Result<Option<u32>, String> {
 const NO_ELEMENTS: &str =
     "elements are only read on macOS for now; nothing was sent. Use screenshots and x, y here";
 
+/// When a process was created: with its pid, which one it is, since the OS
+/// gives the pid of one that ended to another. Later ones compare greater.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Birth {
+    /// The boot `at` counts from, where it isn't a date (Linux).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    boot: String,
+    at: u64,
+}
+
+/// Whether `child`, which names `parent` as its parent, was started by the
+/// process that has that pid now. Windows keeps naming a parent that ended,
+/// and a parent created after its child is another process with its pid.
+fn started_by(child: u32, parent: u32) -> bool {
+    born_first(native::birth(parent), native::birth(child))
+}
+
+/// A parent can't be younger than its child; started in the same tick
+/// (Linux counts in hundredths of a second) it may be. Unknown is no.
+fn born_first(parent: Option<Birth>, child: Option<Birth>) -> bool {
+    match (parent, child) {
+        (Some(parent), Some(child)) => parent <= child,
+        _ => false,
+    }
+}
+
 /// Whether process `pid` is still running on this machine.
 pub(crate) fn process_alive(pid: u32) -> bool {
     native::alive(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Birth, born_first};
+
+    #[test]
+    fn a_parent_is_never_younger_than_its_child() {
+        let birth = |at| {
+            Some(Birth {
+                boot: "boot".into(),
+                at,
+            })
+        };
+        assert!(born_first(birth(40), birth(41)));
+        assert!(born_first(birth(40), birth(40)));
+        assert!(!born_first(birth(41), birth(40)));
+        assert!(!born_first(None, birth(40)));
+        assert!(!born_first(birth(40), None));
+    }
 }
