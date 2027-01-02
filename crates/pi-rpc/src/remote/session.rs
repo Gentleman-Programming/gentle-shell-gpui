@@ -77,8 +77,10 @@ pub struct RemoteSession {
 struct Link {
     /// Set while attached through a live connection.
     connection: Option<Arc<Connection>>,
-    /// Left asleep on this connection instead of attached
-    /// ([`RemoteSession::hold`]): its server is told when the tab goes.
+    /// The connection on which the server was told this tab is on its session
+    /// ([`RemoteSession::hold`]): the idle sweep leaves it awake while that
+    /// connection is up. Cleared when the connection goes or the tab stops
+    /// following.
     held: Option<Arc<Connection>>,
     /// Whether the tab still follows the session: the host has not
     /// detached it, nor has the tab.
@@ -109,7 +111,6 @@ impl Link {
         self.stale = false;
         self.history_paging = false;
         self.pending.clear();
-        self.held = None;
         self.connection.take()
     }
 }
@@ -156,10 +157,10 @@ impl RemoteSession {
         self.attach_locked(&mut link, connection);
     }
 
-    /// Tell the server at the other end of `connection` that this tab is on
-    /// its session, which sleeps and is not attached: attaching would wake
-    /// it. Once per connection, and only to a server that takes it
-    /// ([`wire::supports_hold`]).
+    /// Tell the server at the other end of `connection` that a tab of this
+    /// client is on its session, awake or asleep: its idle sweep leaves the
+    /// session awake while this client is connected. Once per connection, and
+    /// only to a server that takes it ([`wire::supports_hold`]).
     pub fn hold(&self, connection: Arc<Connection>) {
         let mut link = self.state.lock().unwrap();
         let told = link.held.as_ref();
@@ -176,6 +177,16 @@ impl RemoteSession {
         let switching_connections = previous
             .as_ref()
             .is_some_and(|old| !Arc::ptr_eq(old, &connection));
+        // Told on a connection that is gone: the new one has to be told
+        // again, as the guard in [`RemoteSession::hold`] compares connections.
+        if switching_connections
+            && link
+                .held
+                .as_ref()
+                .is_some_and(|held| previous.as_ref().is_some_and(|old| Arc::ptr_eq(held, old)))
+        {
+            link.held = None;
+        }
         if previous.is_some() {
             self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
         }
@@ -194,6 +205,8 @@ impl RemoteSession {
     /// the tab hears it is reconnecting.
     pub fn lost(&self) {
         let mut link = self.state.lock().unwrap();
+        // Its hold went with the connection.
+        link.held = None;
         link.disconnect();
         if link.following {
             self.emit(&mut link, Incoming::Event(json!({"type": RECONNECTING})));
@@ -355,6 +368,11 @@ impl RemoteSession {
             return;
         }
         link.following = false;
+        // A hold outlives an attachment on the server (its agent stopped, or
+        // it refused this one): the tab tells it the tab is gone, or the
+        // session would stay awake for a hold nobody releases.
+        self.notify_detach(link);
+        link.held = None;
         link.disconnect();
         // Every producer holds the link lock. Only these terminal items
         // use the slots reserved beyond the backlog: at most `MAX_LINES`
@@ -388,7 +406,6 @@ impl RemoteSession {
         }
         if self.incoming.try_send(item).is_err() {
             // The tab stopped reading: the host stops sending for it.
-            self.notify_detach(link);
             self.end_locked(link, "This tab stopped reading its session.".into());
         }
     }
@@ -404,21 +421,34 @@ impl RemoteSession {
     /// nobody reads any more stops following.
     fn resync(&self, link: &mut Link) {
         let Some(queued) = self.queued.upgrade() else {
-            self.notify_detach(link);
             self.end_locked(link, "This tab stopped reading its session.".into());
             return;
         };
         while let Ok(item) = queued.try_recv() {
             link.dropped |= is_dropped_warning(&item);
         }
-        if let Some(connection) = link.disconnect()
-            && connection.send(&wire::detach(&self.session)).is_ok()
-            && connection.send(&wire::paged_attach(&self.session)).is_ok()
-        {
-            link.connection = Some(connection);
-            link.stale = true;
-            return;
+        if let Some(connection) = link.disconnect() {
+            // Its `detach` releases any hold the server had for this tab: one
+            // that was held takes it again, as the tab stays on the session.
+            let was_held = link
+                .held
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &connection));
+            if connection.send(&wire::detach(&self.session)).is_ok()
+                && connection.send(&wire::paged_attach(&self.session)).is_ok()
+            {
+                // A hold whose frame fails is not held: kept, its
+                // once-per-connection guard would never tell the server
+                // again, and the sweep could sleep the tab's session.
+                if was_held && connection.send(&wire::hold(&self.session)).is_err() {
+                    link.held = None;
+                }
+                link.connection = Some(connection);
+                link.stale = true;
+                return;
+            }
         }
+        link.held = None;
         let _ = self
             .incoming
             .try_send(Incoming::Event(json!({"type": RECONNECTING})));
@@ -498,6 +528,7 @@ impl RemoteSession {
         let mut link = self.state.lock().unwrap();
         link.following = false;
         self.notify_detach(&link);
+        link.held = None;
         link.disconnect();
     }
 }
