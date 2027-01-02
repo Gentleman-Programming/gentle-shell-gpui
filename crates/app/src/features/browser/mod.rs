@@ -162,7 +162,7 @@ impl Relays {
 #[cfg(not(target_os = "macos"))]
 enum Paint {
     Started,
-    /// Its HTML is there, and again once all of it is.
+    /// Its HTML is there, and again as its styles and the rest come.
     Loaded,
     /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
     Scheme(u64, String),
@@ -243,9 +243,10 @@ const ESCAPE_SCRIPT: &str = r#"addEventListener("keydown",function(e){if(e.key==
 const ESCAPE_MESSAGE: &str = "gentle:escape";
 
 /// A page shows its text long before it finishes loading, which waits for
-/// every image. This tells when its HTML is there, to paint behind it then.
+/// every image. This tells when its HTML is there, to paint behind it then,
+/// and when a stylesheet comes later, which can change its color scheme.
 #[cfg(not(target_os = "macos"))]
-const READY_SCRIPT: &str = r#"if(location.href!=="about:blank")addEventListener("DOMContentLoaded",function(){if(window.ipc)window.ipc.postMessage("gentle:ready")})"#;
+const READY_SCRIPT: &str = r#"(function(){if(location.href==="about:blank")return;function ready(){if(window.ipc)window.ipc.postMessage("gentle:ready")}addEventListener("DOMContentLoaded",ready);document.addEventListener("load",function(e){if(e.target.tagName==="LINK")ready()},true)})()"#;
 
 /// The message [`READY_SCRIPT`] posts.
 #[cfg(not(target_os = "macos"))]
