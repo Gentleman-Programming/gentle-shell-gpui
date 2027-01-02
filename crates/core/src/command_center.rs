@@ -1275,6 +1275,10 @@ pub const LETTER_MOST: usize = 160;
 /// another one writes to it.
 pub(crate) const ORCHESTRATOR_MESSAGE: &str = "gentle-agents.orchestrator-message";
 
+/// The tool that Claude's own sessions write to each other with, and to their
+/// subagents: only the details of the first say who got it.
+pub(crate) const CLAUDE_SENDS: &str = "SendMessage";
+
 impl Letter {
     fn new(from: End, to: End, said: Said, text: &str) -> Self {
         Self {
@@ -1394,6 +1398,7 @@ pub fn writes(tool: &str) -> bool {
                 | "subagent_send_message"
                 | "subagent_reply"
                 | "orchestrator_send_message"
+                | CLAUDE_SENDS
         )
 }
 
@@ -1672,7 +1677,7 @@ impl Launches {
             let (said, to, id) = match tool {
                 "subagent_send_message" => (Said::Message, None, None),
                 "subagent_reply" => (Said::Reply, None, None),
-                "orchestrator_send_message" => {
+                "orchestrator_send_message" | CLAUDE_SENDS => {
                     let remote = &about["remote"];
                     let (to, id) = match linked(about, remote["activationId"].as_str()) {
                         // The one outside is only this session's when the
@@ -4154,6 +4159,13 @@ mod tests {
                 ..letter(other("s1", None), me(), Message, "It is yours")
             })
         );
+
+        // Claude's own: with no details, it wrote to a subagent of its own.
+        let about = json!({"gentleAgents": {"messageId": "m", "recipientSessionId": "s2",
+            "recipientLabel": "Engram"}});
+        let args = json!({"to": "Engram", "message": "It is yours"});
+        assert_eq!(told("SendMessage", args.clone(), about), sent);
+        assert!(writes("SendMessage") && told("SendMessage", args, json!({})).is_empty());
 
         // The one that only reads another session tells it nothing.
         let seen = json!({"gentleAgents": {"senderSessionId": "s1", "receipt": {}}});

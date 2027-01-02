@@ -175,7 +175,7 @@ impl CommandCenter {
                 let mut agents = self.agents.iter();
                 let found = agents.find_map(|(key, agent)| {
                     let agent = agent.upgrade()?;
-                    (agent.read(cx).pi_id() == Some(id)).then_some((key, agent))
+                    agent.read(cx).answers_to(id).then_some((key, agent))
                 });
                 match found {
                     Some((key, agent)) => (Party::Session(key.clone()), called(key, &agent)),
