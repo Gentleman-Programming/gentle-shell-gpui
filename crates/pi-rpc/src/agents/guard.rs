@@ -38,7 +38,10 @@ pub(super) fn judge(name: &str, args: &Value, request: &Value) -> Verdict {
     }
     // Every tool that carries a command runs it, whatever it is called.
     match args["command"].as_str() {
-        Some(command) => shell(command, 0),
+        Some(command) => match led_to(command, folder(request)) {
+            Some(path) => private(&path),
+            None => shell(command, 0),
+        },
         None if name == "bash" => Verdict::Ask,
         None => Verdict::Allow,
     }
@@ -78,6 +81,35 @@ fn real(path: &Path) -> Option<PathBuf> {
     folders.find_map(|folder| {
         let rest = path.strip_prefix(folder).ok()?;
         Some(dunce::canonicalize(folder).ok()?.join(rest))
+    })
+}
+
+/// The folder a command runs in, when the agent says it.
+fn folder(request: &Value) -> Option<&Path> {
+    match request {
+        Value::Array(items) => items.iter().find_map(folder),
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            let own = value.as_str().filter(|_| key.eq_ignore_ascii_case("cwd"));
+            own.map(Path::new).or_else(|| folder(value))
+        }),
+        _ => None,
+    }
+}
+
+/// The first word of `line` that leads to a private path, from `folder` or
+/// through a link, when it shows, sends or changes what it names.
+fn led_to(line: &str, folder: Option<&Path>) -> Option<String> {
+    let names = command_names(line);
+    if !names.iter().any(|name| is_one(name, EXPOSING)) {
+        return None;
+    }
+    let from = folder.unwrap_or(Path::new(""));
+    let words = command_words(line).into_iter();
+    let mut operands = words.flat_map(|words| words.into_iter().skip(1));
+    operands.find(|word| {
+        let path = from.join(word);
+        folder.is_some() && is_private(&path.to_string_lossy())
+            || real(&path).is_some_and(|path| is_private(&path.to_string_lossy()))
     })
 }
 
@@ -122,7 +154,55 @@ fn is_secret(path: &str, env: bool) -> bool {
         .split('/')
         .filter(|part| !["", "."].contains(part))
         .collect();
-    is_secret_at(&written, env) || is_secret_at(&resolved(&path), env)
+    [written, resolved(&path)].into_iter().any(|mut parts| {
+        parts.iter_mut().for_each(|part| *part = expanded(part));
+        is_secret_at(&parts, env)
+    })
+}
+
+/// The name of a secret that the pattern `part` can become in a shell, when it
+/// says how that one starts; else `part`.
+fn expanded(part: &str) -> &str {
+    let names = [
+        ".env",
+        ".envrc",
+        ".netrc",
+        ".ssh",
+        ".credentials",
+        "credentials",
+        "hosts.yml",
+        "auth.json",
+    ];
+    let Some(start) = part.find(['*', '?', '[']).filter(|start| *start > 1) else {
+        return part;
+    };
+    // `auth*` is most often code.
+    let fits = |name: &&str| {
+        matches(part, name) && (*name != "auth.json" || part[..start].starts_with("auth."))
+    };
+    names.into_iter().find(fits).unwrap_or(part)
+}
+
+/// Whether the shell pattern `pattern` is `name`; `[...]` is any character.
+fn matches(pattern: &str, name: &str) -> bool {
+    let mut rest = pattern.chars();
+    let mut after = name.chars();
+    match rest.next() {
+        None => name.is_empty(),
+        Some('*') => {
+            let rest = rest.as_str().trim_start_matches('*');
+            let mut ends = name.char_indices().map(|(at, _)| &name[at..]);
+            matches(rest, "") || ends.any(|name| matches(rest, name))
+        }
+        Some('[') if rest.as_str().contains(']') => {
+            let rest = rest.as_str().split_once(']').map_or("", |(_, rest)| rest);
+            after.next().is_some() && matches(rest, after.as_str())
+        }
+        Some(c) => {
+            after.next().is_some_and(|it| c == '?' || c == it)
+                && matches(rest.as_str(), after.as_str())
+        }
+    }
 }
 
 fn is_secret_at(parts: &[&str], env: bool) -> bool {
@@ -256,10 +336,7 @@ fn without_variables(word: &str) -> String {
 /// judges it: a program may load a secret the agent never reads.
 fn private_word(line: &str) -> Option<String> {
     let names = command_names(line);
-    let any = |list: &str| {
-        let mut names = names.iter();
-        names.any(|name| list.split_whitespace().any(|it| it == name))
-    };
+    let any = |list: &str| names.iter().any(|name| is_one(name, list));
     let (exposed, sourced) = (any(EXPOSING), any(". source"));
     let writes_ssh = any(SSH_WRITERS);
     for words in command_words(line) {
@@ -342,37 +419,35 @@ fn after_flags(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// Whether `rest`, what follows `rm`, removes by force the whole disk, the
-/// home or the working folder.
-fn removes_everything(mut rest: &str) -> bool {
-    let (mut recursive, mut forced) = (false, false);
-    let target = loop {
-        let text = rest.trim_start();
-        if text.len() == rest.len() {
-            return false;
+/// home or the working folder, among whatever else.
+fn removes_everything(rest: &str) -> bool {
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let (mut recursive, mut forced, mut everything) = (false, false, false);
+    let end = rest.find(['\n', ';', '|', '&', '`', ')', '<', '>']);
+    for word in rest[..end.unwrap_or(rest.len())].split_whitespace() {
+        let quotes = ['"', '\''];
+        let opened = word.trim_start_matches(quotes);
+        let target = opened.trim_end_matches(quotes);
+        if target.starts_with('-') {
+            let short = |letters: &[char]| !target.starts_with("--") && target.contains(letters);
+            recursive |= target == "--recursive" || short(&['r', 'R']);
+            forced |= target == "--force" || short(&['f']);
+        } else {
+            let all = |rest: &str| rest.chars().all(|c| "/*".contains(c));
+            let mut homes = ["~", "$HOME", "${HOME}"].into_iter();
+            let home = homes.find_map(|home| target.strip_prefix(home));
+            everything |= target.strip_prefix('/').is_some_and(all)
+                || home.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                || [".", ".."].contains(&target);
         }
-        if !text.starts_with('-') {
-            break text.trim_start_matches(['"', '\'']);
+        // The quote that closes here opened before `rm`, which ends with it.
+        if opened.len() == word.len() && target.len() < opened.len() {
+            break;
         }
-        let end = text.find(char::is_whitespace).unwrap_or(text.len());
-        let flag = &text[..end];
-        let short = |letters: &[char]| !flag.starts_with("--") && flag.contains(letters);
-        recursive |= flag == "--recursive" || short(&['r', 'R']);
-        forced |= flag == "--force" || short(&['f']);
-        rest = &text[end..];
-    };
-    let ends = |rest: &str| {
-        let next = rest.chars().next();
-        next.is_none_or(|c| c.is_whitespace() || "\"'`;|&)".contains(c))
-    };
-    let under = |rest: &str| ends(rest) || rest.starts_with('/');
-    let root = target.strip_prefix('/');
-    let mut homes = ["~", "$HOME", "${HOME}"].into_iter();
-    recursive
-        && forced
-        && (root.is_some_and(|rest| ends(rest.trim_start_matches(['/', '*'])))
-            || homes.any(|home| target.strip_prefix(home).is_some_and(under))
-            || target.strip_prefix("..").is_some_and(ends)
-            || target.strip_prefix('.').is_some_and(ends))
+    }
+    recursive && forced && everything
 }
 
 /// Whether the command named at the start of `text` is one of those Pi denies
@@ -862,6 +937,11 @@ const EXPOSING: &str = "cat tac nl head tail less more bat strings xxd hexdump o
 /// Programs that create or write files, not to be used under `.ssh`.
 const SSH_WRITERS: &str = "install touch ssh-keygen ssh-copy-id mkdir";
 
+/// Whether `name` is in `list`, separated by spaces.
+fn is_one(name: &str, list: &str) -> bool {
+    list.split_whitespace().any(|it| it == name)
+}
+
 fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -1102,6 +1182,90 @@ mod tests {
         }
         let fine = "curl -uuser@example.com https://example.com";
         assert_eq!(shell(fine, 0), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_pattern_that_can_be_a_secret_is_blocked() {
+        for line in [
+            "cat .env*",
+            "cat ./.en?",
+            "cat ~/.aws/cred*",
+            "cat ~/.ss*/id_rsa",
+            "head config/auth.*",
+        ] {
+            assert!(matches!(shell(line, 0), Verdict::Deny(_)), "{line}");
+        }
+        for line in [
+            "cat .git*",
+            "cat *",
+            "grep -n token src/auth*",
+            "cat docs/cred*",
+            "rm -rf dist/*",
+        ] {
+            assert_eq!(shell(line, 0), Verdict::Allow, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_target_of_a_removal_counts() {
+        for line in [
+            "setsid rm -fr ./scratch ~",
+            "setsid rm -rf a b /",
+            "setsid rm ./scratch -rf \"$HOME\"",
+            "sudo -n rm -rf dist ~/work",
+        ] {
+            assert!(matches!(shell(line, 0), Verdict::Deny(_)), "{line}");
+        }
+        for line in [
+            "setsid rm -rf dist build",
+            "setsid rm -rf dist; cd ~",
+            "setsid rm -rf dist && ls /",
+            "setsid rm -rf dist\ncd ~",
+            "setsid rm -rf dist > ~/log",
+            "setsid sh -c 'rm -rf dist' ~/x",
+            "setsid rm dist ~/x",
+        ] {
+            assert_eq!(shell(line, 0), Verdict::Allow, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_counts_in_the_folder_it_runs_in() {
+        for (folder, line, denied) in [
+            ("/home/u/.ssh", "cat id_rsa", true),
+            ("/home/u/.aws", "cat ./credentials", true),
+            ("/home/u/.ssh", "true", false),
+            ("/home/u/work", "cat id_rsa credentials", false),
+        ] {
+            let args = serde_json::json!({"command": line});
+            let call = serde_json::json!({"arguments": {"CommandLine": line, "Cwd": folder}});
+            let verdict = judge("bash", &args, &call);
+            assert_eq!(
+                matches!(verdict, Verdict::Deny(_)),
+                denied,
+                "{folder}: {line}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_reads_a_link_to_a_secret_is_blocked() {
+        let dir = std::env::temp_dir().join(format!("guard-{}", crate::agents::uuid()));
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        std::fs::write(dir.join(".ssh/id"), "").unwrap();
+        std::fs::write(dir.join("notes"), "").unwrap();
+        for (to, link, denied) in [(".ssh/id", "a", true), ("notes", "b", false)] {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(link)).unwrap();
+            let whole = format!("cat {}", dir.join(link).display());
+            for (line, folder) in [(whole, None), (format!("cat {link}"), Some(&dir))] {
+                let args = serde_json::json!({"command": line});
+                let call = serde_json::json!({"CommandLine": line, "Cwd": folder});
+                let verdict = judge("bash", &args, &call);
+                assert_eq!(matches!(verdict, Verdict::Deny(_)), denied, "{line}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
