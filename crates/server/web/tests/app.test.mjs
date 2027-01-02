@@ -7810,12 +7810,13 @@ test('while searching or with a maker chosen the groups can’t be folded, and o
 // `/resume` and `/reload` from the composer: `desktop` answers the session's
 // Desktop requests, `restart` the restart; every POST is kept in `sent`.
 const past = (id, extra = {}) => ({ id, firstMessage: `Talk ${id}`, modified: Date.now(), messageCount: 3, project: 'x', current: false, ...extra });
-async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {} } = {}) {
+async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {}, commands = null } = {}) {
   const sent = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
     if (body.method === 'capabilities') return gentleShellSays();
     if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
+    if (path === 'api/command' && body.command.type === 'get_commands' && commands) return commands();
     if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
     sent.push([path, body]);
     if (path === 'api/restart') return restart();
@@ -11487,7 +11488,11 @@ test('slash ARIA: headers and Show all sit outside the listboxes, tabs rove with
   assert.deepEqual(after.map((tab) => tab.getAttribute('aria-controls')), ['spop-list', 'spop-list', 'spop-list', 'spop-list', 'spop-list']);
   const seg = ofClass(root, 'spop-seg')[0];
   after[3].focus();
+  // Moving focus to a tab blurs the composer, as a browser does: the panel stays.
+  await field.fire('blur', { relatedTarget: after[3] });
+  assert.equal(slashPopOf(root).hidden, false, 'the panel is still in sight with focus on its tab');
   await seg.fire('keydown', { key: 'ArrowLeft', preventDefault() {} });
+  assert.equal(slashPopOf(root).hidden, false, 'and after moving between its tabs');
   const moved = slashTabs(root);
   const chosen = moved.filter((tab) => tab.getAttribute('aria-selected') === 'true');
   assert.equal(chosen.length, 1);
@@ -11601,6 +11606,175 @@ test('get_commands is read once per screen and read again after /reload', async 
   assert.equal(reads(), 2, 'and it is not asked again');
   await typeInto(field, '/reload');
   assert.deepEqual(slashRows(root).map(slashRowName), ['reload'], 'a built-in the session also lists appears once');
+});
+
+test('the slash panel finds a skill by the command name it inserts, keeping its short label', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/skill:agents');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk'], 'listed as the skill reads in the panel');
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
+  await slashRows(root)[0].click();
+  assert.equal(field.value, '/skill:agents-sdk ', 'and it inserts the whole command');
+  await typeInto(field, '/skill:');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
+  await typeInto(field, '/agents');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'gentle:agents'], 'the short name still matches');
+});
+
+test('a refreshed command list starts a fresh read and ignores the one it replaced', async (t) => {
+  const pending = [];
+  const env = await slashOf(t, {
+    desktop: (method) => (method === 'switch_session' ? { ok: true, data: { id: 'b', changed: true } } : listing(past('a'), past('b'))),
+    commands: () => new Promise((resolve) => pending.push(resolve)).then((list) => answer({ success: true, data: { commands: list } })),
+  });
+  const root = env.root;
+  const field = env.field;
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/');
+  assert.equal(pending.length, 1, 'the first read is on its way');
+  await env.submit('/reload');
+  await settled();
+  assert.equal(pending.length, 2, '/reload asks again, instead of reusing the read already out');
+  pending[0]([{ name: 'old-command', description: 'Before the reload', source: 'extension' }]);
+  await settled();
+  pending[1]([{ name: 'gentle:review', description: 'Review the diff', source: 'extension' }]);
+  await settled();
+  await type('/old');
+  assert.deepEqual(slashRows(root).map(slashRowName), [], 'the answer from before the reload never fills the cache');
+  assert.equal(textOf(slashLiveOf(root)), 'Nothing matches /old');
+  await type('/review');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:review'], 'the fresh read does');
+  assert.equal(pending.length, 2, 'and the cache is filled without asking again');
+  await env.submit('/resume');
+  await settled();
+  await byTag(sheetBodyOf(env), 'BUTTON').filter((b) => hasClass(b, 'opt'))[1].click();
+  await settled();
+  assert.equal(pending.length, 3, '/resume refreshes the commands the same way');
+});
+
+test('the slash panel stays open while focus moves to its own controls, and closes when it leaves them', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const elsewhere = classed(root, 'convhead')[0];
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'a filter tab of the panel takes focus without closing it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: field });
+  assert.equal(slashPopOf(root).hidden, false, 'coming back to the composer keeps it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'focus going anywhere else closes it');
+  await typeInto(field, '/');
+  await field.fire('blur', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'and so does leaving the composer for the page');
+  await typeInto(field, '/');
+  let prevented = 0;
+  await slashPopOf(root).fire('mousedown', { preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1, 'a tap on the panel still keeps focus in the composer');
+});
+
+test('Show all keeps the list where the reader scrolled to, and ↑↓ brings the selected row into view', async (t) => {
+  const revealed = [];
+  const scrollIntoView = Dom.prototype.scrollIntoView;
+  Dom.prototype.scrollIntoView = function reveal() { revealed.push(textOf(ofClass(this, 'spop-name')[0])); };
+  t.after(() => { Dom.prototype.scrollIntoView = scrollIntoView; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const list = all(root).find((n) => n.getAttribute?.('id') === 'spop-list');
+  revealed.length = 0;
+  list.scrollTop = 140;
+  await ofClass(root, 'spop-showall')[0].click();
+  assert.equal(ofClass(root, 'spop-row').length, 14);
+  assert.equal(list.scrollTop, 140, 'the list stays where the reader scrolled to');
+  assert.deepEqual(revealed, [], 'Show all drags nothing back into view');
+  await keyOn(field, 'ArrowDown');
+  assert.deepEqual(revealed, ['gentle:apply'], 'a move from the keyboard shows the row it moved to');
+});
+
+test('the slash panel hangs below a composer that the page puts at the top', async (t) => {
+  globalThis.window = { innerHeight: 372 };
+  t.after(() => { delete globalThis.window; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const form = classed(root, 'composer')[0];
+  const box = classed(root, 'box')[0];
+  const place = (top) => {
+    form.bounds = { top, bottom: top + 96, left: 0, right: 390, width: 390, height: 96 };
+    box.bounds = { top: top + 4, bottom: top + 56, left: 8, right: 382, width: 374, height: 52 };
+  };
+  place(0);
+  await typeInto(field, '/');
+  const pop = slashPopOf(root);
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.bottom, 'auto', 'nothing above the composer to hang from');
+  assert.equal(pop.style.top, '104px', 'it opens under the composer, where it is seen');
+  assert.equal(pop.style.maxHeight, '167.4px', 'no taller than the short screen allows');
+  assert.equal(pop.style.left, '8px');
+  assert.equal(pop.style.width, '374px');
+  place(276);
+  await typeInto(field, '/');
+  assert.equal(pop.style.top, 'auto', 'with the composer at the bottom it still opens above');
+  assert.equal(pop.style.bottom, '104px');
+});
+
+test('the picker follows the caret: Tab and Enter complete nothing the caret left behind', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, 'hello /jo');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['jobs-helper', 'gentle:jobs']);
+  field.setSelectionRange(0, 0);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 0, 'Tab keeps its own meaning at position 0');
+  assert.equal(field.value, 'hello /jo', 'and nothing at the end is replaced');
+  assert.equal(slashPopOf(root).hidden, true, 'the list of the token the caret left closes');
+  await typeInto(field, '/jo');
+  field.setSelectionRange(0, 0);
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 0, 'Enter is not swallowed either');
+  assert.equal(field.value, '/jo');
+  await typeInto(field, 'hello /jo');
+  const completed = await keyOn(field, 'Tab');
+  assert.equal(completed.prevented, 1, 'with the caret on the token Tab still completes it');
+  assert.equal(field.value, 'hello /skill:jobs-helper ');
+});
+
+test('an input method confirming a composition keeps its Enter, arrows and Escape', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  assert.equal(slashRows(root).length, 2);
+  for (const key of ['Enter', 'Tab', 'ArrowDown', 'ArrowUp', 'Escape']) {
+    const seen = await keyOn(field, key, { isComposing: true });
+    assert.equal(seen.prevented, 0, `the composition keeps ${key}`);
+    assert.equal(seen.stopped, 0);
+  }
+  assert.equal(field.value, '/jo', 'no command was written in while composing');
+  assert.equal(slashPopOf(root).hidden, false, 'and the list is still there');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0', 'the selection did not move');
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 1, 'once the composition is confirmed Enter completes as before');
+  assert.equal(field.value, '/skill:jobs-helper ');
 });
 
 test('aria-activedescendant follows the highlighted row with ↑↓ and leaves with the list', async (t) => {

@@ -64,6 +64,25 @@ test('commandScore ranks prefix, segment prefix, substring and subsequence in or
   assert.equal(commandScore(item('agent_sdk'), 'sdk'), 1);
 });
 
+test('commandScore finds a skill by the full name it inserts when its short label does not match', () => {
+  const item = (name) => commandItems([{ name, source: 'skill' }])[0];
+  assert.equal(item('skill:agents-sdk').label, 'agents-sdk');
+  assert.equal(item('skill:agents-sdk').insert, '/skill:agents-sdk ');
+  assert.equal(commandScore(item('skill:agents-sdk'), 'skill:agents'), 0);
+  assert.equal(commandScore(item('skill:agents-sdk'), 'SKILL:AGENTS-SDK'), 0);
+  assert.equal(commandScore(item('skill:agents-sdk'), 'agents'), 0, 'the short label still leads');
+  assert.equal(commandScore(item('skill:agents-sdk'), 'zzz'), -1);
+  const other = commandItems([{ name: 'other:tool', source: 'extension' }])[0];
+  assert.equal(commandScore(other, 'skill:'), -1, 'an item without the prefix never matches it');
+  const byName = commandSearch(ITEMS, 'skill:job', { expanded: new Set() });
+  assert.deepEqual(byName.rows.map((row) => row.label), ['jobs-helper']);
+  assert.equal(byName.rows[0].insert, '/skill:jobs-helper ');
+  const allSkills = commandSearch(ITEMS, 'skill:', { expanded: new Set() });
+  assert.deepEqual(allSkills.rows.map((row) => row.label), ['agents-sdk', 'gentle-ai', 'jobs-helper', 'skill-creator']);
+  const agents = commandSearch(ITEMS, 'agents', { expanded: new Set() });
+  assert.deepEqual(agents.rows.map((row) => row.label), ['agents-sdk', 'gentle:agents']);
+});
+
 test('commandSearch counts, tabs and groups for an empty query', () => {
   const view = commandSearch(ITEMS, '', { expanded: new Set() });
   assert.deepEqual(view.counts, { all: 10, Gentle: 3, Extensions: 1, Skills: 5, Prompts: 1 });
