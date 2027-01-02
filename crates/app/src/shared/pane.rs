@@ -555,7 +555,7 @@ impl<L: Clone + PartialEq> PaneTree<L> {
                 };
                 let bound = min_px / total.max(1.);
                 let new_ratio = ratio + sign;
-                let new_ratio = if bound < 0.5 {
+                let new_ratio = if bound <= 0.5 {
                     new_ratio.clamp(bound, 1. - bound)
                 } else {
                     new_ratio
@@ -971,6 +971,18 @@ mod tests {
             panic!("expected a nested split")
         };
         assert!((*inner - 0.45).abs() < 0.001);
+    }
+
+    /// The smallest split with room for both minimums leaves each exactly its own.
+    #[test]
+    fn resize_keeps_both_minimums_when_they_fill_the_split() {
+        let mut tree = h(1, 2);
+        let third = 0.5 - 1. / 3.;
+        assert!(tree.resize_toward(&2, PaneDirection::Left, third, 320., 646., SIZE));
+        let PaneTree::Split { ratio, .. } = &tree else {
+            panic!("expected a split")
+        };
+        assert!((*ratio - 0.5).abs() < 0.001, "{ratio}");
     }
 
     #[test]

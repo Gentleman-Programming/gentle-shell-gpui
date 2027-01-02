@@ -105,6 +105,8 @@ pub struct WebSurface {
     popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Whether the native view takes the keyboard as it is built.
+    takes_keyboard: bool,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
 }
@@ -173,6 +175,7 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            takes_keyboard: true,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
         }
@@ -193,6 +196,18 @@ impl WebSurface {
         if let Some(popups) = &self.popups {
             let _ = popups.try_send(url.to_string());
         }
+    }
+
+    /// Whether the native view takes the keyboard as it is built, which
+    /// happens again each time the page comes back in sight. A click in the
+    /// page takes it either way.
+    pub fn take_keyboard(&mut self, takes: bool) {
+        self.takes_keyboard = takes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn takes_keyboard(&self) -> bool {
+        self.takes_keyboard
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -558,6 +573,7 @@ impl WebSurface {
         let relays = super::Relays {
             popups: self.popups.clone(),
             escapes: self.escapes.clone(),
+            takes_keyboard: self.takes_keyboard,
         };
         let background = page_background();
         let handle = window.window_handle();

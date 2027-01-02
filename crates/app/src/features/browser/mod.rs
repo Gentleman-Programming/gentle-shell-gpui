@@ -4,7 +4,8 @@
 //! canvas and any other http(s) page, opened with `gentle-open`, `/web` or a
 //! loopback URL printed by a tool. Pages an agent opens wait in the window's
 //! instance tray (or open in the user's own browser when Configuration ›
-//! Devices › Browser says so, see [`external`]); the native view (and its web
+//! Devices › Browser says so, see [`external`]), except the canvas, which
+//! opens beside the chat that opened it; the native view (and its web
 //! process) only exists while the card is shown. A lone floating card sits
 //! at the bottom-right by default; multiple ones are tiled by the workspace.
 //! Drag its header to move it, any edge or corner to resize it, or maximize
@@ -123,10 +124,12 @@ type Popups = async_channel::Sender<String>;
 /// Where Esc a page didn't use goes ([`ESCAPE_SCRIPT`]): its card.
 type Escapes = async_channel::Sender<()>;
 
-/// What a page tells its browser card, when the card listens.
+/// What a page tells its browser card, when the card listens, and whether it
+/// takes the keyboard from the app as it opens.
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    takes_keyboard: bool,
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -208,6 +211,7 @@ const ESCAPE_MESSAGE: &str = "gentle:escape";
 /// denies them), and Esc the page didn't use. Any page could post that
 /// message itself; all it can do is restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
+    let builder = builder.with_focused(relays.takes_keyboard);
     let builder = match relays.popups {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -441,6 +445,16 @@ fn is_loopback(url: &str) -> bool {
 fn design_slug(url: &str) -> Option<&str> {
     let (_, path) = url.split_once("/d/")?;
     path.split('/').next().filter(|slug| !slug.is_empty())
+}
+
+/// Whether two canvas URLs (`<origin>/<token>/`, then maybe `d/<slug>/`) are
+/// of the same running canvas.
+fn same_canvas(a: &str, b: &str) -> bool {
+    let canvas = |url: &str| {
+        let root = url.split_once("/d/").map_or(url, |(root, _)| root);
+        root.trim_end_matches('/').to_string()
+    };
+    canvas(a) == canvas(b)
 }
 
 /// A generic web page's title: the host, without the scheme or path.
@@ -689,6 +703,8 @@ impl BrowserPanel {
             let mut surface = WebSurface::new(url.clone(), None);
             surface.follow_popups(popups);
             surface.relay_escape(escapes);
+            // The canvas opens by itself beside a chat someone may be typing in.
+            surface.take_keyboard(label.is_none());
             surface
         });
         let escaped = cx.spawn(async move |this, cx| {
@@ -1054,12 +1070,29 @@ impl BrowserPanel {
         if gentle_core::web::loadable_url(&url).is_none() {
             return;
         }
-        self.surface
-            .update(cx, |surface, cx| surface.navigate(url.clone(), cx));
+        self.surface.update(cx, |surface, cx| {
+            surface.take_keyboard(label.is_none());
+            surface.navigate(url.clone(), cx)
+        });
         self.url = url;
         self.label = label;
         self.address_field = None;
         cx.notify();
+    }
+
+    /// The canvas this card shows refreshed to `url`. Its page updates itself
+    /// (the canvas server tells it), so the card only takes the address: a
+    /// load would blank every artboard. False for a card on any other page.
+    pub fn follow_canvas(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        if !self.is_design() || !same_canvas(&self.url, url) {
+            return false;
+        }
+        self.surface
+            .update(cx, |surface, _| surface.follow(url.to_string()));
+        self.url = url.to_string();
+        self.address_field = None;
+        cx.notify();
+        true
     }
 
     /// A screen opened or closed over the window.
@@ -1871,7 +1904,7 @@ mod tests {
 
     use super::{
         BrowserPanel, CONTEXT, CanvasNotice, PUMP_EVERY, PUMP_IDLE, RestoreCard, canvas_notice,
-        design_slug, host_label, pump_interval,
+        design_slug, host_label, pump_interval, same_canvas,
     };
 
     /// A page holding the keyboard keeps the pump at a display frame even
@@ -2182,6 +2215,13 @@ mod tests {
             Some("login")
         );
         assert_eq!(design_slug("http://127.0.0.1:1/tok/"), None);
+        for same in ["http://127.0.0.1:1/tok", "http://127.0.0.1:1/tok/d/home/"] {
+            assert!(same_canvas("http://127.0.0.1:1/tok/d/login/", same));
+        }
+        // Another run of the canvas, or another page.
+        for other in ["http://127.0.0.1:2/tok/", "http://127.0.0.1:1/new/"] {
+            assert!(!same_canvas("http://127.0.0.1:1/tok/d/login/", other));
+        }
         assert_eq!(host_label("http://localhost:3000/app"), "localhost:3000");
         assert_eq!(host_label("https://example.com/"), "example.com");
     }

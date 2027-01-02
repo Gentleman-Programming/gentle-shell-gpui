@@ -204,8 +204,9 @@ impl Workspace {
         external::open(&url, cx);
     }
 
-    /// Gentle Design's canvas: kept in the tray when it opens, reloaded in
-    /// place when it refreshes, removed when it stops. On **In my browser**
+    /// Gentle Design's canvas: beside the chat that opened it (in the tray
+    /// when there is no room, [`Self::open_browser_beside`]), left to update
+    /// itself when it refreshes, removed when it stops. On **In my browser**
     /// each new open opens it in the browser outside the app (the page then
     /// reloads itself), a refresh opens nothing ([`opens_outside`]). A design
     /// card left in the tray from before (opened while pages stayed inside)
@@ -266,8 +267,13 @@ impl Workspace {
         };
         let label = Some(language::text(cx, "workspace.browser.design_canvas"));
         match (card, canvas) {
-            (Some(entity), CanvasNotice::Open { .. }) => {
-                entity.update(cx, |panel, cx| panel.navigate(url, label, cx))
+            (Some(entity), CanvasNotice::Open { refreshed, .. }) => {
+                entity.update(cx, |panel, cx| {
+                    if refreshed && panel.follow_canvas(&url, cx) {
+                        return;
+                    }
+                    panel.navigate(url, label, cx)
+                })
             }
             (None, canvas) if outside => {
                 if opens_outside(&canvas)
@@ -279,7 +285,7 @@ impl Workspace {
             }
             (None, CanvasNotice::Open { .. }) => {
                 let panel = cx.new(|cx| BrowserPanel::new(url, label, cx));
-                self.add_stage(panel, Some(origin), false, window, cx);
+                self.open_browser_beside(panel, origin, window, cx);
             }
             // Inside the app the card holds the page, or was closed on purpose.
             _ => {}
@@ -291,7 +297,7 @@ impl Workspace {
         self.add_stage(panel, None, true, window, cx);
     }
 
-    fn add_stage(
+    pub(super) fn add_stage(
         &mut self,
         panel: Entity<BrowserPanel>,
         origin: Option<PaneId>,
@@ -3691,6 +3697,141 @@ mod tests {
             refreshed: false,
         };
         workspace.update(cx, |w, cx| w.show_design_canvas(notice, 1, window, cx));
+    }
+
+    /// The canvas an agent opens from the tab in sight shows beside its chat,
+    /// which keeps the keyboard; a refresh leaves it where the user put it.
+    #[gpui::test]
+    fn the_canvas_opens_beside_the_chat_that_opened_it(cx: &mut TestAppContext) {
+        use super::super::view::tests::{isolated, workspace_window};
+        use gpui_kit::{px, size};
+
+        if isolated(
+            "features::workspace::stages::tests::the_canvas_opens_beside_the_chat_that_opened_it",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1800.), px(900.)));
+        let refresh = |slug: &str| CanvasNotice::Open {
+            url: format!("{CANVAS}d/{slug}/"),
+            refreshed: true,
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                cx.set_global(crate::features::session::InertTestBackend(
+                    Default::default(),
+                ));
+                ws.open_agent_tab(ws.root(), window, cx);
+                let chat = ws.focused_pane().unwrap();
+                let keyboard = ws.panes[&chat].item.focus.clone();
+                let open = CanvasNotice::Open {
+                    url: CANVAS.into(),
+                    refreshed: false,
+                };
+                ws.show_design_canvas(open, chat, window, cx);
+                let page = ws.stages[0].panel.clone();
+                let pane = page.read(cx).pane().expect("a pane beside the chat");
+                assert!(ws.stages[0].shown);
+                assert_eq!(ws.pane_location(pane), ws.pane_location(chat));
+                assert_eq!(ws.spaces[0].tabs.len(), 1);
+                assert_eq!(ws.focused_pane(), Some(chat));
+                assert!(keyboard.is_focused(window), "the chat keeps the keyboard");
+                let mut sizes = Vec::new();
+                let tree = ws.tab().and_then(|tab| tab.built_tree());
+                super::super::leaf_sizes(tree.expect("a built tab"), 1206., 800., &mut sizes);
+                let width = |id| sizes.iter().find(|(leaf, ..)| *leaf == id).unwrap().1;
+                assert!((width(chat) - 400.).abs() < 1., "a third for the chat");
+                assert!((width(pane) - 800.).abs() < 1., "the rest for the page");
+                assert!(!page.read(cx).surface().read(cx).takes_keyboard());
+
+                ws.show_design_canvas(refresh("login"), chat, window, cx);
+                assert_eq!(ws.stages.len(), 1);
+                assert_eq!(page.read(cx).pane(), Some(pane));
+                assert_eq!(page.read(cx).url(), format!("{CANVAS}d/login/"));
+
+                let id = ws.stages[0].id;
+                ws.set_stage_shown(id, false, window, cx);
+                ws.show_design_canvas(refresh("home"), chat, window, cx);
+                assert!(!ws.stages[0].shown, "hidden by the user, it stays hidden");
+                assert_eq!(page.read(cx).pane(), None);
+            })
+        });
+    }
+
+    /// A card that turns into the canvas leaves the keyboard alone from then
+    /// on, and one that leaves it for another page takes it again.
+    #[gpui::test]
+    fn a_card_follows_its_page_on_who_takes_the_keyboard(cx: &mut TestAppContext) {
+        let page = cx.new(|cx| super::BrowserPanel::new("http://localhost:1/".into(), None, cx));
+        let takes = |cx: &mut TestAppContext| {
+            page.read_with(cx, |page, cx| page.surface().read(cx).takes_keyboard())
+        };
+        assert!(takes(cx));
+        page.update(cx, |page, cx| {
+            page.navigate(CANVAS.into(), Some("Design".into()), cx)
+        });
+        assert!(!takes(cx));
+        page.update(cx, |page, cx| {
+            page.navigate("http://localhost:1/".into(), None, cx)
+        });
+        assert!(takes(cx));
+    }
+
+    /// Where the canvas can't go beside its chat it waits in the tray: the
+    /// chat is in a tab out of sight, is zoomed, or is too small to split, or
+    /// the window can't show pages.
+    #[gpui::test]
+    fn the_canvas_waits_in_the_tray_without_room_beside_its_chat(cx: &mut TestAppContext) {
+        use super::super::view::tests::{isolated, workspace_window};
+        use gpui_kit::{px, size};
+
+        if isolated(
+            "features::workspace::stages::tests::the_canvas_waits_in_the_tray_without_room_beside_its_chat",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = workspace_window(cx);
+        for case in ["other tab", "zoomed", "small", "wayland"] {
+            let small = case == "small";
+            cx.simulate_resize(if small {
+                size(px(560.), px(380.))
+            } else {
+                size(px(1800.), px(900.))
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    cx.set_global(crate::features::session::InertTestBackend(
+                        Default::default(),
+                    ));
+                    ws.open_agent_tab(ws.root(), window, cx);
+                    let chat = ws.focused_pane().unwrap();
+                    match case {
+                        "other tab" => ws.open_agent_tab(ws.root(), window, cx),
+                        "zoomed" => {
+                            let Some(super::super::TabState::Built { zoomed, .. }) =
+                                ws.tab_mut().map(|tab| &mut tab.state)
+                            else {
+                                panic!("a built tab")
+                            };
+                            *zoomed = true;
+                        }
+                        "wayland" => super::external::set_test_window_on_wayland(cx),
+                        _ => {}
+                    }
+                    let open = CanvasNotice::Open {
+                        url: CANVAS.into(),
+                        refreshed: false,
+                    };
+                    ws.show_design_canvas(open, chat, window, cx);
+                    assert_eq!(ws.stages.len(), 1, "{case}");
+                    assert!(!ws.stages[0].shown, "{case}");
+                    assert_eq!(ws.stages[0].panel.read(cx).pane(), None, "{case}");
+                    ws.show_design_canvas(CanvasNotice::Stopped, chat, window, cx);
+                    assert!(ws.stages.is_empty());
+                })
+            });
+        }
     }
 
     fn gentle_open(workspace: &Entity<Workspace>, url: &str, window: &mut Window, cx: &mut App) {
