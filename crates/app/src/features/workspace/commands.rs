@@ -136,6 +136,7 @@ impl Workspace {
             self.spaces[index].name = previous;
             return Unavailable;
         }
+        self.workspace_name_committed(index, cx);
         cx.notify();
         Renamed
     }
@@ -323,10 +324,10 @@ fn command_root(root: PathBuf) -> Result<PathBuf, String> {
 mod tests {
     use super::{
         Category, Command, Create, CreateOutcome, Output, Overlay, PaneKind, PaneTree, Rename,
-        RenameOutcome, SessionView, Space, Workspace, protocol, workspaces,
+        RenameOutcome, SessionView, Space, Workspace, protocol, workspace_order, workspaces,
     };
     use crate::features::workspace::menu::WorkspaceMenuSource;
-    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{App, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
     use pi_rpc::workspace_ipc::SelectedWorkspace;
     use std::path::Path;
 
@@ -789,6 +790,140 @@ mod tests {
         });
     }
 
+    /// The guarded rename reaches an open switcher like every other one:
+    /// its row takes the new name once saved, and only then.
+    #[gpui::test]
+    fn guarded_workspace_rename_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_rename_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let spaces = vec![
+            Space::new("Before".into(), root.clone()),
+            Space::new("Other".into(), root.join("other")),
+        ];
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.open_palette(Category::Workspaces, window, cx);
+            let picked = |ws: &Workspace, cx: &App| match &ws.overlay {
+                Some((Overlay::Palette(view), _)) => view.read(cx).picked(),
+                _ => panic!("the switcher is open"),
+            };
+            assert_eq!(picked(ws, cx), Some((0, "Before".into())));
+            let rename = |name: &str, new_name: &str| Rename {
+                name: name.into(),
+                root: root.to_str().unwrap().into(),
+                new_name: new_name.into(),
+            };
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("Before", "After"), cx),
+                RenameOutcome::Renamed
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+
+            // A save that fails keeps the name, in the switcher too.
+            let file = crate::shared::data_dir::app()
+                .unwrap()
+                .join("workspaces.json");
+            std::fs::create_dir(file.with_extension("json.tmp")).unwrap();
+            assert_eq!(
+                ws.guarded_workspace_rename(rename("After", "Later"), cx),
+                RenameOutcome::Unavailable
+            );
+            assert_eq!(picked(ws, cx), Some((0, "After".into())));
+        });
+    }
+
+    /// Selecting an existing workspace through the guarded create ends a run
+    /// of Next / Previous, like any other switch: the next step walks the
+    /// order drawn then, from the workspace selected.
+    #[gpui::test]
+    fn guarded_workspace_selection_ends_a_next_workspace_run(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_selection_ends_a_next_workspace_run",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let space = |name: &str, last_active: u64| {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let mut space = Space::new(name.into(), folder);
+            space.last_active = last_active;
+            space
+        };
+        let spaces = vec![space("A", 30), space("B", 20), space("C", 10)];
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        super::super::tab_panel::tests::with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            workspaces::save(&ws.snapshot(cx)).unwrap();
+            // The run walks A, B, C.
+            ws.step_workspace(true, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.spaces[0].last_active = 1;
+            ws.spaces[1].last_active = 2;
+            let target = root.join("C");
+            assert_eq!(
+                ws.guarded_workspace_create(folder(&target), window, cx),
+                selected("C", &target)
+            );
+            assert_eq!(ws.current, 2);
+            ws.step_workspace(true, window, cx);
+            assert_eq!(
+                ws.current, 1,
+                "the order drawn now (C, B, A), not the ended run's"
+            );
+        });
+    }
+
+    /// A workspace created through the guarded create shows in an open
+    /// switcher at once, like any other create, and the keyboard still
+    /// reaches the switcher's rows.
+    #[gpui::test]
+    fn guarded_workspace_create_updates_an_open_switcher(cx: &mut TestAppContext) {
+        if super::super::view::tests::isolated(
+            "features::workspace::commands::tests::guarded_workspace_create_updates_an_open_switcher",
+        ) {
+            return;
+        }
+        let root = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = root.join("New");
+        std::fs::create_dir(&target).unwrap();
+        let spaces = vec![Space::new("Before".into(), root)];
+        let (ws, mut cx) = super::super::render::tests::drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                workspaces::save(&ws.snapshot(cx)).unwrap();
+                assert_eq!(
+                    ws.guarded_workspace_create(folder(&target), window, cx),
+                    selected("New", &target)
+                );
+                assert_eq!(ws.current, 1);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("down");
+        cx.update(|_, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.read(cx).overlay else {
+                panic!("the switcher is open");
+            };
+            assert_eq!(view.read(cx).picked(), Some((1, "New".into())));
+        });
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn floating_terminal_gsd_hands_focus_to_the_new_tab(cx: &mut TestAppContext) {
@@ -1034,25 +1169,37 @@ mod tests {
     /// the workspaces after it; a rename there still names the row's own.
     #[gpui::test]
     fn a_switcher_rename_names_its_own_workspace_after_a_removal(cx: &mut TestAppContext) {
-        for early in [false, true] {
+        // Removed before the pencil, B has left the list and C has its row.
+        for (early, row) in [(false, C), (true, B)] {
             assert_eq!(
-                names_after_switcher_rename(cx, C, "New", early, remove("B")),
+                names_after_switcher_rename(cx, row, "New", early, remove("B")),
                 ["A", "New", "D"],
                 "removed before the pencil: {early}"
             );
         }
     }
 
-    /// Issue #1235: a rename of a workspace that is gone names no other.
+    /// Issue #1235: a rename of a workspace that is gone names no other: its
+    /// field closes with its row.
     #[gpui::test]
     fn a_switcher_rename_of_a_removed_workspace_names_no_other(cx: &mut TestAppContext) {
-        for early in [false, true] {
-            assert_eq!(
-                names_after_switcher_rename(cx, B, "New", early, remove("B")),
-                ["A", "C", "D"],
-                "removed before the pencil: {early}"
-            );
-        }
+        let (ws, mut cx) = switcher_renaming(cx, B, false, remove("B"));
+        assert!(
+            cx.debug_bounds("palette-rename-enter").is_none(),
+            "the field closed"
+        );
+        ws.read_with(&cx, |ws, cx| {
+            let Some((Overlay::Palette(view), _)) = &ws.overlay else {
+                panic!("the switcher is open");
+            };
+            assert_eq!(view.read(cx).listed_workspaces(), ["A", "C", "D"]);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            let names: Vec<_> = ws.spaces.iter().map(|space| space.name.as_str()).collect();
+            assert_eq!(names, ["A", "C", "D"]);
+        });
     }
 
     /// Issue #1235: Enter in a field nobody typed in keeps the name

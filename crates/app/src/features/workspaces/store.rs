@@ -1,10 +1,14 @@
 //! Reading and writing `workspaces.json` under the user's data dir.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 
 use serde_json::Value;
 
-use super::{SavedPane, SavedState};
+use super::{
+    ID_CEILING, SavedPane, SavedState, WorkspaceId, fresh_workspace_id_in, reserve_workspace_ids_in,
+};
 
 fn file_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("workspaces.json"))
@@ -13,7 +17,8 @@ fn file_path() -> Option<PathBuf> {
 /// The saved list; empty when there is none or it can't be read. Folders a
 /// build before #199 saved inside gentle-ai's managed install come back at
 /// the profile, where a launch inside the install opens now
-/// ([`super::heal_installed_roots`], `cli::default_cwd`).
+/// ([`super::heal_installed_roots`], `cli::default_cwd`). A file from before
+/// workspace ids existed gets one backfilled per workspace, each distinct.
 pub fn load() -> SavedState {
     let mut state = file_path()
         .and_then(|path| load_from(&path))
@@ -21,7 +26,66 @@ pub fn load() -> SavedState {
     if let (Some(install), Some(home)) = (pi_rpc::managed_install_root(), dirs::home_dir()) {
         super::heal_installed_roots(&mut state, &install, &home, cfg!(windows));
     }
+    backfill_ids(&mut state);
     state
+}
+
+/// A workspace saved without an id (a file from before they existed)
+/// gets a fresh one; so does one that repeats another's id (a
+/// copy-pasted entry in a hand-edited file) — ids are unique and never
+/// reused, so the first of the duplicates keeps hers — and so does one
+/// at or past the ceiling, which no real stamp reaches before the year
+/// 2262: only a hand-edited file writes one, and it was never a real id.
+/// Every real id the file already holds is reserved before any is
+/// made, so a fresh one never lands on one of them either. The next
+/// save writes them.
+pub(super) fn backfill_ids(state: &mut SavedState) {
+    backfill_ids_in(state, &super::LAST_ID, super::wall_clock);
+}
+
+/// [`backfill_ids`] with the last-issued counter and the clock injected,
+/// so a test can run the loader against its own counter while it steps
+/// its clock back.
+pub(super) fn backfill_ids_in(
+    state: &mut SavedState,
+    last_id: &AtomicU64,
+    clock: impl FnMut() -> u64,
+) {
+    let mut clock = clock;
+    backfill_ids_with(state, || fresh_workspace_id_in(last_id, &mut clock));
+    // The next fresh id stays past every id the file now holds, even
+    // once the clock rolls back over them.
+    reserve_workspace_ids_in(
+        last_id,
+        state.workspaces.iter().map(|workspace| workspace.id),
+    );
+}
+
+/// The backfill's core with the id generator injected, so a test can
+/// force the collisions the loop must outgrow.
+pub(super) fn backfill_ids_with(state: &mut SavedState, mut fresh: impl FnMut() -> WorkspaceId) {
+    // A real id: not 0 (which marks a workspace without one) and
+    // strictly below the ceiling, which no clock-written stamp reaches
+    // for centuries.
+    let valid = |id: WorkspaceId| id != 0 && id < ID_CEILING;
+    let mut seen: HashSet<WorkspaceId> = state
+        .workspaces
+        .iter()
+        .filter(|workspace| valid(workspace.id))
+        .map(|workspace| workspace.id)
+        .collect();
+    let mut kept: HashSet<WorkspaceId> = HashSet::new();
+    for workspace in &mut state.workspaces {
+        if valid(workspace.id) && kept.insert(workspace.id) {
+            continue;
+        }
+        loop {
+            workspace.id = fresh();
+            if valid(workspace.id) && seen.insert(workspace.id) {
+                break;
+            }
+        }
+    }
 }
 
 /// The saved list. Panes this build can't restore (a kind from a newer

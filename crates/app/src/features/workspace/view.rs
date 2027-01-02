@@ -1466,6 +1466,13 @@ pub(super) mod tests {
                     next_id: 0,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    workspace_order_view: Default::default(),
+                    workspace_order_drawn: Vec::new(),
+                    workspace_order_leave_pending: false,
+                    workspace_order_pointer_left_window: false,
+                    workspace_order_hover_swallowed: false,
+                    tab_panel_bounds: None,
+                    workspace_cycle: None,
                     home: None,
                     welcomed: Default::default(),
                     default_model_read: None,
@@ -1500,6 +1507,7 @@ pub(super) mod tests {
                     badge_picker: None,
                     bots: Default::default(),
                     open_menu: None,
+                    machine_launchers_open: Default::default(),
                     workspace_rename: None,
                     tab_selection: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),
@@ -1991,29 +1999,47 @@ done
             return;
         }
         type Change = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
-        let changes: [(&str, Change); 6] = [
-            ("nothing", |_, _, _| {}),
-            ("one above removed", |ws, window, cx| {
-                let (name, force) = ("a".into(), true);
-                ws.workspace_command(Command::Remove { name, force }, window, cx)
-                    .unwrap();
-            }),
-            ("the finished one removed", |ws, window, cx| {
-                ws.delete_workspace(2, window, cx)
-            }),
-            ("reordered", |ws, window, cx| {
-                ws.apply_workspace_order(&[2, 0, 1, 3, 4], window, cx)
-            }),
-            ("one added, one renamed", |ws, _, cx| {
-                ws.spaces.insert(1, Space::new("new".into(), ws.root()));
-                ws.rename_workspace(3, "renamed".into(), cx);
-            }),
-            ("two with one name", |ws, _, _| {
-                ws.spaces[1].name = ws.spaces[2].name.clone()
-            }),
+        // With each change, the rows still finished after the last agent fails,
+        // by the workspace index they carry. A removal re-lists the open
+        // switcher: the removed one's row drops and the rows after it take
+        // their live index. The other changes leave the indexes it opened with.
+        let changes: [(&str, Change, &[usize]); 6] = [
+            ("nothing", |_, _, _| {}, &[2]),
+            (
+                "one above removed",
+                |ws, window, cx| {
+                    let (name, force) = ("a".into(), true);
+                    ws.workspace_command(Command::Remove { name, force }, window, cx)
+                        .unwrap();
+                },
+                &[1],
+            ),
+            (
+                "the finished one removed",
+                |ws, window, cx| ws.delete_workspace(2, window, cx),
+                &[],
+            ),
+            (
+                "reordered",
+                |ws, window, cx| ws.apply_workspace_order(&[2, 0, 1, 3, 4], window, cx),
+                &[2],
+            ),
+            (
+                "one added, one renamed",
+                |ws, _, cx| {
+                    ws.spaces.insert(1, Space::new("new".into(), ws.root()));
+                    ws.rename_workspace(3, "renamed".into(), cx);
+                },
+                &[2],
+            ),
+            (
+                "two with one name",
+                |ws, _, _| ws.spaces[1].name = ws.spaces[2].name.clone(),
+                &[2],
+            ),
         ];
         let mut wrong = Vec::new();
-        for (what, change) in changes {
+        for (what, change, expected) in changes {
             // The third and the last finish a run unseen; the last fails.
             let spaces = ["shown", "a", "b", "c", "d"]
                 .map(|name| Space::new(name.into(), std::env::temp_dir()));
@@ -2076,7 +2102,7 @@ done
                 assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
             });
             let is = badges(&mut cx);
-            if is != [2] {
+            if is != expected {
                 wrong.push((what, is));
             }
         }
@@ -3283,6 +3309,7 @@ exec /bin/cat >/dev/null
         crate::features::setup::mark_done();
         save(&SavedState {
             workspaces: vec![SavedWorkspace {
+                id: 1,
                 name: "shop".into(),
                 root: root.clone(),
                 tabs: vec![SavedTab {
@@ -3304,6 +3331,7 @@ exec /bin/cat >/dev/null
                 badge: Default::default(),
                 sidebar_expanded: true,
                 project_group: None,
+                opened: 0,
             }],
             ..Default::default()
         })
@@ -4459,6 +4487,13 @@ done"#;
                         next_id: 1,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        workspace_order_view: Default::default(),
+                        workspace_order_drawn: Vec::new(),
+                        workspace_order_leave_pending: false,
+                        workspace_order_pointer_left_window: false,
+                        workspace_order_hover_swallowed: false,
+                        tab_panel_bounds: None,
+                        workspace_cycle: None,
                         home: None,
                         welcomed: Default::default(),
                         default_model_read: None,
@@ -4489,6 +4524,7 @@ done"#;
                         badge_picker: None,
                         bots: Default::default(),
                         open_menu: None,
+                        machine_launchers_open: Default::default(),
                         workspace_rename: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
