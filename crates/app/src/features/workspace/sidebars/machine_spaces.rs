@@ -15,6 +15,7 @@
 
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
+use super::super::workspace_order::PaintedFolders;
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
 use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
@@ -31,6 +32,7 @@ use gentle_core::command_center::Site;
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
+use std::collections::HashSet;
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
@@ -78,6 +80,14 @@ pub(in super::super) struct MachineSpaces {
     /// the one it last listed, kept while that list is gone (the machine
     /// away).
     opened_in: HashMap<(String, String), String>,
+    /// The folders the sidebar last painted each machine's sessions in, by
+    /// its fingerprint: noted with, and only read with, the
+    /// order it painted them in ([`Workspace::note_machine_order_drawn`]).
+    pub painted_in: HashMap<String, PaintedFolders>,
+    /// The workspaces (by root) of each machine, by its fingerprint, that
+    /// said "No sessions yet" when last painted: while the rows are frozen
+    /// the line stays, though the machine connecting again can't tell.
+    said_empty: HashMap<String, HashSet<String>>,
     /// The workspace (machine and root) whose `+` menu was opened last.
     add_menu: Option<(String, String)>,
 }
@@ -116,10 +126,10 @@ struct MachineSpaceDrag {
 /// Dragged by one of another machine's session or shell rows: dropped on
 /// one of that machine's workspaces, or on the machine, it lists there.
 #[derive(Clone)]
-struct MachineItemDrag {
-    machine: String,
-    item: MachineItem,
-    label: SharedString,
+pub(super) struct MachineItemDrag {
+    pub machine: String,
+    pub item: MachineItem,
+    pub label: SharedString,
 }
 
 impl MachineSpaces {
@@ -634,7 +644,7 @@ impl Workspace {
     /// One of another machine's sessions or shells dropped on `onto`: a
     /// row's machine and the root of its workspace there (none: the
     /// machine's own row).
-    fn drop_machine_item(
+    pub(super) fn drop_machine_item(
         &mut self,
         drag: &MachineItemDrag,
         onto: (&str, Option<&str>),
@@ -644,6 +654,14 @@ impl Workspace {
             .machine_spaces
             .pin(&drag.machine, drag.item.clone(), onto)
         {
+            if let MachineItem::Session(id) = &drag.item
+                && let Some(view) = self.machine_order_views.get_mut(&drag.machine)
+            {
+                let cwd = listed_machine(&drag.machine, cx)
+                    .and_then(|entry| entry.sessions.iter().find(|info| info.id == *id))
+                    .and_then(|info| info.cwd.clone());
+                view.admit(id, cwd);
+            }
             self.schedule_save(cx);
             cx.notify();
         }
@@ -732,15 +750,17 @@ impl Workspace {
     /// and the machine's name doesn't match: `!machine_found`), a workspace
     /// whose name matches shows with all it holds, another with its rows
     /// that match, if any does; the machine's own list keeps those too.
+    /// Also whether the search left any session in those workspaces, folded
+    /// or not.
     pub(super) fn machine_space_rows(
-        &self,
+        &mut self,
         ix: usize,
         saved: &SavedMachine,
         connection: &MachineState,
         listing: MachineList,
         (query, machine_found): (&str, bool),
         cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, MachineList) {
+    ) -> (Vec<AnyElement>, bool, MachineList) {
         let spaces: Vec<SavedMachineWorkspace> = self
             .machine_spaces
             .list
@@ -751,7 +771,7 @@ impl Workspace {
         let found =
             |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
         if spaces.is_empty() {
-            return (Vec::new(), listing.matching(found));
+            return (Vec::new(), false, listing.matching(found));
         }
         let machine = saved.fingerprint.as_str();
         let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
@@ -762,7 +782,7 @@ impl Workspace {
             .collect();
         let mut flat = MachineList::default();
         for (session, placement) in listing.sessions.into_iter().zip(placed) {
-            match placement {
+            match session.listed_under(placement) {
                 Placement::Workspace(index) => nested[index].sessions.push(session),
                 _ => flat.sessions.push(session),
             }
@@ -781,6 +801,16 @@ impl Workspace {
         }
         let connected = *connection == MachineState::Connected;
         let known = listed_machine(machine, cx).is_some_and(|entry| entry.inventory_known());
+        // Taking a painted line away would move the rows below it, so a
+        // frozen one stays until something lists there or the freeze lifts.
+        let said = self
+            .machine_spaces
+            .said_empty
+            .remove(machine)
+            .filter(|_| self.machine_order_views.contains_key(machine))
+            .unwrap_or_default();
+        let mut says = HashSet::new();
+        let mut left = false;
         let rows = spaces
             .into_iter()
             .zip(nested)
@@ -791,18 +821,65 @@ impl Workspace {
                 } else {
                     Some(inside.matching(found)).filter(|inside| !inside.is_empty())?
                 };
+                left |= !inside.sessions.is_empty();
                 // While searching, a workspace shows what matches in it,
                 // folded or not; its saved fold comes back after.
                 let open = space.sidebar_expanded || !query.is_empty();
                 // Empty for real: a search may only be hiding its rows, and
                 // a machine that's away, or hasn't listed all it runs yet,
                 // can't tell.
-                let bare = known && machine_found && inside.is_empty();
+                let bare =
+                    (known || said.contains(&space.root)) && machine_found && inside.is_empty();
+                if open && bare {
+                    says.insert(space.root.clone());
+                }
                 let state = (connected, open, bare);
                 Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
             })
             .collect();
-        (rows, flat.matching(found))
+        self.machine_spaces
+            .said_empty
+            .insert(machine.to_owned(), says);
+        (rows, left, flat.matching(found))
+    }
+
+    /// The keys of the folders `machine`'s own list groups its sessions by,
+    /// in the order they froze in; none while its rows aren't frozen. A
+    /// session gone since still counts, so its folder keeps its place.
+    pub(super) fn frozen_machine_folders(
+        &self,
+        machine: &str,
+        ignore_case: bool,
+        cx: &App,
+    ) -> Vec<String> {
+        let Some(view) = self.machine_order_views.get(machine) else {
+            return Vec::new();
+        };
+        let sessions: Vec<ListedSession> = view
+            .frozen_folders()
+            .map(|(id, cwd)| ListedSession {
+                id: id.clone(),
+                title: String::new(),
+                status: None,
+                cwd: cwd.clone(),
+                late: false,
+            })
+            .collect();
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .cloned()
+            .collect();
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+        sessions
+            .iter()
+            .zip(placed)
+            .filter(|(_, placement)| !matches!(placement, Placement::Workspace(_)))
+            .filter_map(|(session, _)| machines::folder(session.cwd.as_deref()?, ignore_case))
+            .map(|folder| folder.key)
+            .collect()
     }
 
     /// What `machine`'s section lists its session `info` under: the workspace
@@ -820,12 +897,7 @@ impl Workspace {
             .filter(|space| space.machine == owner)
             .cloned()
             .collect();
-        let session = ListedSession {
-            id: info.id.clone(),
-            title: info.title.clone(),
-            status: None,
-            cwd: info.cwd.clone(),
-        };
+        let session = ListedSession::running(info);
         match self.place_in_machine_spaces(owner, &spaces, &[session], cx)[..] {
             [Placement::Workspace(index)] => {
                 let SavedMachineWorkspace { root, name, .. } = &spaces[index];
@@ -1221,9 +1293,11 @@ impl Workspace {
         self.machine_spaces.add_menu = Some((machine.to_owned(), root.to_owned()));
     }
 
-    /// Of `machine`'s sessions listed under its workspace at `root`, the
-    /// one whose activity began last; without times, the last listed.
-    fn last_machine_space_session(
+    /// Of `machine`'s sessions its workspace at `root` holds now, the one
+    /// whose activity began last; without times, the last listed. Frozen
+    /// rows only hold still what is drawn: one that came since counts here
+    /// already, though it draws below the workspace until the pointer leaves.
+    pub(super) fn last_machine_space_session(
         &self,
         machine: &str,
         root: &str,
@@ -1241,16 +1315,7 @@ impl Workspace {
             .cloned()
             .collect();
         let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions: Vec<ListedSession> = entry
-            .sessions
-            .iter()
-            .map(|info| ListedSession {
-                id: info.id.clone(),
-                title: info.title.clone(),
-                status: None,
-                cwd: info.cwd.clone(),
-            })
-            .collect();
+        let sessions: Vec<_> = entry.sessions.iter().map(ListedSession::running).collect();
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
             .sessions

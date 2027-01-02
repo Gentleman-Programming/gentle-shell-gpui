@@ -359,10 +359,7 @@ impl Workspace {
                 self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.
-                    if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
-                        view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
-                    }
+                    self.refresh_open_switcher(cx);
                 }
                 // Also when no pane's chrome changed: the Command center's
                 // count reads what the session asks.

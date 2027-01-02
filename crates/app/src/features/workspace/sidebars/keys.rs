@@ -172,7 +172,7 @@ impl Workspace {
     /// The tabs on screen, in the order the Accordion draws them.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        self.sidebar_project_sections()
+        self.sidebar_project_sections(cx)
             .iter()
             .flat_map(|section| self.section_members(section, searching))
             .copied()
@@ -268,7 +268,7 @@ impl Workspace {
     /// sessions no tab holds, under the workspace the sidebar lists them in.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
         let tabs = self
-            .workspace_sidebar_order()
+            .drawn_sidebar_order(cx)
             .into_iter()
             .flat_map(|space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
