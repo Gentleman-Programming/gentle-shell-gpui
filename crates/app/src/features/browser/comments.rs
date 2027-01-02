@@ -13,6 +13,9 @@ use super::*;
 const WIDTH: f32 = 264.;
 const BESIDE: f32 = 620.;
 const BESIDE_LOW: f32 = 440.;
+/// The card's height under which the sending mode scrolls after the comments,
+/// in rems at 16 px: fixed, it would leave no room for one.
+const SHORT: f32 = 400.;
 
 impl BrowserPanel {
     /// The designs with their comments beside them, when they show.
@@ -28,7 +31,11 @@ impl BrowserPanel {
             };
             card.size.width >= rems(least / 16.).to_pixels(window.rem_size())
         });
-        let comments = self.comments(canvas, cx);
+        let short =
+            self.geometry.card.get().is_some_and(|card| {
+                card.size.height < rems(SHORT / 16.).to_pixels(window.rem_size())
+            });
+        let comments = self.comments(canvas, short, cx);
         div()
             .flex()
             .flex_1()
@@ -45,32 +52,42 @@ impl BrowserPanel {
             .into_any_element()
     }
 
-    /// The bar's button: how many comments are open, and their list.
+    /// The bar's button: how many comments are open, and their list. Without
+    /// its word when `short`.
     pub(super) fn comments_button(
         &self,
         canvas: &Canvas,
+        short: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let open = canvas.comments.iter().filter(|c| c.open).count();
         let label = language::text(cx, "design.comments");
         let shows = canvas.panel;
-        div().debug_selector(|| "design-comments".into()).child(
-            ActionButton::new("design-comments")
-                .map(|button| match shows {
-                    true => button.secondary(),
-                    false => button.ghost(),
-                })
-                .xsmall()
-                .icon(Icon::new(IconName::MessageSquareText))
-                .aria_expanded(shows)
-                .label(match open {
-                    0 => label,
-                    open => format!("{label} · {open}"),
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tell(json!({"type": "panel", "open": !shows}), cx)
-                })),
-        )
+        let words = match (short, open) {
+            (true, 0) => None,
+            (true, open) => Some(open.to_string()),
+            (false, 0) => Some(label.to_string()),
+            (false, open) => Some(format!("{label} · {open}")),
+        };
+        let button = ActionButton::new("design-comments")
+            .map(|button| match shows {
+                true => button.secondary(),
+                false => button.ghost(),
+            })
+            .xsmall()
+            .icon(Icon::new(IconName::MessageSquareText))
+            .aria_expanded(shows)
+            .when_some(words, |button, words| button.label(words))
+            .when(short, |button| button.aria_description(label.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tell(json!({"type": "panel", "open": !shows}), cx)
+            }));
+        div()
+            .debug_selector(|| "design-comments".into())
+            .child(match short {
+                true => self.tipped_button(button, label).into_any_element(),
+                false => button.into_any_element(),
+            })
     }
 
     /// A pin was pressed: its comment is brought into the list.
@@ -90,7 +107,7 @@ impl BrowserPanel {
         }
     }
 
-    fn comments(&self, canvas: &Canvas, cx: &mut Context<Self>) -> Div {
+    fn comments(&self, canvas: &Canvas, short: bool, cx: &mut Context<Self>) -> Div {
         let resolved = self.resolved_comments;
         let count = |open: bool| canvas.comments.iter().filter(|c| c.open == open).count();
         let panel = cx.entity().downgrade();
@@ -123,7 +140,10 @@ impl BrowserPanel {
             .flex_none()
             .min_h_0()
             .pb_2()
-            .gap_2()
+            .map(|list| match short {
+                true => list.gap_1(),
+                false => list.gap_2(),
+            })
             .child(h_flex().flex_none().px_2().child(ui::segmented(
                 "design-comment-filter",
                 language::text(cx, "design.comments"),
@@ -152,9 +172,11 @@ impl BrowserPanel {
                     .children(
                         empty
                             .map(|text| div().px_2().text_xs().text_color(ui::muted()).child(text)),
-                    ),
+                    )
+                    .children(short.then(|| self.comments_mode(canvas, cx))),
             )
-            .child(self.comments_sending(canvas, cx))
+            .children((!short).then(|| self.comments_mode(canvas, cx)))
+            .children(self.comments_send(canvas, cx))
     }
 
     fn comment_row(
@@ -243,16 +265,21 @@ impl BrowserPanel {
             .test_support()
     }
 
-    /// Whether each comment goes to the chat as it is made, and the ones that
-    /// wait.
-    fn comments_sending(&self, canvas: &Canvas, cx: &mut Context<Self>) -> impl IntoElement {
-        let waiting = canvas.comments.iter().filter(|c| c.open && !c.sent).count();
+    /// Whether each comment goes to the chat as it is made.
+    fn comments_mode(&self, canvas: &Canvas, cx: &mut Context<Self>) -> Div {
         let panel = cx.entity().downgrade();
         h_flex()
             .flex_none()
             .flex_wrap()
+            .items_center()
             .px_2()
             .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "design.comments.mode")),
+            )
             .child(ui::segmented(
                 "design-comment-mode",
                 language::text(cx, "design.comments.mode"),
@@ -264,21 +291,23 @@ impl BrowserPanel {
                     let _ = panel.update(cx, |panel, cx| panel.tell(command, cx));
                 },
             ))
-            .when(waiting > 0, |row| {
-                let label = language::text(cx, "design.comments.send_all");
-                row.child(
-                    div()
-                        .debug_selector(|| "design-comments-send".into())
-                        .child(
-                            ActionButton::new("design-comments-send")
-                                .primary()
-                                .xsmall()
-                                .label(label.replace("{}", &waiting.to_string()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tell(json!({"type": "sendAll"}), cx)
-                                })),
-                        ),
-                )
-            })
+    }
+
+    /// Sends the open comments that wait, when there are any.
+    fn comments_send(&self, canvas: &Canvas, cx: &mut Context<Self>) -> Option<Div> {
+        let waiting = canvas.comments.iter().filter(|c| c.open && !c.sent).count();
+        if waiting == 0 || self.resolved_comments {
+            return None;
+        }
+        let label = language::text(cx, "design.comments.send_all");
+        let button = ActionButton::new("design-comments-send")
+            .primary()
+            .xsmall()
+            .label(label.replace("{}", &waiting.to_string()))
+            .on_click(cx.listener(|this, _, _, cx| this.tell(json!({"type": "sendAll"}), cx)));
+        let button = div()
+            .debug_selector(|| "design-comments-send".into())
+            .child(button);
+        Some(h_flex().flex_none().px_2().child(button))
     }
 }

@@ -1457,6 +1457,49 @@ fn the_dock_thread_follows_the_end_until_the_user_scrolls_up(cx: &mut TestAppCon
     assert!(offset >= max - 48., "follows again: {offset} of {max}");
 }
 
+/// `/gentle:design` in a chat just opened, before its design events are
+/// ready: the notice opens the canvas and says that the user asked for it,
+/// so one open in another tab comes here too.
+#[gpui::test]
+fn a_design_asked_for_before_the_events_are_ready_still_says_who_asked(cx: &mut TestAppContext) {
+    use crate::features::browser::CanvasNotice;
+    let (view, cx) = rooted_tab(cx);
+    let told: Rc<RefCell<Vec<CanvasNotice>>> = Rc::default();
+    let seen = told.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::DesignCanvas(notice) = event {
+                seen.borrow_mut().push(notice.clone());
+            }
+        })
+    });
+    let url = "http://127.0.0.1:4100/tok/d/landing/";
+    view.update_in(cx, |view, window, cx| {
+        assert!(!view.desktop.design_events_ready());
+        let notify = UiRequest {
+            id: "ui-1".into(),
+            timeout: None,
+            method: UiMethod::Notify {
+                message: format!("Design canvas: {url}"),
+                notify_type: Some("info".into()),
+            },
+        };
+        view.handle_batch([pi_rpc::Incoming::Ui(notify)], window, cx);
+    });
+    cx.run_until_parked();
+    let (opened, asked) = (url.to_string(), url.to_string());
+    assert!(
+        *told.borrow()
+            == [
+                CanvasNotice::Open {
+                    url: opened,
+                    refreshed: false
+                },
+                CanvasNotice::Asked { url: asked }
+            ]
+    );
+}
+
 /// A row of the composer's Helpers card asks the window for that helper's
 /// activity, and the card closes.
 #[gpui::test]
@@ -7126,7 +7169,7 @@ fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppCon
             labels.collect::<Vec<_>>()
         })
     };
-    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(labels(cx), ["Tray · Orders"]);
     assert_eq!(composer_tokens(&view, cx)[0].0, "design-element");
     let has_card = |cx: &mut VisualTestContext| {
         view.update_in(cx, |view, _, cx| {
@@ -7144,7 +7187,7 @@ fn a_picked_element_waits_as_a_chip_and_is_sent_in_its_place(cx: &mut TestAppCon
         let text = view.composer.read(cx).value().to_string();
         view.set_composer_text(text.clone(), text.len(), window, cx);
     });
-    assert_eq!(labels(cx), ["Orders"]);
+    assert_eq!(labels(cx), ["Tray · Orders"]);
     let typed = composer_text(&view, cx);
     let sent = view.read_with(cx, |view, _| attachments::expand(&typed, &view.pasted));
     assert_eq!(sent, format!("Make {ELEMENT} smaller"));

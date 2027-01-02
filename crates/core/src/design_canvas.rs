@@ -108,11 +108,19 @@ fn attribute(value: &str, longest: usize) -> String {
         .replace('>', "&gt;")
 }
 
-/// How the app names the element `text` stands for ([`Pick::text`]): what it
-/// says, or else what it is. `None` for any other text, which the escaped
+/// How the app names the element `text` stands for ([`Pick::text`]): its
+/// artboard, and what it says or else what it is. `None` for any other text, which the escaped
 /// values of a [`Pick::text`] tell apart.
 pub fn element_label(text: &str) -> Option<String> {
     const LONGEST: usize = 28;
+    const LONGEST_ARTBOARD: usize = 16;
+    let cut = |text: &str, longest: usize| {
+        let short: String = text.chars().take(longest).collect();
+        match text.chars().nth(longest) {
+            Some(_) => format!("{}…", short.trim_end()),
+            None => short,
+        }
+    };
     let attributes = text.strip_prefix(ELEMENT)?.strip_suffix(ELEMENT_END)?;
     if attributes.contains(['<', '>', '\n']) {
         return None;
@@ -133,11 +141,11 @@ pub fn element_label(text: &str) -> Option<String> {
         let last = selector.rsplit(" > ").next().unwrap_or_default();
         last.to_string()
     });
-    let mut label: String = what.chars().take(LONGEST).collect();
-    if what.chars().nth(LONGEST).is_some() {
-        label = format!("{}…", label.trim_end());
-    }
-    Some(label)
+    let what = cut(&what, LONGEST);
+    Some(match value("artboard") {
+        Some(artboard) => format!("{} · {what}", cut(&artboard, LONGEST_ARTBOARD)),
+        None => what,
+    })
 }
 
 /// `text` with every element in it under its name ([`element_label`]).
@@ -323,12 +331,13 @@ mod tests {
     #[test]
     fn a_picked_element_has_a_name() {
         let named = |pick: Pick| element_label(&pick.text()).unwrap();
-        assert_eq!(named(pick()), "1.250 \"bookings\" & <b>more</…");
+        // With its artboard: two can have the same button.
+        assert_eq!(named(pick()), "B · Tray · 1.250 \"bookings\" & <b>more</…");
         let silent = Pick {
             excerpt: " ".into(),
             ..pick()
         };
-        assert_eq!(named(silent), "h1");
+        assert_eq!(named(silent), "B · Tray · h1");
         for other in [
             "hello",
             "<design-element />",
@@ -350,7 +359,10 @@ mod tests {
             ..pick()
         };
         let text = format!("Make {0} like {0}. <design-element x", silent.text());
-        assert_eq!(name_elements(&text), "Make h1 like h1. <design-element x");
+        assert_eq!(
+            name_elements(&text),
+            "Make B · Tray · h1 like B · Tray · h1. <design-element x"
+        );
         assert_eq!(name_elements("plain"), "plain");
     }
 }

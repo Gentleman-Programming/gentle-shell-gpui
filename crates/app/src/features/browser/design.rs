@@ -113,6 +113,11 @@ fn look() -> Value {
     })
 }
 
+/// Under this width, in rems at 16 px, the way back and the comments button
+/// show their icon alone and the tools their word, so the comments fit beside
+/// them.
+const NARROW: f32 = 640.;
+
 /// The preview sizes of an open artboard, and their texts.
 const SIZES: [(&str, &str); 4] = [
     ("phone", "design.size.phone"),
@@ -236,9 +241,18 @@ impl BrowserPanel {
         }
     }
 
+    fn narrow(&self, window: &Window) -> bool {
+        let least = rems(NARROW / 16.).to_pixels(window.rem_size());
+        self.geometry
+            .card
+            .get()
+            .is_some_and(|card| card.size.width < least)
+    }
+
     /// The bar around the designs: what is open and what to do with it, then
     /// the tools.
-    pub(super) fn design_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn design_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.narrow(window);
         v_flex()
             .flex_shrink_0()
             .child(
@@ -249,8 +263,15 @@ impl BrowserPanel {
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .gap_2()
                             .overflow_hidden()
-                            .child(self.design_picker(cx)),
+                            .children(
+                                self.canvas()
+                                    .filter(|canvas| canvas.focus.is_some())
+                                    .map(|_| self.back_button(narrow, cx)),
+                            )
+                            .child(self.design_title(cx))
+                            .children(self.canvas().map(|canvas| self.design_status(canvas))),
                     )
                     .child(
                         ui::header_actions()
@@ -263,8 +284,24 @@ impl BrowserPanel {
                             .children(self.window_buttons(cx)),
                     ),
             )
-            .children(self.canvas().map(|canvas| self.design_tools(canvas, cx)))
+            .children(
+                self.canvas()
+                    .map(|canvas| self.design_tools(canvas, narrow, cx)),
+            )
             .into_any_element()
+    }
+
+    /// The design's name, which leaves its room to what to do next when both
+    /// don't fit.
+    fn design_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let says = self
+            .canvas()
+            .is_some_and(|canvas| !canvas.status.text.is_empty());
+        let mut title = h_flex().min_w_0().child(self.design_picker(cx));
+        if says {
+            title.style().flex_shrink = Some(1000.);
+        }
+        title
     }
 
     /// The design's name, and the others to change to when there are some.
@@ -447,7 +484,12 @@ impl BrowserPanel {
 
     /// The tools over the designs. They wrap in a narrow card: none of them
     /// is ever cut.
-    fn design_tools(&self, canvas: &Canvas, cx: &mut Context<Self>) -> impl IntoElement {
+    fn design_tools(
+        &self,
+        canvas: &Canvas,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tools = [
             (Tool::Move, IconName::Hand, "design.tool.move"),
             (
@@ -462,34 +504,45 @@ impl BrowserPanel {
             ),
         ];
         let options = tools.map(|(_, icon, label)| (icon, language::text(cx, label)));
+        let words = tools.map(|(.., label)| language::text(cx, label));
+        let label = language::text(cx, "design.tools");
+        let chosen = tools.iter().position(|(tool, ..)| *tool == canvas.tool);
         let panel = cx.entity().downgrade();
+        let choose = move |ix: &usize, _: &mut Window, cx: &mut App| {
+            let command = json!({"type": "tool", "tool": tools[*ix].0.name()});
+            let _ = panel.update(cx, |panel, cx| panel.tell(command, cx));
+        };
+        let comments = div()
+            .ml_auto()
+            .child(self.comments_button(canvas, narrow, cx));
+        let (beside, last) = match narrow {
+            true => (Some(comments), None),
+            false => (None, Some(comments)),
+        };
         h_flex()
             .debug_selector(|| "design-tools".into())
             .flex_wrap()
             .px_2()
             .pb_1p5()
-            .gap_x_3()
+            .map(|row| if narrow { row.gap_x_1() } else { row.gap_x_3() })
             .gap_y_1()
-            .child(ui::segmented_icons(
-                "design-tool",
-                language::text(cx, "design.tools"),
-                &options,
-                tools.iter().position(|(tool, ..)| *tool == canvas.tool),
-                move |ix, _, cx| {
-                    let command = json!({"type": "tool", "tool": tools[*ix].0.name()});
-                    let _ = panel.update(cx, |panel, cx| panel.tell(command, cx));
-                },
-            ))
+            .child(match narrow {
+                true => ui::segmented("design-tool", label, &words, chosen, choose),
+                false => ui::segmented_icons("design-tool", label, &options, chosen, choose),
+            })
+            .children(beside)
             .child(match &canvas.focus {
-                Some(_) => self.size_tools(canvas, cx).into_any_element(),
+                Some(_) => self
+                    .size_tools(canvas, cx)
+                    .debug_selector(|| "design-sizes".into())
+                    .into_any_element(),
                 None => self.zoom_tools(canvas, cx).into_any_element(),
             })
-            .child(self.design_status(canvas))
-            .child(self.comments_button(canvas, cx))
+            .children(last)
     }
 
-    /// What the canvas did last, or why it couldn't. The whole text is in the
-    /// tooltip: the line gives way to the tools.
+    /// What the canvas did last, or why it couldn't. Beside the title, where
+    /// there is room for it; the whole text is in the tooltip.
     fn design_status(&self, canvas: &Canvas) -> AnyElement {
         let text = canvas.status.text.clone();
         let line = div()
@@ -506,7 +559,7 @@ impl BrowserPanel {
             return line.flex_1().into_any_element();
         }
         self.tipped(line, text)
-            .flex_1()
+            .flex_auto()
             .min_w_0()
             .into_any_element()
     }
@@ -566,29 +619,37 @@ impl BrowserPanel {
     }
 
     /// An open artboard shows at its real size: its preview sizes take the
-    /// zoom's place, with the way back to all of them.
-    fn size_tools(&self, canvas: &Canvas, cx: &mut Context<Self>) -> impl IntoElement {
+    /// zoom's place.
+    fn size_tools(&self, canvas: &Canvas, cx: &mut Context<Self>) -> Stateful<Div> {
         let panel = cx.entity().downgrade();
-        h_flex()
+        ui::segmented(
+            "design-size",
+            language::text(cx, "design.sizes"),
+            &SIZES.map(|(_, label)| language::text(cx, label)),
+            SIZES.iter().position(|(size, _)| *size == canvas.size),
+            move |ix, _, cx| {
+                let command = json!({"type": "size", "size": SIZES[*ix].0});
+                let _ = panel.update(cx, |panel, cx| panel.tell(command, cx));
+            },
+        )
+    }
+
+    /// The way from an open artboard to all of them, before the title.
+    fn back_button(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = ActionButton::new("design-back")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::ArrowLeft))
+            .when(!short, |button| {
+                button.label(language::text(cx, "design.back.label"))
+            })
+            .on_click(
+                cx.listener(|this, _, _, cx| this.tell(json!({"type": "focus", "file": null}), cx)),
+            );
+        div()
             .flex_none()
-            .gap_1()
-            .child(self.design_button(
-                "design-back",
-                IconName::ArrowLeft,
-                "design.back",
-                json!({"type": "focus", "file": null}),
-                cx,
-            ))
-            .child(ui::segmented(
-                "design-size",
-                language::text(cx, "design.sizes"),
-                &SIZES.map(|(_, label)| language::text(cx, label)),
-                SIZES.iter().position(|(size, _)| *size == canvas.size),
-                move |ix, _, cx| {
-                    let command = json!({"type": "size", "size": SIZES[*ix].0});
-                    let _ = panel.update(cx, |panel, cx| panel.tell(command, cx));
-                },
-            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.tipped_button(button, language::text(cx, "design.back")))
     }
 }
 
@@ -900,6 +961,116 @@ mod tests {
         let sent = json!([{"id": "a", "number": 1, "file": "gone.html", "text": "x", "open": true, "sent": true}]);
         say(&panel, &state(json!({"comments": sent, "panel": true})), cx);
         assert!(cx.debug_bounds("design-comments-send").is_none());
+        // Only beside the comments it sends.
+        let waits = json!({"comments": comments(), "panel": true});
+        say(&panel, &state(waits), cx);
+        assert!(cx.debug_bounds("design-comments-send").is_some());
+        panel.update(cx, |panel, cx| {
+            panel.resolved_comments = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("design-comments-send").is_none());
+    }
+
+    /// What to do next reads beside the title, and no message moves the tools or the designs.
+    #[gpui::test]
+    fn the_status_reads_beside_the_title(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
+        cx.simulate_resize(size(px(640.), px(600.)));
+        say(&panel, &state(json!({})), cx);
+        let tools = cx.debug_bounds("design-tools").unwrap();
+        let status = json!({"text": "Click an element to comment on it", "error": false});
+        say(&panel, &state(json!({"status": status})), cx);
+        let status = cx.debug_bounds("design-status").unwrap();
+        let implement = cx.debug_bounds("design-implement").unwrap();
+        assert!(status.size.width > px(150.), "{status:?}");
+        assert!(status.right() <= implement.left(), "{status:?}");
+        assert!(status.bottom() <= tools.top(), "{status:?} {tools:?}");
+        assert_eq!(cx.debug_bounds("design-tools").unwrap(), tools);
+    }
+
+    /// A narrow card keeps its bar short: the title and the buttons in one
+    /// row, where the title leaves its room to what to do next, and the
+    /// comments beside the tools.
+    #[gpui::test]
+    fn a_narrow_card_keeps_a_short_bar(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
+        cx.simulate_resize(size(px(380.), px(600.)));
+        let status = json!({"text": "Click an element", "error": false});
+        say(&panel, &state(json!({"status": status})), cx);
+        let status = cx.debug_bounds("design-status").unwrap();
+        let title = cx.debug_bounds("design-picker").unwrap();
+        let implement = cx.debug_bounds("design-implement").unwrap();
+        assert!(
+            status.size.width > px(4.) * title.size.width.as_f32(),
+            "{status:?} {title:?}"
+        );
+        assert!(
+            status.bottom() > implement.top(),
+            "{status:?} {implement:?}"
+        );
+        say(&panel, &state(json!({"focus": "01-a.html"})), cx);
+        let comments = cx.debug_bounds("design-comments").unwrap();
+        let sizes = cx.debug_bounds("design-sizes").unwrap();
+        let back = cx.debug_bounds("Back to all the designs").unwrap();
+        assert!(back.size.width < back.size.height * 1.5, "{back:?}");
+        assert!(comments.bottom() <= sizes.top(), "{comments:?} {sizes:?}");
+    }
+
+    /// An open design's tools take one row beside the chat, like those of
+    /// all of them: the way back is up with the title.
+    #[gpui::test]
+    fn an_open_design_keeps_its_tools_in_one_row(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
+        // The tests' font is wider than the app's, where this is some 650 px.
+        cx.simulate_resize(size(px(750.), px(600.)));
+        say(&panel, &state(json!({"comments": comments()})), cx);
+        let all = cx.debug_bounds("design-tools").unwrap();
+        say(
+            &panel,
+            &state(json!({"comments": comments(), "focus": "01-a.html"})),
+            cx,
+        );
+        let one = cx.debug_bounds("design-tools").unwrap();
+        assert_eq!(one.size.height, all.size.height);
+        // The way back says so beside its arrow, before the title.
+        let back = cx.debug_bounds("Back to all the designs").unwrap();
+        let title = cx.debug_bounds("design-picker").unwrap();
+        assert!(back.size.width > back.size.height * 1.5, "{back:?}");
+        assert!(back.right() <= title.left(), "{back:?} {title:?}");
+        // Under the chat there is less room: no word goes to a row of its own.
+        cx.simulate_resize(size(px(500.), px(600.)));
+        say(&panel, &state(json!({"comments": comments()})), cx);
+        let less = cx.debug_bounds("design-tools").unwrap();
+        assert_eq!(less.size.height, all.size.height);
+    }
+
+    /// A short card, as one under the chat, has room for a whole comment and
+    /// the button that sends it.
+    #[gpui::test]
+    fn a_short_card_shows_a_whole_comment(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (panel, cx) = design_card(cx);
+        panel.update_in(cx, |panel, window, cx| panel.maximize(window, cx));
+        cx.simulate_resize(size(px(500.), px(300.)));
+        let unsent = comments()[2].clone();
+        say(
+            &panel,
+            &state(json!({"comments": [unsent], "panel": true})),
+            cx,
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let rows = panel.read_with(cx, |panel, _| panel.comments_scroll.bounds());
+        let first = cx.debug_bounds("design-comment-3").unwrap();
+        assert!(first.bottom() <= rows.bottom(), "{first:?} {rows:?}");
     }
 
     /// In a narrow card the list goes under the designs, and nothing of the

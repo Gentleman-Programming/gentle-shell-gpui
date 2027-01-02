@@ -59,16 +59,40 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let axis = self.room_beside(origin, window, cx);
+        self.add_stage(panel.clone(), Some(origin), axis.is_some(), window, cx);
+        if let Some(axis) = axis {
+            self.split_beside(&panel, origin, axis, window, cx);
+        }
+    }
+
+    /// How `origin` splits for a page beside it; `None` when it is out of
+    /// sight or has no room, or the window can't show pages.
+    pub(super) fn room_beside(
+        &self,
+        origin: PaneId,
+        window: &Window,
+        cx: &App,
+    ) -> Option<SplitAxis> {
         let in_sight = self.home.is_none()
             && self.pane_location(origin) == Some((self.current, self.spaces[self.current].active))
             && self.tab().is_some_and(|t| t.state.zoomed_pane().is_none())
             && !external::window_on_wayland(cx);
-        let axis = in_sight
+        in_sight
             .then(|| self.browser_room(origin, window))
-            .flatten();
-        self.add_stage(panel.clone(), Some(origin), axis.is_some(), window, cx);
-        let Some(axis) = axis else { return };
-        let item = BrowserPanel::pane_item(&panel, cx);
+            .flatten()
+    }
+
+    /// Put `panel`'s page in a pane on `axis` of `origin`.
+    pub(super) fn split_beside(
+        &mut self,
+        panel: &Entity<BrowserPanel>,
+        origin: PaneId,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = BrowserPanel::pane_item(panel, cx);
         let pane = self.register_built_pane(item, self.active_cwd(cx), None, cx);
         panel.update(cx, |panel, cx| panel.set_pane(Some(pane), cx));
         let (width, height) = self.browser_area(window);

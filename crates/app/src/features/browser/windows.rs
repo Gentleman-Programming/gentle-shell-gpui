@@ -25,9 +25,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetWindow, PostMessageW,
+    RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, WM_CLOSE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -69,6 +69,16 @@ unsafe extern "system" fn popup_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Alt+F4 with the keyboard in the page means the app's window: closing only
+    // this one would leave its card empty.
+    if message == WM_CLOSE {
+        unsafe {
+            if let Ok(app) = GetWindow(hwnd, GW_OWNER) {
+                let _ = PostMessageW(Some(app), WM_CLOSE, wparam, lparam);
+            }
+        }
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -406,5 +416,48 @@ fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>,
             .map_err(|error| error.to_string())?;
         bytes.truncate(got as usize);
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+    };
+
+    /// Alt+F4 with the keyboard in a page closes the app's window, as in the
+    /// rest of the app; the page's own window alone would leave an empty card.
+    #[test]
+    fn closing_the_pages_window_closes_the_apps() {
+        register_class();
+        let window = |owner| unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                owner,
+                None,
+                Some(GetModuleHandleW(None).unwrap().into()),
+                None,
+            )
+            .unwrap()
+        };
+        let app = window(None);
+        let page = window(Some(app));
+        // SAFETY: both windows are this thread's.
+        unsafe {
+            SendMessageW(page, WM_CLOSE, None, None);
+            assert!(IsWindow(Some(page)).as_bool());
+            let mut message = MSG::default();
+            assert!(PeekMessageW(&mut message, Some(app), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+            let _ = DestroyWindow(page);
+            let _ = DestroyWindow(app);
+        }
     }
 }
