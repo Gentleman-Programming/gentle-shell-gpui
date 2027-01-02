@@ -81,7 +81,9 @@ pub fn run(args: Vec<String>) -> i32 {
 
 /// The hub's port, once the app started it.
 fn wait_for_hub() -> Result<u16, String> {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // The app downloads the hub first when an update pinned another one.
+    let wait = if setup::hub_installed() { 90 } else { 300 };
+    let deadline = Instant::now() + Duration::from_secs(wait);
     loop {
         if let Some(port) = hub::running_port() {
             return Ok(port);

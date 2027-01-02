@@ -189,8 +189,25 @@ pub fn ffmpeg_command() -> &'static str {
     }
 }
 
+/// Whether npm finished installing `package` in `prefix`. It writes its own
+/// lockfile last, so an install cut short has the script and not that file.
+fn installed_in(package: &Package, prefix: &std::path::Path) -> bool {
+    let modules = prefix.join("node_modules");
+    modules.join(package.name).join(package.entry).is_file()
+        && modules.join(".package-lock.json").is_file()
+}
+
+/// The pinned hub is installed, whole.
+pub fn hub_installed() -> bool {
+    HUB.prefix()
+        .is_some_and(|prefix| installed_in(&HUB, &prefix))
+}
+
 fn install_package(package: Package, log: &Log, words: &Words) -> Result<(), String> {
-    if package.entry().is_some() {
+    if package
+        .prefix()
+        .is_some_and(|prefix| installed_in(&package, &prefix))
+    {
         return Ok(());
     }
     let (_, version) = node_version().ok_or_else(|| words.devices_no_node.clone())?;
@@ -267,6 +284,29 @@ pub fn agent_command() -> Option<(PathBuf, PathBuf)> {
 /// The node binary and script that run the hub.
 pub fn hub_command() -> Option<(PathBuf, PathBuf)> {
     Some((node()?, HUB.entry()?))
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::{HUB, installed_in};
+
+    /// An install cut short can leave the script npm runs without the
+    /// packages it needs; npm writes its lockfile last.
+    #[test]
+    fn an_install_cut_short_does_not_count_as_installed() {
+        let prefix =
+            std::env::temp_dir().join(format!("gentle-hub-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let modules = prefix.join("node_modules");
+        let script = modules.join(HUB.name).join(HUB.entry);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        let cut_short = installed_in(&HUB, &prefix);
+        std::fs::write(modules.join(".package-lock.json"), "{}").unwrap();
+        let whole = installed_in(&HUB, &prefix);
+        let _ = std::fs::remove_dir_all(&prefix);
+        assert_eq!((cut_short, whole), (false, true));
+    }
 }
 
 #[cfg(test)]
