@@ -88,6 +88,56 @@ fn answer(
     played.settle(view, cx);
 }
 
+/// A jump waiting for a page of history is spent by sending a message:
+/// the view stays at the end, with what was sent, when the page arrives.
+#[gpui::test]
+fn sending_spends_the_keyboard_jump_waiting_for_a_page(cx: &mut TestAppContext) {
+    use super::super::view::Jump;
+    use gentle_core::transcript::Item;
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    let page = |name: &str| {
+        (0..40)
+            .map(|n| Item::User {
+                text: format!("{name} {n}\n\n\n\n"),
+                images: Vec::new(),
+            })
+            .collect::<Vec<_>>()
+    };
+    view.update(cx, |view, cx| {
+        view.transcript.items = page("shown");
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.live.jump = Some(Jump::Start);
+        view.composer
+            .update(cx, |state, cx| state.set_value("go", window, cx));
+        view.submit(window, cx);
+    });
+    played.settle(&view, cx);
+    assert_eq!(composer_text(&view, cx), "", "the prompt went");
+    assert!(
+        view.read_with(cx, |view, _| view.live.jump.is_none()),
+        "the send spends the jump"
+    );
+    view.update(cx, |view, cx| {
+        view.history_capture_anchor();
+        let mut items = page("older");
+        items.append(&mut view.transcript.items);
+        view.transcript.items = items;
+        view.history_restore_anchor(40, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |view, _| view.list.at_bottom()),
+        "the view stays at the end with the message just sent"
+    );
+    assert!(
+        !view.read_with(cx, |view, _| view.history_page_pending()),
+        "no further page is requested"
+    );
+}
+
 fn user(text: &str) -> Value {
     json!({"role": "user", "content": text})
 }
