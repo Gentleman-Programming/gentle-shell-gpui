@@ -510,6 +510,12 @@ impl Pi {
         }
     }
 
+    /// Whether the agent has rules of the profile from now on.
+    pub fn has_rules(&mut self, hold: bool) {
+        let saved = self.log.rules(hold);
+        self.saved(saved);
+    }
+
     /// The session's profile is `profile`, from now on.
     pub fn profile_is(&mut self, profile: &Profile) {
         let saved = self.log.profile_is(profile);

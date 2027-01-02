@@ -174,3 +174,26 @@ fn in_full_delegation_a_worker_needs_the_files_it_may_change() {
     assert!(runs(&mut pi, "boss", "explorer", "Look at x."));
     assert!(runs(&mut pi, "careful", "gentle-ai-worker", "Do x."));
 }
+
+/// The conversation goes on without the rules that a profile had before.
+#[test]
+fn a_session_opened_again_is_told_that_the_rules_are_gone() {
+    let folder = Folder::of("claude");
+    folder.script(0, &answers("Hello"));
+    has_workflows(&folder);
+    let mut pi = folder.start();
+    says(&mut pi, "one");
+    let file = pi.file();
+    pi.finish();
+    std::fs::remove_file(folder.dir.join("gentle-ai").join("profiles.json")).unwrap();
+    let gone = |folder: &Folder| {
+        let told = told(folder, "claude");
+        told.last().unwrap().contains("no longer hold")
+    };
+    for (text, is_told) in [("two", true), ("three", false)] {
+        let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+        says(&mut pi, text);
+        assert_eq!(gone(&folder), is_told, "{text}");
+        pi.finish();
+    }
+}
