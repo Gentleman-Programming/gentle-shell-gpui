@@ -1,5 +1,6 @@
 //! The code-link affordance any kind shows for an item's `ref`: a file icon
-//! and `file.rs:42` that opens the file at that line in the app's file
+//! and `file.rs:42` (short of room, the name is cut before the line,
+//! `fil…:42`) that opens the file at that line in the app's file
 //! viewer ([`DiagramEvent::OpenRef`]); right-click for "Open in <editor>"
 //! (the installed editors, found once off the main thread) and Copy path.
 //! A file that isn't there shows muted.
@@ -68,6 +69,17 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
         RefState::Found(path) | RefState::Missing(path) => Some(path.clone()),
         _ => None,
     };
+    // The name and the lines apart: the name is cut first.
+    let label = code_ref.label();
+    let name = code_ref.path.rsplit('/').next().unwrap_or_default();
+    let lines = label.strip_prefix(name).unwrap_or_default().to_string();
+    // Room for the icon, the start of the name and the whole lines (a mono
+    // character is up to 0.65 of its size wide), but no more than the
+    // tightest place it has, a table's Code column: at a big code size the
+    // lines are cut too.
+    let min_w =
+        (44. / 16. + lines.len() as f32 * 0.65 * ui::code_rems(11.).0).clamp(64. / 16., 132. / 16.);
+    let line_selector = format!("{id}-line");
     let selector = id.clone();
     let menu_id = SharedString::from(format!("{id}-menu"));
     let open = code_ref.clone();
@@ -90,7 +102,20 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
         .text_size(ui::code_rems(11.))
         .text_color(color)
         .child(Icon::new(icon).xsmall())
-        .child(div().min_w_0().truncate().child(code_ref.label()))
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .child(div().min_w_0().truncate().child(name.to_string()))
+                .child(
+                    div()
+                        .debug_selector(move || line_selector)
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .truncate()
+                        .child(lines),
+                ),
+        )
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
         })
@@ -107,7 +132,7 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
     // The menu wraps the link: the disabled wrapper takes no children.
     div()
         .id(menu_id)
-        .min_w(rems(64. / 16.))
+        .min_w(rems(min_w))
         .child(link)
         .context_menu(move |menu, _, cx| {
             let code_ref = menu_ref.clone();
