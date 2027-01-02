@@ -6606,6 +6606,7 @@ export function terminalScreen(machineId) {
   let ctrl = false;
   let last = '';
   let initial = true;
+  let sending = Promise.resolve();
   const current = () => (state.machines || []).find((m) => m.id === machineId) || null;
   const name = () => current()?.name || machineId;
   const heading = h('h1', { tabindex: '-1' }, ui('terminal_title', { name: name() }));
@@ -6625,9 +6626,14 @@ export function terminalScreen(machineId) {
   );
 
   const bytes = (text) => btoa([...new TextEncoder().encode(text)].map((b) => String.fromCharCode(b)).join(''));
+  // One input request at a time: two in flight at once can be answered in the
+  // other order, which reaches the shell as something nobody typed.
   function send(data) {
     if (!terminalId || !data) return;
-    request('api/terminal/input', { machine: machineId, terminal: terminalId, data: bytes(data) }).catch((error) => { status.textContent = error.message; });
+    const body = { machine: machineId, terminal: terminalId, data: bytes(data) };
+    sending = sending
+      .then(() => request('api/terminal/input', body))
+      .catch((error) => { status.textContent = error.message; });
   }
   function sendLine() {
     send('\r');
@@ -6648,17 +6654,27 @@ export function terminalScreen(machineId) {
   );
   input.addEventListener('input', () => {
     const value = input.value;
-    if (value.length > last.length) {
-      const added = value.slice(last.length);
-      if (ctrl && added.length === 1) {
-        ctrl = false;
-        ctrlButton.setAttribute('aria-pressed', 'false');
-        send(String.fromCharCode(added.toUpperCase().charCodeAt(0) - 64));
-      } else send(added);
-    } else for (let i = value.length; i < last.length; i++) send('\x7f');
+    // What changed, measured from both ends of the line: the phone may select
+    // and edit in the middle, where comparing lengths sends nothing or the
+    // wrong text.
+    let prefix = 0;
+    const shorter = Math.min(value.length, last.length);
+    while (prefix < shorter && value[prefix] === last[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < shorter - prefix && value[value.length - 1 - suffix] === last[last.length - 1 - suffix]) suffix++;
+    const removed = last.length - prefix - suffix;
+    const added = value.slice(prefix, value.length - suffix);
+    if (ctrl && removed === 0 && added.length === 1) {
+      ctrl = false;
+      ctrlButton.setAttribute('aria-pressed', 'false');
+      send(String.fromCharCode(added.toUpperCase().charCodeAt(0) - 64));
+    } else send('\x7f'.repeat(removed) + added);
     last = value;
   });
   input.addEventListener('keydown', (event) => {
+    // An input method owns the keys while it composes: this Enter ends the
+    // composition, not the line.
+    if (event.isComposing) return;
     if (event.key === 'Enter') { event.preventDefault(); sendLine(); }
     else if (event.key === 'Backspace' && !input.value) { event.preventDefault(); send('\x7f'); }
     else if (event.key === 'Tab') { event.preventDefault(); send('\t'); }
@@ -6678,8 +6694,55 @@ export function terminalScreen(machineId) {
     reset();
     status.textContent = text;
   }
+  function listen() {
+    const url = `api/terminal?machine=${encodeURIComponent(machineId)}&rows=24&cols=80${terminalId ? `&terminal=${encodeURIComponent(terminalId)}` : ''}`;
+    const source = new EventSource(url);
+    stream = source;
+    const mine = () => !left && stream === source;
+    // One decoder for the whole stream: its output comes in records of the
+    // shell's own size, and a character can straddle the end of one.
+    const decoder = new TextDecoder();
+    source.addEventListener('opened', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      input.disabled = false;
+      sendButton.disabled = false;
+      closeButton.hidden = false;
+      status.textContent = ui('terminal_connected', { name: name() });
+      input.focus?.();
+      if (!terminalId) {
+        terminalId = data.terminal;
+        // The browser reconnects a dropped EventSource with the URL it was
+        // given. Naming the shell now makes that reconnect attach to it,
+        // instead of opening a second shell and orphaning this one.
+        source.close();
+        listen();
+      }
+    });
+    source.addEventListener('output', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      const binary = atob(data.data);
+      output.append(decoder.decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)), { stream: true }));
+      if (output.textContent.length > 200000) output.textContent = output.textContent.slice(-200000);
+      const scroller = output.parentNode;
+      if (scroller) scroller.scrollTop = scroller.scrollHeight || 0;
+    });
+    source.addEventListener('exit', () => {
+      if (!mine()) return;
+      ended(ui('terminal_ended'));
+      initial = false;
+      loadShells();
+    });
+    source.addEventListener('ended', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      ended(data.reason || ui('terminal_ended'));
+    });
+  }
   function openTerminal(terminal) {
     reset();
+    terminalId = terminal || null;
     shells.hidden = true;
     output.hidden = false;
     output.textContent = '';
@@ -6687,30 +6750,7 @@ export function terminalScreen(machineId) {
     status.textContent = ui('terminal_connecting');
     input.value = '';
     last = '';
-    const url = `api/terminal?machine=${encodeURIComponent(machineId)}&rows=24&cols=80${terminal ? `&terminal=${encodeURIComponent(terminal)}` : ''}`;
-    stream = new EventSource(url);
-    stream.addEventListener('opened', (event) => {
-      const data = JSON.parse(event.data);
-      terminalId = data.terminal;
-      input.disabled = false;
-      sendButton.disabled = false;
-      closeButton.hidden = false;
-      status.textContent = ui('terminal_connected', { name: name() });
-      input.focus?.();
-    });
-    stream.addEventListener('output', (event) => {
-      const data = JSON.parse(event.data);
-      const binary = atob(data.data);
-      output.append(new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0))));
-      if (output.textContent.length > 200000) output.textContent = output.textContent.slice(-200000);
-      const scroller = output.parentNode;
-      if (scroller) scroller.scrollTop = scroller.scrollHeight || 0;
-    });
-    stream.addEventListener('exit', () => { ended(ui('terminal_ended')); });
-    stream.addEventListener('ended', (event) => {
-      const data = JSON.parse(event.data);
-      ended(data.reason || ui('terminal_ended'));
-    });
+    listen();
   }
   async function loadShells() {
     if (left) return;
@@ -6722,11 +6762,13 @@ export function terminalScreen(machineId) {
       const row = (key, glyph, label, cwd, action) => h('li', {}, h('button', { class: 'opt compact', type: 'button', 'data-key': key, onclick: action },
         h('span', { class: 'oi' }, icon(glyph)), h('span', { class: 'ol' }, h('b', {}, label), cwd ? h('span', {}, cwd) : null), icon('chev', 'go')));
       const rows = list.map((entry) => row(`shell-${entry.terminal}`, 'square-terminal', ui('terminal_attach_shell'), entry.cwd || '~', () => openTerminal(entry.terminal)));
-      if (rows.length) rows.unshift(row('shell-new', 'plus', ui('terminal_new'), '', () => openTerminal(null)));
-      refill(shells, rows.length ? [h('h2', { class: 'label eyebrow' }, ui('terminal_running')), h('ul', { class: 'opts' }, rows)] : []);
-      shells.hidden = !rows.length;
-      status.textContent = rows.length ? '' : ui('terminal_none', { name: name() });
-      if (!rows.length && initial) {
+      // New terminal is always on offer: after the last shell ends, it is still
+      // the way to open another.
+      rows.unshift(row('shell-new', 'plus', ui('terminal_new'), '', () => openTerminal(null)));
+      refill(shells, [list.length ? h('h2', { class: 'label eyebrow' }, ui('terminal_running')) : null, h('ul', { class: 'opts' }, rows)]);
+      shells.hidden = false;
+      status.textContent = list.length ? '' : ui('terminal_none', { name: name() });
+      if (!list.length && initial) {
         initial = false;
         openTerminal(null);
       }
