@@ -439,6 +439,30 @@ test('the iOS Home Screen shell uses the normal safe-area padding without extra 
   assert.doesNotMatch(rule('html.ios-home .app'), /\bpadding(?:-top)?:/);
 });
 
+// iOS 26 blurs the top of an installed web app, over its header, unless the
+// page starts below the status bar and a fixed, opaque, full-width box more
+// than 10 px tall is at its top.
+test('the installed iOS app gives the system no reason to blur its header', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /name="apple-mobile-web-app-status-bar-style" content="default"/);
+  assert.match(html, /<div class="status-edge" aria-hidden="true"><\/div>\s*<div class="app">/);
+  assert.match(rule('.status-edge'), /display: none/);
+  const edge = rule('html.ios-home .status-edge');
+  assert.match(edge, /display: block; position: fixed; top: 0; left: 0; right: 0; z-index: 10; height: 12px; background-color: var\(--panel\); pointer-events: none/);
+  assert.doesNotMatch(edge, /opacity|backdrop-filter/);
+  // The header's buttons reach into those 12 px: they stay whole, over it.
+  assert.match(css, /html\.ios-home :is\(\.topbar, \.navbar, \.convhead\) > :is\(a, button\) \{ position: relative; z-index: 11 \}/);
+  // So do the composer and a question, which lead a phone on its side.
+  assert.match(css, /html\.blind \.composer, html\.blind \.asks \{ position: relative; z-index: 11 \}/);
+  // An icon added before keeps the page under the status bar until it is added
+  // again: there 100% is a status bar short, which the inset gives back. Below
+  // the status bar the inset is 0, and 100vh would be a status bar too tall.
+  assert.match(rule('html.ios-home'), /height: min\(100vh, calc\(100% \+ env\(safe-area-inset-top, 0px\)\)\)/);
+  assert.match(rule('html.ios-home body'), /height: 100%/);
+  // The keyboard's height still wins: same weight, later in the file.
+  assert.ok(css.indexOf('html.ios-home body {') < css.indexOf('html.keyboard, html.keyboard body {'));
+});
+
 test('fixed sheet backdrops and dialogs fit the same visible area as the composer', () => {
   assert.match(rule('html.keyboard .sheet-back'), /bottom: auto; height: var\(--vvh\)/);
   assert.match(rule('html.keyboard .sheet'), /max-height: 100%; padding-bottom: 0/);

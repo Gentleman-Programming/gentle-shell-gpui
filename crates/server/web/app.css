@@ -53,8 +53,20 @@
    on the iOS home screen with a translucent status bar, 100% stops a status
    bar's height short of the bottom (#1338). */
 html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none }
-/* Installed WebKit can shrink dvh itself after a rotation. */
-html.ios-home, html.ios-home body { height: 100vh }
+/* Installed WebKit can shrink dvh itself after a rotation, and 100vh counts the
+   status bar even when the page starts below it. 100% is right there, and a
+   status bar short in an icon added when the page ran under it: the inset, 0 in
+   the first case, makes up for it. Never taller than the screen. */
+html.ios-home { height: min(100vh, calc(100% + env(safe-area-inset-top, 0px))) }
+html.ios-home body { height: 100% }
+/* iOS 26 blurs the top of an installed web app, header included, unless a
+   fixed, opaque, full-width box more than 10px tall is there. This one is
+   the page's own color, and the header's buttons, which reach into it, go over
+   it: the system looks only at the middle of the top edge. */
+.status-edge { display: none }
+html.ios-home .status-edge { display: block; position: fixed; top: 0; left: 0; right: 0; z-index: 10; height: 12px; background-color: var(--panel); pointer-events: none }
+html.ios-home :is(.topbar, .navbar, .convhead) > :is(a, button) { position: relative; z-index: 11 }
+html.ios-home .banner { margin-top: 12px }
 /* iOS ignores resizes-content and dvh doesn't shrink for the keyboard, so it
    scrolls the whole page up to show the composer and the header goes off the
    top. While the keyboard is open the page is as tall as what's left above it
@@ -75,6 +87,8 @@ html.blind .asks:focus-within, html.blind .asks.answering { order: -3; max-heigh
 html.blind .composer { order: -2 }
 html.blind .asks, html.blind .stopwrap, html.blind .queued { order: -1 }
 html.blind .convhead, html.blind .strip, html.blind .todo-pill { display: none }
+/* What leads there goes over .status-edge, as the header's buttons do. */
+html.blind .composer, html.blind .asks { position: relative; z-index: 11 }
 html.blind .thumbs img { width: 2rem; height: 2rem }
 html.blind .sheet-back { align-items: flex-start }
 /* Typing with a finger above a short visible area (a phone on its side with
