@@ -959,7 +959,7 @@ impl SessionView {
             .gap_1p5()
             .children(self.render_history_picker(cx))
             .children(self.render_slash_menu(cx))
-            .children(self.render_dialog(cx))
+            .children(self.render_dialog(window, cx))
             .children(self.render_review_confirm(cx))
             .children(self.render_voice_confirm(cx))
             .children(self.render_queue(rem_size, cx))
