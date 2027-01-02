@@ -31,6 +31,16 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 /// How often a tab waiting for setup looks whether it is done.
 const SETUP_POLL: Duration = Duration::from_millis(500);
 
+/// The session the file at `path` is of, by its header: its name may say
+/// another (a copy).
+fn file_session(path: &std::path::Path) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let header = file.lines().next()?.ok()?;
+    let header: serde_json::Value = serde_json::from_str(&header).ok()?;
+    header["id"].as_str().map(str::to_string)
+}
+
 /// What a `reload_credentials` answer means for the tab.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
@@ -272,6 +282,7 @@ impl SessionView {
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.remote.is_none() {
             self.give_back_moved(cx);
+            self.renew_diagrams();
         }
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
@@ -1086,16 +1097,28 @@ impl SessionView {
             let read = cx.background_executor().spawn(async move {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
                 use gentle_core::backend::Backend;
-                match runs_on {
+                let messages = match runs_on {
                     Backend::Local => crate::features::sessions::server_preload(&path),
                     Backend::Wsl { .. } => crate::features::sessions::resumed_messages(&path),
                     Backend::Command { .. } => None,
-                }
+                };
+                Some((messages?, file_session(&path)))
             });
-            let Some(messages) = read.await else {
+            let Some((messages, session)) = read.await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.show_preloaded(messages, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.show_preloaded(messages, cx);
+                if matches!(this.backend.preload, Preload::Shown(_)) {
+                    // Those there are may be of the session shown before.
+                    let before = this.diagrams_file.as_deref();
+                    let before = before.or(this.identity.session_id());
+                    if before.is_some() && before != session.as_deref() {
+                        this.renew_diagrams();
+                    }
+                    this.diagrams_file = session;
+                }
+            });
         });
     }
 
@@ -1163,6 +1186,16 @@ impl SessionView {
         }
     }
 
+    /// Start another conversation's diagrams. Those still being drawn end in
+    /// the old ones, which their jobs hold, so none reaches the new.
+    pub(super) fn renew_diagrams(&mut self) {
+        self.diagrams =
+            std::sync::Arc::new(crate::features::files::MermaidDiagrams::of_a_conversation());
+        self.diagrams_file = None;
+        // What it shows drawn names images of the old ones.
+        self.markdown.clear();
+    }
+
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.conversation_read = false;
@@ -1170,7 +1203,7 @@ impl SessionView {
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
-        self.markdown.clear();
+        self.renew_diagrams();
         self.expanded.clear();
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();

@@ -1304,8 +1304,23 @@ impl SessionView {
     /// What `get_state` says of the model, thinking, name and compaction.
     pub(super) fn apply_state(&mut self, state: &Value) {
         if let Some(id) = state["sessionId"].as_str() {
+            let shown = self.identity.shown();
             self.identity.identified(id);
             self.identity.native_is(state["nativeSessionId"].as_str());
+            // Another client's switch, or a restart with nothing to resume;
+            // with a file shown, a session other than the file's.
+            let of_file = self.diagrams_file.take();
+            let another = match &of_file {
+                Some(file) => file != id,
+                None => self.identity.shown() != shown,
+            };
+            if another {
+                self.renew_diagrams();
+            }
+            // Still on screen, it goes on drawing until the messages come.
+            if matches!(self.backend.preload, Preload::Shown(_)) {
+                self.diagrams_file = of_file;
+            }
         }
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
@@ -1409,9 +1424,13 @@ impl SessionView {
             // A long one can come back without its first prompt.
             let is_same = session.is_string() && session.as_str() == self.identity.session_id();
             let title = self.named_title().filter(|_| is_same);
+            // The same session's too, compacted or followed again: only
+            // another one, told by its state below, starts without them.
+            let diagrams = (self.diagrams.clone(), self.diagrams_file.take());
             self.reset_conversation();
             self.capture = capture;
             self.restored_title = title;
+            (self.diagrams, self.diagrams_file) = diagrams;
             // Another client moved it to another conversation: its file, too.
             let file = snapshot["state"]["sessionFile"].as_str();
             if let Some(file) = file.filter(|_| !is_same && self.remote.is_none()) {
@@ -1567,6 +1586,12 @@ impl SessionView {
     /// task list go back to what they were before the file seeded them.
     pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
         self.conversation_read = true;
+        // The file's conversation drew its own until now, whoever was named.
+        if let Some(named) = self.identity.session_id()
+            && self.diagrams_file.take().is_some_and(|file| file != named)
+        {
+            self.renew_diagrams();
+        }
         match shown {
             Preload::Shown(file) if same_conversation(&file.messages, messages) => {}
             Preload::Shown(file) => {
