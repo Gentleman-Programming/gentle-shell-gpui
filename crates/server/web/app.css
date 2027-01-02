@@ -1080,6 +1080,10 @@ button.opts-row2:focus-visible { outline: 2px solid var(--petal); outline-offset
 .opts-row2 .oc svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 .opts-static { cursor: default }
 .opts-seg { display: inline-flex; gap: 2px; height: 26px; padding: 1px; border-radius: var(--small-radius); background: var(--hover) }
+/* Seven levels don't fit beside the label in the 316 px popover: the buttons
+   take a line of their own under the label and wrap there, and the row grows. */
+.opts-row2[data-opt="effort"] { height: auto; min-height: 34px; padding-top: 4px; padding-bottom: 4px; row-gap: 4px }
+.opts-row2[data-opt="effort"] .opts-seg { grid-row: 2; grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; min-width: 0; height: auto; min-height: 26px }
 .opts-seg button { height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: none; font: 500 var(--tab-size) / 1 var(--ui); color: var(--muted); text-transform: capitalize; cursor: pointer }
 .opts-seg button[aria-pressed="true"] { background: var(--raised); color: var(--fg) }
 @media (hover: hover) and (pointer: fine) { .opts-seg button:hover { color: var(--fg) } }

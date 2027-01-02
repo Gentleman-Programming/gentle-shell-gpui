@@ -5022,6 +5022,7 @@ export function conversation(machineId, sessionId) {
     'aria-expanded': 'false', 'aria-controls': 'spop-list', oninput: () => {
       grow();
       drawAct();
+      slashDismissed = false;
       updateSlash();
     }, onpaste: paste, onkeydown: slashKeys,
     onfocus: () => {
@@ -5081,6 +5082,7 @@ export function conversation(machineId, sessionId) {
   } }, thumbs, box, sendError, picker);
 
   let slashQuery = null;
+  let slashDismissed = false; // Escape closed the panel: only typing opens it again
   let slashSelected = 0;
   let slashFilter = 'all';
   const slashExpanded = new Set();
@@ -5104,6 +5106,7 @@ export function conversation(machineId, sessionId) {
     if (e.key !== 'Escape' || e.isComposing) return;
     e.preventDefault?.();
     e.stopPropagation?.();
+    slashDismissed = true;
     closeSlash();
     input.focus();
   });
@@ -5292,6 +5295,7 @@ export function conversation(machineId, sessionId) {
   }
 
   function updateSlash() {
+    if (slashDismissed) return;
     const next = slashToken(input.value, input.selectionStart ?? input.value.length);
     if (!next) {
       closeSlash();
@@ -5339,6 +5343,7 @@ export function conversation(machineId, sessionId) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      slashDismissed = true;
       closeSlash();
       return;
     }
@@ -5375,10 +5380,14 @@ export function conversation(machineId, sessionId) {
 
   const slash = {
     open() {
+      slashDismissed = false;
       updateSlash();
       return !slashPop.hidden;
     },
-    close: closeSlash,
+    close: () => {
+      slashDismissed = true;
+      closeSlash();
+    },
     move: moveSlash,
     complete: () => completeSlash(slashMatches[slashSelected]),
     isOpen: () => !slashPop.hidden,
@@ -5418,8 +5427,10 @@ export function conversation(machineId, sessionId) {
   }
   function insertText(text) {
     const value = input.value;
-    const caret = input.selectionStart ?? value.length;
-    setInputValue(value.slice(0, caret) + text + value.slice(caret), caret + text.length);
+    const start = input.selectionStart ?? value.length;
+    // What is selected gives way to the character; a collapsed caret keeps the rest.
+    const end = Math.max(start, input.selectionEnd ?? start);
+    setInputValue(value.slice(0, start) + text + value.slice(end), start + text.length);
     input.focus();
   }
   function moveCaret(delta) {
@@ -5439,7 +5450,15 @@ export function conversation(machineId, sessionId) {
       if (item?.kind !== 'user') continue;
       const text = String(item.text || '').trim();
       if (!text) continue;
-      setInputValue(text, text.length);
+      // A draft in the composer stays: the last prompt goes ahead of it, a blank
+      // line apart, as the messages the session had waiting do.
+      const draft = input.value;
+      if (draft.trim()) {
+        const whole = joined([text, draft]);
+        setInputValue(whole, whole.length);
+      } else {
+        setInputValue(text, text.length);
+      }
       input.focus();
       return;
     }
@@ -6753,6 +6772,10 @@ export function conversation(machineId, sessionId) {
     const changed = optionChanged();
     tuneButton.setAttribute('aria-label', changed ? ui('bar_changed', { n: changed }) : ui('bar_label'));
     tuneDot.classList.toggle('on', changed !== 0);
+    // What is open says the state as it is now: the subagents, the processes
+    // and the changes arrive after its rows were built.
+    if (optPopOpen) optPopRefs?.refresh?.();
+    optSheetRefresh?.();
   }
 
 
@@ -6760,6 +6783,8 @@ export function conversation(machineId, sessionId) {
   let optPopLevel = 1;
   let optPopRefs = null;
   let optPopExit = null;
+  let optSheetRefresh = null; // draws the open options sheet again
+  let optModelsChanged = null; // draws the open popover's model pane when the models arrive
 
   const desktopOptions = () => globalThis.matchMedia?.('(min-width: 56rem) and (hover: hover) and (pointer: fine)')?.matches === true;
 
@@ -6848,6 +6873,7 @@ export function conversation(machineId, sessionId) {
       spring: true,
       reuse: 'options',
       onClose: () => {
+        optSheetRefresh = null;
         tuneButton.setAttribute('aria-expanded', 'false');
         tuneButton.removeAttribute?.('aria-controls');
       },
@@ -6857,12 +6883,25 @@ export function conversation(machineId, sessionId) {
     sheet.shell.id = 'opts-sheet';
     tuneButton.setAttribute('aria-expanded', 'true');
     tuneButton.setAttribute('aria-controls', 'opts-sheet');
+    // The rows are built from the state as it is now, keeping the row that had
+    // the focus and where the sheet was scrolled to.
+    const draw = () => {
+      const focused = document.activeElement;
+      const at = focused?.getAttribute?.('data-opt') || null;
+      const keep = at && content.contains?.(focused) ? at : null;
+      const scroll = sheet.body.scrollTop;
+      content.replaceChildren();
+      append(content, optionsRowsTouch(sheet));
+      sheet.body.scrollTop = scroll;
+      if (keep) buttonsIn(content).find((el) => el.getAttribute('data-opt') === keep)?.focus();
+    };
+    optSheetRefresh = draw;
     if (sheet.reused) {
       sheet.body.replaceChildren(content);
-      append(content, optionsRowsTouch(sheet));
+      draw();
       return;
     }
-    append(content, optionsRowsTouch(sheet));
+    draw();
     const header = sheet.header;
     header.classList.toggle('opts-grabzone', true);
     let startY = 0;
@@ -6968,10 +7007,12 @@ export function conversation(machineId, sessionId) {
         optPopExit = null;
         optPopRefs?.pop?.remove();
         optPopRefs = null;
+        optModelsChanged = null;
       }
       return;
     }
     optPopOpen = false;
+    optModelsChanged = null;
     const refs = optPopRefs;
     optPopLevel = 1;
     tuneButton.setAttribute('aria-expanded', 'false');
@@ -7026,20 +7067,11 @@ export function conversation(machineId, sessionId) {
       if (chevron) row.append(h('span', { class: 'oc' }, icon('chev')));
       return row;
     };
-    const model = modelNow();
-    const modelRow = popRow({ key: 'model', iconName: 'brain', label: ui('profiles_model'),
-      value: model ? modelName(model) : '…',
-      aria: model ? ui('bar_model_only', { model: modelName(model) }) : ui('options_row', { label: ui('profiles_model'), value: ui('options_loading') }) });
-    modelRow.setAttribute('aria-expanded', 'false');
-    modelRow.setAttribute('aria-controls', 'opts-models');
-    modelRow.addEventListener('click', (event) => {
-      event?.preventDefault?.();
-      goLevel(2, true);
-    });
     const seg = h('span', { class: 'opts-seg', role: 'group', 'aria-label': ui('profiles_effort') });
     let segEntries = [];
     const setPressed = (level) => {
-      for (const entry of segEntries) entry.el?.setAttribute('aria-pressed', String(entry.level === level));
+      const current = String(level || '').toLowerCase();
+      for (const entry of segEntries) entry.el?.setAttribute('aria-pressed', String(entry.level === current));
     };
     async function chooseEffort(level) {
       try {
@@ -7051,110 +7083,145 @@ export function conversation(machineId, sessionId) {
         showError(error.message);
       }
     }
+    // The levels the model falls back to stand until the session says its own.
+    // A level that is still offered keeps its button, so the keyboard stays on
+    // it; when the one it was on is gone, the level the session has takes it.
     const drawLevels = (levels) => {
       const current = String(thinkingNow() || '').toLowerCase();
-      segEntries = [...new Set(levels)].map((level) => ({
-        level,
-        el: h('button', { type: 'button', 'aria-pressed': String(level === current),
-          onclick: (event) => {
-            event?.preventDefault?.();
-            chooseEffort(level);
-          } }, level),
-      }));
-      seg.replaceChildren(...segEntries.map((entry) => entry.el));
+      const wanted = [...new Set(levels)];
+      const same = wanted.length === segEntries.length && wanted.every((level, at) => segEntries[at].level === level);
+      if (!same) {
+        const on = segEntries.find((entry) => entry.el === document.activeElement)?.level;
+        const had = new Map(segEntries.map((entry) => [entry.level, entry]));
+        segEntries = wanted.map((level) => had.get(level) || ({
+          level,
+          el: h('button', { type: 'button',
+            onclick: (event) => {
+              event?.preventDefault?.();
+              chooseEffort(level);
+            } }, level),
+        }));
+        seg.replaceChildren(...segEntries.map((entry) => entry.el));
+        if (on) (segEntries.find((entry) => entry.level === on) || segEntries.find((entry) => entry.level === current) || segEntries[0])?.el?.focus();
+      }
+      setPressed(current);
     };
-    drawLevels(fallbackLevels(model));
+    drawLevels(fallbackLevels(modelNow()));
     readLevels().then(drawLevels);
-    const effortRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'effort' },
-      h('span', { class: 'oi' }, icon('gauge')), h('span', { class: 'ol' }, ui('profiles_effort')), seg);
-    const modeRow = bar.mode && offers('set_permission_mode')
-      ? popRow({ key: 'mode', iconName: 'shield', label: ui('details_permissions'), value: modeText(bar.mode),
-        aria: ui('mode_chip', { mode: modeText(bar.mode) }) }) : null;
-    if (modeRow) {
-      if (bar.mode === 'super-yolo') modeRow.classList.toggle('warn', true);
-      modeRow.addEventListener('click', (event) => {
+    let modelRow = null;
+    // The rows say the state as it is now: drawBar() asks for them again while
+    // the popover is open, since the subagents, the processes, the changes and
+    // the permission mode arrive after they were first built.
+    const drawRows = () => {
+      const model = modelNow();
+      modelRow = popRow({ key: 'model', iconName: 'brain', label: ui('profiles_model'),
+        value: model ? modelName(model) : '…',
+        aria: model ? ui('bar_model_only', { model: modelName(model) }) : ui('options_row', { label: ui('profiles_model'), value: ui('options_loading') }) });
+      modelRow.setAttribute('aria-expanded', String(optPopLevel === 2));
+      modelRow.setAttribute('aria-controls', 'opts-models');
+      modelRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        goLevel(2, true);
+      });
+      const effortRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'effort' },
+        h('span', { class: 'oi' }, icon('gauge')), h('span', { class: 'ol' }, ui('profiles_effort')), seg);
+      const modeRow = bar.mode && offers('set_permission_mode')
+        ? popRow({ key: 'mode', iconName: 'shield', label: ui('details_permissions'), value: modeText(bar.mode),
+          aria: ui('mode_chip', { mode: modeText(bar.mode) }) }) : null;
+      if (modeRow) {
+        if (bar.mode === 'super-yolo') modeRow.classList.toggle('warn', true);
+        modeRow.addEventListener('click', (event) => {
+          event?.preventDefault?.();
+          closeOptionsPopover();
+          showModes();
+        });
+      }
+      const pctText = percentText(bar.percent);
+      const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+      const contextRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'context' },
+        h('span', { class: 'oi' }, icon('chart')), h('span', { class: 'ol' }, ui('details_context')),
+        h('span', { class: 'ov' }, h('span', { class: 'opts-track' }, h('span', { class: 'opts-fill', style: `width:${pct}%` })), pctText));
+      const unsaved = unsavedProfiles(machineId).length > 0;
+      const profile = bar.profile || ui('profiles_chip');
+      const profilesRow = popRow({ key: 'profiles', iconName: 'profile', label: ui('profiles_title'), value: profile,
+        aria: unsaved ? ui('profiles_chip_unsaved') : ui('options_row', { label: ui('profiles_title'), value: profile }) });
+      if (unsaved) profilesRow.classList.toggle('warn', true);
+      profilesRow.addEventListener('click', (event) => {
         event?.preventDefault?.();
         closeOptionsPopover();
-        showModes();
+        showProfiles();
       });
-    }
-    const pctText = percentText(bar.percent);
-    const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
-    const contextRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'context' },
-      h('span', { class: 'oi' }, icon('chart')), h('span', { class: 'ol' }, ui('details_context')),
-      h('span', { class: 'ov' }, h('span', { class: 'opts-track' }, h('span', { class: 'opts-fill', style: `width:${pct}%` })), pctText));
-    const unsaved = unsavedProfiles(machineId).length > 0;
-    const profile = bar.profile || ui('profiles_chip');
-    const profilesRow = popRow({ key: 'profiles', iconName: 'profile', label: ui('profiles_title'), value: profile,
-      aria: unsaved ? ui('profiles_chip_unsaved') : ui('options_row', { label: ui('profiles_title'), value: profile }) });
-    if (unsaved) profilesRow.classList.toggle('warn', true);
-    profilesRow.addEventListener('click', (event) => {
-      event?.preventDefault?.();
-      closeOptionsPopover();
-      showProfiles();
-    });
-    const agentsRow = popRow({ key: 'agents', iconName: 'agents', label: ui('options_subagents'), value: agentValue(),
-      aria: ui('options_row', { label: ui('options_subagents'), value: bar.agents ? String(agentsOf().length) : ui('options_loading') }) });
-    agentsRow.addEventListener('click', (event) => {
-      event?.preventDefault?.();
-      closeOptionsPopover();
-      showAgents();
-    });
-    const jobsRow = popRow({ key: 'jobs', iconName: 'jobs', label: ui('options_processes'), value: jobsValue(),
-      aria: ui('options_row', { label: ui('options_processes'), value: bar.jobs ? String(bar.jobs.length) : ui('options_loading') }) });
-    jobsRow.addEventListener('click', (event) => {
-      event?.preventDefault?.();
-      closeOptionsPopover();
-      showJobs();
-    });
-    const changesRow = popRow({ key: 'changes', iconName: 'diff', label: ui('options_changes'), value: changesValue(),
-      valueNode: changesValueNode(),
-      aria: ui('options_row', { label: ui('options_changes'), value: bar.changes ? String(changesOf().files.length) : ui('options_loading') }) });
-    changesRow.addEventListener('click', (event) => {
-      event?.preventDefault?.();
-      closeOptionsPopover();
-      showChanges();
-    });
+      const agentsRow = popRow({ key: 'agents', iconName: 'agents', label: ui('options_subagents'), value: agentValue(),
+        aria: ui('options_row', { label: ui('options_subagents'), value: bar.agents ? String(agentsOf().length) : ui('options_loading') }) });
+      agentsRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showAgents();
+      });
+      const jobsRow = popRow({ key: 'jobs', iconName: 'jobs', label: ui('options_processes'), value: jobsValue(),
+        aria: ui('options_row', { label: ui('options_processes'), value: bar.jobs ? String(bar.jobs.length) : ui('options_loading') }) });
+      jobsRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showJobs();
+      });
+      const changesRow = popRow({ key: 'changes', iconName: 'diff', label: ui('options_changes'), value: changesValue(),
+        valueNode: changesValueNode(),
+        aria: ui('options_row', { label: ui('options_changes'), value: bar.changes ? String(changesOf().files.length) : ui('options_loading') }) });
+      changesRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showChanges();
+      });
+      const agentRows = [
+        !unknown.has('get_available_models') && !unknown.has('set_model') ? modelRow : null,
+        !unknown.has('set_thinking_level') ? effortRow : null,
+        modeRow,
+        !unknown.has('get_session_stats') ? contextRow : null,
+      ].filter(Boolean);
+      const sessionRows = [
+        offers('get_config') ? profilesRow : null,
+        offers('list_subagents') ? agentsRow : null,
+        offers('list_jobs') ? jobsRow : null,
+        offers('get_changes') ? changesRow : null,
+      ].filter(Boolean);
+      pane1.replaceChildren();
+      if (agentRows.length) pane1.append(cap(ui('options_agent')), ...agentRows);
+      if (sessionRows.length) pane1.append(sep(), cap(ui('options_session')), ...sessionRows);
+    };
+    drawRows();
     const modelBack = h('button', { type: 'button', class: 'opts-row2 opts-back', 'aria-label': ui('options_model_back'),
       onclick: (event) => {
         event?.preventDefault?.();
         goLevel(1, true);
       } },
     h('span', { class: 'oc opts-back-ic' }, icon('chev')), h('span', { class: 'ol' }, ui('profiles_model')));
-    const agentRows = [
-      !unknown.has('get_available_models') && !unknown.has('set_model') ? modelRow : null,
-      !unknown.has('set_thinking_level') ? effortRow : null,
-      modeRow,
-      !unknown.has('get_session_stats') ? contextRow : null,
-    ].filter(Boolean);
-    const sessionRows = [
-      offers('get_config') ? profilesRow : null,
-      offers('list_subagents') ? agentsRow : null,
-      offers('list_jobs') ? jobsRow : null,
-      offers('get_changes') ? changesRow : null,
-    ].filter(Boolean);
-    if (agentRows.length) pane1.append(cap(ui('options_agent')), ...agentRows);
-    if (sessionRows.length) pane1.append(sep(), cap(ui('options_session')), ...sessionRows);
     pane2.append(modelBack, sep(), pane2List);
     const track = h('div', { class: 'opts-move' }, pane1, pane2);
     const view = h('div', { class: 'opts-view' }, track);
     pop.append(view, optErr);
-    let modelsAsked = false;
-    async function readModels() {
-      if (modelsAsked) return;
+    let modelsAsked = false; // the list was read: opening the pane again doesn't ask again
+    let modelsRead = 0; // each read starts a new one: an older answer is dropped
+    async function readModels(again = false) {
+      if (modelsAsked && !again) return;
       modelsAsked = true;
+      const read = ++modelsRead;
       pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui('options_models_loading')));
       try {
-        const models = (await command({ type: 'get_available_models' }))?.data?.models;
-        const list = Array.isArray(models) ? models : [];
+        const data = (await command({ type: 'get_available_models' }))?.data;
+        if (read !== modelsRead) return;
+        const list = Array.isArray(data?.models) ? data.models : [];
+        // Its server still asks other agents for theirs: the list is the one it
+        // has so far, and a note says more are on their way.
+        const loading = data?.loading === true;
         if (!list.length) {
-          pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui('options_models_empty')));
+          pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui(loading ? 'options_models_loading' : 'options_models_empty')));
           return;
         }
         const current = modelNow();
         const isCurrent = (m) => current?.id === m.id && current?.provider === m.provider;
         const ordered = [...list.filter(isCurrent), ...list.filter((m) => !isCurrent(m))];
-        pane2List.replaceChildren(...ordered.map((m) => {
+        const rows = ordered.map((m) => {
           const on = isCurrent(m);
           return h('button', { type: 'button', class: `opts-row2 opts-model${on ? ' on' : ''}`, 'aria-pressed': String(on),
             onclick: async (event) => {
@@ -7170,11 +7237,16 @@ export function conversation(machineId, sessionId) {
               }
             } }, h('span', { class: 'oi' }, on ? icon('check') : null),
           h('span', { class: 'ol' }, m.name || m.id), h('span', { class: 'ov' }, m.provider || ''));
-        }));
+        });
+        if (loading) rows.push(h('p', { class: 'opts-loading' }, ui('models_loading')));
+        pane2List.replaceChildren(...rows);
       } catch (error) {
+        if (read !== modelsRead) return;
+        modelsAsked = false; // the pane asks again when it is opened again
         pane2List.replaceChildren(h('p', { class: 'opts-err' }, ui('options_models_failed', { error: error.message })));
       }
     }
+    optModelsChanged = () => readModels(true);
     function fit() {
       const h1 = pane1.offsetHeight;
       if (!h1) return;
@@ -7194,7 +7266,23 @@ export function conversation(machineId, sessionId) {
       if (level === 2) readModels();
       if (focusInto) (level === 2 ? modelBack : modelRow)?.focus();
     }
-    return { pop, pane1, pane2, view, modelRow, goLevel, fit };
+    // drawBar() calls this: the rows are built again from the state as it is
+    // now, keeping the row that had the focus, where the pane was scrolled to
+    // and the level the popover is on.
+    function refresh() {
+      const focused = document.activeElement;
+      const inPane = Boolean(focused) && pane1.contains?.(focused) === true;
+      const at = inPane ? focused.getAttribute('data-opt') : null;
+      const onSeg = inPane && segEntries.some((entry) => entry.el === focused) ? focused : null;
+      const scroll = pane1.scrollTop;
+      drawRows();
+      pane1.scrollTop = scroll;
+      if (at) buttonsIn(pane1).find((el) => el.getAttribute('data-opt') === at)?.focus();
+      else if (onSeg) onSeg.focus();
+      else if (inPane) pop.focus();
+      fit();
+    }
+    return { pop, pane1, pane2, view, get modelRow() { return modelRow; }, goLevel, fit, refresh };
   }
 
   function openOptionsPopover(viaKeyboard = false) {
@@ -7689,6 +7777,7 @@ export function conversation(machineId, sessionId) {
         // These are no part of the transcript.
         if (r?.type === 'available_models_changed') {
           modelsChanged?.();
+          optModelsChanged?.();
           if (library?.session === sessionId) library.modelsChanged();
           return;
         }
