@@ -673,6 +673,13 @@ impl Children {
                 spec.env.retain(|(known, _)| known != name);
                 spec.env.push((name.into(), value.into()));
             }
+            // As Gentle Shell tells its own subagents, which take it only for
+            // that model.
+            if let (Some(tier), Some(model)) = (&role.tier, &role.model) {
+                let tier = json!({"tier": tier, "model": model}).to_string();
+                spec.env
+                    .push(("GENTLE_PI_AGENT_SERVICE_TIER".into(), tier.into()));
+            }
             return Ok(spec);
         };
         let mut args: Vec<String> = ["agent-rpc", agent.kind, "--mode", "rpc", "--sessions"]

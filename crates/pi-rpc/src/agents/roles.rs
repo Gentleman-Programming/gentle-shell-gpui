@@ -40,6 +40,8 @@ pub(super) struct Role {
     /// The runner's own when none.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// `fast` or `standard`, which the user chose for that model.
+    pub tier: Option<String>,
 }
 
 impl Role {
@@ -154,6 +156,7 @@ pub(super) fn resolve(
         .into_iter()
         .chain(&definition.model)
         .map(of_ref);
+    let is_asked = asked.provider.is_some() || asked.model.is_some();
     let mut chosen = match (&asked.provider, &asked.model) {
         (Some(_), Some(_)) => asked,
         (None, Some(model)) => of_ref(model),
@@ -175,6 +178,9 @@ pub(super) fn resolve(
         (None, Some(id)) => (Runner::GentleShell, Some(format!("{provider}/{id}"))),
         (None, None) => return Err(format!("Which model of {provider}? Give one in \"model\".")),
     };
+    // The caller's own model hasn't the tier of the one it takes the place of.
+    let own = by_profile_model.or(definition.model.as_ref());
+    let is_own = !is_asked || (own.is_some() && model.as_ref() == own);
     Ok(Role {
         name: name.into(),
         prompt: definition.prompt,
@@ -184,6 +190,9 @@ pub(super) fn resolve(
         effort: by_profile
             .and_then(|entry| entry.thinking.clone())
             .or(definition.effort),
+        tier: by_profile
+            .filter(|_| is_own)
+            .and_then(|entry| entry.tier.clone()),
     })
 }
 
