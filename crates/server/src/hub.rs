@@ -933,6 +933,18 @@ impl Hub {
     /// Attach to `session` on `machine` as one more client: its snapshot,
     /// then its records, until the returned viewer is dropped.
     pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
+        self.view_with(machine, session, false)
+    }
+
+    /// [`Self::view`], asking the session's server for a provisional snapshot
+    /// from its conversation file while its agent starts (`provisional`), as
+    /// the phone's page does; a server that doesn't know the ask ignores it.
+    pub fn view_with(
+        &self,
+        machine: &str,
+        session: &str,
+        provisional: bool,
+    ) -> Result<Watching, Failure> {
         let link = self.link(machine)?;
         let name = link.name.lock().unwrap().clone();
         let (connection, hello) = self
@@ -950,8 +962,12 @@ impl Hub {
                 .spawn(move || dispatch(&incoming, &pending, &session, records, &behind))
                 .map_err(|error| Failure::Unreachable(error.to_string()))?;
         }
+        let mut attach = wire::attach(session);
+        if provisional {
+            attach["provisional"] = json!(true);
+        }
         connection
-            .send(&wire::attach(session))
+            .send(&attach)
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
         let snapshot = match received.recv_timeout(ANSWER_DEADLINE) {
             Ok(message) if message["type"] == "snapshot" => message,

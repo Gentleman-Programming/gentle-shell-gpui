@@ -4390,8 +4390,12 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.surfaces = new Map();
     c.todo = null;
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
+    const entry = session();
+    // A provisional snapshot leaves `isStreaming` out when its server knows the
+    // session works: until its agent says, the session list says what it does.
+    const unknown = Boolean(snap?.provisional) && snap.state?.isStreaming === undefined;
     // A call with no result yet is still running while the agent streams.
-    const streaming = Boolean(snap?.state?.isStreaming);
+    const streaming = Boolean(snap?.state?.isStreaming) || (unknown && entry?.state === 'working');
     if (c.start === start) lines.get('')?.forEach(push);
     c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     for (const item of itemsOf(messages, streaming, 0)) {
@@ -4405,11 +4409,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.interrupted = Boolean(snap?.interrupted);
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
-    if (snap?.state?.pendingMessageCount === 0) {
+    // A provisional snapshot knows nothing of the queue: it never clears it.
+    if (!snap?.provisional && snap?.state?.pendingMessageCount === 0) {
       c.queue = [];
       c.queuedPhotos = false;
     }
-    const entry = session();
     c.startedAt = c.working ? (entry?.state === 'working' && validTime(entry.since) && entry.since) || Date.now() : null;
     c.model = snap?.state?.model?.id || null;
     c.state = snap?.state || null;
@@ -6181,14 +6185,18 @@ export function conversation(machineId, sessionId) {
   // -- live stream
 
   const live = stream(
-    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
+    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&provisional=1`,
     {
       snapshot(snap) {
-        if (c.replaced) c.replaced = 'loaded';
+        // The conversation file while the agent starts is shown at once;
+        // only the agent's own snapshot resets what comes from it.
+        const provisional = Boolean(snap?.provisional);
+        if (!provisional && c.replaced) c.replaced = 'loaded';
         found();
         c.tries = 0;
         loadSnapshot(snap);
         schedule();
+        if (provisional) return;
         // Another agent may answer now, with its own model and permissions.
         announcing = null;
         bar.model = null;

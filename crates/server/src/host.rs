@@ -1135,6 +1135,10 @@ struct Work {
     models: HashMap<String, u64>,
     /// Those that were answered, and whether the agent took the model.
     answered: Vec<(u64, bool)>,
+    /// An answer from its current agent has been seen (a `get_state` read
+    /// included): before that it is starting, and a client attaching may see
+    /// its conversation file.
+    responding: bool,
     /// The last widget with the agents of `run_agent`: nobody can ask for it,
     /// so who attaches later is told it.
     run_agents: Option<Value>,
@@ -1172,6 +1176,7 @@ impl Work {
             };
             told.note(&record);
             if record["type"] == "response" {
+                self.responding = true;
                 let (id, took) = (&record["id"], record["success"] == true);
                 // Nothing more comes of one that failed.
                 self.unheard.retain(|asked| took || *id != asked.sent);
@@ -2219,6 +2224,20 @@ impl Server {
             .is_some_and(|session| session.session_file.as_deref() == Some(file))
     }
 
+    /// Remember that session `id`'s agent `process` answered: it is no longer
+    /// starting.
+    fn note_responding(&self, id: &str, process: &Arc<PiProcess>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = state.session(id)
+            && session
+                .process
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, process))
+        {
+            session.work.responding = true;
+        }
+    }
+
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
     fn read_agent_state(&self, id: &str) -> Option<AgentState> {
@@ -2227,12 +2246,16 @@ impl Server {
             state.session(id)?.process.clone()
         }?;
         match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
-            Ok(response) => Some(AgentState {
-                file: response.data["sessionFile"].as_str().map(str::to_string),
-                name: response.data["sessionName"].as_str().map(str::to_string),
-                busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
-                data: response.data,
-            }),
+            Ok(response) => {
+                self.note_responding(id, &process);
+                Some(AgentState {
+                    file: response.data["sessionFile"].as_str().map(str::to_string),
+                    name: response.data["sessionName"].as_str().map(str::to_string),
+                    busy: response.data["isStreaming"] == true
+                        || response.data["isCompacting"] == true,
+                    data: response.data,
+                })
+            }
             Err(error) => {
                 eprintln!("session {id}: could not read its conversation file: {error:#}");
                 None
@@ -2998,9 +3021,12 @@ impl Server {
         if self.state.lock().unwrap().client(number).is_none() {
             return false;
         }
+        // An attach may ask for the conversation file while its agent starts
+        // (`provisional`), as the phone's page does; other clients do not.
+        let provisional = message["type"] == "attach" && message["provisional"] == true;
         let parsed = DeviceMessage::parse(message);
         let reply = match parsed {
-            Ok(parsed) => self.act(number, parsed),
+            Ok(parsed) => self.act(number, parsed, provisional),
             Err(reason) => Err(reason.into()),
         };
         let reply = match reply {
@@ -3023,6 +3049,7 @@ impl Server {
         self: &Arc<Self>,
         number: u64,
         message: DeviceMessage,
+        provisional: bool,
     ) -> Result<Option<Value>, Refusal> {
         // How an agent starts is for this machine's own programs to choose.
         let via = || {
@@ -3457,7 +3484,9 @@ impl Server {
             DeviceMessage::Attach {
                 session,
                 history_paging,
-            } => self.attach(number, session, history_paging).map(|()| None),
+            } => self
+                .attach(number, session, history_paging, provisional)
+                .map(|()| None),
             DeviceMessage::Detach { session } => {
                 self.detach(number, &session).map_err(Refusal::from)
             }
@@ -4529,6 +4558,7 @@ impl Server {
                 process: Arc::downgrade(process),
                 agent,
                 quiet: Cell::new(quiet),
+                provisional: None,
                 server: Arc::downgrade(self),
             };
             let server = self.clone();
@@ -5944,20 +5974,24 @@ impl Server {
         number: u64,
         session: String,
         history_paging: bool,
+        provisional: bool,
     ) -> Result<(), Refusal> {
         // One that was only being tried ended: another one is about to start.
-        while !self.attach_now(number, &session, history_paging)? {
+        while !self.attach_now(number, &session, history_paging, provisional)? {
             std::thread::sleep(WAIT_STEP);
         }
         Ok(())
     }
 
-    /// The same, or false while there is no agent to attach to.
+    /// The same, or false while there is no agent to attach to. One that
+    /// asked for a provisional snapshot (`provisional`) is sent the session's
+    /// conversation file while its agent starts or wakes.
     fn attach_now(
         self: &Arc<Self>,
         number: u64,
         session: &str,
         history_paging: bool,
+        provisional: bool,
     ) -> Result<bool, Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
@@ -5985,6 +6019,23 @@ impl Server {
         if trying && process.ended() {
             return Ok(false);
         }
+        let from_file = if provisional {
+            state.session(session).and_then(|found| {
+                if found.work.responding {
+                    return None;
+                }
+                let questions = provisional_questions(&found.questions)?;
+                let file = found.session_file.clone()?;
+                Some(Provisional {
+                    file,
+                    working: found.running || !found.background.is_empty(),
+                    interrupted: found.interrupted,
+                    questions,
+                })
+            })
+        } else {
+            None
+        };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
@@ -6016,6 +6067,7 @@ impl Server {
             process: Arc::downgrade(&process),
             agent,
             quiet: Cell::new(false),
+            provisional: from_file,
             server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
@@ -6217,6 +6269,16 @@ fn answer_fits(session: &Session, id: &str, answer: &UiAnswer) -> Result<usize, 
     Ok(index)
 }
 
+/// What a client's provisional snapshot is read from: the session's
+/// conversation file while its agent starts, and what is known of it.
+struct Provisional {
+    file: String,
+    /// The session is known to be working: don't claim `isStreaming: false`.
+    working: bool,
+    interrupted: bool,
+    questions: Vec<Value>,
+}
+
 /// Moves one session's records to one client, on a thread of its own.
 struct Forwarder {
     session: String,
@@ -6233,6 +6295,9 @@ struct Forwarder {
     /// It takes the place of another one and hasn't answered anything yet:
     /// its client isn't told that it starts.
     quiet: Cell<bool>,
+    /// The conversation file to send before the agent answers, when the
+    /// client asked for a provisional snapshot and the agent is starting.
+    provisional: Option<Provisional>,
     server: Weak<Server>,
 }
 
@@ -6242,7 +6307,16 @@ impl Forwarder {
     /// `get_messages` and `get_state` requests sent after the tap began. `refresh`
     /// is the history refresh serial its snapshot pages with: the attachment's
     /// on attach, a fresh one on a wake, which a stale refresh never beats.
-    fn run(self, messages: &str, state: &str, refresh: u64) -> End {
+    fn run(mut self, messages: &str, state: &str, refresh: u64) -> End {
+        if let Some(provisional) = self.provisional.take()
+            && let Some(mut snapshot) = self.provisional_snapshot(provisional)
+        {
+            self.keep_large_images(&mut snapshot["messages"]);
+            let snapshot = self.with_earlier(snapshot);
+            if let Err(end) = self.deliver(&snapshot) {
+                return end;
+            }
+        }
         if let Err(end) = self.join(messages, state, refresh) {
             return end;
         }
@@ -6256,6 +6330,45 @@ impl Forwarder {
                 return end;
             }
         }
+    }
+
+    /// The provisional snapshot `provisional` describes, read from the
+    /// session's conversation file: the messages its agent resumes to, what
+    /// is known of the session, and its open questions. None when the file
+    /// is gone or not one this server reads.
+    fn provisional_snapshot(&self, provisional: Provisional) -> Option<Value> {
+        // A snapshot is bounded to one relay line: skip a conversation file
+        // bigger than that instead of reading it here.
+        let metadata = std::fs::metadata(&provisional.file).ok()?;
+        if metadata.len() > pi_rpc::remote::LINE_LIMIT as u64 {
+            return None;
+        }
+        let text = std::fs::read_to_string(&provisional.file).ok()?;
+        let messages = gentle_core::sessions::branch::messages(&text)?;
+        let mut state = json!({"sessionFile": provisional.file});
+        if !provisional.working {
+            state["isStreaming"] = json!(false);
+        }
+        let mut snapshot = wire::snapshot(
+            &self.session,
+            Value::Array(messages),
+            state,
+            provisional.questions,
+        );
+        snapshot["provisional"] = json!(true);
+        if !provisional.working && provisional.interrupted {
+            snapshot["interrupted"] = json!(true);
+        }
+        Some(snapshot)
+    }
+
+    /// Remember that this session's agent answered a response: it is no
+    /// longer starting.
+    fn note_responding(&self) {
+        let (Some(server), Some(process)) = (self.server.upgrade(), self.process.upgrade()) else {
+            return;
+        };
+        server.note_responding(&self.session, &process);
     }
 
     /// Whether `record`, the next one, is a notice of one that takes the place
@@ -6299,6 +6412,9 @@ impl Forwarder {
                     None => return self.follow_unread(early, held, "unanswered"),
                 },
             };
+            if record["type"] == "response" {
+                self.note_responding();
+            }
             if self.is_of_the_start(&record) {
                 continue;
             }
@@ -6669,6 +6785,58 @@ fn drain_stderr(
     }
 }
 
+/// The extension UI request `request` as its agent wrote it, for a snapshot
+/// question: a provisional one isn't read from the agent's stream. Only
+/// questions (dialogs) can be rebuilt; anything else is none.
+fn ui_request_json(request: &UiRequest) -> Option<Value> {
+    let mut record = json!({"type": "extension_ui_request", "id": request.id});
+    if let Some(timeout) = request.timeout {
+        record["timeout"] = json!(timeout);
+    }
+    match &request.method {
+        UiMethod::Select { title, options } => {
+            record["method"] = json!("select");
+            record["title"] = json!(title);
+            record["options"] = json!(options);
+        }
+        UiMethod::Confirm { title, message } => {
+            record["method"] = json!("confirm");
+            record["title"] = json!(title);
+            record["message"] = json!(message);
+        }
+        UiMethod::Input { title, placeholder } => {
+            record["method"] = json!("input");
+            record["title"] = json!(title);
+            if let Some(placeholder) = placeholder {
+                record["placeholder"] = json!(placeholder);
+            }
+        }
+        UiMethod::Editor { title, prefill } => {
+            record["method"] = json!("editor");
+            record["title"] = json!(title);
+            if let Some(prefill) = prefill {
+                record["prefill"] = json!(prefill);
+            }
+        }
+        UiMethod::Notify { .. }
+        | UiMethod::SetStatus { .. }
+        | UiMethod::SetWidget { .. }
+        | UiMethod::SetTitle { .. }
+        | UiMethod::SetEditorText { .. }
+        | UiMethod::Unknown => return None,
+    }
+    Some(record)
+}
+
+/// The questions of `questions` as snapshot records, or none when any of
+/// them can't be rebuilt: a provisional snapshot never drops or hollows one.
+fn provisional_questions(questions: &[(UiRequest, u64)]) -> Option<Vec<Value>> {
+    questions
+        .iter()
+        .map(|(request, _)| ui_request_json(request))
+        .collect()
+}
+
 /// Whether `record` is a question the agent waits on: a dialog request.
 fn is_question(record: &Value) -> bool {
     record["type"] == "extension_ui_request"
@@ -6679,6 +6847,41 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provisional_question_keeps_its_fields_and_an_unknown_one_drops_the_snapshot() {
+        let request = |value: Value| -> UiRequest { serde_json::from_value(value).unwrap() };
+        let confirm: UiRequest = request(json!({"type": "extension_ui_request", "id": "q1",
+            "method": "confirm", "title": "Go?", "message": "Sure?"}));
+        assert_eq!(
+            ui_request_json(&confirm),
+            Some(json!({"type": "extension_ui_request", "id": "q1",
+                "method": "confirm", "title": "Go?", "message": "Sure?"}))
+        );
+        let select = request(json!({"type": "extension_ui_request", "id": "q2",
+            "method": "select", "title": "Pick", "options": ["a", "b"]}));
+        assert_eq!(
+            provisional_questions(&[(confirm.clone(), 0), (select, 0)]),
+            Some(vec![
+                json!({"type": "extension_ui_request", "id": "q1",
+                    "method": "confirm", "title": "Go?", "message": "Sure?"}),
+                json!({"type": "extension_ui_request", "id": "q2",
+                    "method": "select", "title": "Pick", "options": ["a", "b"]}),
+            ])
+        );
+        for value in [
+            json!({"type": "extension_ui_request", "id": "n", "method": "notify", "message": "hi"}),
+            json!({"type": "extension_ui_request", "id": "s", "method": "setStatus", "statusKey": "k"}),
+            json!({"type": "extension_ui_request", "id": "u", "method": "somethingElse"}),
+        ] {
+            let unsupported = request(value);
+            assert_eq!(ui_request_json(&unsupported), None);
+            assert_eq!(
+                provisional_questions(&[(confirm.clone(), 0), (unsupported, 0)]),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_prompt_of_files_alone_titles_its_session_by_their_names() {
