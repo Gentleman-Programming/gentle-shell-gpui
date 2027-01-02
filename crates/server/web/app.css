@@ -953,7 +953,9 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 @keyframes fade { from { opacity: 0 } }
 @keyframes rise { from { opacity: 0; transform: translateY(28px) } }
 .sheet-back.full { align-items: stretch }
-.sheet-back.full .sheet { max-height: none; height: 100%; border-radius: 0; border: 0 }
+/* It reaches the top edge, so its header (Back, the title, Close) keeps clear
+   of the status bar. */
+.sheet-back.full .sheet { max-height: none; height: 100%; border-radius: 0; border: 0; padding-top: env(safe-area-inset-top) }
 .sheet .grab { flex: none; display: block; width: 36px; height: 4px; margin: var(--gap) auto 0; border-radius: 2px; background: var(--line) }
 .sheet header { flex: none; display: flex; align-items: center; gap: var(--gap); padding: var(--gutter) var(--gap) 0 var(--section) }
 .sheet header h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--title-size); font-weight: 650; outline: 0 }
@@ -1064,7 +1066,8 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
   .sheet-back { align-items: center }
   .sheet { max-width: 34rem; max-height: 80dvh; border-bottom: 1px solid var(--edge); border-radius: calc(var(--panel-radius) * 1.5); animation: pop .26s cubic-bezier(.2, .8, .2, 1) }
   .sheet-back.full { align-items: stretch }
-  .sheet-back.full .sheet { max-width: none; border-radius: 0; border: 0 }
+  /* Here it reaches the sides too: a large phone on its side has its notch there. */
+  .sheet-back.full .sheet { max-width: none; border-radius: 0; border: 0; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right) }
 }
 @keyframes pop { from { opacity: 0; transform: translateY(12px) scale(.97) } }
 
