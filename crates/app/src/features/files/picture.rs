@@ -19,8 +19,10 @@ pub(crate) enum Refused {
     NotAnImage,
     /// An SVG that refers to files on this computer.
     ReadsFiles,
-    /// A picture that decodes to more pixels than [`STILL_PIXELS`], an
-    /// animation whose frames add up to more than [`ANIMATED_PIXELS`], or a
+    /// A picture too big to decode at all: one whose header, a frame's
+    /// rectangle or an animation's frames add up past the pixel budgets
+    /// beyond what the allocation cap can decode ([`DECODE_ALLOC`]; one
+    /// past the budgets but within the cap is scaled down instead), or a
     /// gzipped SVG that inflates past [`INFLATED_SVG_BYTES`].
     TooLarge,
 }
@@ -29,32 +31,145 @@ pub(crate) enum Refused {
 /// taken as it is, by its name alone, unless it doesn't parse, refers to
 /// files here or holds a picture past the budget ([`check_svg`]); a format
 /// GPUI takes is kept; BMP, TIFF and ICO become PNG, as an attachment's BMP
-/// and TIFF do. Call it off the UI thread.
+/// and TIFF do; one past what displays is scaled down to a PNG that
+/// does ([`scaled`]). Call it off the UI thread.
 pub(crate) fn decode(bytes: Vec<u8>, kind: ImageKind) -> Result<Arc<Image>, Refused> {
     let (format, bytes) = match kind {
         ImageKind::Svg => {
             check_svg(&bytes)?;
             (ImageFormat::Svg, bytes)
         }
-        ImageKind::Raster | ImageKind::Ico => {
-            let bytes = match sniff(&bytes) {
-                Some(_) => bytes,
-                None => {
-                    header_within_budget(&bytes)?;
-                    to_png(&bytes).unwrap_or(bytes)
-                }
-            };
-            let format = sniff(&bytes).ok_or(Refused::NotAnImage)?;
-            bound_to(&bytes, format, ANIMATED_PIXELS)?;
-            (format, bytes)
-        }
+        ImageKind::Raster | ImageKind::Ico => raster_as_shown(&bytes, ANIMATED_PIXELS)?,
     };
     Ok(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// The bytes of a raster picture as it shows, with its format: BMP, TIFF
+/// and ICO become PNG, as an attachment's BMP and TIFF do; one past what
+/// displays ([`STILL_PIXELS`], [`MAX_SIDE`], or `animated_pixels` over its
+/// frames) becomes a PNG that fits ([`scaled`]). `Err` for what can't be
+/// shown at all.
+fn raster_as_shown(bytes: &[u8], animated_pixels: u64) -> Result<(ImageFormat, Vec<u8>), Refused> {
+    let bytes = match sniff(bytes) {
+        Some(_) => bytes.to_vec(),
+        None => match header_within_budget(bytes) {
+            // A small one is converted as it is; a big one, decoded under
+            // the cap, straight to a PNG that fits.
+            Ok(()) => to_png(bytes).unwrap_or_else(|| bytes.to_vec()),
+            Err(Refused::TooLarge) => return scaled(bytes).map(as_png),
+            Err(refused) => return Err(refused),
+        },
+    };
+    let format = sniff(&bytes).ok_or(Refused::NotAnImage)?;
+    // A side alone past the limit is no pixel budget, and the header check
+    // is shared with pictures inside an SVG, which aren't scaled: asked here.
+    let side_past =
+        size_of(&bytes).is_some_and(|(width, height)| width > MAX_SIDE || height > MAX_SIDE);
+    let shown = match bound_to(&bytes, format, animated_pixels) {
+        Ok(()) if !side_past => return Ok((format, bytes)),
+        Ok(()) | Err(Refused::TooLarge) => scaled(&bytes)?,
+        Err(refused) => return Err(refused),
+    };
+    Ok(as_png(shown))
+}
+
+/// `png`, for GPUI as the PNG it is.
+fn as_png(png: Vec<u8>) -> (ImageFormat, Vec<u8>) {
+    (ImageFormat::Png, png)
+}
+
+/// `bytes`, a picture past what displays, as a PNG that does: decoded under
+/// [`DECODE_ALLOC`], an animation by its first frame alone since its frames
+/// aren't rescaled, at [`display_size`]. [`Refused::TooLarge`] when the cap
+/// refuses an allocation: too big to decode at all.
+fn scaled(bytes: &[u8]) -> Result<Vec<u8>, Refused> {
+    let cursor = std::io::Cursor::new(bytes);
+    let format = image::guess_format(bytes).map_err(not_an_image)?;
+    let animation = match format {
+        image::ImageFormat::Gif => Some(first_frame(
+            image::codecs::gif::GifDecoder::new(cursor).map_err(not_an_image)?,
+        )?),
+        image::ImageFormat::WebP => {
+            let decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(not_an_image)?;
+            decoder
+                .has_animation()
+                .then(|| first_frame(decoder))
+                .transpose()?
+        }
+        _ => None,
+    };
+    let decoded = match animation {
+        Some(decoded) => decoded,
+        None => {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(not_an_image)?;
+            reader.limits(decode_limits());
+            reader.decode().map_err(image_error)?
+        }
+    };
+    let (width, height) = display_size(decoded.width(), decoded.height());
+    let resized = image::imageops::resize(
+        &decoded,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    );
+    png_of(&image::DynamicImage::ImageRgba8(resized)).ok_or(Refused::NotAnImage)
+}
+
+/// The first frame `decoder` yields, read under [`DECODE_ALLOC`]: an
+/// animation too large to show whole is shown by it, as a still.
+fn first_frame<'a, D: image::AnimationDecoder<'a> + image::ImageDecoder>(
+    mut decoder: D,
+) -> Result<image::DynamicImage, Refused> {
+    decoder.set_limits(decode_limits()).map_err(image_error)?;
+    let frame = decoder
+        .into_frames()
+        .next()
+        .ok_or(Refused::NotAnImage)?
+        .map_err(image_error)?;
+    Ok(image::DynamicImage::ImageRgba8(frame.into_buffer()))
+}
+
+/// `picture` as PNG, written as an attachment's BMP and TIFF are
+/// ([`to_png`]): fast, since the viewer waits on it.
+fn png_of(picture: &image::DynamicImage) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+    let mut png = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
+    picture.write_with_encoder(encoder).ok()?;
+    Some(png)
+}
+
+/// An `image` crate error as a refusal: its limit refusing an allocation is
+/// too large, anything else no image.
+fn image_error(error: image::ImageError) -> Refused {
+    match error {
+        image::ImageError::Limits(_) => Refused::TooLarge,
+        _ => Refused::NotAnImage,
+    }
+}
+
+/// What a picture is decoded under when it's scaled down: no bound on its
+/// sides, so the allocation alone decides whether it can be read.
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::no_limits();
+    limits.max_alloc = Some(DECODE_ALLOC);
+    limits
 }
 
 /// The most pixels one still picture decodes to: 64 megapixels, 256 MiB
 /// as RGBA.
 const STILL_PIXELS: u64 = 64 * 1024 * 1024;
+/// The most pixels one side of a displayed picture has: the texture limit
+/// on macOS and Windows. A picture with a longer side is scaled down.
+const MAX_SIDE: u32 = 16_384;
+/// The most a decoder may have allocated at once for a picture that's
+/// scaled down: 1 GiB. A frame or picture past it is refused, not read.
+const DECODE_ALLOC: u64 = 1 << 30;
 /// The most pixels an animation's frames (a GIF's or an animated WebP's)
 /// add up to: 128 megapixels. GPUI keeps every frame it decodes.
 const ANIMATED_PIXELS: u64 = 128 * 1024 * 1024;
@@ -306,22 +421,41 @@ fn note(found: &Found, refused: Refused) {
 }
 
 /// Whether a reference reads no file here: it stays in the document, is
-/// data of the document's own or names a web page. Anything else is a path
-/// to the renderer.
+/// data of the document's own or names a web page. Each is written as the
+/// renderer can't take for a path, which is anything else: a `#` fragment
+/// is an id alone, without a slash, a backslash or a parent directory; a
+/// web address climbs none and holds no backslash; a `data:` URL has its
+/// comma, and as little before it.
 fn reads_nothing(href: &str) -> bool {
-    ["#", "data:", "http://", "https://"]
+    if let Some(fragment) = href.strip_prefix('#') {
+        return !fragment.contains("..") && !fragment.contains(['/', '\\']);
+    }
+    let web = ["http://", "https://"]
         .iter()
-        .any(|start| href.starts_with(start))
+        .find_map(|start| href.strip_prefix(start));
+    match web {
+        Some(rest) => !rest.contains('\\') && !climbs(rest),
+        None => href.strip_prefix("data:").is_some_and(|url| {
+            url.split_once(',')
+                .is_some_and(|(head, _)| !head.contains('\\') && !climbs(head))
+        }),
+    }
+}
+
+/// Whether `path` names a parent directory in one of its segments.
+fn climbs(path: &str) -> bool {
+    path.split('/').any(|segment| segment == "..")
 }
 
 /// Whether `bytes` in `format` are a picture this shows: one that decodes,
-/// Whether `bytes` in `format` are a picture this shows: one that decodes,
 /// within the pixel budgets. The size is read from the header first, so a
-/// big one is refused before a pixel is decoded. An animation's frames may
-/// add up to `animated_pixels`. Call it off the UI thread.
+/// big one is refused before a pixel is decoded; so is a GIF's frame, off
+/// its bytes. An animation's frames may add up to `animated_pixels`. Call
+/// it off the UI thread.
 fn bound_to(bytes: &[u8], format: ImageFormat, animated_pixels: u64) -> Result<(), Refused> {
     header_within_budget(bytes)?;
-    let canvas = canvas_of(bytes).unwrap_or_default();
+    let (width, height) = size_of(bytes).unwrap_or_default();
+    let canvas = u64::from(width) * u64::from(height);
     use image::AnimationDecoder as _;
     // A GIF's frames are all canvas-sized, and the frames `image` yields
     // from an animated WebP are composites of its canvas, whatever each
@@ -330,11 +464,16 @@ fn bound_to(bytes: &[u8], format: ImageFormat, animated_pixels: u64) -> Result<(
     // past the budget, so a bomb costs the budget to refuse, never its
     // frames. A still WebP is decoded whole, below.
     let animation = match format {
-        ImageFormat::Gif => Some(
-            image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
-                .map_err(not_an_image)?
-                .into_frames(),
-        ),
+        ImageFormat::Gif => {
+            // Each frame's own rectangle first: the decoder allocates it
+            // unchecked, and it may be larger than the canvas.
+            frames_within(bytes, animated_pixels)?;
+            Some(
+                image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+                    .map_err(not_an_image)?
+                    .into_frames(),
+            )
+        }
         ImageFormat::Webp => {
             let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
                 .map_err(not_an_image)?;
@@ -357,17 +496,75 @@ fn bound_to(bytes: &[u8], format: ImageFormat, animated_pixels: u64) -> Result<(
     }
 }
 
-/// The size `bytes`' header declares, as a count of pixels; `None` for
-/// bytes no picture's header starts.
-fn canvas_of(bytes: &[u8]) -> Option<u64> {
+/// Whether each frame the GIF `bytes` declares fits in `frame_pixels`, read
+/// off the bytes before the decoder allocates it: a frame's rectangle may
+/// be larger than the canvas, which the budget alone doesn't see. Nothing
+/// is allocated. A stream that ends or strays is the decoder's to refuse.
+fn frames_within(bytes: &[u8], frame_pixels: u64) -> Result<(), Refused> {
+    let u16_at = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .and_then(|pair| pair.try_into().ok())
+            .map(u16::from_le_bytes)
+    };
+    // Past the header (six of signature, seven of the screen's size) and
+    // the global palette, if any: 2^(size+1) colors of three bytes. A
+    // stream cut short ends the walk, for the decoder to refuse.
+    let Some(&flags) = bytes.get(10) else {
+        return Ok(());
+    };
+    let mut at = 13
+        + if flags & 0x80 != 0 {
+            3 << ((flags & 7) + 1)
+        } else {
+            0
+        };
+    while let Some(&block) = bytes.get(at) {
+        let Some(next) = (match block {
+            // An extension, the graphic control among them: a label, then sub-blocks.
+            0x21 => sub_blocks_end(bytes, at + 2),
+            // An image descriptor: its rectangle and flags, the LZW minimum
+            // code size, then sub-blocks.
+            0x2C => {
+                let (Some(width), Some(height)) = (u16_at(at + 5), u16_at(at + 7)) else {
+                    return Ok(());
+                };
+                if u64::from(width) * u64::from(height) > frame_pixels {
+                    return Err(Refused::TooLarge);
+                }
+                sub_blocks_end(bytes, at + 11)
+            }
+            // The trailer, or no block at all.
+            _ => return Ok(()),
+        }) else {
+            return Ok(());
+        };
+        at = next;
+    }
+    Ok(())
+}
+
+/// Where the chain of sub-blocks starting at `at` ends; `None` if it's cut.
+fn sub_blocks_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(&size) = bytes.get(at) {
+        at += 1 + usize::from(size);
+        if size == 0 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The width and height `bytes`' header declares; `None` for bytes no
+/// picture's header starts.
+fn size_of(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder;
 
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let decoder = reader.into_decoder().ok()?;
-    let (width, height) = decoder.dimensions();
-    Some(u64::from(width) * u64::from(height))
+    Some(decoder.dimensions())
 }
 
 /// Whether the picture `bytes`' header declares is within [`STILL_PIXELS`],
@@ -375,10 +572,28 @@ fn canvas_of(bytes: &[u8]) -> Option<u64> {
 /// it. Bytes no picture's header starts pass here; what reads them later
 /// says they're no picture.
 fn header_within_budget(bytes: &[u8]) -> Result<(), Refused> {
-    match canvas_of(bytes) {
-        Some(canvas) if too_many_pixels(canvas, 1) => Err(Refused::TooLarge),
+    match size_of(bytes) {
+        Some((width, height)) if too_many_pixels(u64::from(width) * u64::from(height), 1) => {
+            Err(Refused::TooLarge)
+        }
         _ => Ok(()),
     }
+}
+
+/// The size a `width` × `height` picture is scaled to: its longest side at
+/// most [`MAX_SIDE`] and its pixels within [`STILL_PIXELS`], in proportion.
+fn display_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = u64::from(width.max(height));
+    let pixels = u128::from(width) * u128::from(height);
+    let fit = |side: u32| {
+        let by_side = u64::from(side) * u64::from(MAX_SIDE) / longest;
+        // `side` scaled by the square root of the budget over its pixels,
+        // which grows a side of a picture within the budget: never past itself.
+        let by_pixels =
+            (u128::from(side) * u128::from(side) * u128::from(STILL_PIXELS) / pixels).isqrt();
+        by_side.min(by_pixels as u64).min(u64::from(side)).max(1) as u32
+    };
+    (fit(width), fit(height))
 }
 
 /// Whether a `canvas`-pixel picture, or an animation of `frames` of them,
@@ -570,15 +785,12 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_too_big_to_decode_is_refused_before_it_decodes() {
-        assert_eq!(
-            decode(jpeg_saying(20_000, 4_000), ImageKind::Raster),
-            Err(Refused::TooLarge)
-        );
-        // A real GIF whose header says an 8224 × 8224 canvas.
-        let mut gif = animated(1);
-        gif[6..10].copy_from_slice(&[0x20, 0x20, 0x20, 0x20]);
-        assert_eq!(decode(gif, ImageKind::Raster), Err(Refused::TooLarge));
+    fn a_big_picture_that_doesn_t_decode_is_no_image() {
+        // Past what displays, so it's read under the allocation cap; cut
+        // short, it still doesn't decode.
+        let mut cut = picture_of(17_000, 100, image::ImageFormat::Png);
+        cut.truncate(200);
+        assert_eq!(decode(cut, ImageKind::Raster), Err(Refused::NotAnImage));
         assert!(!too_many_pixels(1920 * 1080, 60));
         assert!(too_many_pixels(8192 * 8192, 32));
         assert!(too_many_pixels(4096 * 4096, 9));
@@ -670,15 +882,19 @@ mod tests {
         bytes
     }
 
-    /// BMP, TIFF and ICO become PNG first. A big one is refused by its own
-    /// header, before that conversion decodes it.
+    /// BMP, TIFF and ICO become PNG first. One past what displays is
+    /// converted under the allocation cap, straight to a PNG that fits.
     #[test]
-    fn a_picture_too_big_is_refused_before_it_is_converted() {
-        assert_eq!(
-            decode(bmp_saying(20_000, 4_000), ImageKind::Raster),
-            Err(Refused::TooLarge)
-        );
+    fn a_picture_too_big_is_converted_under_the_cap() {
+        let big = picture_of(17_000, 100, image::ImageFormat::Bmp);
+        let shown = decode(big, ImageKind::Raster).expect("scaled down");
+        assert_eq!(shown.format, ImageFormat::Png);
+        assert_eq!(size_of_decoded(shown.bytes()), (MAX_SIDE, 96));
         assert!(decode(bmp_saying(2, 2), ImageKind::Raster).is_ok());
+        // A header that lies about a size isn't converted into one.
+        let mut cut = picture_of(17_000, 100, image::ImageFormat::Bmp);
+        cut.truncate(200);
+        assert_eq!(decode(cut, ImageKind::Raster), Err(Refused::NotAnImage));
     }
 
     /// `text`, gzipped as a tool writes an `.svgz`.
@@ -1121,5 +1337,147 @@ mod tests {
         let small = BASE64.encode(svg("<path d='M0 0'/>").as_bytes());
         assert!(shown(&with_payload("image/svg+xml", &small)).is_ok());
         assert_eq!(classified(), 1);
+    }
+
+    /// A GIF by hand: a `canvas` × `canvas` screen holding one frame of
+    /// `frame` × `frame` pixels at its corner, its data one pixel's.
+    fn gif_with_frame(canvas: u16, frame: u16) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&canvas.to_le_bytes());
+        bytes.extend_from_slice(&canvas.to_le_bytes());
+        // A global palette of two colors, no background.
+        bytes.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        bytes.push(0x2C);
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&frame.to_le_bytes());
+        bytes.extend_from_slice(&frame.to_le_bytes());
+        // No local palette; LZW codes of 3 bits: clear, pixel 0, end.
+        bytes.extend_from_slice(&[0, 2, 2, 0x44, 0x01, 0]);
+        bytes.push(0x3B);
+        bytes
+    }
+
+    /// Each frame's own rectangle is read off the bytes before the decoder
+    /// allocates it: a frame larger than its canvas, alone or in an SVG, is
+    /// too large.
+    #[test]
+    fn a_gif_frame_larger_than_its_canvas_is_refused() {
+        let bomb = gif_with_frame(1, u16::MAX);
+        assert_eq!(
+            decode(bomb.clone(), ImageKind::Raster),
+            Err(Refused::TooLarge)
+        );
+        assert_eq!(shown(&embedding("gif", &bomb)), Err(Refused::TooLarge));
+        // A frame within the budget shows, and the count still applies.
+        assert!(decode(gif_with_frame(1, 1), ImageKind::Raster).is_ok());
+        assert!(decode(animated(3), ImageKind::Raster).is_ok());
+        assert_eq!(
+            bound_to(&animated(4), ImageFormat::Gif, 3 * 2 * 2),
+            Err(Refused::TooLarge)
+        );
+    }
+
+    /// A web address that climbs directories or holds a backslash, a
+    /// fragment that isn't an id alone and a `data:` string with no comma
+    /// are paths to the renderer.
+    #[test]
+    fn a_reference_that_is_a_path_in_disguise_is_refused() {
+        let paths = [
+            "http://../../some/image.png",
+            "https://x/a\\..\\b.png",
+            "#../../x.png",
+            "data:../../x.png",
+            "data:../x.png;base64,AAAA",
+        ];
+        for name in paths {
+            assert!(!reads_nothing(name), "{name}");
+            assert_eq!(
+                shown(svg(&format!("<image href='{name}'/>")).as_bytes()),
+                Err(Refused::ReadsFiles),
+                "{name}"
+            );
+        }
+        for name in [
+            "#a",
+            "data:,AAAA",
+            "data:image/png;base64,AAAA",
+            "https://example.com/a..b.png",
+        ] {
+            assert!(reads_nothing(name), "{name}");
+        }
+    }
+
+    /// The size of the picture `bytes` are, read back from them.
+    fn size_of_decoded(bytes: &[u8]) -> (u32, u32) {
+        let decoded = image::load_from_memory(bytes).unwrap();
+        (decoded.width(), decoded.height())
+    }
+
+    /// A picture past what displays is shown as a PNG that does: a still
+    /// with a side past the texture limit scaled down to it, one at the
+    /// limit kept as it is, and an animation, whose frames aren't rescaled,
+    /// by its first frame. Only what the allocation cap can't decode is
+    /// refused.
+    #[test]
+    fn a_picture_past_what_displays_is_scaled_down() {
+        let wide = picture_of(17_000, 100, image::ImageFormat::Png);
+        let scaled = decode(wide, ImageKind::Raster).expect("scaled down");
+        assert_eq!(scaled.format, ImageFormat::Png);
+        assert_eq!(size_of_decoded(scaled.bytes()), (MAX_SIDE, 96));
+        assert_eq!(MAX_SIDE, 16_384);
+        // The pixel budget too: 9000² is past it, and 8192² the largest square within.
+        assert_eq!(display_size(9000, 9000), (8192, 8192));
+        assert_eq!(display_size(8100, 8100), (8100, 8100));
+        assert_eq!(display_size(1, MAX_SIDE), (1, MAX_SIDE));
+
+        let at_limit = picture_of(MAX_SIDE, 100, image::ImageFormat::Png);
+        let kept = decode(at_limit.clone(), ImageKind::Raster).expect("at the limit");
+        assert_eq!(kept.bytes(), at_limit.as_slice());
+
+        // An animation: its first frame, as a still.
+        let mut tall = animated(2);
+        tall[6..10].copy_from_slice(&[0x20, 0x4E, 1, 0]);
+        let still = decode(tall, ImageKind::Raster).expect("the first frame");
+        assert_eq!(still.format, ImageFormat::Png);
+        assert_eq!(size_of_decoded(still.bytes()), (MAX_SIDE, 1));
+
+        // Frames past the animation's budget, at one small enough to be
+        // quick: four 2 × 2 frames are past three's.
+        let (format, bytes) = raster_as_shown(&animated(4), 3 * 2 * 2).expect("the first frame");
+        assert_eq!(format, ImageFormat::Png);
+        assert_eq!(size_of_decoded(&bytes), (2, 2));
+        let (format, bytes) = raster_as_shown(&animated(3), 3 * 2 * 2).unwrap();
+        assert_eq!(format, ImageFormat::Gif);
+        assert_eq!(bytes, animated(3));
+    }
+
+    /// What the allocation cap can't decode is too large: a header past
+    /// it is refused before a pixel is decoded.
+    #[test]
+    fn a_picture_past_the_allocation_cap_is_refused() {
+        assert_eq!(
+            decode(jpeg_saying(65_000, 65_000), ImageKind::Raster),
+            Err(Refused::TooLarge)
+        );
+        assert_eq!(
+            decode(gif_with_frame(1, u16::MAX), ImageKind::Raster),
+            Err(Refused::TooLarge)
+        );
+    }
+
+    /// A picture of `width` × `height` gray pixels, as the `image` crate
+    /// writes it in `format`.
+    fn picture_of(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        use std::io::Cursor;
+
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(
+            width,
+            height,
+            image::Luma([7]),
+        ))
+        .write_to(&mut bytes, format)
+        .unwrap();
+        bytes.into_inner()
     }
 }
