@@ -182,10 +182,7 @@ export function commandItems(commands) {
     });
 }
 
-export function commandScore(item, query) {
-  const q = String(query || '').toLowerCase();
-  if (!q) return 0;
-  const lower = item.lower ?? String(item.label || '').toLowerCase();
+function scoreOf(lower, q) {
   if (lower.startsWith(q)) return 0;
   const at = lower.indexOf(q);
   if (at >= 0) {
@@ -199,6 +196,19 @@ export function commandScore(item, query) {
     pos += 1;
   }
   return 3;
+}
+
+export function commandScore(item, query) {
+  const q = String(query || '').toLowerCase();
+  if (!q) return 0;
+  const lower = item.lower ?? String(item.label || '').toLowerCase();
+  const score = scoreOf(lower, q);
+  if (score >= 0) return score;
+  // A skill's label drops `skill:`, which is what the composer inserts and what
+  // someone writing the whole command types: `/skill:agents` finds it too.
+  const full = String(item.insert || '').slice(1).trim().toLowerCase();
+  const prefix = full.endsWith(lower) ? full.slice(0, full.length - lower.length) : '';
+  return prefix && q.startsWith(prefix) ? scoreOf(full, q) : -1;
 }
 
 export function commandHighlight(label, query) {
@@ -4926,23 +4936,32 @@ export function conversation(machineId, sessionId) {
   }
   let slashCommands = null;
   let slashItems = [];
-  let commandsAsked = null;
+  let commandsAsked = null; // the read on its way, if one is
+  let commandsGeneration = 0; // each refresh starts a new one: an older answer is dropped
   async function readCommands() {
-    commandsAsked ??= (async () => {
+    if (commandsAsked) return commandsAsked.promise;
+    const generation = commandsGeneration;
+    const read = { generation };
+    commandsAsked = read;
+    read.promise = (async () => {
       try {
         const list = (await command({ type: 'get_commands' }))?.data?.commands;
-        if (Array.isArray(list)) {
+        if (generation === commandsGeneration && Array.isArray(list)) {
           slashCommands = list;
           slashItems = slashItemsFrom(list);
         }
       } catch { /* keep the last list */ }
-      commandsAsked = null;
-      if (!left && slashCommands !== null && (!slashPop.hidden || document.activeElement === input)) updateSlash();
+      if (commandsAsked === read) commandsAsked = null;
+      if (generation === commandsGeneration && !left && slashCommands !== null && (!slashPop.hidden || document.activeElement === input)) updateSlash();
       return slashCommands;
     })();
-    return commandsAsked;
+    return read.promise;
   }
+  // A refresh never reuses a read that was already out: its answer is from
+  // before the reload or the switch, and the list it carries is the old one.
   function refreshCommands() {
+    commandsGeneration += 1;
+    commandsAsked = null;
     slashCommands = null;
     slashItems = [];
     return readCommands();
@@ -5005,9 +5024,9 @@ export function conversation(machineId, sessionId) {
       keyInput = true;
       syncKeybar();
     },
-    onblur: () => {
+    onblur: (e) => {
       keyInput = false;
-      closeSlash();
+      if (!focusInSlash(e.relatedTarget)) closeSlash();
       syncKeybar();
     } });
   const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
@@ -5075,6 +5094,16 @@ export function conversation(machineId, sessionId) {
   const slashLive = h('p', { class: 'sr', id: 'spop-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   form.append(slashPop, slashLive);
   slashPop.addEventListener('mousedown', (e) => e.preventDefault());
+  // Focus may move between the composer and the panel's own controls (a filter
+  // tab, a row): the panel stays open while it stays in there.
+  slashPop.addEventListener('focusout', (e) => {
+    if (focusInSlash(e.relatedTarget)) return;
+    closeSlash();
+  });
+
+  function focusInSlash(node) {
+    return Boolean(node) && (node === input || node === slashPop || slashPop.contains(node));
+  }
 
   function selectSlashTab(id) {
     if (slashFilter === id) return;
@@ -5143,7 +5172,9 @@ export function conversation(machineId, sessionId) {
     placeSlashIndicator(animate);
   }
 
-  function drawSlashList(animate = false) {
+  // `reveal` brings the selected row into view: for a move of the selection,
+  // never for a redraw that should leave the list where the reader is.
+  function drawSlashList(animate = false, reveal = true) {
     if (!slashQuery) return;
     const view = commandSearch(slashItems, slashQuery.q, { filter: slashFilter, expanded: slashExpanded });
     slashFilter = view.filter;
@@ -5169,14 +5200,14 @@ export function conversation(machineId, sessionId) {
         h('div', { class: 'spop-group', id: headId }, slashGroupLabel(section.group)),
         h('div', { class: 'spop-opts', role: 'listbox', 'aria-labelledby': headId }, shown),
         section.more > 0
-          ? h('button', { type: 'button', class: 'spop-showall', onclick: () => { slashExpanded.add(section.group); drawSlashList(false); } },
+          ? h('button', { type: 'button', class: 'spop-showall', onclick: () => { slashExpanded.add(section.group); drawSlashList(false, false); } },
             ui('commands_show_all', { n: section.items.length }))
           : null));
     }
     slashMatches = rows;
     if (!rows.length) parts.push(h('p', { class: 'spop-empty' }, ui('commands_nothing', { q: view.query }), h('span', {}, ui('commands_try_fewer'))));
     slashList.replaceChildren(...parts);
-    if (slashMatches.length) slashList.querySelector('.spop-row.sel')?.scrollIntoView?.({ block: 'nearest' });
+    if (reveal && slashMatches.length) slashList.querySelector('.spop-row.sel')?.scrollIntoView?.({ block: 'nearest' });
     if (slashPop.hidden) return;
     if (slashMatches.length) input.setAttribute('aria-activedescendant', `spop-opt-${slashSelected}`);
     else input.removeAttribute('aria-activedescendant');
@@ -5189,15 +5220,26 @@ export function conversation(machineId, sessionId) {
   }
 
   function placeSlash() {
-    const top = form.getBoundingClientRect().top;
+    const composer = form.getBoundingClientRect();
     const bar = keybar.getBoundingClientRect();
-    const anchor = Math.min(top, bar.height ? bar.top : top);
+    const anchor = Math.min(composer.top, bar.height ? bar.top : composer.top);
     const field = box.getBoundingClientRect();
     const height = globalThis.window?.innerHeight || globalThis.innerHeight || 0;
     slashPop.style.left = `${Math.max(8, field.left)}px`;
     slashPop.style.width = `${field.width}px`;
+    const above = anchor - 68;
+    const below = height - composer.bottom - 8;
+    // The composer at the top of the page (an installed phone on its side):
+    // nothing fits above it, so the list hangs under it, where it is seen.
+    if (height > 0 && above < 120 && below > above) {
+      slashPop.style.top = `${composer.bottom + 8}px`;
+      slashPop.style.bottom = 'auto';
+      slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, below))}px`;
+      return;
+    }
+    slashPop.style.top = 'auto';
     slashPop.style.bottom = `${Math.max(8, height - anchor + 8)}px`;
-    slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, anchor - 68))}px`;
+    slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, above))}px`;
   }
 
   let slashExit = null;
@@ -5278,12 +5320,23 @@ export function conversation(machineId, sessionId) {
       return;
     }
     if (slashPop.hidden) return;
+    // An input method's Enter, arrows and Tab confirm or move its composition,
+    // not the list.
+    if (e.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       closeSlash();
       return;
     }
+    // The caret can move without an input event (Home, the arrows, a tap): only
+    // the token at it is completed, so a stale one never rewrites other text.
+    const token = slashToken(input.value, input.selectionStart ?? input.value.length);
+    if (!token) {
+      closeSlash();
+      return;
+    }
+    if (!slashQuery || token.start !== slashQuery.start || token.end !== slashQuery.end || token.q !== slashQuery.q) updateSlash();
     if (!slashMatches.length) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
