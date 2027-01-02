@@ -10,12 +10,22 @@ use super::SettingsView;
 use super::layout::setting;
 use crate::shared::{language, ui};
 
-/// The one in use is older than the terminal's: what to say, with the
-/// versions of both.
-pub(crate) fn behind_text((using, other): &(String, String), cx: &App) -> String {
+/// The one in use is older than the terminal's, with the versions of both.
+fn older_text((using, other): &(String, String), cx: &App) -> String {
     language::text(cx, "settings.general.shell.install.behind")
         .replace("{using}", using)
         .replace("{other}", other)
+}
+
+/// The bell's notice: the older version and how to change it (`forced`: by
+/// the variable).
+pub(crate) fn behind_text(versions: &(String, String), forced: bool, cx: &App) -> String {
+    let change = if forced {
+        language::text(cx, "settings.general.shell.install.forced")
+    } else {
+        language::text(cx, "settings.general.shell.install.change")
+    };
+    format!("{} {change}", older_text(versions, cx))
 }
 
 impl SettingsView {
@@ -25,13 +35,12 @@ impl SettingsView {
         behind: Option<&(String, String)>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let hint = if installs.forced {
-            language::text(cx, "settings.general.shell.install.forced")
-        } else {
-            behind.map_or_else(
-                || language::text(cx, "settings.general.shell.install.hint"),
-                |versions| behind_text(versions, cx),
-            )
+        let hint = match behind {
+            Some(versions) if installs.forced => behind_text(versions, true, cx),
+            // The choice is beside this text: no need to say where it is.
+            Some(versions) => older_text(versions, cx),
+            None if installs.forced => language::text(cx, "settings.general.shell.install.forced"),
+            None => language::text(cx, "settings.general.shell.install.hint"),
         };
         let title = language::text(cx, "settings.general.shell.install.title");
         let labels = [

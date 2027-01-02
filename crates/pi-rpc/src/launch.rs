@@ -467,16 +467,10 @@ fn shell_bin() -> Option<PathBuf> {
     shell_env().or_else(crate::shell_choice::saved)
 }
 
-/// The `gentle-shell` the PATH finds that isn't `own`, by its real path:
-/// `own`'s folder may be on the PATH too.
-pub(crate) fn launcher_on_path(own: &Path) -> Option<PathBuf> {
-    let own = dunce::canonicalize(own).ok()?;
-    find_on_path(|path| {
-        let mut found = which::which_in_all("gentle-shell", Some(path), crate::home::home_dir())
-            .ok()?
-            .filter(|found| dunce::canonicalize(found).is_ok_and(|found| found != own));
-        found.next()
-    })
+/// The `gentle-shell` a terminal runs: the first on the PATH.
+pub(crate) fn launcher_on_path() -> Option<PathBuf> {
+    let home = crate::home::home_dir();
+    find_on_path(|path| which::which_in("gentle-shell", Some(path), &home).ok())
 }
 
 /// The version `launcher` says it is. Blocking: runs it unless it is cached.

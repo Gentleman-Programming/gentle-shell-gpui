@@ -219,10 +219,17 @@ impl Workspace {
             let executor = cx.background_executor().clone();
             executor.timer(std::time::Duration::from_secs(15)).await;
             let behind = executor
-                .spawn(async { pi_rpc::shell_choice::Installs::here()?.behind() })
+                .spawn(async {
+                    let installs = pi_rpc::shell_choice::Installs::here()?;
+                    Some((installs.behind()?, installs.forced))
+                })
                 .await;
-            let Some(versions) = behind else { return };
-            let _ = this.update(cx, |this, cx| this.notice_older_shell(&versions, cx));
+            let Some((versions, forced)) = behind else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notice_older_shell(&versions, forced, cx)
+            });
         })
         .detach();
     }
@@ -230,9 +237,10 @@ impl Workspace {
     pub(super) fn notice_older_shell(
         &mut self,
         versions: &(String, String),
+        forced: bool,
         cx: &mut Context<Self>,
     ) {
-        let message = crate::features::settings::shell_install::behind_text(versions, cx);
+        let message = crate::features::settings::shell_install::behind_text(versions, forced, cx);
         self.notices.update(cx, |store, cx| {
             store.push(
                 gentle_core::transcript::NoticeLevel::Warning,

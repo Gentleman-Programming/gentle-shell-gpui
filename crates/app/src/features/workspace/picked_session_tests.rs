@@ -392,7 +392,7 @@ fn an_older_gentle_shell_than_the_terminals_is_told_in_the_bell(cx: &mut TestApp
     let (workspace, mut cx, _) = restored(cx);
     let versions = ("5.1.0".to_owned(), "5.8.0-main.d2c64e0".to_owned());
     act(&workspace, &mut cx, |ws, _, cx| {
-        ws.notice_older_shell(&versions, cx)
+        ws.notice_older_shell(&versions, false, cx)
     });
     workspace.read_with(&cx, |ws, cx| {
         let notices = ws.notices.read(cx);

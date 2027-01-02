@@ -17,15 +17,15 @@ use crate::launch;
 const FILE: &str = "shell-install.json";
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// The server's state folder, as the app and the server work it out: an
-/// isolated app's is in its own folder.
+/// The state folder of this computer's server. An isolated app's is in its own
+/// folder whatever it inherits, as the app tells its server.
 fn dir() -> Option<PathBuf> {
     let var = |name: &str| {
         let value = std::env::var_os(name)?;
         (!value.is_empty()).then(|| PathBuf::from(value))
     };
-    let explicit = var("GENTLE_SHELL_SERVER_DIR")
-        .or_else(|| Some(var("GENTLE_SHELL_GPUI_DATA_DIR")?.join("server")));
+    let isolated = var("GENTLE_SHELL_GPUI_DATA_DIR").map(|dir| dir.join("server"));
+    let explicit = isolated.or_else(|| var("GENTLE_SHELL_SERVER_DIR"));
     let platform = if cfg!(target_os = "macos") {
         Platform::MacOs
     } else if cfg!(windows) {
@@ -65,6 +65,14 @@ fn choose_in(dir: &Path, launcher: Option<&Path>) -> std::io::Result<()> {
             _ => Ok(()),
         };
     };
+    // A Node version manager's folder on the PATH is a link that goes with the
+    // terminal (fnm): its folder is saved, and the launcher's own link kept,
+    // which an update points elsewhere.
+    let folder = launcher.parent().map(dunce::canonicalize).transpose()?;
+    let launcher = match (folder, launcher.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => launcher.to_owned(),
+    };
     let launcher = launcher
         .to_str()
         .ok_or_else(|| std::io::Error::other("its path isn't valid text"))?;
@@ -77,7 +85,7 @@ fn choose_in(dir: &Path, launcher: Option<&Path>) -> std::io::Result<()> {
 pub struct Installs {
     /// The one in its own folder.
     pub own: PathBuf,
-    /// The one the PATH finds.
+    /// The one a terminal finds, or the one chosen when that is `own`.
     pub on_path: PathBuf,
     /// Whether the PATH's runs; `None` when `$GENTLE_SHELL_BIN` names another.
     pub uses_path: Option<bool>,
@@ -90,25 +98,39 @@ impl Installs {
     /// the PATH.
     pub fn here() -> Option<Self> {
         let own = launch::bundled_launcher()?;
-        let on_path = launch::launcher_on_path(&own)?;
-        Some(Self::of(own, on_path, launch::shell_env(), saved()))
+        Self::of(
+            own,
+            launch::launcher_on_path(),
+            launch::shell_env(),
+            saved(),
+        )
     }
 
-    fn of(own: PathBuf, on_path: PathBuf, env: Option<PathBuf>, saved: Option<PathBuf>) -> Self {
+    /// With the launcher `on_path` that a terminal runs.
+    fn of(
+        own: PathBuf,
+        on_path: Option<PathBuf>,
+        env: Option<PathBuf>,
+        saved: Option<PathBuf>,
+    ) -> Option<Self> {
         let forced = env.is_some();
         let real = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let another = |path: &PathBuf| real(path) != real(&own);
+        let on_path = on_path
+            .filter(another)
+            .or_else(|| saved.clone().filter(another))?;
         let uses_path = match env.or(saved) {
             None => Some(false),
             Some(used) if real(&used) == real(&on_path) => Some(true),
             Some(used) if real(&used) == real(&own) => Some(false),
             Some(_) => None,
         };
-        Self {
+        Some(Self {
             own,
             on_path,
             uses_path,
             forced,
-        }
+        })
     }
 
     /// The versions of the one in use and of the PATH's, when the first is
@@ -185,8 +207,41 @@ mod tests {
             (Some(&path), None, Some(true), true),
             (Some(&other), Some(&path), None, true),
         ] {
-            let found = Installs::of(own.clone(), path.clone(), env.cloned(), saved.cloned());
+            let on_path = Some(path.clone());
+            let found = Installs::of(own.clone(), on_path, env.cloned(), saved.cloned());
+            let found = found.unwrap();
             assert_eq!((found.uses_path, found.forced), (uses_path, forced));
         }
+
+        // A terminal that runs the own one has no other to offer, but one
+        // already chosen can still be left.
+        for on_path in [None, Some(own.clone())] {
+            let found = |saved| Installs::of(own.clone(), on_path.clone(), None, saved);
+            assert_eq!(found(None), None);
+            let chosen = found(Some(path.clone())).unwrap();
+            assert_eq!(
+                (chosen.on_path, chosen.uses_path),
+                (path.clone(), Some(true))
+            );
+        }
+    }
+
+    /// fnm's folder on the PATH is a link that goes when its terminal ends.
+    #[cfg(unix)]
+    #[test]
+    fn the_choice_outlives_the_terminals_link_to_its_folder() {
+        use std::os::unix::fs::symlink;
+
+        let dir = Folder::new("link");
+        let bin = dir.0.join("node").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        symlink(dir.launcher("gentle-shell.mjs"), bin.join("gentle-shell")).unwrap();
+        let shell = dir.0.join("multishell");
+        symlink(&bin, &shell).unwrap();
+
+        let state = dir.0.join("state");
+        choose_in(&state, Some(&shell.join("gentle-shell"))).unwrap();
+        std::fs::remove_file(&shell).unwrap();
+        assert_eq!(saved_in(&state), Some(bin.join("gentle-shell")));
     }
 }
