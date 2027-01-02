@@ -5,7 +5,7 @@
 
 use gentle_core::todo_view::{Progress, current};
 use gentle_core::tools::{TodoTask, todo_tasks};
-use pi_rpc::desktop_rpc::{PROMPT_COMMAND, WIDGET_KEY};
+use pi_rpc::desktop_rpc::{DesktopRecord, PROMPT_COMMAND, WIDGET_KEY, decode_payload};
 use pi_rpc::remote::relay::Question;
 use pi_rpc::{UiMethod, UiRequest};
 use serde_json::{Map, Value, json};
@@ -20,6 +20,8 @@ const NOW_LETTERS: usize = 100;
 const FAILURE_LETTERS: usize = 200;
 const LINE_LETTERS: usize = 300;
 const CONTEXT_LETTERS: usize = 500;
+pub(crate) const PHASE_LETTERS: usize = 80;
+pub(crate) const PHASE_LABEL_LETTERS: usize = 200;
 
 /// The most tasks, and options with a description, given of one session.
 const TASKS_MOST: usize = 100;
@@ -67,6 +69,10 @@ pub struct Told {
     recent: Recent,
     /// What its conversation file says of before it was heard, once read.
     past: Option<Value>,
+    feed_phase: Option<String>,
+    feed_phase_label: Option<String>,
+    feed_todo: Option<Vec<TodoTask>>,
+    inferred_phase: Option<String>,
     /// Why its last turn failed.
     failed: Option<String>,
     /// What linked machines call it while they reach it.
@@ -210,18 +216,26 @@ impl Told {
     fn hears(&mut self, event: &Value) -> bool {
         let call = event["toolCallId"].as_str().unwrap_or_default();
         match event["type"].as_str() {
-            Some("tool_execution_start")
-                if matches!(
-                    event["toolName"].as_str(),
-                    Some("ask_user_question" | "ask_user_choice")
-                ) && self.asks.len() < ASKS_MOST =>
-            {
-                self.asks.push((call.into(), event["args"].clone()));
-                false
+            Some("tool_execution_start") => {
+                let tool = event["toolName"].as_str().unwrap_or_default();
+                if matches!(tool, "ask_user_question" | "ask_user_choice")
+                    && self.asks.len() < ASKS_MOST
+                {
+                    self.asks.push((call.into(), event["args"].clone()));
+                }
+                let Some(phase) = gentle_core::gentle_state::infer_phase(tool, &event["args"])
+                else {
+                    return false;
+                };
+                let old = self.inferred_phase.replace(phase.to_string());
+                old.as_deref() != Some(phase)
             }
             Some("tool_execution_end") => {
                 self.asks.retain(|(asked, _)| asked != call);
                 let todo = event["toolName"] == "todo";
+                if todo && self.feed_todo.is_some() {
+                    return false;
+                }
                 let Some(tasks) = todo
                     .then(|| todo_tasks(&event["result"]["details"]))
                     .flatten()
@@ -233,6 +247,7 @@ impl Told {
                 self.forgets("todo");
                 true
             }
+            Some("extension_ui_request") if record_key_is_feed(event) => self.hears_feed(event),
             Some("message_end") => {
                 let message = &event["message"];
                 let failed = match message["role"].as_str() {
@@ -249,11 +264,69 @@ impl Told {
             }
             Some("agent_settled") => {
                 self.asks.clear();
+                let phase = self.inferred_phase.take().is_some();
                 // The user stopped it, maybe between two tries.
-                event["aborted"] == true && self.failed.take().is_some()
+                let failed = event["aborted"] == true && self.failed.take().is_some();
+                phase || failed
             }
             _ => false,
         }
+    }
+
+    fn hears_feed(&mut self, record: &Value) -> bool {
+        let line = record["widgetLines"][0].as_str().unwrap_or_default();
+        let sections = match decode_payload(line) {
+            Ok(DesktopRecord::Event(event)) if event.event == "session_snapshot" => {
+                event.session_snapshot().ok().map(|update| update.sections)
+            }
+            Ok(DesktopRecord::Response(response)) => response
+                .snapshot()
+                .ok()
+                .and_then(|snapshot| snapshot.session),
+            _ => None,
+        };
+        let Some(sections) = sections else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(activity) = sections.activity {
+            // The feed wins over a phase inferred from tools, also when it says
+            // there is none: what a tool implied is stale once the feed speaks.
+            let dropped = self.inferred_phase.take().is_some();
+            if self.feed_phase != activity.phase || self.feed_phase_label != activity.phase_label {
+                self.feed_phase = activity.phase;
+                self.feed_phase_label = activity.phase_label;
+                changed = true;
+            }
+            if dropped && self.feed_phase.is_none() {
+                changed = true;
+            }
+        }
+        if let Some(todo) = sections.todo {
+            let tasks: Vec<TodoTask> = todo
+                .items
+                .into_iter()
+                .map(|item| TodoTask {
+                    title: item.title,
+                    status: item.state,
+                    note: item.note,
+                })
+                .collect();
+            if self.feed_todo.as_ref() != Some(&tasks) {
+                self.feed_todo = Some(tasks.clone());
+                self.rev += 1;
+                self.todo = todo_of(tasks, self.rev);
+                self.forgets("todo");
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn phase(&self) -> Option<&str> {
+        self.feed_phase
+            .as_deref()
+            .or(self.inferred_phase.as_deref())
     }
 
     /// The file of its conversation was read: `another` than the one known, or
@@ -264,6 +337,10 @@ impl Told {
         let left = !std::mem::take(&mut self.moved) && another;
         if left {
             self.todo = None;
+            self.feed_todo = None;
+            self.feed_phase = None;
+            self.feed_phase_label = None;
+            self.inferred_phase = None;
             self.agents = Agents::default();
             self.recent = Recent::default();
             self.past = None;
@@ -291,7 +368,12 @@ impl Told {
     }
 
     /// What [`recent::past`] read.
-    pub fn remember(&mut self, past: Value) {
+    pub fn remember(&mut self, mut past: Value) {
+        if self.feed_todo.is_some()
+            && let Value::Object(past) = &mut past
+        {
+            past.remove("todo");
+        }
         self.past = Some(past);
     }
 
@@ -300,6 +382,12 @@ impl Told {
     /// linked machines call it.
     pub fn listed(&self, running: bool, idle: bool, awake: bool) -> Map<String, Value> {
         let mut listed = Map::new();
+        if let Some(phase) = self.phase().filter(|_| running) {
+            listed.insert("phase".into(), json!(phase));
+        }
+        if let Some(label) = self.feed_phase_label.as_ref().filter(|_| running) {
+            listed.insert("phaseLabel".into(), json!(label));
+        }
         if let Some((summary, _)) = self.todo.as_ref().filter(|_| running) {
             listed.insert("todo".into(), summary.clone());
         }
@@ -327,6 +415,12 @@ impl Told {
         details["subagents"] = self.agents.all(running).into();
         if let Some((_, tasks)) = &self.todo {
             details["todo"] = tasks.clone();
+        }
+        if let Some(phase) = self.phase() {
+            details["phase"] = json!(phase);
+        }
+        if let Some(label) = &self.feed_phase_label {
+            details["phaseLabel"] = json!(label);
         }
         if let Some(past) = &self.past {
             recent::fill(&mut details, past);
@@ -380,6 +474,10 @@ impl Told {
             "context": question["context"]}),
         )
     }
+}
+
+fn record_key_is_feed(record: &Value) -> bool {
+    record["widgetKey"] == WIDGET_KEY
 }
 
 fn todo_of(mut tasks: Vec<TodoTask>, rev: u64) -> Option<(Value, Value)> {
@@ -479,6 +577,14 @@ fn checked_dialog(dialog: &Value) -> Option<Value> {
 /// come.
 pub fn checked(details: &Value) -> Value {
     let mut checked = Value::Object(recent::checked(details));
+    for (name, most) in [
+        ("phase", PHASE_LETTERS),
+        ("phaseLabel", PHASE_LABEL_LETTERS),
+    ] {
+        if let Some(text) = said(&details[name], most) {
+            checked[name] = json!(text);
+        }
+    }
     if details["card"] == true {
         checked["card"] = json!(true);
     }
@@ -602,6 +708,141 @@ mod tests {
         assert_eq!(details.get("context"), None);
         assert_eq!(details.get("todo"), None);
         assert_eq!(details["asked"], "Fix it");
+    }
+
+    fn feed_snapshot(seq: u64, sections: Value) -> Value {
+        let line = json!({
+            "schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": seq,
+            "event": "session_snapshot", "data": { "sections": sections },
+        });
+        json!({"type": "extension_ui_request", "id": "f", "method": "setWidget",
+            "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]})
+    }
+
+    fn tool_todo(title: &str) -> Value {
+        json!({"type": "tool_execution_end", "toolCallId": "t", "toolName": "todo",
+            "isError": false, "result": {"details": {"gentleTodo": {"tasks": [
+                {"title": title, "status": "in_progress"}]}}}})
+    }
+
+    #[test]
+    fn the_feed_tells_the_list_and_details_the_phase_and_to_do() {
+        let mut told = Told::default();
+        told.note(&feed_snapshot(
+            1,
+            json!({
+                "activity": {"state": "working", "streaming": true, "phase": "implementing",
+                    "phaseLabel": "implementing…", "blockedLabel": null, "agents": 0, "jobs": 0,
+                    "label": "Working"},
+                "todo": {"items": [
+                    {"id": 1, "title": "Map", "state": "done", "note": null},
+                    {"id": 2, "title": "Build", "state": "in_progress", "note": "half"},
+                ], "progress": {"done": 1, "total": 2, "open": 1}, "current": "Build",
+                    "truncated": false},
+            }),
+        ));
+        let listed = told.listed(true, false, true);
+        assert_eq!(listed["phase"], json!("implementing"));
+        assert_eq!(listed["phaseLabel"], json!("implementing…"));
+        assert_eq!(
+            listed["todo"],
+            json!({"done": 1, "doing": 1, "blocked": 0, "total": 2, "rev": 1, "now": "Build"})
+        );
+        let details = told.details(false, None);
+        assert_eq!(details["phase"], json!("implementing"));
+        assert_eq!(details["phaseLabel"], json!("implementing…"));
+        assert_eq!(
+            details["todo"],
+            json!([
+                {"title": "Map", "status": "done"},
+                {"title": "Build", "status": "in_progress", "note": "half"},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_feed_to_do_wins_over_tool_results_and_tool_results_remain_the_fallback() {
+        let mut told = Told::default();
+        told.note(&tool_todo("Tool"));
+        assert_eq!(told.listed(true, false, true)["todo"]["now"], json!("Tool"));
+        told.note(&feed_snapshot(
+            1,
+            json!({"todo": {"items": [
+                {"id": 1, "title": "Feed", "state": "in_progress", "note": null}],
+                "progress": {"done": 0, "total": 1, "open": 1}, "current": "Feed",
+                "truncated": false}}),
+        ));
+        let listed = told.listed(true, false, true);
+        assert_eq!(listed["todo"]["now"], json!("Feed"));
+        assert_eq!(listed["todo"]["rev"], json!(2));
+        assert_eq!(
+            told.details(false, None)["todo"],
+            json!([{"title": "Feed", "status": "in_progress"}])
+        );
+        told.note(&tool_todo("Tool later"));
+        assert_eq!(told.listed(true, false, true)["todo"]["now"], json!("Feed"));
+        assert_eq!(told.details(false, None)["todo"][0]["title"], json!("Feed"));
+        told.note(&feed_snapshot(
+            2,
+            json!({"todo": {"items": [],
+                "progress": {"done": 0, "total": 0, "open": 0}, "current": null,
+                "truncated": false}}),
+        ));
+        assert!(told.listed(true, false, true).get("todo").is_none());
+        assert!(told.details(false, None).get("todo").is_none());
+        told.file(true);
+        told.note(&tool_todo("Again"));
+        assert_eq!(
+            told.listed(true, false, true)["todo"]["now"],
+            json!("Again")
+        );
+    }
+
+    #[test]
+    fn a_tools_phase_is_told_until_the_feed_or_a_settled_turn_says_otherwise() {
+        let mut told = Told::default();
+        told.note(
+            &json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "read",
+            "args": {"path": "a"}}),
+        );
+        let listed = told.listed(true, false, true);
+        assert_eq!(listed["phase"], json!("exploring"));
+        assert!(listed.get("phaseLabel").is_none());
+        assert_eq!(told.details(false, None)["phase"], json!("exploring"));
+        told.note(&json!({"type": "agent_settled", "aborted": false}));
+        assert!(told.details(false, None).get("phase").is_none());
+        told.note(&feed_snapshot(
+            1,
+            json!({"activity": {"state": "working", "streaming": true, "phase": "checking",
+                "phaseLabel": "checking…", "blockedLabel": null, "agents": 0, "jobs": 0,
+                "label": "Working"}}),
+        ));
+        let listed = told.listed(true, false, true);
+        assert_eq!(listed["phase"], json!("checking"));
+        assert_eq!(listed["phaseLabel"], json!("checking…"));
+        told.note(
+            &json!({"type": "tool_execution_start", "toolCallId": "c2", "toolName": "edit",
+            "args": {"path": "src/a.rs"}}),
+        );
+        assert_eq!(told.details(false, None)["phase"], json!("checking"));
+    }
+
+    #[test]
+    fn a_feed_that_says_no_phase_drops_the_phase_a_tool_implied() {
+        let mut told = Told::default();
+        told.note(
+            &json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "read",
+            "args": {"path": "a"}}),
+        );
+        assert_eq!(told.details(false, None)["phase"], json!("exploring"));
+        told.note(&feed_snapshot(
+            1,
+            json!({"activity": {"state": "working", "streaming": true, "phase": null,
+                "phaseLabel": null, "blockedLabel": null, "agents": 0, "jobs": 0,
+                "label": "Working"}}),
+        ));
+        assert!(told.listed(true, false, true).get("phase").is_none());
+        assert!(told.details(false, None).get("phase").is_none());
     }
 
     #[test]

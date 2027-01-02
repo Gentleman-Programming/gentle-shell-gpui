@@ -712,6 +712,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 /* Working strip, then the composer */
 .strip { flex: none; display: flex; align-items: center; gap: var(--gap); margin: 0 max(var(--gap), calc((100% - var(--col)) / 2)) var(--gutter); padding: 0 var(--inset); min-height: 32px; border-radius: var(--row-radius); background: color-mix(in srgb, var(--petal) 10%, var(--surface)); color: var(--petal); font-size: var(--tab-size); font-weight: 650 }
 .strip.waits { background: color-mix(in srgb, var(--warning) 10%, var(--surface)); color: var(--warning) }
+.strip .ph { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .strip .el { color: inherit; font: 650 var(--tab-size) var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap }
 .strip .now { min-width: 0; color: var(--muted); font: 400 var(--tab-size) var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .flower { display: inline-block; color: var(--petal); animation: breathe 1.8s ease-in-out infinite }
@@ -902,6 +903,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 /* The plan, above the composer */
 .todo-pill { flex: none; display: flex; align-items: center; gap: var(--gap); margin: 0 max(var(--gap), calc((100% - var(--col)) / 2)) var(--gutter); padding: 0 var(--inset); min-height: 44px; border-radius: 999px; background: var(--surface); border: 1px solid var(--edge); font-size: var(--tab-size); min-width: 0 }
 .todo-pill:hover { background: var(--hover) }
+.todo-pill .ph { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--petal); font-weight: 650 }
 .todo-pill .n { flex: none; font-weight: 700; color: var(--petal); font-variant-numeric: tabular-nums }
 .todo-pill .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .todo-pill .go { margin-left: auto; color: var(--muted) }

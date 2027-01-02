@@ -74,6 +74,8 @@ pub struct Listed {
     failed: Option<String>,
     /// The model it goes on with once its work ends (`provider/id`).
     next_model: Option<String>,
+    phase: Option<String>,
+    phase_label: Option<String>,
 }
 
 impl Listed {
@@ -86,6 +88,12 @@ impl Listed {
         let at_work = matches!(activity, Activity::Working | Activity::Waiting);
         if let Some(todo) = self.todo.as_ref().filter(|_| at_work) {
             entry["todo"] = todo.clone();
+        }
+        if let Some(phase) = self.phase.as_ref().filter(|_| at_work) {
+            entry["phase"] = json!(phase);
+        }
+        if let Some(label) = self.phase_label.as_ref().filter(|_| at_work) {
+            entry["phaseLabel"] = json!(label);
         }
         // Asleep, its agent isn't there to have any.
         let asleep = entry["hibernated"] == true;
@@ -115,6 +123,8 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
                     .as_str()
                     .filter(|model| model.len() <= MODEL_BYTES)
                     .map(str::to_string),
+                phase: details::said(&entry["phase"], details::PHASE_LETTERS),
+                phase_label: details::said(&entry["phaseLabel"], details::PHASE_LABEL_LETTERS),
             };
             Some((entry["id"].as_str()?.to_string(), listed))
         })
@@ -260,6 +270,24 @@ mod tests {
 
     fn asks(value: Value) -> Question {
         Question::parse(&value).unwrap()
+    }
+
+    #[test]
+    fn a_listed_phase_reaches_a_working_sessions_entry() {
+        let message = json!({"sessions": [{"id": "s", "state": "working",
+            "phase": "implementing", "phaseLabel": "implementing…",
+            "todo": {"done": 1, "doing": 1, "blocked": 0, "total": 2, "rev": 1,
+                "now": "Build"}}]});
+        let listed = listed(&message).remove("s").unwrap();
+        let mut entry = json!({"id": "s"});
+        listed.add_to(&mut entry, Activity::Working);
+        assert_eq!(entry["phase"], json!("implementing"));
+        assert_eq!(entry["phaseLabel"], json!("implementing…"));
+        assert_eq!(entry["todo"]["now"], json!("Build"));
+        let mut idle = json!({"id": "s"});
+        listed.add_to(&mut idle, Activity::Idle);
+        assert_eq!(idle.get("phase"), None);
+        assert_eq!(idle.get("todo"), None);
     }
 
     #[test]
