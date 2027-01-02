@@ -46,9 +46,11 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. `get_messages` gets no answer while its folder holds
-/// `stall-messages`. A `startup` file in its folder is sourced before it reads
-/// any command. Each start appends
+/// can't be read in time. A `slow-first-state` file in its folder makes its
+/// first `get_state` answer six seconds later from a subshell that takes the
+/// file as it goes, for an agent that starts slowly. `get_messages` gets no
+/// answer while its folder holds `stall-messages`. A `startup` file in its
+/// folder is sourced before it reads any command. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
@@ -125,6 +127,10 @@ while IFS= read -r line; do
       if [ -f "$GENTLE_SHELL_SERVER_DIR/slow-state" ]; then
         [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state-read"
         ( sleep 2; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s/conversation.jsonl"}}\n' "$id" "$PWD" ) &
+        continue
+      fi
+      if [ -f slow-first-state ]; then
+        ( rm -f slow-first-state; sleep 6; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s/conversation.jsonl"}}\n' "$id" "$PWD" ) &
         continue
       fi
       if [ -f emit-activity ]; then
@@ -17423,6 +17429,63 @@ fn a_desktop_request_wakes_a_hibernated_session() {
     assert_eq!(listed["sessions"][0].get("hibernated"), None, "{listed}");
 }
 
+/// A session whose agent starts slowly still learns its conversation file:
+/// the `get_state` asked as it starts is waited for past the 5 s a running
+/// agent gets, so the list, the saved session and the earlier pages the
+/// phone reads have it (#2108).
+#[test]
+fn a_slow_starting_agent_still_learns_its_conversation_file() {
+    let scratch = Scratch::new("slowfile");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let conversation = project.join("conversation.jsonl");
+    // Its first `get_state`, the one asked as it starts, is six seconds late.
+    std::fs::write(project.join("slow-first-state"), "").unwrap();
+    write_conversation(
+        &scratch,
+        "conversation.jsonl",
+        &[
+            json!({"role": "user", "content": "before", "timestamp": 0}),
+            json!({"role": "user", "content": "now", "timestamp": 1}),
+        ],
+    );
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The list says which file it writes, once its agent answered.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let listed = loop {
+        client.send(&json!({"type": "list"})).unwrap();
+        let listed = next(&client, "sessions");
+        if listed["sessions"][0]["sessionFile"].as_str() == conversation.to_str() {
+            break listed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the list never said its conversation file: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(listed["sessions"][0]["id"], session.as_str());
+    // The saved session keeps it.
+    let saved: Value = serde_json::from_str(&saved_sessions(&scratch)).unwrap();
+    assert_eq!(saved[0]["sessionFile"].as_str(), conversation.to_str());
+    // The phone reads what came before its messages from that file.
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    let page = history_request(
+        &client,
+        &session,
+        json!({"type": "get_earlier_history", "before": "e1"}),
+    );
+    assert_eq!(page["success"], true, "{page}");
+    assert_eq!(page["data"]["messages"][0]["content"], "before");
+}
+
 /// R1: a conversation file that can't be read is never slept on: hibernation
 /// is refused with why, and the session stays awake as it was.
 #[test]
@@ -17457,6 +17520,42 @@ fn hibernation_is_refused_when_its_conversation_file_cannot_be_read() {
     assert_eq!(listed["sessions"][0].get("hibernated"), None, "{listed}");
     let pid = agent_pids(&scratch).first().cloned().unwrap();
     assert!(running(&pid), "{pid} was stopped by a refused hibernate");
+}
+
+/// The 5 s cap stays for a session that already runs: a hibernate whose
+/// `get_state` never comes is refused, not waited for until its agent ends.
+#[test]
+fn hibernation_is_refused_when_its_agents_answer_never_comes() {
+    let scratch = Scratch::new("hibstall");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    waiting_for_its_file(&scratch);
+    // From now on it reads a `get_state` and never answers it.
+    std::fs::write(project.join("stall-state"), "").unwrap();
+    quiet();
+    let started = std::time::Instant::now();
+    let error = refused(&client, &relay::hibernate(&session));
+    assert_eq!(
+        error["message"],
+        "could not read its conversation file; it was not put to sleep"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the hibernate waited {:?} for its agent",
+        started.elapsed()
+    );
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"][0].get("hibernated"), None, "{listed}");
 }
 
 /// R4: the hibernate reads its conversation file under the session's wake
