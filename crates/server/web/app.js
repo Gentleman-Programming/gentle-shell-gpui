@@ -8348,8 +8348,14 @@ export function keepFieldOnTap(doc = globalThis.document) {
 
 // ---------------------------------------------------------------------------
 
+// iOS applies :active under a finger only where something listens for touches.
+export function showPresses(doc = document) {
+  doc.addEventListener('touchstart', () => {}, { passive: true });
+}
+
 function boot() {
   fitKeyboard();
+  showPresses();
   keepFieldOnTap();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);

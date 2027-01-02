@@ -341,6 +341,28 @@ test('the shell is exactly as tall as the page that clips it', () => {
   assert.doesNotMatch(rule('.sheet-back.full .sheet'), /[dsl]?vh/);
 });
 
+test('a highlight for the mouse never stays on what a finger tapped', () => {
+  // Without a mouse the browser keeps :hover on the last thing tapped.
+  const hovers = css.split('\n').filter((line) => line.includes(':hover'));
+  assert.ok(hovers.length > 20);
+  for (const line of hovers) assert.match(line, /^@media \(hover: hover\) \{ [^{}]+ \{[^{}]*\} \}$/);
+  // A finger paints the same while it is down, and only then.
+  const lines = css.split('\n');
+  for (const line of hovers) {
+    const own = /^@media \(hover: hover\) \{ (.*) \}$/.exec(line)[1];
+    assert.equal(lines[lines.indexOf(line) + 1], own.replaceAll(':hover', ':active'));
+  }
+  // iOS applies :active only where something listens for touches.
+  const heard = [];
+  app.showPresses({ addEventListener: (name, _, options) => heard.push([name, options]) });
+  assert.deepEqual(heard, [['touchstart', { passive: true }]]);
+  assert.match(readFileSync(new URL('../app.js', import.meta.url), 'utf8'), /function boot\(\) \{\n  fitKeyboard\(\);\n  showPresses\(\);/);
+  // The keyboard still marks a menu's option everywhere.
+  assert.match(rule('.workspace-menu button:focus-visible'), /background: var\(--hover\); outline-offset: -2px/);
+  // And the button under a switch doesn't touch it.
+  assert.match(rule('.sgroup > .btn.small'), /margin: var\(--gutter\) var\(--inset\) var\(--gap\)/);
+});
+
 // #1338: iOS ignores resizes-content, so with the keyboard open the page takes
 // the visible viewport's height instead of shifting the header off the top.
 test('with the keyboard open the page fits above it and stays at the top', () => {
