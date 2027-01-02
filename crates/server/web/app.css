@@ -172,11 +172,14 @@ code, pre, .mono { font-family: var(--mono) }
 /* Bars */
 .iconbtn { width: 44px; height: 44px; display: grid; place-items: center; border-radius: var(--row-radius); color: var(--muted); flex: none; position: relative }
 /* Highlights under the mouse. Without one the browser keeps :hover on the last
-   thing tapped, which then looks chosen: every :hover rule asks for a mouse. */
+   thing tapped, which then looks chosen: every :hover rule asks for a mouse,
+   and :active paints the same under a finger, only while it is down. */
 @media (hover: hover) { .iconbtn:hover, .back:hover { background: var(--hover) } }
+.iconbtn:active, .back:active { background: var(--hover) }
 .iconbtn svg { width: 1.25rem; height: 1.25rem }
 .back { display: inline-grid; place-items: center; width: 44px; min-height: 44px; color: var(--muted); border-radius: var(--row-radius); flex: none }
 @media (hover: hover) { .back:hover { color: var(--fg) } }
+.back:active { color: var(--fg) }
 .back svg { width: 1.25rem; height: 1.25rem }
 .topbar, .navbar { flex: none; display: flex; align-items: center; gap: var(--gutter); min-height: 52px; padding: 0 var(--gap) 0 var(--section) }
 .navbar { padding-left: var(--gutter) }
@@ -189,10 +192,12 @@ h1:focus { outline: none }
 .pri { min-height: 44px; display: inline-flex; align-items: center; flex: none }
 .pri > span { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 10px; border-radius: 999px; background: var(--petal); color: var(--bg); font-weight: 650; font-size: var(--tab-size) }
 @media (hover: hover) { .pri:hover > span { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) } }
+.pri:active > span { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) }
 /* The sections, as text tabs. */
 .seg { flex: none; display: flex; margin: 0 var(--gap); padding: 3px; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
 .seg a { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 2px; border-radius: var(--row-radius); color: var(--muted); font-size: var(--tab-size); font-weight: 550; overflow: hidden; white-space: nowrap }
 @media (hover: hover) { .seg a:hover { background: var(--hover) } }
+.seg a:active { background: var(--hover) }
 .seg a[aria-current=page] { background: var(--raised); color: var(--petal); font-weight: 650 }
 .seg .ct { flex: none; white-space: nowrap; min-width: 16px; height: 16px; border-radius: 999px; background: var(--warning); color: var(--bg); font-size: var(--meta-size); font-weight: 700; display: grid; place-items: center; padding: 0 4px; line-height: 1 }
 /* The machine filter. */
@@ -201,6 +206,7 @@ h1:focus { outline: none }
 .fb { flex: none; display: flex; align-items: center; min-height: 44px; padding: 0 3px }
 .fb > span { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 var(--inset); border-radius: 999px; background: var(--surface); border: 1px solid var(--edge); font-size: var(--tab-size); font-weight: 550; white-space: nowrap }
 @media (hover: hover) { .fb:hover > span { background: var(--hover) } }
+.fb:active > span { background: var(--hover) }
 .fb[aria-pressed=true] > span { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 45%, transparent); color: var(--petal) }
 .fb .dot { width: 6px; height: 6px; background: var(--success) }
 .fb .off { color: var(--muted) }
@@ -208,17 +214,21 @@ h1:focus { outline: none }
 /* Buttons: one petal primary per screen; the rest sit on the surface. */
 .btn { min-height: 44px; border-radius: var(--row-radius); display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-weight: 650; padding: 0 var(--section); width: 100%; text-align: center; background: var(--hover); border: 1px solid var(--edge) }
 @media (hover: hover) { .btn:hover:not(:disabled) { background: var(--raised) } }
+.btn:active:not(:disabled) { background: var(--raised) }
 .btn.primary { background: var(--petal); color: var(--bg); border-color: transparent }
 @media (hover: hover) { .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) } }
+.btn.primary:active:not(:disabled) { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) }
 .btn.sec { color: var(--fg) }
 .btn.danger { background: var(--error); color: var(--bg); border-color: transparent }
 @media (hover: hover) { .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--error) 86%, var(--fg)) } }
+.btn.danger:active:not(:disabled) { background: color-mix(in srgb, var(--error) 86%, var(--fg)) }
 .btn.warn { color: var(--error) }
 .btn:disabled { opacity: .5 }
 .btn.primary:disabled { opacity: 1; background: var(--hover); color: var(--muted); border-color: var(--edge) }
 .btn.small { width: auto; font-size: var(--tab-size) }
 .ghost { min-height: 44px; padding: 0 var(--inset); color: var(--muted); font-weight: 550; border-radius: var(--row-radius); display: inline-flex; align-items: center }
 @media (hover: hover) { .ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg) } }
+.ghost:active:not(:disabled) { background: var(--hover); color: var(--fg) }
 .err { color: var(--error); font-size: var(--tab-size); overflow-wrap: anywhere }
 .err:empty { display: none }
 .foot { flex: none; padding: var(--gap) var(--section) var(--gap); display: grid; gap: var(--gutter) }
@@ -270,6 +280,7 @@ h1:focus { outline: none }
 .session-rows > li + li { border-top: 1px solid var(--edge) }
 .card.session-row { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--inset); border: 0; background: transparent }
 @media (hover: hover) { .card.session-row:hover { background: var(--hover) } }
+.card.session-row:active { background: var(--hover) }
 .card.session-row:focus-visible, .space-row:focus-visible, .workspace-agent:focus-visible { outline-offset: -2px }
 .card.session-row::after { content: none }
 .card.session-row > svg { color: var(--muted) }
@@ -287,6 +298,7 @@ h1:focus { outline: none }
 .space-machine h2 svg { color: var(--muted) }
 .space-row { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 4px var(--gap); margin-bottom: 2px; background: var(--panel); border-radius: var(--row-radius); font-size: var(--body-size) }
 @media (hover: hover) { .space-row:hover { background: var(--hover) } }
+.space-row:active { background: var(--hover) }
 .space-row > svg { color: var(--muted) }
 .space-row .project-icon { width: 1.625rem; height: 1.625rem; border-radius: var(--small-radius); color: var(--space-ink, var(--muted)); background: color-mix(in srgb, currentColor 18%, transparent); font-size: var(--tab-size) }
 /* The Command center: one input, whom it writes to, who needs you and a box per machine. */
@@ -416,6 +428,7 @@ h1:focus { outline: none }
 .workspace-agent-row + .workspace-agent-row { margin-top: var(--gutter); padding-top: var(--gutter); border-top: 1px solid color-mix(in srgb, var(--edge) 65%, transparent) }
 .workspace-agent { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--gap); min-height: 44px; padding: var(--gap) var(--inset); border-radius: var(--row-radius) }
 @media (hover: hover) { .workspace-agent:hover { background: var(--hover) } }
+.workspace-agent:active { background: var(--hover) }
 .workspace-agent[aria-current=true] { background: var(--raised) }
 .workspace-agent-row .iconbtn:focus-visible { outline-offset: -2px }
 .agent-tile { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; border-radius: var(--row-radius); background: var(--hover); border: 1px solid var(--edge); color: var(--muted) }
@@ -427,11 +440,13 @@ h1:focus { outline: none }
 .workspace-add { display: flex; align-items: center; gap: var(--gap); min-height: 44px; width: 100%; padding: var(--gap) var(--inset); border-radius: var(--row-radius); color: var(--petal); font-weight: 650; overflow-wrap: anywhere }
 .workspace-agents:not([hidden]) + .workspace-add { margin-top: var(--gutter) }
 @media (hover: hover) { .workspace-add:hover:not(:disabled) { background: var(--hover) } }
+.workspace-add:active:not(:disabled) { background: var(--hover) }
 .workspace-menu { position: fixed; z-index: 10; width: 16rem; overflow: auto; overscroll-behavior: contain; display: grid; padding: var(--gutter);
   background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
 .workspace-menu button { min-height: 44px; padding: var(--gutter) var(--gap); border-radius: var(--row-radius); overflow-wrap: anywhere }
 .workspace-menu button:focus-visible { background: var(--hover); outline-offset: -2px }
 @media (hover: hover) { .workspace-menu button:hover { background: var(--hover) } }
+.workspace-menu button:active { background: var(--hover) }
 .workspace-menu .workspace-picker-item { display: flex; align-items: center; gap: var(--gap) }
 .workspace-menu small { display: block; color: var(--muted) }
 .workspace-menu button[aria-disabled=true] { color: var(--muted); cursor: not-allowed }
@@ -450,6 +465,7 @@ h1:focus { outline: none }
 .shead { display: flex; align-items: center; gap: var(--gap); width: 100%; padding: 14px var(--gutter) 6px var(--section); min-height: 36px; margin: 0; font: inherit }
 button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radius: var(--row-radius) }
 @media (hover: hover) { button.shead:hover .eyebrow { color: var(--fg) } }
+button.shead:active .eyebrow { color: var(--fg) }
 .shead .count { font: 400 var(--meta-size) var(--mono); color: var(--muted) }
 .shead svg { color: var(--muted) }
 .shead.need svg, .shead .eyebrow.need { color: var(--warning) }
@@ -460,6 +476,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 .cards { display: grid; gap: var(--gutter) }
 .card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px var(--inset); width: 100%; min-height: 44px; padding: var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge) }
 @media (hover: hover) { .card:hover { background: var(--hover) } }
+.card:active { background: var(--hover) }
 .card.need { border-color: color-mix(in srgb, var(--warning) 40%, transparent) }
 .card.error { border-color: color-mix(in srgb, var(--error) 40%, transparent) }
 .card.working { border-color: color-mix(in srgb, var(--petal) 40%, transparent) }
@@ -510,6 +527,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 .opts + .opts { margin-top: var(--gap) }
 .opt { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 var(--inset); align-items: center; width: 100%; min-height: 52px; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge) }
 @media (hover: hover) { .opt:hover:not(:disabled) { background: var(--hover) } }
+.opt:active:not(:disabled) { background: var(--hover) }
 .opt[aria-checked=true] { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 55%, transparent) }
 .opt:disabled { background: var(--panel); cursor: not-allowed }
 .opt:disabled .ol b { color: var(--muted) }
@@ -548,6 +566,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 /* Its hit area reaches into the card's padding without moving the text. */
 .card button.ct { padding: var(--inset) 0; margin: calc(var(--inset) * -1) 0 }
 @media (hover: hover) { .card:not(a):hover { background: var(--surface) } }
+.card:not(a):active { background: var(--surface) }
 /* A bot's card: its state stays at the left of the meta row, its action at the right. */
 .bot-list .card .st { margin-left: 0 }
 .bot-list .card .chips .btn { margin-left: auto }
@@ -555,6 +574,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
    switch (a rule needs a time and a text, which only that form has). */
 .daily { display: flex; align-items: center; gap: var(--gap); width: 100%; min-height: 44px; padding: var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); text-align: left }
 @media (hover: hover) { .daily:hover { background: var(--hover) } }
+.daily:active { background: var(--hover) }
 .daily .rb { flex: 1; min-width: 0; display: grid }
 .daily .ct { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650 }
 .daily .ca { margin: 0; color: var(--muted); font-size: var(--tab-size); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -579,6 +599,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 .sgroup { background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius); padding: var(--gutter) }
 .srow { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 var(--inset); align-items: center; width: 100%; padding: var(--gap) var(--inset); min-height: 56px; border-radius: var(--row-radius) }
 @media (hover: hover) { button.srow:hover:not(:disabled) { background: var(--hover) } }
+button.srow:active:not(:disabled) { background: var(--hover) }
 .srow .ci { width: 36px; height: 36px; border-radius: var(--row-radius); display: grid; place-items: center; background: var(--hover); border: 1px solid var(--edge); color: var(--muted); grid-row: 1 / 3 }
 .srow b { font-weight: 600; display: flex; gap: var(--gap); align-items: center; overflow-wrap: anywhere }
 .srow .d { grid-column: 2; font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
@@ -609,6 +630,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 .sent-files li { min-width: 0; max-width: 100% }
 .sent-file { display: flex; align-items: center; gap: 6px; min-height: 44px; max-width: 100%; font-size: var(--tab-size); color: var(--muted) }
 @media (hover: hover) { .sent-file:hover { color: var(--fg) } }
+.sent-file:active { color: var(--fg) }
 .sent-file span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .file-path { font: var(--tab-size)/1.5 var(--mono); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text }
 .tool > .shots { margin: var(--gutter) var(--inset) var(--gutter) }
@@ -649,6 +671,7 @@ button.shead { min-height: 44px; padding-top: 0; padding-bottom: 0; border-radiu
 .tool[data-pos=last] { border-radius: 0 0 var(--row-radius) var(--row-radius); border-top: 0; margin-top: calc(var(--gap) * -1) }
 .tool-line { display: flex; align-items: center; gap: var(--gap); width: 100%; min-width: 0; min-height: 44px; padding: 0 var(--inset); border-radius: inherit; font: var(--tab-size)/1.4 var(--ui); color: var(--muted); white-space: nowrap; overflow: hidden }
 @media (hover: hover) { .tool-line:hover { background: var(--hover) } }
+.tool-line:active { background: var(--hover) }
 .tool-line .b { width: 1em; flex: none; text-align: center; font-size: .7em; color: var(--success) }
 .tool.running .b { color: var(--petal); animation: breathe 1.8s ease-in-out infinite }
 .tool.failed .b { color: var(--error) }
@@ -773,6 +796,7 @@ ol.md-list { list-style: decimal }
 .md .code .ch .lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .md .code .copy { width: 44px; height: 44px; flex: none; margin-left: auto; display: grid; place-items: center; border-radius: var(--row-radius); color: var(--muted) }
 @media (hover: hover) { .md .code .copy:hover { background: var(--hover); color: var(--fg) } }
+.md .code .copy:active { background: var(--hover); color: var(--fg) }
 .md .code .copy .ok { display: none }
 .md .code .copy.done { color: var(--success) }
 .md .code .copy.done .cp { display: none }
@@ -797,6 +821,7 @@ ol.md-list { list-style: decimal }
 .surface figcaption .title { min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .surface figcaption .expand { margin-left: auto; flex: none; width: 44px; height: 44px; border-radius: var(--row-radius); display: grid; place-items: center; color: var(--muted); font-size: 1.1rem }
 @media (hover: hover) { .surface figcaption .expand:hover { background: var(--hover); color: var(--fg) } }
+.surface figcaption .expand:active { background: var(--hover); color: var(--fg) }
 .surf-body { min-width: 0 }
 .graph-wrap { max-width: 100%; overflow: auto; overscroll-behavior: contain; max-height: 60dvh; border-radius: var(--row-radius); background: var(--well); border: 1px solid var(--edge) }
 .sheet-back.full .graph-wrap { max-height: none }
@@ -905,6 +930,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 /* The plan, above the composer */
 .todo-pill { flex: none; display: flex; align-items: center; gap: var(--gap); margin: 0 max(var(--gap), calc((100% - var(--col)) / 2)) var(--gutter); padding: 0 var(--inset); min-height: 44px; border-radius: 999px; background: var(--surface); border: 1px solid var(--edge); font-size: var(--tab-size); min-width: 0 }
 @media (hover: hover) { .todo-pill:hover { background: var(--hover) } }
+.todo-pill:active { background: var(--hover) }
 .todo-pill .n { flex: none; font-weight: 700; color: var(--petal); font-variant-numeric: tabular-nums }
 .todo-pill .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .todo-pill .go { margin-left: auto; color: var(--muted) }
@@ -922,6 +948,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 /* The composer's images and bar of options */
 .attach { width: 44px; height: 44px; display: grid; place-items: center; flex: none; color: var(--muted); border-radius: var(--row-radius) }
 @media (hover: hover) { .attach:hover:not(:disabled) { color: var(--fg); background: var(--hover) } }
+.attach:active:not(:disabled) { color: var(--fg); background: var(--hover) }
 .thumbs { display: flex; gap: var(--gap); overflow-x: auto; padding: 0 0 var(--gap) }
 .thumbs li { position: relative; flex: none; padding: 6px 6px 0 0 }
 .thumbs img { width: 64px; height: 64px; object-fit: cover; border-radius: var(--row-radius); display: block; border: 1px solid var(--edge) }
@@ -942,6 +969,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 /* Two models: the one it goes on with is what matters, and comes last. */
 .chip-btn.next { max-width: 22rem }
 @media (hover: hover) { .chip-btn:hover > span.pill { background: var(--raised) } }
+.chip-btn:active > span.pill { background: var(--raised) }
 .chip-btn span.pill > span { overflow: hidden; text-overflow: ellipsis }
 .chip-btn svg { width: .875rem; height: .875rem; color: var(--muted) }
 .chip-btn.warn > span.pill, .chip-btn.warn svg { color: var(--warning) }
@@ -995,6 +1023,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .levels { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
 .levels button { flex: 1 0 auto; min-width: 4.5rem; min-height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--row-radius); color: var(--muted); font-weight: 550; text-align: center }
 @media (hover: hover) { .levels button:hover { background: var(--hover) } }
+.levels button:active { background: var(--hover) }
 .levels button[aria-pressed=true] { background: var(--raised); color: var(--petal); font-weight: 650 }
 .kvs { display: grid; gap: 2px }
 .kv { display: flex; justify-content: space-between; gap: var(--inset); padding: 8px 0; border-bottom: 1px solid var(--edge); font-size: var(--tab-size) }

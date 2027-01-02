@@ -346,6 +346,12 @@ test('a highlight for the mouse never stays on what a finger tapped', () => {
   const hovers = css.split('\n').filter((line) => line.includes(':hover'));
   assert.ok(hovers.length > 20);
   for (const line of hovers) assert.match(line, /^@media \(hover: hover\) \{ [^{}]+ \{[^{}]*\} \}$/);
+  // A finger paints the same while it is down, and only then.
+  const lines = css.split('\n');
+  for (const line of hovers) {
+    const own = /^@media \(hover: hover\) \{ (.*) \}$/.exec(line)[1];
+    assert.equal(lines[lines.indexOf(line) + 1], own.replaceAll(':hover', ':active'));
+  }
   // The keyboard still marks a menu's option everywhere.
   assert.match(rule('.workspace-menu button:focus-visible'), /background: var\(--hover\); outline-offset: -2px/);
   // And the button under a switch doesn't touch it.
