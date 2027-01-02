@@ -1502,9 +1502,24 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
     {
         return Err((400, format!("{method} takes no {other}")));
     }
-    // Without a saved version (`base: null`) it would create a profile.
-    if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
-        return Err((400, "draft and base must be JSON objects".into()));
+    if method == "save_profile" {
+        let creates = params.get("base") == Some(&Value::Null);
+        let valid = params["draft"].is_object()
+            && if creates {
+                params["profile"]
+                    .as_str()
+                    .is_some_and(gentle_core::profiles::is_valid_profile_name)
+            } else {
+                params["base"].is_object()
+            };
+        if !valid {
+            let why = if creates {
+                "creating a profile needs a valid profile name and an object draft"
+            } else {
+                "draft and base must be JSON objects"
+            };
+            return Err((400, why.into()));
+        }
     }
     if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
         return Err((400, "id must be text".into()));
@@ -2663,11 +2678,6 @@ mod tests {
                 "save_profile",
                 json!({"profile": "deep", "draft": config, "base": config, "mode": "default"}),
             ),
-            // With no saved version it would create a profile.
-            (
-                "save_profile",
-                json!({"profile": "deep", "draft": config, "base": null}),
-            ),
             ("save_profile", json!({"profile": "deep", "draft": config})),
             ("save_profile", json!({"profile": "deep", "base": config})),
             ("save_profile", Value::Null),
@@ -2679,6 +2689,77 @@ mod tests {
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
                 Err(400),
                 "{method} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_phone_creates_a_profile_only_explicitly_with_the_keys_it_needs() {
+        let config = json!({"config": {"worker": {"model": "openai/beta"}}});
+        for name in ["fresh", "a.b_c-1", "A1", &"x".repeat(64)] {
+            assert_eq!(
+                desktop_allowed(
+                    "save_profile",
+                    &json!({"profile": name, "draft": config, "base": null})
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
+        for (params, status) in [
+            (
+                json!({"profile": "fresh", "draft": config, "base": null, "mode": "default"}),
+                400,
+            ),
+            (
+                json!({"profile": "fresh", "draft": config, "base": null, "confirmation": "9b07"}),
+                403,
+            ),
+            (json!({"profile": "", "draft": config, "base": null}), 400),
+            (
+                json!({"profile": "bad name", "draft": config, "base": null}),
+                400,
+            ),
+            (
+                json!({"profile": "-fresh", "draft": config, "base": null}),
+                400,
+            ),
+            (
+                json!({"profile": "a/b", "draft": config, "base": null}),
+                400,
+            ),
+            (
+                json!({"profile": "constructor", "draft": config, "base": null}),
+                400,
+            ),
+            (
+                json!({"profile": "prototype", "draft": config, "base": null}),
+                400,
+            ),
+            (
+                json!({"profile": "x".repeat(65), "draft": config, "base": null}),
+                400,
+            ),
+            (json!({"profile": 7, "draft": config, "base": null}), 400),
+            (json!({"draft": config, "base": null}), 400),
+            (json!({"profile": "fresh", "base": null}), 400),
+            (json!({"profile": "fresh", "draft": config}), 400),
+            (json!({"profile": "fresh", "draft": [], "base": null}), 400),
+            (json!({"profile": "fresh", "draft": "x", "base": null}), 400),
+            (
+                json!({"profile": "fresh", "draft": config, "base": "x"}),
+                400,
+            ),
+            (
+                json!({"profile": "fresh", "draft": config, "base": []}),
+                400,
+            ),
+            (Value::Null, 400),
+        ] {
+            assert_eq!(
+                desktop_allowed("save_profile", &params).map_err(|(status, _)| status),
+                Err(status),
+                "{params}"
             );
         }
     }

@@ -6834,7 +6834,7 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
     }
     if (path !== 'api/desktop') return answer({ ok: true, data: {} });
     const { method, params } = JSON.parse(request.body);
-    if (method === 'capabilities') return gentleShellSays();
+    if (method === 'capabilities') return on.capabilities ? on.capabilities(params, shell) : gentleShellSays();
     asked.push([method, params]);
     const other = await on[method]?.(params, shell);
     if (other) return other;
@@ -7285,7 +7285,7 @@ test('a profile is applied to the session only, and the chip follows', async (t)
   assert.equal(textOf(phone.chip()), 'work');
   assert.match(textOf(phone.body()), /On studio · In this session · Default for new sessions/);
   assert.ok(phone.button('Apply to this session again'), 'a save doesn’t reach a session that has it');
-  for (const other of ['Make default', 'Delete', 'Export', 'Import', 'New profile', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
+  for (const other of ['Make default', 'Delete', 'Export', 'Import', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
 });
 
 test('an apply that didn’t happen, or may have, says so and isn’t tried again', async (t) => {
@@ -7328,6 +7328,171 @@ test('a machine with no profiles says so', async (t) => {
   const none = await profilesPage(t, { profiles: {} });
   await none.open();
   assert.match(textOf(none.body()), /^No profiles on studio yet\./);
+});
+
+const newNameStep = async (phone, name) => {
+  await phone.tap('New profile');
+  const field = byTag(phone.back(), 'INPUT')[0];
+  field.value = name;
+  await byTag(phone.back(), 'FORM')[0].fire('submit', { preventDefault() {} });
+  await settled();
+};
+
+const openNewProfile = async (phone, name, source) => {
+  await newNameStep(phone, name);
+  await phone.tap(source);
+};
+
+test('the Profiles sheet creates a profile from a copy, checks the name like the store, and writes nothing until Save', async (t) => {
+  const phone = await profilesPage(t, { workflow: { work: { orchestratorMode: 'full-delegation', controlledEngineering: true } } });
+  await phone.open();
+  assert.ok(phone.button('New profile'));
+  await phone.tap('New profile');
+  assert.equal(phone.title(), 'New profile on studio');
+  const field = () => byTag(phone.back(), 'INPUT')[0];
+  assert.equal(field().getAttribute('aria-label'), 'Profile name');
+  const submit = async () => {
+    await byTag(phone.back(), 'FORM')[0].fire('submit', { preventDefault() {} });
+    await settled();
+  };
+  field().value = '';
+  await submit();
+  assert.match(textOf(phone.back()), /Enter a name for the new profile\./);
+  field().value = 'bad name';
+  await submit();
+  assert.match(textOf(phone.back()), /Use 1 to 64 letters/);
+  field().value = 'work';
+  await submit();
+  assert.match(textOf(phone.back()), /There is already a profile called “work” on studio\./);
+  assert.equal(saves(phone.asked).length, 0, 'a refused name writes nothing');
+  field().value = 'travel';
+  await submit();
+  assert.match(textOf(phone.body()), /Start from a copy of an existing profile, or empty\./);
+  assert.ok(phone.button('work'));
+  assert.ok(phone.button('fable'));
+  assert.ok(phone.button('Empty profile'));
+  await phone.tap('work');
+  assert.equal(phone.title(), 'travel');
+  assert.match(textOf(phone.body()), /On studio · Not in use/);
+  assert.match(phone.says('Orchestrator'), /claude-opus-5-6 · high/);
+  assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Controlled Engineering').getAttribute('aria-checked'), 'true');
+  assert.ok(phone.button('Save profile'));
+  assert.equal(saves(phone.asked).length, 0, 'nothing is written until Save');
+});
+
+test('creating a profile sends base: null on Save, copies the source, updates the list and never makes it default', async (t) => {
+  const phone = await profilesPage(t, { workflow: { work: { orchestratorMode: 'full-delegation', controlledEngineering: true } } });
+  const source = structuredClone(phone.shell.profiles.work);
+  await phone.open();
+  await openNewProfile(phone, 'travel', 'work');
+  assert.equal(saves(phone.asked).length, 0);
+  await phone.tap('Orchestrator');
+  await phone.tap('Astra');
+  await phone.tap('Back to travel');
+  await phone.tap('Save profile');
+  const sent = saves(phone.asked);
+  assert.equal(sent.length, 1);
+  const [created] = sent;
+  assert.deepEqual(Object.keys(created).sort(), ['base', 'draft', 'profile']);
+  assert.equal(created.base, null);
+  assert.equal(created.profile, 'travel');
+  assert.deepEqual(created.draft.config.orchestrator, { model: ASTRA, thinking: 'high' });
+  assert.deepEqual(created.draft.config['jd-fix-agent'], source['jd-fix-agent']);
+  assert.equal(created.draft.orchestratorMode, 'full-delegation');
+  assert.equal(created.draft.controlledEngineering, true);
+  assert.equal(phone.shell.active, 'work', 'never becomes the default');
+  assert.deepEqual(phone.shell.binding, { kind: 'explicit', profile: 'fable', origin: 'session' });
+  assert.equal(asksOf(phone.asked, 'apply_profile').length, 0);
+  assert.ok(phone.asked.every(([, params]) => !(params && 'confirmation' in params)));
+  assert.match(phone.status(), /Saved “travel”\./);
+  assert.deepEqual(phone.shell.profiles.work, source, 'the source is left alone');
+  await phone.tap('Back to profiles');
+  assert.ok(shownRows(phone.body()).some((name) => name.startsWith('travel')));
+});
+
+test('a machine with no profiles creates one from empty too', async (t) => {
+  const phone = await profilesPage(t, { profiles: {}, active: null });
+  await phone.open();
+  assert.match(textOf(phone.body()), /^No profiles on studio yet\./);
+  await openNewProfile(phone, 'fresh', 'Empty profile');
+  assert.ok(phone.button('Save profile'));
+  await phone.tap('Save profile');
+  const [created] = saves(phone.asked);
+  assert.deepEqual(created, { profile: 'fresh', draft: { config: {}, orchestratorMode: 'organic', controlledEngineering: false }, base: null });
+  assert.equal(phone.shell.active, null);
+  await phone.tap('Back to profiles');
+  assert.ok(shownRows(phone.body()).some((name) => name.startsWith('fresh')));
+});
+
+test('creating a profile shows the error when the name appears elsewhere or Gentle Shell can’t create profiles', async (t) => {
+  await t.test('a name that appeared meanwhile is refused', async (t) => {
+    const phone = await profilesPage(t, { on: { save_profile: (params) => (params.base === null
+      ? refusedWith('invalid_request', 'Profile already exists: travel.')
+      : null) } });
+    await phone.open();
+    await openNewProfile(phone, 'travel', 'work');
+    await phone.tap('Save profile');
+    assert.match(phone.status(), /^“travel” wasn’t saved: Profile already exists: travel\./);
+    assert.equal(saves(phone.asked).length, 1);
+    assert.ok(phone.button('Save profile'), 'the draft is still here');
+    assert.equal(phone.shell.profiles.travel, undefined);
+  });
+  await t.test('an older Gentle Shell says so', async (t) => {
+    const phone = await profilesPage(t, { on: { save_profile: () => refusedWith('unsupported_method') } });
+    await phone.open();
+    await openNewProfile(phone, 'travel', 'work');
+    await phone.tap('Save profile');
+    assert.match(phone.status(), /^Gentle Shell on studio can’t create profiles from the phone\. Update it there\.$/);
+    assert.equal(saves(phone.asked).length, 1);
+    assert.equal(phone.shell.profiles.travel, undefined);
+  });
+});
+
+test('after a lost answer creating a profile, reading it again tells its own save from a name taken meanwhile', async (t) => {
+  for (const [name, write, said, keepsDraft] of [
+    ['its own save landed', (shell, params) => { shell.profiles.travel = params.draft.config; }, /^Saved “travel”\.$/, false],
+    ['nothing was saved', () => {}, /^The answer was lost, so it isn’t known whether “travel” was saved\. Your changes are still here\. Read it again before saving\./, true],
+    ['another profile took the name', (shell) => { shell.profiles.travel = { orchestrator: { model: SOL, thinking: 'low' } }; }, /^“travel” already exists on studio\. Nothing was overwritten; choose another name\.$/, true],
+  ]) {
+    await t.test(name, async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+        if (!params.draft.config) return null;
+        write(shell, params);
+        return lostAnswer();
+      } } });
+      await phone.open();
+      await openNewProfile(phone, 'travel', 'work');
+      await phone.tap('Save profile');
+      assert.match(phone.status(), /^The answer was lost/);
+      assert.ok(phone.button('Read it again'));
+      await phone.tap('Read it again');
+      assert.match(phone.status(), said);
+      assert.equal(Boolean(phone.button('Save profile')), keepsDraft);
+      assert.equal(saves(phone.asked).length, 1, 'nothing is sent again');
+      if (!keepsDraft) {
+        await phone.tap('Back to profiles');
+        assert.ok(shownRows(phone.body()).some((row) => row.startsWith('travel')), 'the saved profile stays in the list');
+      }
+    });
+  }
+});
+
+test('a Gentle Shell that doesn’t announce save_profile says to update it, not that the save was lost', async (t) => {
+  const older = async () => {
+    const said = await gentleShellSays().json();
+    return answer({ ok: true, data: { ...said.data, methods: said.data.methods.filter((method) => method !== 'save_profile') } });
+  };
+  const phone = await profilesPage(t, { on: { capabilities: older } });
+  await phone.open('workdefault');
+  assert.match(textOf(phone.body()), /Update Gentle Shell on studio to edit its profiles from the phone\./);
+  for (const edits of ['All agents', 'Full delegation', 'Controlled Engineering']) assert.equal(phone.button(edits), undefined, edits);
+  await phone.tap('Back to profiles');
+  await openNewProfile(phone, 'travel', 'work');
+  await phone.tap('Save profile');
+  assert.match(phone.status(), /^Gentle Shell on studio can’t create profiles from the phone\. Update it there\.$/);
+  assert.equal(asksOf(phone.asked, 'save_profile').length, 0, 'a method it doesn’t announce is never sent');
+  assert.equal(phone.shell.profiles.travel, undefined);
 });
 
 test('models or agents that can’t be read leave the ones the profile has', async (t) => {

@@ -238,6 +238,18 @@ test('the store is read as saved: each profile’s routing whole, its options wi
   assert.deepEqual(store.saved('solo'), definition({}));
   assert.equal(store.saved('gone'), null);
   assert.deepEqual(rules.readProfiles({ status: 'missing' }).profiles, []);
+  store.put('fresh', definition({ [ORCHESTRATOR]: route(ASTRA) }));
+  assert.deepEqual(store.profiles.map(([name]) => name), ['team', 'solo', 'fresh']);
+  assert.deepEqual(store.saved('fresh'), definition({ [ORCHESTRATOR]: route(ASTRA) }));
+});
+
+test('a new profile name follows the store’s rule and refuses what exists', () => {
+  for (const good of ['fresh', 'A1', 'a.b_c-1', 'x'.repeat(64)]) assert.equal(rules.isValidProfileName(good), true, good);
+  for (const bad of ['', 'bad name', '-fresh', 'a/b', 'constructor', 'prototype', 'x'.repeat(65), 'á', 'a\n']) assert.equal(rules.isValidProfileName(bad), false, bad);
+  assert.equal(rules.profileNameProblem('', ['work']), 'empty');
+  assert.equal(rules.profileNameProblem('work', ['work']), 'exists');
+  assert.equal(rules.profileNameProblem('bad name', ['work']), 'invalid');
+  assert.equal(rules.profileNameProblem('fresh', ['work']), null);
 });
 
 test('the changes are counted by agent and field, and what the phone doesn’t know is kept', () => {
@@ -248,6 +260,8 @@ test('the changes are counted by agent and field, and what the phone doesn’t k
   assert.equal(rules.changeCount(saved, draft), 4, 'a’s model and speed, the mode and Controlled Engineering');
   assert.deepEqual(config, { a: { ...route(OPUS, 'high'), later: 1 }, b: route(OPUS), 'not-here': { model: 'x/y', later: 2 } });
   assert.deepEqual(rules.setModel({ a: { ...route(ASTRA), later: 1 } }, ['a'], null, levels), { a: { later: 1 } });
+  assert.equal(rules.changeCount(null, definition({})), 0);
+  assert.equal(rules.changeCount(null, { config: { [ORCHESTRATOR]: route(OPUS) }, orchestratorMode: 'organic', controlledEngineering: true }), 2);
 });
 
 test('edits go on top of a version saved elsewhere, and undo nothing of it', () => {

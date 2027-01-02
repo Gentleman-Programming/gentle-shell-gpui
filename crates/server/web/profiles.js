@@ -30,6 +30,13 @@ const text = (value) => (typeof value === 'string' && value ? value : null);
 const entryOf = (config, key) => (Object.hasOwn(config, key) ? record(config[key]) : {});
 
 export const isReviewRole = (name) => REVIEW_ROLES.includes(name);
+export const isValidProfileName = (name) => typeof name === 'string'
+  && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)
+  && !['constructor', 'prototype'].includes(name);
+export function profileNameProblem(name, names) {
+  if (typeof name !== 'string' || !name) return 'empty';
+  return names.includes(name) ? 'exists' : isValidProfileName(name) ? null : 'invalid';
+}
 // A model without the provider that serves it.
 export const shortModel = (model) => model.slice(model.indexOf('/') + 1) || model;
 
@@ -60,6 +67,7 @@ export function readProfiles(answer) {
     put(name, { config, ...options }) {
       const found = profiles.find(([known]) => known === name);
       if (found) found[1] = config;
+      else profiles.push([name, config]);
       workflow[name] = options;
     },
   };
@@ -347,8 +355,11 @@ export function fastState(config, keys, offers) {
 const keysOf = (...configs) => [...new Set(configs.flatMap((config) => Object.keys(config)))];
 const changed = (base, draft, key) => FIELDS.filter((field) => text(entryOf(base, key)[field]) !== text(entryOf(draft, key)[field]));
 
-export const changeCount = (base, draft) => keysOf(base.config, draft.config).reduce((sum, key) => sum + changed(base.config, draft.config, key).length, 0)
-  + (base.orchestratorMode !== draft.orchestratorMode) + (base.controlledEngineering !== draft.controlledEngineering);
+export const changeCount = (base, draft) => {
+  const from = base ?? { config: {}, orchestratorMode: 'organic', controlledEngineering: false };
+  return keysOf(from.config, draft.config).reduce((sum, key) => sum + changed(from.config, draft.config, key).length, 0)
+    + (from.orchestratorMode !== draft.orchestratorMode) + (from.controlledEngineering !== draft.controlledEngineering);
+};
 
 // The edits of `draft` on top of `latest`, saved elsewhere meanwhile: an agent
 // edited here keeps its edit, and the rest is as saved there.
