@@ -96,11 +96,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<CommandCenter> {
-        let new = self.command_center.is_none();
         let view = self.make_command_center(window, cx);
-        if new {
-            self.sync_command_center(cx);
-        }
+        // While it isn't shown nothing else tells it of a new session.
+        self.sync_command_center(cx);
         view
     }
 
