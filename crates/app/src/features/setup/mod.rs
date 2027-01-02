@@ -332,7 +332,7 @@ impl Words {
     /// The English words, for the Engram update's latest-release lookup
     /// (asked from the background executor, with no `&App` to read the
     /// language from) and for the tests.
-    fn english() -> Self {
+    pub(crate) fn english() -> Self {
         let catalog = gentle_core::locale::Catalog::builtin();
         Self::of(|key| catalog.text(gentle_core::locale::DEFAULT, key).to_string())
     }

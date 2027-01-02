@@ -1,6 +1,6 @@
 //! Devices: Expo's device hub (live, interactive iOS simulators and Android
 //! emulators in the app) and Callstack's `agent-device` (how agents tap,
-//! type and check them), the versions T3 Code pins, installed with npm into
+//! type and check them), at pinned versions, installed with npm into
 //! the app's own toolchain. Plus what they need from the machine (Node 22.12,
 //! Xcode, the Android SDK, ffmpeg for emulator video) and the two switches
 //! in Configuration → Devices. The hub process itself is `features::devices`.
@@ -24,13 +24,16 @@ pub struct Package {
 /// Serves each device's live screen and input over loopback.
 pub const HUB: Package = Package {
     name: "expo-device-hub",
-    // 0.22.1's serve-emu boots every Android device with an `imagefile`
+    // Before 0.27.0 an empty scrcpy server left on an emulator was reused
+    // for good, so its screen never loaded.
+    //
+    // 0.30.0's serve-emu boots every Android device with an `imagefile`
     // camera, which emulators before 36 refuse. The workaround in
     // features/devices/hub.rs leans on serve-emu internals (a file at
     // SERVE_EMU_CAMERA_DIR makes `cameraFeeds.seedPlaceholders` throw and
-    // `bootAndroidHubDevice` boot with `extraArgs: undefined`); whoever
+    // `bootAndroidHubDevice` boot without the camera's `extraArgs`); whoever
     // bumps this version must recheck that (see hub.rs).
-    version: "0.22.1",
+    version: "0.30.0",
     entry: "dist/server/cli.mjs",
 };
 
@@ -186,8 +189,25 @@ pub fn ffmpeg_command() -> &'static str {
     }
 }
 
+/// Whether npm finished installing `package` in `prefix`. It writes its own
+/// lockfile last, so an install cut short has the script and not that file.
+fn installed_in(package: &Package, prefix: &std::path::Path) -> bool {
+    let modules = prefix.join("node_modules");
+    modules.join(package.name).join(package.entry).is_file()
+        && modules.join(".package-lock.json").is_file()
+}
+
+/// The pinned hub is installed, whole.
+pub fn hub_installed() -> bool {
+    HUB.prefix()
+        .is_some_and(|prefix| installed_in(&HUB, &prefix))
+}
+
 fn install_package(package: Package, log: &Log, words: &Words) -> Result<(), String> {
-    if package.entry().is_some() {
+    if package
+        .prefix()
+        .is_some_and(|prefix| installed_in(&package, &prefix))
+    {
         return Ok(());
     }
     let (_, version) = node_version().ok_or_else(|| words.devices_no_node.clone())?;
@@ -264,6 +284,29 @@ pub fn agent_command() -> Option<(PathBuf, PathBuf)> {
 /// The node binary and script that run the hub.
 pub fn hub_command() -> Option<(PathBuf, PathBuf)> {
     Some((node()?, HUB.entry()?))
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::{HUB, installed_in};
+
+    /// An install cut short can leave the script npm runs without the
+    /// packages it needs; npm writes its lockfile last.
+    #[test]
+    fn an_install_cut_short_does_not_count_as_installed() {
+        let prefix =
+            std::env::temp_dir().join(format!("gentle-hub-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let modules = prefix.join("node_modules");
+        let script = modules.join(HUB.name).join(HUB.entry);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        let cut_short = installed_in(&HUB, &prefix);
+        std::fs::write(modules.join(".package-lock.json"), "{}").unwrap();
+        let whole = installed_in(&HUB, &prefix);
+        let _ = std::fs::remove_dir_all(&prefix);
+        assert_eq!((cut_short, whole), (false, true));
+    }
 }
 
 #[cfg(test)]

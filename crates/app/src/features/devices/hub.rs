@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gentle_core::devices::{Device, Platform};
 use serde_json::json;
 
-use crate::features::setup::devices as setup;
+use crate::features::setup::{Words, devices as setup};
 
 /// The hub answers `/readyz` within a few seconds; Node's first run can take
 /// longer on a cold disk.
@@ -116,7 +116,10 @@ pub struct HubProcess {
 
 impl HubProcess {
     /// Start the hub on a free loopback port and wait until it answers.
-    pub fn start() -> Result<Self, String> {
+    pub fn start(words: &Words) -> Result<Self, String> {
+        // "Use devices" installed the hub this app pinned then; an update can
+        // pin another one. Nothing to do when it's already there.
+        install(words)?;
         let (node, entry) =
             setup::hub_command().ok_or("Turn on Use devices in Configuration → Devices first.")?;
         stop_orphan();
@@ -201,6 +204,27 @@ impl HubProcess {
     pub fn camera_off(&self) -> bool {
         self.camera_off
     }
+}
+
+/// Install the pinned hub; a failure says what npm said.
+fn install(words: &Words) -> Result<(), String> {
+    let output = std::sync::Mutex::new(Vec::new());
+    setup::install_hub(&|line| output.lock().unwrap().push(line), words)
+        .map_err(|error| with_npm_error(error, &output.lock().unwrap()))
+}
+
+/// `error` and the start of npm's own, which names the cause: after it come
+/// a stack and advice.
+fn with_npm_error(error: String, output: &[String]) -> String {
+    let said = output
+        .iter()
+        .filter_map(|line| line.strip_prefix("npm error "))
+        .filter(|line| !line.starts_with([' ', '{', '}']) && !line.starts_with("A complete log"))
+        .take(4);
+    std::iter::once(error.as_str())
+        .chain(said)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// serve-emu adds `-camera-back/-front imagefile:<png>` to every emulator
@@ -345,9 +369,43 @@ pub fn viewer_script(device: &Device) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_camera_probe;
+    use super::{HubProcess, apply_camera_probe, with_npm_error};
+    use crate::features::setup::Words;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    /// "Use devices" is already on after an app update that pins another hub:
+    /// starting installs it instead of asking to turn the switch on. Tests
+    /// have no app folder, so the install stops before it downloads anything.
+    #[test]
+    fn a_hub_that_is_not_installed_is_installed_before_it_starts() {
+        if crate::shared::data_dir::overridden() {
+            return;
+        }
+        let error = HubProcess::start(&Words::english()).err().unwrap();
+        assert!(!error.contains("Turn on Use devices"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_install_says_what_npm_said() {
+        let output = [
+            "Installing expo-device-hub 0.30.0…",
+            "npm warn something else",
+            "npm error code ECONNREFUSED",
+            "npm error syscall connect",
+            "npm error FetchError: request to https://registry.npmjs.org failed",
+            "npm error     at ClientRequest.<anonymous> (index.js:130:14)",
+            "npm error A complete log of this run can be found in: /x.log",
+        ]
+        .map(String::from);
+        assert_eq!(
+            with_npm_error("npm failed (exit 1).".into(), &output),
+            "npm failed (exit 1).\ncode ECONNREFUSED\nsyscall connect\n\
+             FetchError: request to https://registry.npmjs.org failed"
+        );
+        // Stopped before npm ran: nothing to add.
+        assert_eq!(with_npm_error("No npm.".into(), &output[..1]), "No npm.");
+    }
 
     /// A scratch directory of its own, removed whenever the test ends.
     struct Scratch(PathBuf);
