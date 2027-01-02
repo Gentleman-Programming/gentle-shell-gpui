@@ -365,6 +365,8 @@
   "settings.keyboard.shortcuts.unbind": "Unbind",
   "settings.keyboard.shortcuts.unbind_tooltip": "No keys run it",
   "settings.keyboard.shortcuts.remove": "Remove this shortcut",
+  "settings.keyboard.shortcuts.in_use_by": "In use by {actions}",
+  "settings.keyboard.shortcuts.duplicated": "Same keys as an earlier shortcut",
   "settings.notifications.section": "Notifications",
   "settings.notifications.file": "File",
   "settings.notifications.context_threshold": "Context threshold",

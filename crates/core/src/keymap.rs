@@ -839,6 +839,36 @@ pub fn rows(actions: &[String], defaults: &[DefaultKey], user: &[Binding]) -> Ve
         .collect()
 }
 
+/// The entry that would give `keys` to `action` in `context`, as a change
+/// from the Keyboard page writes it.
+fn probe(keys: &str, context: Option<&str>, action: &str) -> Binding {
+    Binding {
+        index: 0,
+        keys: keys.to_string(),
+        action: Some(action.to_string()),
+        context: context.map(String::from),
+    }
+}
+
+/// What else runs `keys` where giving them to `action` in `context` applies
+/// (everywhere without a context, else in that same context: the rule
+/// [`replaced_warning`] reports): the bindings now in effect, each with its
+/// context and where it comes from, never the same action's own. Empty when
+/// the keys are free there.
+pub fn holders(
+    keys: &str,
+    context: Option<&str>,
+    action: &str,
+    defaults: &[DefaultKey],
+    user: &[Binding],
+) -> Vec<(DefaultKey, Source)> {
+    let entry = probe(keys, context, action);
+    effective(defaults, user)
+        .into_iter()
+        .filter(|(k, _)| k.action != action && takes(&entry, k))
+        .collect()
+}
+
 /// What giving `keys` to `action` (in `context`) would take over, as the
 /// reload reports it (`"cmd-k" now runs … instead of …`); `None` when
 /// nothing else runs on those keys there now.
@@ -849,17 +879,12 @@ pub fn conflict(
     defaults: &[DefaultKey],
     user: &[Binding],
 ) -> Option<String> {
-    let entry = Binding {
-        index: 0,
-        keys: keys.to_string(),
-        action: Some(action.to_string()),
-        context: context.map(String::from),
-    };
-    let bound: Vec<DefaultKey> = effective(defaults, user)
+    let entry = probe(keys, context, action);
+    let held: Vec<DefaultKey> = holders(keys, context, action, defaults, user)
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    replaced_warning(&entry, &bound).map(|issue| issue.message)
+    replaced_warning(&entry, &held).map(|issue| issue.message)
 }
 
 /// The keys captured so far after one more keystroke: a new chord replaces
@@ -2276,6 +2301,70 @@ mod tests {
         assert_eq!(conflict("cmd-k", None), None);
         assert_eq!(conflict("ctrl-space f", None), None);
         assert_eq!(conflict("cmd-n", Some("Terminal")), None);
+    }
+
+    /// A chip of a change says what else runs its keys where the change
+    /// applies: the other actions on those keys (never the same action),
+    /// each with its context and where its binding comes from.
+    #[test]
+    fn holders_name_the_other_actions_on_those_keys() {
+        let user = parse(r#"{"bindings": [{"keys": "cmd-k", "action": null}]}"#).bindings;
+        let defaults = page_defaults();
+        let held = |keys: &str, context: Option<&str>, action: &str| {
+            holders(keys, context, action, &defaults, &user)
+                .into_iter()
+                .map(|(k, source)| (k.action, k.context, source))
+                .collect::<Vec<_>>()
+        };
+        // Held everywhere, by a default.
+        assert_eq!(
+            held("cmd-n", None, "gentle::FocusFiles"),
+            [(
+                "session::NewSession".into(),
+                Some("GentleSession".into()),
+                Source::Default
+            )]
+        );
+        // The same action doesn't hold its own keys.
+        assert!(held("cmd-shift-b", None, "gentle::FocusFiles").is_empty());
+        // A default the user unbound holds nothing.
+        assert!(held("cmd-k", None, "gentle::FocusFiles").is_empty());
+        // A change in another context doesn't see it.
+        assert!(held("cmd-n", Some("Terminal"), "gentle::FocusFiles").is_empty());
+        // The same context does.
+        assert_eq!(
+            held("ctrl-a", Some("Input"), "gentle::FocusFiles"),
+            [(
+                "input::MoveHome".into(),
+                Some("Input".into()),
+                Source::Default
+            )]
+        );
+        // Modifiers in another order are the same keys.
+        assert_eq!(
+            held("shift-cmd-b", None, "gentle::OpenPalette"),
+            [("gentle::FocusFiles".into(), None, Source::Default)]
+        );
+    }
+
+    /// One chord in two contexts: a change bound in one of them sees only
+    /// that context's holder, a change everywhere sees both.
+    #[test]
+    fn holders_see_only_the_context_the_change_applies_in() {
+        let defaults = vec![
+            key("ctrl-n", "gentle::NewTab", Some("GentleSession")),
+            key("ctrl-n", "terminal::Next", Some("Terminal")),
+        ];
+        let held = |context: Option<&str>| {
+            holders("ctrl-n", context, "gentle::NewTab", &defaults, &[])
+                .into_iter()
+                .map(|(k, _)| k.action)
+                .collect::<Vec<_>>()
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(held(Some("GentleSession")), none);
+        assert_eq!(held(Some("Terminal")), ["terminal::Next"]);
+        assert_eq!(held(None), ["terminal::Next"]);
     }
 
     /// The text outside the `bindings` array: what an edit must keep.

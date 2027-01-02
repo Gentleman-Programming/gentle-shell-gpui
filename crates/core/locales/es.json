@@ -365,6 +365,8 @@
   "settings.keyboard.shortcuts.unbind": "Desasignar",
   "settings.keyboard.shortcuts.unbind_tooltip": "Ninguna tecla lo ejecuta",
   "settings.keyboard.shortcuts.remove": "Quitar este atajo",
+  "settings.keyboard.shortcuts.in_use_by": "En uso por {actions}",
+  "settings.keyboard.shortcuts.duplicated": "Las mismas teclas que un atajo anterior",
   "settings.notifications.section": "Notificaciones",
   "settings.notifications.file": "Archivo",
   "settings.notifications.context_threshold": "Umbral de contexto",
