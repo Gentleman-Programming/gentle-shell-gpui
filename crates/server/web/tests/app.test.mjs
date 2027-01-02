@@ -352,6 +352,11 @@ test('a highlight for the mouse never stays on what a finger tapped', () => {
     const own = /^@media \(hover: hover\) \{ (.*) \}$/.exec(line)[1];
     assert.equal(lines[lines.indexOf(line) + 1], own.replaceAll(':hover', ':active'));
   }
+  // iOS applies :active only where something listens for touches.
+  const heard = [];
+  app.showPresses({ addEventListener: (name, _, options) => heard.push([name, options]) });
+  assert.deepEqual(heard, [['touchstart', { passive: true }]]);
+  assert.match(readFileSync(new URL('../app.js', import.meta.url), 'utf8'), /function boot\(\) \{\n  fitKeyboard\(\);\n  showPresses\(\);/);
   // The keyboard still marks a menu's option everywhere.
   assert.match(rule('.workspace-menu button:focus-visible'), /background: var\(--hover\); outline-offset: -2px/);
   // And the button under a switch doesn't touch it.
