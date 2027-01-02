@@ -115,7 +115,14 @@ pub fn parse_log(raw: &str) -> Vec<Commit> {
 fn parse_decorations(raw: &str) -> (bool, Vec<RefLabel>) {
     let mut head = false;
     let mut refs = Vec::new();
-    for part in raw.split(", ").map(str::trim).filter(|p| !p.is_empty()) {
+    // Git separates `%D` entries with `", "` and forbids ASCII whitespace in
+    // ref names, whereas Unicode whitespace (e.g. U+00A0) is allowed in branch
+    // names and must not be stripped.
+    for part in raw
+        .split(", ")
+        .map(str::trim_ascii)
+        .filter(|p| !p.is_empty())
+    {
         let name = if let Some(branch) = part.strip_prefix("HEAD -> ") {
             head = true;
             branch
@@ -562,6 +569,20 @@ mod tests {
                 insertions: 0,
                 deletions: 3
             })
+        );
+    }
+
+    #[test]
+    fn parse_log_preserves_unicode_whitespace_in_branch_names() {
+        let raw = "\x1eaaaaaaa1\0\0Dev\0dev@example.com\x001700000000\0refs/heads/topic\u{00a0}, refs/heads/topic\0Subject\0\n";
+        let commits = parse_log(raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].refs,
+            vec![
+                RefLabel::Branch("topic\u{00a0}".into()),
+                RefLabel::Branch("topic".into()),
+            ]
         );
     }
 

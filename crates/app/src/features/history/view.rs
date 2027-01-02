@@ -410,6 +410,7 @@ impl HistoryView {
         let branches = history.branches.clone();
         let picker = {
             let weak = weak.clone();
+            let branches = branches.clone();
             let (current, scope) = (current.clone(), scope.clone());
             ActionButton::new("git-scope")
                 .ghost()
@@ -616,15 +617,22 @@ impl HistoryView {
             // Known now, so a click never opens another machine's path here,
             // even once the view is gone.
             let remote = self.toplevel.is_remote();
+            let others: Vec<String> = branches
+                .iter()
+                .filter(|b| Some(*b) != current.as_ref())
+                .cloned()
+                .collect();
+            let occupied = history.worktree_branches.clone();
             ActionButton::new("git-more")
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(IconName::Ellipsis))
                 .tooltip(language::text(cx, "history.tool.more"))
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                     let item = |label: &'static str,
                                 icon: IconName,
                                 enabled: bool,
+                                cx: &App,
                                 run: fn(
                         &mut HistoryView,
                         &mut Window,
@@ -643,14 +651,49 @@ impl HistoryView {
                             "history.tool.fetch_tip",
                             IconName::CloudDownload,
                             !busy && has_remote,
+                            cx,
                             |this, _, cx| this.fetch(cx),
                         ))
                         .item(item(
                             "history.menu.add_remote",
                             IconName::Globe,
                             !busy,
+                            cx,
                             |this, window, cx| this.ask(Ask::Remote, String::new(), window, cx),
                         ));
+                    if !others.is_empty() {
+                        let max_h = rems(380. / 16.).to_pixels(window.rem_size());
+                        let delete_label = language::text(cx, "history.menu.delete_branch");
+                        let delete_branches = others.clone();
+                        let occupied_branches = occupied.clone();
+                        let delete_weak = weak.clone();
+                        menu = menu.separator().submenu_with_icon(
+                            Some(Icon::new(IconName::Trash)),
+                            delete_label,
+                            window,
+                            cx,
+                            move |sub, _, _| {
+                                let mut sub = sub.max_h(max_h).scrollable(true);
+                                for branch in &delete_branches {
+                                    let (weak, b) = (delete_weak.clone(), branch.clone());
+                                    let in_worktree =
+                                        occupied_branches.iter().any(|used| used == branch);
+                                    sub = sub.item(
+                                        PopupMenuItem::new(branch.clone())
+                                            .icon(Icon::new(IconName::GitBranch))
+                                            .disabled(busy || in_worktree)
+                                            .on_click(move |_, window, cx| {
+                                                let b = b.clone();
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.confirm_delete_branch(b, None, window, cx)
+                                                });
+                                            }),
+                                    );
+                                }
+                                sub
+                            },
+                        );
+                    }
                     if lfs {
                         menu = menu.separator();
                         for op in Lfs::ALL {
@@ -669,6 +712,7 @@ impl HistoryView {
                         "history.menu.open_terminal",
                         IconName::SquareTerminal,
                         true,
+                        cx,
                         |this, window, cx| this.open_terminal(window, cx),
                     ));
                     for ide in ides.iter() {
@@ -1381,6 +1425,9 @@ impl HistoryView {
         let busy = self.busy.is_some();
         let history = self.read();
         let current = history.and_then(|h| h.current.clone());
+        let occupied = history
+            .map(|h| h.worktree_branches.clone())
+            .unwrap_or_default();
         let has_remote = history.is_some_and(|h| !h.remotes.is_empty());
         let commits = self.commits.clone();
         move |menu, _, cx| {
@@ -1434,6 +1481,7 @@ impl HistoryView {
             ));
             menu = menu.separator();
             for branch in &branches {
+                let in_worktree = occupied.iter().any(|used| used == branch);
                 let b = branch.clone();
                 menu = menu.item(row(
                     format!(
@@ -1441,9 +1489,24 @@ impl HistoryView {
                         language::text(cx, "history.menu.switch_prefix")
                     ),
                     IconName::GitBranch,
-                    !busy,
+                    !busy && !in_worktree,
                     Rc::new(move |this, _, cx| this.switch(b.clone(), cx)),
                 ));
+                let (b, h) = (branch.clone(), hash.clone());
+                menu = menu.item(row(
+                    format!(
+                        "{} {branch}…",
+                        language::text(cx, "history.menu.delete_branch_prefix")
+                    ),
+                    IconName::Trash,
+                    !busy && !in_worktree,
+                    Rc::new(move |this, window, cx| {
+                        this.confirm_delete_branch(b.clone(), Some(h.clone()), window, cx)
+                    }),
+                ));
+            }
+            if !branches.is_empty() {
+                menu = menu.separator();
             }
             let h = hash.clone();
             menu = menu.item(row(

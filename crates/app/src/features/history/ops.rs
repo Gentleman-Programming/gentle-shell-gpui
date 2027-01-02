@@ -147,6 +147,163 @@ impl HistoryView {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn delete_branch(
+        &mut self,
+        checked_top: git::Folder,
+        branch: String,
+        expected: gentle_core::git::ops::BranchRefIdentity,
+        force: bool,
+        require_merged_head: bool,
+        reprompt_on_change: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || self.toplevel != checked_top {
+            return;
+        }
+        let ran = checked_top.clone();
+        let done = format!(
+            "{} {branch}",
+            language::text(cx, "history.op.deleted_branch_prefix")
+        );
+        self.busy = Some("history.op.deleting_branch");
+        self.outcome = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let delete_branch = branch.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git::ops::delete_branch(
+                        &checked_top,
+                        &delete_branch,
+                        &expected,
+                        force,
+                        require_merged_head,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                let still_here = this.toplevel == ran;
+                match result {
+                    Ok(()) => {
+                        if still_here {
+                            this.outcome = Some(Outcome::Done(done));
+                            this.reload(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(git::ops::DeleteBranchError::Changed) => {
+                        if still_here {
+                            this.reload(cx);
+                            if reprompt_on_change {
+                                this.confirm_delete_branch(branch, None, window, cx);
+                            }
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(git::ops::DeleteBranchError::Failed(error)) => {
+                        if still_here {
+                            this.outcome = Some(Outcome::Failed(error));
+                            this.reload(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn confirm_delete_branch(
+        &mut self,
+        branch: String,
+        expected_commit: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let top = self.toplevel.clone();
+        let checked_top = top.clone();
+        self.busy = Some("history.op.checking_branch");
+        self.outcome = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let check_branch = branch.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { git::ops::branch_delete_check(&top, &check_branch) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                if this.toplevel != checked_top {
+                    cx.notify();
+                    return;
+                }
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        this.outcome = Some(Outcome::Failed(error));
+                        cx.notify();
+                        return;
+                    }
+                };
+                if expected_commit
+                    .as_deref()
+                    .is_some_and(|commit| check.identity.tip != commit)
+                {
+                    this.reload(cx);
+                    return;
+                }
+                cx.notify();
+                let prompt = check.prompt(&branch, &|key| language::text(cx, key));
+                let require_merged_head = check.requires_merged_head();
+                let reprompt_on_change = expected_commit.is_none();
+                let expected = check.identity;
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, branch, expected, checked_top) = (
+                        this.clone(),
+                        branch.clone(),
+                        expected.clone(),
+                        checked_top.clone(),
+                    );
+                    alert
+                        .title(prompt.title.clone())
+                        .description(prompt.description.clone())
+                        .ok_text(prompt.ok.clone())
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| {
+                            let (branch, expected, checked_top) =
+                                (branch.clone(), expected.clone(), checked_top.clone());
+                            let _ = this.update(cx, |this, cx| {
+                                this.delete_branch(
+                                    checked_top,
+                                    branch,
+                                    expected,
+                                    prompt.force,
+                                    require_merged_head,
+                                    reprompt_on_change,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn checkout_detached(&mut self, hash: String, cx: &mut Context<Self>) {
         let done = format!(
             "{} {}",
