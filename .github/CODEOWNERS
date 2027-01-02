@@ -3,12 +3,10 @@
 # Owners need write access to the repository, or GitHub ignores the line.
 # See docs/security.md.
 
-# Everything: any maintainer.
-*                                       @ismaelosuna7824
-
-# Code that runs on CI, at build time or installs and updates the app on
-# users' machines. Keep this list to people trusted with releases, even when
-# the line above grows.
+# Only code that runs on CI, at build time or installs and updates the app on
+# users' machines has an owner. Everything else waits for no Code Owner, so
+# people on the solvers list can merge it with `/solve` (CONTRIBUTING.md).
+# Keep this list to people trusted with releases.
 /.github/                               @ismaelosuna7824
 /deny.toml                              @ismaelosuna7824
 /Cargo.toml                             @ismaelosuna7824
