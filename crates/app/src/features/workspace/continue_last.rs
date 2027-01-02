@@ -106,7 +106,7 @@ impl Workspace {
     }
 
     /// Open `session` as a new agent tab of workspace `index`.
-    fn open_continued_session(
+    pub(super) fn open_continued_session(
         &mut self,
         index: usize,
         session: gentle_core::sessions::SessionSummary,

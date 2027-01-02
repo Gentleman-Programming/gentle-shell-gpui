@@ -13,6 +13,8 @@ use gentle_core::workspaces::{ProjectSection, project_sections};
 mod accordion;
 mod bots;
 mod compact;
+#[cfg(windows)]
+mod dot;
 mod keys;
 mod machine_spaces;
 mod machines;
@@ -346,12 +348,55 @@ impl Workspace {
             .collect()
     }
 
-    fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
-        project_sections(
-            self.spaces
-                .iter()
-                .map(|space| space.project_group.as_deref()),
-        )
+    /// Project controls never expose Dot's reserved root. Its editor is
+    /// reached through the verified palette action, not a workspace switch.
+    pub(super) fn project_space(&self, index: usize) -> Option<&Space> {
+        let space = self.spaces.get(index)?;
+        (!self.is_dot_root(&space.root)).then_some(space)
+    }
+
+    /// Whether `folder` is the one reserved for Dot's own workspace.
+    pub(super) fn is_dot_root(&self, folder: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            self.tab_list.dot_root.as_deref() == Some(folder)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = folder;
+            false
+        }
+    }
+
+    /// Where a workspace named from `folder` goes. In Dot's folder it would be
+    /// hidden and Dot couldn't tell which one is its own, so from there it
+    /// takes the folder of the project shown last.
+    pub(super) fn project_folder(&self, folder: PathBuf) -> PathBuf {
+        if !self.is_dot_root(&workspaces::root_key(folder.clone())) {
+            return folder;
+        }
+        (0..self.spaces.len())
+            .filter_map(|index| self.project_space(index))
+            .max_by_key(|space| space.last_active)
+            .map_or_else(crate::cli::default_cwd, |space| space.root.clone())
+    }
+
+    /// Whether a project is left without workspace `index`: the last one shown
+    /// is never removed, and Dot's hidden workspace doesn't stand in for it.
+    pub(super) fn another_project(&self, index: usize) -> bool {
+        (0..self.spaces.len()).any(|i| i != index && self.project_space(i).is_some())
+    }
+
+    pub(super) fn sidebar_project_sections(&self) -> Vec<ProjectSection<'_>> {
+        // Keep real indexes without letting a hidden member place a group.
+        let mut sections = project_sections((0..self.spaces.len()).map(|index| {
+            self.project_space(index)
+                .and_then(|space| space.project_group.as_deref())
+        }));
+        sections.retain(
+            |section| !matches!(section, ProjectSection::Workspace(i) if self.project_space(*i).is_none()),
+        );
+        sections
     }
 
     fn toggle_sidebar_project(&mut self, name: &str, cx: &mut Context<Self>) {

@@ -98,6 +98,8 @@ pub enum PaletteAction {
     BrowseTabs,
     /// Go back to the Command center.
     CommandCenter,
+    #[cfg(windows)]
+    GentleDot,
     OpenFiles,
     OpenGit,
     SetLayoutPreset(LayoutPreset),
@@ -292,6 +294,8 @@ pub struct PaletteInput {
     pub recent: Task<Vec<PathBuf>>,
     /// The current workspace's root, for files and branches.
     pub root: PathBuf,
+    /// Where a workspace created by its name goes.
+    pub create_in: PathBuf,
     pub category: Category,
     /// Current window tab placement; determines the available view command.
     pub tab_layout: TabLayout,
@@ -339,6 +343,7 @@ pub struct PaletteView {
     workspaces: Vec<WorkspaceRow>,
     recent: Vec<PathBuf>,
     root: PathBuf,
+    create_in: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
     renaming: Option<Renaming>,
@@ -430,6 +435,7 @@ impl PaletteView {
             workspaces: input.workspaces,
             recent: Vec::new(),
             root: input.root,
+            create_in: input.create_in,
             files: None,
             branches: None,
             renaming: None,

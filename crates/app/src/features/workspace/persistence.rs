@@ -317,6 +317,21 @@ impl Workspace {
     }
 
     pub(super) fn snapshot(&self, cx: &App) -> SavedState {
+        #[cfg(windows)]
+        let dot_resume = self.dot_resume_snapshot(cx);
+        let snapshot_pane = |id| {
+            let saved = self.saved_pane(id, cx)?;
+            #[cfg(windows)]
+            if let Some((pane, file)) = &dot_resume
+                && *pane == id
+            {
+                return Some(SavedPane {
+                    session: Some(file.clone()),
+                    ..saved
+                });
+            }
+            Some(saved)
+        };
         let workspaces: Vec<_> = self
             .spaces
             .iter()
@@ -324,9 +339,7 @@ impl Workspace {
                 let mut tabs = Vec::new();
                 let mut active_tab = 0;
                 for (i, tab) in space.tabs.iter().enumerate() {
-                    if let Some(saved) =
-                        saved_tab(tab, self.tab_stamps(tab.id), |id| self.saved_pane(id, cx))
-                    {
+                    if let Some(saved) = saved_tab(tab, self.tab_stamps(tab.id), snapshot_pane) {
                         if i <= space.active {
                             active_tab = tabs.len();
                         }
@@ -415,6 +428,11 @@ impl Workspace {
         workspaces::save(&state)?;
         if let Some(view) = view {
             view.drop_images(&state.command_center);
+        }
+        #[cfg(windows)]
+        if let Err(err) = self.save_dot_identity(cx) {
+            // The workspaces are saved: the next save tries the bookmark again.
+            eprintln!("gentle-shell-gpui: could not save the Gentle Dot bookmark: {err}");
         }
         self.group_logos.saved(&state.project_groups, cx);
         Ok(())

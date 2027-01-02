@@ -25,7 +25,7 @@ impl Workspace {
                 let Some(root) = self.host_workspace_cwd(window, cx) else {
                     return Conflict;
                 };
-                let Ok(root) = command_root(root) else {
+                let Ok(root) = command_root(self.project_folder(root)) else {
                     return Conflict;
                 };
                 (Some(name), root, None)
@@ -217,6 +217,9 @@ impl Workspace {
             Command::Create { name, root } => {
                 self.check_workspace_name(&name, None)?;
                 let root = command_root(root)?;
+                if self.is_dot_root(&root) {
+                    return Err("That folder is reserved for Gentle Dot".into());
+                }
                 self.create_workspace(Some(name.clone()), root, window, cx);
                 window.activate_window();
                 format!("Created workspace '{name}'")
@@ -255,6 +258,9 @@ impl Workspace {
                     return Err("Cannot remove the last workspace".into());
                 }
                 let index = self.workspace_index(&name)?;
+                if !self.another_project(index) {
+                    return Err("Cannot remove the last workspace".into());
+                }
                 self.delete_workspace(index, window, cx);
                 format!("Removed workspace '{name}' (files and conversations kept)")
             }

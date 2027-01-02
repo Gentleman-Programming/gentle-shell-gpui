@@ -141,11 +141,14 @@ impl Workspace {
             ));
         }
         list = list.children(elsewhere).children(bots).children(machines);
-        v_flex()
+        let sidebar = v_flex()
             .size_full()
             .pt_2()
             .child(self.sidebar_search(cx))
-            .child(self.command_center_entry(Entry::Row, cx))
+            .child(self.command_center_entry(Entry::Row, cx));
+        #[cfg(windows)]
+        let sidebar = sidebar.child(self.dot_sidebar_entry(false, cx));
+        sidebar
             .child(
                 div()
                     .relative()

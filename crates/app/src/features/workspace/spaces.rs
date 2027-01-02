@@ -252,6 +252,10 @@ impl Workspace {
     ) {
         let order = self.workspace_sidebar_order();
         let Some(at) = order.iter().position(|&index| index == self.current) else {
+            // Dot sits above the project list, outside its wraparound order.
+            if let Some(&index) = if forward { order.first() } else { order.last() } {
+                self.switch_workspace(index, window, cx);
+            }
             return;
         };
         let all = vec![true; order.len()];
@@ -263,11 +267,11 @@ impl Workspace {
     /// Workspace indexes in the order the sidebar draws them: a project
     /// group's members together, at its first member's place.
     pub(super) fn workspace_sidebar_order(&self) -> Vec<usize> {
-        gentle_core::workspaces::sidebar_order(
-            self.spaces
-                .iter()
-                .map(|space| space.project_group.as_deref()),
-        )
+        self.sidebar_project_sections()
+            .iter()
+            .flat_map(|section| section.visible_members(&[], true))
+            .copied()
+            .collect()
     }
 
     /// Workspace `n` (1-based) in sidebar order; 9 is the last one. Nothing
@@ -511,7 +515,7 @@ impl Workspace {
         let Some(space) = self.spaces.get(index) else {
             return;
         };
-        if self.spaces.len() < 2 {
+        if !self.another_project(index) {
             return;
         }
         let title = format!(
@@ -555,7 +559,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.spaces.len() || self.spaces.len() < 2 {
+        if index >= self.spaces.len() || !self.another_project(index) {
             return;
         }
         self.close_popups(window, cx);
@@ -609,7 +613,12 @@ impl Workspace {
     pub(super) fn previous_workspace(&self, index: usize) -> Option<usize> {
         (0..self.spaces.len())
             .filter(|i| *i != index)
-            .max_by_key(|i| self.spaces[*i].last_active)
+            .max_by_key(|i| {
+                (
+                    self.project_space(*i).is_some(),
+                    self.spaces[*i].last_active,
+                )
+            })
     }
 
     /// Drag a workspace row in the vertical sidebar to reorder workspaces:
@@ -624,6 +633,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Drag targets use the drawn order. Restore omitted slots before
+        // remapping selection, closed tabs and the persisted workspace list.
+        let mut complete;
+        let order = if order.len() < self.spaces.len() {
+            complete = order.to_vec();
+            let mut drawn = vec![false; self.spaces.len()];
+            for &index in order {
+                drawn[index] = true;
+            }
+            for (index, visible) in drawn.into_iter().enumerate() {
+                if !visible {
+                    complete.insert(index, index);
+                }
+            }
+            complete.as_slice()
+        } else {
+            order
+        };
         self.close_popups(window, cx);
         let remap = gentle_core::workspaces::workspace_index_remap(order);
 
@@ -778,6 +805,68 @@ mod tests {
             assert!(ws.tab().is_none());
             assert!(ws.panes.is_empty());
             assert!(ws.snapshot(cx).workspaces.is_empty(), "an empty list saves");
+        });
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn dot_is_opt_in_and_reuses_the_same_editor(cx: &mut TestAppContext) {
+        let data = Folder::new("dot-opt-in");
+        let project = Folder::new("other-project");
+        with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
+            ws.show_launch(None, None, window, cx);
+            assert!(ws.home.is_some() && ws.overlay.is_none());
+            assert!(!data.0.join("dot-workspace").exists());
+            assert!(ws.dot.is_none());
+            ws.open_dot_in(&data.0, window, cx).unwrap();
+            let pane = ws.focused_pane().unwrap();
+            let editor = ws.pane_agent(pane, cx).unwrap();
+            let composer = editor.read(cx).composer();
+            composer.update(cx, |state, cx| {
+                state.set_value("unsent Dot draft", window, cx)
+            });
+            let other = ws.workspace_at(project.0.clone(), cx);
+            ws.open_workspace_tab(other, PaneKind::Agent, window, cx);
+            let project_pane = ws.focused_pane().unwrap();
+            assert_ne!(project_pane, pane);
+            let project_editor = ws.pane_agent(project_pane, cx).unwrap();
+            let draft = project_editor.read(cx).composer();
+            draft.update(cx, |state, cx| state.set_value("project draft", window, cx));
+            ws.open_dot_in(&data.0, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.pane_agent(pane, cx), Some(editor));
+            assert_eq!(composer.read(cx).value().to_string(), "unsent Dot draft");
+            ws.switch_workspace(other, window, cx);
+            assert_eq!(ws.focused_pane(), Some(project_pane));
+            assert_eq!(draft.read(cx).value().to_string(), "project draft");
+            // A restart loses the live binding: the unsent editor of Dot's own
+            // workspace is found again, and the project's is left alone.
+            ws.dot = None;
+            ws.open_dot_in(&data.0, window, cx).unwrap();
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(composer.read(cx).value().to_string(), "unsent Dot draft");
+            assert_eq!(draft.read(cx).value().to_string(), "project draft");
+            std::fs::remove_dir(data.0.join("dot-workspace")).unwrap();
+            assert_eq!(ws.spaces.len(), 2);
+        });
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn dot_invalid_identity_never_adopts_the_focused_project(cx: &mut TestAppContext) {
+        let data = Folder::new("dot-invalid");
+        let project = Folder::new("dot-workspace");
+        with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
+            let other = ws.workspace_at(project.0.clone(), cx);
+            ws.open_workspace_tab(other, PaneKind::Agent, window, cx);
+            let before = ws.focused_pane().unwrap();
+            let bookmark = data.0.join("dot-assistant.json");
+            std::fs::write(&bookmark, b"invalid").unwrap();
+            assert!(ws.open_dot_in(&data.0, window, cx).is_none());
+            assert_eq!(ws.focused_pane(), Some(before));
+            assert_eq!(ws.spaces.len(), 1);
+            assert_eq!(std::fs::read(&bookmark).unwrap(), b"invalid");
+            std::fs::remove_file(bookmark).unwrap();
         });
     }
 

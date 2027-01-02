@@ -1788,6 +1788,8 @@ mod tests {
             handle.update(cx, |_, window, cx| {
                 let root = std::env::temp_dir();
                 let workspace = cx.new(|cx| Workspace {
+                    #[cfg(windows)]
+                    dot: None,
                     spaces: vec![Space::new("Pages".into(), root)],
                     current: 0,
                     panes: HashMap::new(),

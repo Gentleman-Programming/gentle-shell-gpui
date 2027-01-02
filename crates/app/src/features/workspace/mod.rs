@@ -59,6 +59,8 @@ mod closed;
 mod command_center;
 mod commands;
 mod continue_last;
+#[cfg(windows)]
+mod dot;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -645,6 +647,8 @@ impl Render for Invisible {
 }
 
 pub struct Workspace {
+    #[cfg(windows)]
+    dot: Option<dot::Binding>,
     spaces: Vec<Space>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
@@ -974,6 +978,8 @@ impl Workspace {
         }));
         let mut this = Self {
             current: saved.current.min(spaces.len().saturating_sub(1)),
+            #[cfg(windows)]
+            dot: None,
             spaces,
             panes: HashMap::new(),
             next_id: 0,

@@ -37,6 +37,9 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub(in super::super) struct TabList {
+    /// Canonical app directory plus the reserved leaf; no file lookups while drawing.
+    #[cfg(windows)]
+    pub(in super::super) dot_root: Option<PathBuf>,
     focus: FocusHandle,
     /// The list's scroll, which its scrollbar in the sidebar tracks too.
     pub(super) scroll: ScrollHandle,
@@ -93,6 +96,10 @@ struct Anchor {
 impl TabList {
     pub(in super::super) fn new(cx: &App) -> Self {
         Self {
+            #[cfg(windows)]
+            dot_root: crate::shared::data_dir::app()
+                .as_deref()
+                .and_then(super::super::dot::root_in),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             browsing: None,
