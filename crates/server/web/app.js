@@ -1266,6 +1266,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
     } else if (error && wasAnswered(error)) {
       edit.note = told(ui('profiles_not_saved', { profile, why: sentence(error.message) }), 'bad');
     } else {
+      if (edit.base == null) edit.sent = draft;
       edit.note = { ...told(ui('profiles_lost_save', { profile }), 'bad'), again: true };
     }
     tell(edit);
@@ -1283,6 +1284,14 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
       if (open?.store) open.store = store;
       const saved = store.saved(profile);
       if (edit.base == null) {
+        // The lost answer may have been a save that landed: then what is saved
+        // is the draft sent. Anything else with this name is a real clash.
+        if (saved && rules.changeCount(saved, edit.sent ?? edit.draft) === 0) {
+          edit.base = saved;
+          edit.sent = null;
+          edit.note = told(ui('profiles_saved', { profile }));
+          return;
+        }
         edit.note = saved
           ? told(ui('profiles_new_conflict', { ...place, profile }), 'bad')
           : { ...told(ui('profiles_lost_save', { profile }), 'bad'), again: true };

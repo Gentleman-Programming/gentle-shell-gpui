@@ -7449,6 +7449,35 @@ test('creating a profile shows the error when the name appears elsewhere or Gent
   });
 });
 
+test('after a lost answer creating a profile, reading it again tells its own save from a name taken meanwhile', async (t) => {
+  for (const [name, write, said, keepsDraft] of [
+    ['its own save landed', (shell, params) => { shell.profiles.travel = params.draft.config; }, /^Saved “travel”\.$/, false],
+    ['nothing was saved', () => {}, /^The answer was lost, so it isn’t known whether “travel” was saved\. Your changes are still here\. Read it again before saving\./, true],
+    ['another profile took the name', (shell) => { shell.profiles.travel = { orchestrator: { model: SOL, thinking: 'low' } }; }, /^“travel” already exists on studio\. Nothing was overwritten; choose another name\.$/, true],
+  ]) {
+    await t.test(name, async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+        if (!params.draft.config) return null;
+        write(shell, params);
+        return lostAnswer();
+      } } });
+      await phone.open();
+      await openNewProfile(phone, 'travel', 'work');
+      await phone.tap('Save profile');
+      assert.match(phone.status(), /^The answer was lost/);
+      assert.ok(phone.button('Read it again'));
+      await phone.tap('Read it again');
+      assert.match(phone.status(), said);
+      assert.equal(Boolean(phone.button('Save profile')), keepsDraft);
+      assert.equal(saves(phone.asked).length, 1, 'nothing is sent again');
+      if (!keepsDraft) {
+        await phone.tap('Back to profiles');
+        assert.ok(shownRows(phone.body()).some((row) => row.startsWith('travel')), 'the saved profile stays in the list');
+      }
+    });
+  }
+});
+
 test('a Gentle Shell that doesn’t announce save_profile says to update it, not that the save was lost', async (t) => {
   const older = async () => {
     const said = await gentleShellSays().json();
