@@ -11,6 +11,20 @@ use serde_json::Value;
 /// The leader prefix when the file doesn't set a valid one.
 pub const DEFAULT_LEADER: &str = "ctrl-space";
 
+/// The composer's conversation chords, as the keymap names them. A null
+/// written everywhere on the keys of one (`"action": null`, no context)
+/// unbinds the window-wide action that shares them (ctrl-t opens a tab),
+/// never the chord: ctrl-t folds the thinking blocks unless another action
+/// is given those keys.
+pub const CONVERSATION_CHORDS: [&str; 6] = [
+    "session::ScrollToStart",
+    "session::ScrollToEnd",
+    "session::PreviousPrompt",
+    "session::NextPrompt",
+    "session::ToggleThinking",
+    "session::EditQueued",
+];
+
 /// One `bindings` entry that passed the syntax checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -743,9 +757,14 @@ impl ActionRow {
 
 /// Whether a user entry takes the keys of a bound one: the same keys, and
 /// everywhere or that same context (the rule [`replaced_warning`] reports).
+/// A null written everywhere unbinds the window-wide defaults and the other
+/// contextual ones, but never a conversation chord ([`CONVERSATION_CHORDS`]).
 fn takes(entry: &Binding, bound: &DefaultKey) -> bool {
     same_keys(&bound.keys, &entry.keys)
         && (entry.context.is_none() || bound.context == entry.context)
+        && !(entry.action.is_none()
+            && entry.context.is_none()
+            && CONVERSATION_CHORDS.contains(&bound.action.as_str()))
 }
 
 /// The keys bound now: `defaults` no user entry took, then the entries
@@ -894,6 +913,19 @@ pub fn edit(
         .map(|b| b.index)
         .collect();
     let context = change_context(action, defaults);
+    // A global default another action also binds in a context (ctrl-t: a new
+    // tab, and in the composer the thinking blocks) stays as it is: a global
+    // null would take the other action down with it, and GPUI already prefers
+    // the deeper binding there.
+    let shared = |d: &DefaultKey| {
+        d.context.is_none()
+            && defaults.iter().any(|other| {
+                other.context.is_some()
+                    && other.action != action
+                    && same_keys(&other.keys, &d.keys)
+                    && !parsed.bindings.iter().any(|entry| takes(entry, other))
+            })
+    };
     let mut add: Vec<String> = Vec::new();
     let unbind = |keys: &str, context: &Option<String>, add: &mut Vec<String>| {
         let line = entry_json(keys, None, context.as_deref(), parsed.leader.as_deref());
@@ -904,25 +936,12 @@ pub fn edit(
     match edit {
         Edit::Reset => {}
         Edit::Unbind => {
-            for d in defaults.iter().filter(|d| d.action == action) {
+            for d in defaults.iter().filter(|d| d.action == action && !shared(d)) {
                 unbind(&d.keys, &d.context, &mut add);
             }
         }
         Edit::Change(keys) => {
             let kept = |d: &DefaultKey| same_keys(&d.keys, keys) && d.context == context;
-            // A global default another action also binds in a context (ctrl-t:
-            // a new tab, and in the composer the thinking blocks) stays as it is:
-            // a global null would take the other action down with it, and GPUI
-            // already prefers the deeper binding there.
-            let shared = |d: &DefaultKey| {
-                d.context.is_none()
-                    && defaults.iter().any(|other| {
-                        other.context.is_some()
-                            && other.action != action
-                            && same_keys(&other.keys, &d.keys)
-                            && !parsed.bindings.iter().any(|entry| takes(entry, other))
-                    })
-            };
             for d in defaults
                 .iter()
                 .filter(|d| d.action == action && !kept(d) && !shared(d))
@@ -1542,9 +1561,44 @@ mod tests {
                 .iter()
                 .any(|k| k.keys == "ctrl-t")
         );
+        let unbound = edit(&file, "gentle::NewTab", &Edit::Unbind, &defaults).unwrap();
+        let parsed = parse(&unbound);
+        assert!(
+            parsed.bindings.iter().all(|b| b.action.is_some()),
+            "unbinding too leaves a default another action shares in a context alone: {unbound}"
+        );
+        let shown = rows(&actions, &defaults, &parsed.bindings);
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t"),
+            "its window-wide default stays, the file has no null for it"
+        );
         let deliberate = parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#);
         let shown = rows(&actions, &defaults, &deliberate.bindings);
-        assert!(shown.iter().all(|r| r.keys.is_empty()));
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "gentle::NewTab")
+                .unwrap()
+                .keys
+                .is_empty(),
+            "a null unbinds the window-wide default"
+        );
+        assert!(
+            shown
+                .iter()
+                .find(|r| r.action == "session::ToggleThinking")
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.keys == "ctrl-t"),
+            "a null written everywhere leaves the composer's chord its default"
+        );
     }
 
     fn b(index: usize, keys: &str, action: Option<&str>, context: Option<&str>) -> Binding {

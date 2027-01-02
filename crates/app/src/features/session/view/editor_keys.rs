@@ -1018,6 +1018,23 @@ mod tests {
         );
     }
 
+    /// A global unbind of ctrl-t, saved when unbinding New agent tab wrote
+    /// it, unbinds the tab and not the composer's thinking blocks.
+    #[gpui::test]
+    fn a_saved_global_unbind_of_ctrl_t_keeps_thinking_in_the_composer(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let file = gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#);
+        cx.update(|_, cx| crate::app::bind_keys_from(file, cx));
+        conversation(&view, cx, vec![thought("plan", "first")]);
+        type_now(&view, cx, "draft", 5);
+        press(cx, "ctrl-t");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.expanded.len()),
+            1,
+            "the composer's chord stays the default"
+        );
+    }
+
     #[gpui::test]
     fn ctrl_t_expands_then_folds_every_thinking_block(cx: &mut TestAppContext) {
         let dir = folder("thinking");

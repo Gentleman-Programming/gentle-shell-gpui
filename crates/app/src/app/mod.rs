@@ -531,7 +531,43 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     let mut bindings: Vec<KeyBinding> = Vec::new();
     for entry in &user.bindings {
         match user_binding(entry, cx) {
-            Ok(binding) => {
+            Ok(mut binding) => {
+                // A null written everywhere would unbind, in GPUI, every deeper
+                // chord on those keys too (ctrl-t folds the composer's thinking):
+                // it is scoped to everywhere but the composer, where a
+                // conversation chord keeps them.
+                if entry.action.is_none() && entry.context.is_none() {
+                    let kept: Vec<String> = active
+                        .iter()
+                        .filter(|d| {
+                            d.context.is_some()
+                                && keymap::same_keys(&d.keys, &entry.keys)
+                                && keymap::CONVERSATION_CHORDS.contains(&d.action.as_str())
+                        })
+                        .map(|d| format!("!({})", d.context.as_deref().unwrap_or_default()))
+                        .collect();
+                    if !kept.is_empty() {
+                        let predicate = kept.join(" && ");
+                        let scoped = KeyBindingContextPredicate::parse(&predicate)
+                            .map(Rc::new)
+                            .and_then(|context| {
+                                Ok(KeyBinding::load(
+                                    &entry.keys,
+                                    Box::new(NoAction),
+                                    Some(context),
+                                    false,
+                                    None,
+                                    cx,
+                                )?)
+                            });
+                        match scoped {
+                            Ok(scoped) => binding = scoped,
+                            Err(e) => {
+                                messages.push(format!("keymap.json bindings[{}]: {e}", entry.index))
+                            }
+                        }
+                    }
+                }
                 // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
                 let canonical;
                 let (entry, global) = if let Some(predicate) = binding.predicate() {
