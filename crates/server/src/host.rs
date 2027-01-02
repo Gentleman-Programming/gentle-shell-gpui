@@ -1476,10 +1476,49 @@ struct AgentState {
 }
 
 impl AgentState {
+    /// The state an agent's `get_state` answered with, in `data`.
+    fn of(data: &Value) -> Self {
+        Self {
+            file: data["sessionFile"].as_str().map(str::to_string),
+            name: data["sessionName"].as_str().map(str::to_string),
+            busy: data["isStreaming"] == true || data["isCompacting"] == true,
+            data: data.clone(),
+        }
+    }
+
     /// Why its agent can't be stopped: a turn or a compaction, which may have
     /// said nothing.
     fn refusal(&self) -> Option<&'static str> {
         self.busy.then_some("that session is running a turn")
+    }
+}
+
+/// The agent state in the `get_state` response with id `asked` among
+/// `records`, waited for until it comes or the tap closes (its agent ended).
+fn read_agent_state_answer(
+    id: &str,
+    records: &async_channel::Receiver<Value>,
+    asked: &str,
+) -> Option<AgentState> {
+    loop {
+        let record = match records.recv_blocking() {
+            Ok(record) => record,
+            Err(_) => {
+                eprintln!(
+                    "session {id}: could not read its conversation file: gentle-shell exited before answering"
+                );
+                return None;
+            }
+        };
+        if record["type"] != "response" || record["id"] != asked {
+            continue;
+        }
+        if record["success"] != true {
+            let error = record["error"].as_str().unwrap_or("command failed");
+            eprintln!("session {id}: could not read its conversation file: {error}");
+            return None;
+        }
+        return Some(AgentState::of(&record["data"]));
     }
 }
 
@@ -2153,12 +2192,43 @@ impl Server {
     /// [`Self::remember_file_later`], waiting for the answer here, `starting`
     /// as there.
     fn remember_file(self: &Arc<Self>, id: &str, starting: bool) {
-        let Some(AgentState {
-            file, name, data, ..
-        }) = self.read_agent_state(id, starting)
-        else {
+        let Some(remembered) = self.read_agent_state(id, starting) else {
             return;
         };
+        self.remember_state(id, remembered);
+    }
+
+    /// Remember session `id`'s conversation file from the answer to the
+    /// `get_state` that its followers' snapshot already asked, on a thread of
+    /// its own; then ask context, as [`Self::remember_file_later`]. `records`
+    /// is the dedicated tap that hears the answer.
+    fn remember_file_from_snapshot(
+        self: &Arc<Self>,
+        id: &str,
+        records: async_channel::Receiver<Value>,
+        asked: String,
+    ) {
+        let server = Arc::downgrade(self);
+        let id = id.to_string();
+        let _ = std::thread::Builder::new()
+            .name("session-file".into())
+            .spawn(move || {
+                let Some(server) = server.upgrade() else {
+                    return;
+                };
+                if let Some(remembered) = read_agent_state_answer(&id, &records, &asked) {
+                    server.remember_state(&id, remembered);
+                }
+                server.ask_context(&id);
+            });
+    }
+
+    /// Apply `remembered`, its agent's answer to `get_state`, to session
+    /// `id`, saving and announcing what changed.
+    fn remember_state(self: &Arc<Self>, id: &str, remembered: AgentState) {
+        let AgentState {
+            file, name, data, ..
+        } = remembered;
         let mut state = self.state.lock().unwrap();
         if state.ending {
             return;
@@ -2217,12 +2287,7 @@ impl Server {
             process.request_blocking(asked, FILE_DEADLINE)
         };
         match read {
-            Ok(response) => Some(AgentState {
-                file: response.data["sessionFile"].as_str().map(str::to_string),
-                name: response.data["sessionName"].as_str().map(str::to_string),
-                busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
-                data: response.data,
-            }),
+            Ok(response) => Some(AgentState::of(&response.data)),
             Err(error) => {
                 eprintln!("session {id}: could not read its conversation file: {error:#}");
                 None
@@ -4458,17 +4523,28 @@ impl Server {
         }
         tell(id, process, first);
         // Each of them is told another agent answers now: a snapshot of it,
-        // as an attach gets, asked once every tap is in place (#1173).
+        // as an attach gets, asked once every tap is in place (#1173). The
+        // same `get_state` answer remembers its conversation file (#2110).
+        let mut observing: Option<(async_channel::Receiver<Value>, String)> = None;
         let snapshot = if following.is_empty() {
             None
         } else {
+            let (sink, records) = async_channel::unbounded();
+            process.tap(sink);
             let asked = (|| {
                 let messages = process.relay(json!({"type": "get_messages"}))?;
                 anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
             })();
-            asked
-                .map_err(|error| eprintln!("session {id}: could not ask for a snapshot: {error:#}"))
-                .ok()
+            match asked {
+                Ok((messages, state)) => {
+                    observing = Some((records, state.clone()));
+                    Some((messages, state))
+                }
+                Err(error) => {
+                    eprintln!("session {id}: could not ask for a snapshot: {error:#}");
+                    None
+                }
+            }
         };
         state.refresh(id);
         state.persist(&self.saved_path());
@@ -4490,7 +4566,12 @@ impl Server {
             engines::stop_and_wait(Some(process.clone()));
             return Err(why);
         }
-        self.remember_file_later(id, true);
+        match observing {
+            Some((records, asked)) => {
+                self.remember_file_from_snapshot(id, records, asked);
+            }
+            None => self.remember_file_later(id, true),
+        }
         // Their client never detached: it gets the new agent's snapshot, then
         // what it says, the waking request's answer included.
         for (number, serial, connection, pending, paging, gate, records) in following {
