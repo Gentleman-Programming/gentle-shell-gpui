@@ -551,7 +551,7 @@ Gentle Shell writes them. The app reads them: where the active agent tab's Shell
 
 Configuration → Devices has two switches, saved in the app's `settings.json` under `devices` (`enabled`, `agents`):
 
-- **Use devices** installs Expo's device hub (`expo-device-hub` 0.22.1, the version T3 Code pins: serve-sim for iOS, serve-emu for Android) with npm into `toolchain/devices/expo-device-hub-0.22.1`, and shows the device panel's button in the title bar.
+- **Use devices** installs Expo's device hub (`expo-device-hub` 0.30.0: serve-sim for iOS, serve-emu for Android) with npm into `toolchain/devices/expo-device-hub-0.30.0`, and shows the device panel's button in the title bar.
 - **Agents can use devices** installs Callstack's `agent-device` 0.21.36 the same way (its `node_modules/.bin` joins the agents' PATH) and adds the device instructions to new agent sessions.
 
 Both need Node 22.12 or newer. iOS streaming needs Apple silicon and Xcode (`simctl`); Android needs the SDK, and emulator video needs `ffmpeg` with libx264 (the section offers the install command in a terminal tab). All of this is `setup/devices.rs`.

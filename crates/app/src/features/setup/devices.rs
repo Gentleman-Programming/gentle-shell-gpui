@@ -1,6 +1,6 @@
 //! Devices: Expo's device hub (live, interactive iOS simulators and Android
 //! emulators in the app) and Callstack's `agent-device` (how agents tap,
-//! type and check them), the versions T3 Code pins, installed with npm into
+//! type and check them), at pinned versions, installed with npm into
 //! the app's own toolchain. Plus what they need from the machine (Node 22.12,
 //! Xcode, the Android SDK, ffmpeg for emulator video) and the two switches
 //! in Configuration → Devices. The hub process itself is `features::devices`.
@@ -24,13 +24,16 @@ pub struct Package {
 /// Serves each device's live screen and input over loopback.
 pub const HUB: Package = Package {
     name: "expo-device-hub",
-    // 0.22.1's serve-emu boots every Android device with an `imagefile`
+    // Before 0.27.0 an empty scrcpy server left on an emulator was reused
+    // for good, so its screen never loaded.
+    //
+    // 0.30.0's serve-emu boots every Android device with an `imagefile`
     // camera, which emulators before 36 refuse. The workaround in
     // features/devices/hub.rs leans on serve-emu internals (a file at
     // SERVE_EMU_CAMERA_DIR makes `cameraFeeds.seedPlaceholders` throw and
-    // `bootAndroidHubDevice` boot with `extraArgs: undefined`); whoever
+    // `bootAndroidHubDevice` boot without the camera's `extraArgs`); whoever
     // bumps this version must recheck that (see hub.rs).
-    version: "0.22.1",
+    version: "0.30.0",
     entry: "dist/server/cli.mjs",
 };
 
