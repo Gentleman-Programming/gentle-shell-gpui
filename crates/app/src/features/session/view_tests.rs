@@ -7,6 +7,7 @@ mod conversation_only;
 mod lost_message;
 mod models_reload;
 mod other_agents;
+mod pinned_width;
 pub(in crate::features) mod profile_switch;
 mod remote_files;
 pub(in crate::features) mod remote_profiles;

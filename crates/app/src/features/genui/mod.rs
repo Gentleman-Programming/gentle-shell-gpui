@@ -11,11 +11,13 @@
 //! result's or a `gentle-ui.event` message's `details`, so [`GenUi::sync`]
 //! rebuilds the surfaces from the transcript, live or replayed. Around them
 //! the app keeps only the user's own things: which surfaces are pinned to
-//! the conversation's side panel ([`GenUi::pin`]) and saved templates
-//! (`store.rs`).
+//! the conversation's side panel ([`GenUi::pin`]), that panel's width
+//! (`pinned.rs`) and saved templates (`store.rs`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gentle_core::genui::live::Source;
 use gentle_core::genui::{self, Snapshot};
@@ -38,7 +40,7 @@ pub mod mode;
 mod motion;
 mod paint;
 mod panel;
-mod pinned;
+pub mod pinned;
 mod pointer;
 mod refs;
 mod review;
@@ -60,6 +62,8 @@ pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
 pub use panel::PanelView;
+#[cfg(test)]
+pub use store::StoreDir;
 pub use templates::{TemplatesEvent, TemplatesView};
 
 use crate::shared::language;
@@ -252,6 +256,8 @@ pub struct GenUi {
     /// Pinned to the side panel, in pin order; the one shown there.
     pins: Vec<String>,
     pinned_shown: Option<String>,
+    /// The measured width the conversation and the side panel share.
+    session_width: Rc<Cell<Pixels>>,
     /// The session file the pins were restored for.
     pins_for: Option<PathBuf>,
     /// Templates being inserted, by the id asked for: an error outcome for
@@ -538,7 +544,7 @@ impl GenUi {
 
     /// The side panel with the pinned surfaces (tabs when there are
     /// several); `None` when there is none to show in it.
-    pub fn render_pinned(&self, cx: &App) -> Option<AnyElement> {
+    pub fn render_pinned(&self, owner: EntityId, rem_size: Pixels, cx: &App) -> Option<AnyElement> {
         let pinned: Vec<(String, Surface, String)> = self
             .pins
             .iter()
@@ -558,7 +564,33 @@ impl GenUi {
             .or_else(|| pinned.last().map(|(id, ..)| id))
             .cloned()
             .unwrap_or_default();
-        Some(pinned::panel(&pinned, &shown, cx))
+        Some(pinned::panel(
+            &pinned,
+            &shown,
+            owner,
+            &self.session_width,
+            rem_size,
+            cx,
+        ))
+    }
+
+    /// Measures the session's row, whose width the side panel shares with
+    /// the conversation once the task list's column has its `column`; a panel
+    /// drawn for another width is drawn again.
+    pub fn measure_session(&self, owner: EntityId, column: Pixels, cx: &App) -> impl IntoElement {
+        let width = self.session_width.clone();
+        let follow = !self.pins.is_empty() && pinned::chosen(cx).is_some();
+        canvas(
+            move |bounds, window, _| {
+                let shared = (bounds.size.width - column).max(px(0.));
+                if width.replace(shared) != shared && follow {
+                    window.on_next_frame(move |_, cx| cx.notify(owner));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 
     /// Open the templates manager (`view`, whose events `subscription`

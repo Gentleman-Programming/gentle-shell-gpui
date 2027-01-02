@@ -10,8 +10,8 @@ use gentle_core::genui::template::Template;
 use gentle_core::transcript::{Item, ToolStatus};
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
-    Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, px,
+    App, AppContext as _, Context, Empty, Entity, IntoElement, Modifiers, ParentElement as _,
+    Render, Styled as _, Subscription, TestAppContext, VisualTestContext, Window, div, px,
 };
 use serde_json::{Value, json};
 
@@ -266,11 +266,12 @@ fn pins_show_in_the_side_panel_and_come_back_with_the_session(cx: &mut TestAppCo
         let mut genui = GenUi::default();
         genui.set_root(&root, cx);
         genui.sync(&items, 0, true, cx);
-        assert!(genui.render_pinned(cx).is_none());
+        let owner = cx.new(|_| Empty).entity_id();
+        assert!(genui.render_pinned(owner, px(16.), cx).is_none());
         genui.pin("plan", true, Some(&session), cx);
         genui.pin("board", true, Some(&session), cx);
         assert_eq!(genui.pins(), ["plan", "board"]);
-        assert!(genui.render_pinned(cx).is_some());
+        assert!(genui.render_pinned(owner, px(16.), cx).is_some());
         genui.pin("board", false, Some(&session), cx);
         assert_eq!(genui.pins(), ["plan"]);
 
@@ -336,18 +337,28 @@ fn the_side_panel_leaves_out_the_expanded_surface(cx: &mut TestAppContext) {
         tool_item("list", "checklist", json!({"items": ["Two"]})),
     ];
     cx.update(|cx| {
+        let owner = cx.new(|_| Empty).entity_id();
         let mut genui = GenUi::default();
         genui.set_root(&root, cx);
         genui.sync(&items, 0, true, cx);
         genui.pin("plan", true, None, cx);
         genui.set_expanded(Some("plan".into()), cx);
-        assert!(genui.render_pinned(cx).is_none(), "an empty panel");
+        assert!(
+            genui.render_pinned(owner, px(16.), cx).is_none(),
+            "an empty panel"
+        );
         genui.set_expanded(None, cx);
-        assert!(genui.render_pinned(cx).is_some(), "back with its surface");
+        assert!(
+            genui.render_pinned(owner, px(16.), cx).is_some(),
+            "back with its surface"
+        );
 
         genui.pin("list", true, None, cx);
         genui.set_expanded(Some("list".into()), cx);
-        assert!(genui.render_pinned(cx).is_some(), "the other one stays");
+        assert!(
+            genui.render_pinned(owner, px(16.), cx).is_some(),
+            "the other one stays"
+        );
         assert_eq!(genui.pins(), ["plan", "list"], "both still pinned");
     });
     let _ = std::fs::remove_dir_all(root);
