@@ -17,7 +17,10 @@ pub(crate) const BACK_TAB: &[u8] = b"\x1b[Z";
 /// here; the window's Root binds them to focus traversal.
 pub(crate) const CONTEXT: &str = "Terminal";
 
-actions!(terminal, [Complete, BackTab, Copy, Paste, PasteOrCtrlV]);
+actions!(
+    terminal,
+    [Complete, BackTab, Copy, Paste, PasteOrCtrlV, ToggleCopyMode]
+);
 
 /// Ctrl+V, the paste key a program inside reads (pi, Gentle Shell): on macOS
 /// the pane hands ⌘V over as it while a full-screen program runs.
@@ -39,6 +42,7 @@ crate::app::shortcuts::define_shortcuts! {
     // move focus away from the shell.
     ("Terminal", "", "tab", Complete, Some(CONTEXT)),
     ("Terminal", "", "shift-tab", BackTab, Some(CONTEXT)),
+    ("Terminal", "Toggle copy mode", "alt-v", ToggleCopyMode, Some(CONTEXT)),
     // Bound in the terminal's context, so they outrank the Root's Copy (which
     // would copy text selected elsewhere in the window instead).
     ("Terminal", "Copy selection", if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-shift-c" }, Copy, Some(CONTEXT)),

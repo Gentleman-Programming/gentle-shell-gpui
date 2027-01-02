@@ -6,6 +6,7 @@ mod apc;
 mod boxdrawing;
 mod card;
 mod colors;
+mod copy_mode;
 mod images;
 mod keys;
 mod link_menu;
@@ -318,6 +319,8 @@ pub struct TerminalView {
     /// pointer resting in a cell is not reported again.
     reported_move: Option<(u8, usize, usize)>,
     scroll_accum: f32,
+    copy_mode: Option<copy_mode::CopyMode>,
+    copy_exit_key: Option<String>,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
     /// Tells whether the shell is idle at its prompt; `None` when it can't
@@ -823,6 +826,8 @@ impl TerminalView {
             reported_buttons: Vec::new(),
             reported_move: None,
             scroll_accum: 0.,
+            copy_mode: None,
+            copy_exit_key: None,
             marked: None,
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
@@ -1262,7 +1267,8 @@ impl TerminalView {
 
     /// User input: jump back to the live screen, drop the selection, send.
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if self.exited {
+        // Also covers bound actions and text committed directly by an IME.
+        if self.exited || self.copy_mode.is_some() {
             return;
         }
         {
@@ -1342,15 +1348,20 @@ impl TerminalView {
 
     /// Copy (⌘C; Ctrl+Shift+C or Ctrl+Insert off macOS): the terminal's
     /// selection to the clipboard.
-    fn copy(&mut self, _: &keys::Copy, _: &mut Window, cx: &mut Context<Self>) {
+    fn copy(&mut self, _: &keys::Copy, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
-        if let Some(text) = self
-            .term
-            .lock()
-            .selection_to_string()
-            .filter(|t| !t.is_empty())
-        {
+        let text = {
+            let mut term = self.term.lock();
+            if let Some(mode) = self.copy_mode {
+                mode.refresh(&mut term);
+            }
+            term.selection_to_string()
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if self.copy_mode.is_some() {
+                self.toggle_copy_mode(&keys::ToggleCopyMode, window, cx);
+            }
         }
     }
 
@@ -1363,6 +1374,9 @@ impl TerminalView {
     /// as its path so resting the pointer on the path shows the picture.
     fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
+        if self.copy_mode.is_some() {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -1599,8 +1613,23 @@ impl TerminalView {
         self.input(bytes.to_vec(), cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        // Consume auto-repeat from the key that closed copy mode, not a fresh press.
+        if self.copy_exit_key.as_deref() == Some(ks.key.as_str()) {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.copy_exit_key = None;
+        }
+        if self.copy_mode.is_some() {
+            self.copy_mode_key(event, window, cx);
+            if self.copy_mode.is_none() {
+                self.copy_exit_key = Some(ks.key.clone());
+            }
+            return;
+        }
         let interrupt = self.marked.is_none() && keys::is_interrupt(ks);
         if !interrupt {
             self.drop_first_interrupt(cx);
@@ -1671,6 +1700,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if self.copy_mode.is_some() {
+            return;
+        }
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
         let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
         if selecting {
@@ -1731,6 +1763,9 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.copy_mode.is_some() {
+            return;
+        }
         self.pointer.set(Some(event.position));
         if !self.selecting {
             // A pasted path under the pointer shows its picture.
@@ -2191,6 +2226,9 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.copy_mode.is_some() {
+            return;
+        }
         let line_height = f32::from(self.cell_size(window).size.height).max(1.);
         self.scroll_accum += f32::from(event.delta.pixel_delta(px(line_height)).y);
         let lines = (self.scroll_accum / line_height).trunc() as i32;
@@ -2295,6 +2333,9 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.copy_mode.is_some() {
+            return;
+        }
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
@@ -2512,6 +2553,7 @@ struct Paths<'a> {
 /// this frame's (S23 of PR #1310).
 #[derive(Clone, Copy, Default)]
 struct Pointer {
+    copy_cursor: Option<Pos>,
     pasted: Option<Hovered>,
     link: Option<usize>,
     at: Option<Point<Pixels>>,
@@ -2544,7 +2586,11 @@ fn build_frame(
     term.damage_event_in_flight = false;
     let offset = term.display_offset() as i32;
     let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
-    let cursor = term.cursor();
+    let mut cursor = term.cursor();
+    if let Some(pos) = hovered.copy_cursor {
+        cursor.pos = pos;
+        cursor.content = CursorShape::Block;
+    }
     let cursor_visible = cursor.content != CursorShape::Hidden;
     let solid_cursor = focused && cursor_visible && cursor.content == CursorShape::Block;
     let selection_bg = {
@@ -3098,6 +3144,8 @@ impl Render for TerminalView {
             Vec::new()
         };
         let pointer = self.pointer.clone();
+        let copy_mode = self.copy_mode;
+        let selection_expired = copy_mode.is_some_and(|mode| mode.expired(&self.term.lock()));
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
         let menu_owner = entity.downgrade();
@@ -3136,6 +3184,7 @@ impl Render for TerminalView {
                     links: &mut links,
                 };
                 let hovered_at = Pointer {
+                    copy_cursor: copy_mode.map(|mode| mode.refresh(&mut term)),
                     pasted: *hovered.borrow(),
                     link: link_hovered.get(),
                     at: pointer.get(),
@@ -3237,6 +3286,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::complete))
             .on_action(cx.listener(Self::back_tab))
             .on_action(cx.listener(Self::send_keystroke))
+            .on_action(cx.listener(Self::toggle_copy_mode))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::paste_or_ctrl_v))
@@ -3261,6 +3311,18 @@ impl Render for TerminalView {
                 this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
             }))
             .child(grid)
+            .when(selection_expired, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(rems(PADDING / 16.))
+                        .right(rems(PADDING / 16.))
+                        .child(ui::chip(
+                            language::text(cx, "terminal.selection_expired"),
+                            ui::faint(),
+                        )),
+                )
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -4852,6 +4914,235 @@ mod tests {
             }
         }
         typed
+    }
+
+    /// Focus the pane with the terminal's real bindings and give it scrollback.
+    /// Each line ends with the cursor back on the first character of `abcd`.
+    fn keyboard_pane(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        &mut VisualTestContext,
+        channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        use gpui_kit::Focusable as _;
+
+        let (host, cx, rx) = captured_pane(cx, None, Vec::new());
+        let view = host.read_with(cx, |host, _| host.terminal.clone());
+        cx.update(|window, cx| {
+            super::bind_keys(cx);
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let rows = "abcd\r\n".repeat(200) + "abcd\r";
+                Processor::default().advance(&mut *view.term.lock(), rows.as_bytes());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        (view, cx, rx)
+    }
+
+    #[gpui::test]
+    fn without_copy_mode_the_shell_gets_the_navigation_keys(cx: &mut gpui::TestAppContext) {
+        let (_view, cx, rx) = keyboard_pane(cx);
+        cx.simulate_keystrokes("j k v l y escape");
+        cx.run_until_parked();
+        assert_eq!(typed_bytes(&rx), b"jkvly\x1b");
+    }
+
+    #[gpui::test]
+    fn alt_v_scrolls_locally_until_escape(cx: &mut gpui::TestAppContext) {
+        let (view, cx, rx) = keyboard_pane(cx);
+        let offset = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        assert_eq!(offset(cx), 0);
+        cx.simulate_keystrokes("alt-v k");
+        cx.run_until_parked();
+        assert_eq!(offset(cx), 1, "k scrolls up one row");
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(offset(cx), 0, "j scrolls down one row");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(typed_bytes(&rx).is_empty(), "copy mode wrote to the PTY");
+        cx.simulate_keystrokes("k");
+        cx.run_until_parked();
+        assert_eq!(typed_bytes(&rx), b"k", "Escape returned input to the shell");
+    }
+
+    #[gpui::test]
+    fn visual_motion_yanks_only_the_selected_cells_locally(cx: &mut gpui::TestAppContext) {
+        let (_view, cx, rx) = keyboard_pane(cx);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        });
+        cx.simulate_keystrokes("alt-v v l l y");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("abc"));
+        assert!(typed_bytes(&rx).is_empty(), "visual copy wrote to the PTY");
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(typed_bytes(&rx), b"j", "y must restore shell input");
+    }
+
+    #[gpui::test]
+    fn copy_shortcut_returns_modal_selection_to_live_input(cx: &mut gpui::TestAppContext) {
+        let (_view, cx, rx) = keyboard_pane(cx);
+        cx.simulate_keystrokes("alt-v v l l");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-shift-c"
+        });
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("abc"));
+        assert!(typed_bytes(&rx).is_empty());
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(typed_bytes(&rx), b"j");
+    }
+
+    #[gpui::test]
+    fn held_copy_mode_exit_keys_stay_local_until_a_fresh_press(cx: &mut gpui::TestAppContext) {
+        let (_view, cx, rx) = keyboard_pane(cx);
+        for (key, bytes) in [("escape", b"\x1b"), ("y", b"y")] {
+            cx.simulate_keystrokes("alt-v v l l");
+            let mut keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+            if key == "y" {
+                keystroke.key_char = Some("y".into());
+            }
+            for is_held in [false, true, true] {
+                cx.simulate_event(gpui_kit::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held,
+                    prefer_character_input: false,
+                });
+            }
+            cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+            cx.run_until_parked();
+            assert!(typed_bytes(&rx).is_empty(), "held {key} reached the shell");
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(typed_bytes(&rx), bytes, "fresh {key} must reach the shell");
+        }
+    }
+
+    #[gpui::test]
+    fn evicted_selection_never_copies_the_replacement_row(cx: &mut gpui::TestAppContext) {
+        let (view, cx, rx) = keyboard_pane(cx);
+        let output = |cx: &mut VisualTestContext, bytes: &[u8]| {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    Processor::default().advance(&mut *view.term.lock(), bytes);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+        };
+        let height = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        let rows = SCROLLBACK_LINES + height;
+        let data = String::from("\r\nold\r\nnew") + &"\r\nrest".repeat(rows - 2) + "\r";
+        output(cx, data.as_bytes());
+        cx.simulate_keystrokes("alt-v g g v l l y");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("old"));
+        cx.simulate_keystrokes("alt-v g g v l l");
+        output(cx, b"\r\nnext");
+        cx.simulate_keystrokes("y j");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("old"));
+        assert!(typed_bytes(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn live_output_does_not_extend_the_copy_selection(cx: &mut gpui::TestAppContext) {
+        let (view, cx, rx) = keyboard_pane(cx);
+        let output = |cx: &mut VisualTestContext, bytes: &[u8]| {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    Processor::default().advance(&mut *view.term.lock(), bytes);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+        };
+        output(cx, b"pick\r");
+        cx.simulate_keystrokes("alt-v v l l l");
+        let height = view.read_with(cx, |view, _| view.term.lock().screen_lines());
+        output(cx, "\r\nother".repeat(height + 2).as_bytes());
+        let offset = view.read_with(cx, |view, _| view.term.lock().display_offset());
+        assert!(offset > 0, "the selected row must stay in view");
+        cx.simulate_keystrokes("y");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("pick"));
+        assert!(typed_bytes(&rx).is_empty());
+        let offset = view.read_with(cx, |view, _| view.term.lock().display_offset());
+        assert_eq!(offset, 0, "y must return to live output");
+    }
+
+    #[gpui::test]
+    fn copy_mode_pages_and_jumps_without_typing(cx: &mut gpui::TestAppContext) {
+        let (view, cx, rx) = keyboard_pane(cx);
+        let (history, lines) = view.read_with(cx, |view, _| {
+            let term = view.term.lock();
+            (term.history_size(), term.screen_lines())
+        });
+        let offset = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        for (keys, expected) in [
+            ("alt-v pageup", lines.min(history)),
+            ("pagedown", 0),
+            ("g g", history),
+            ("shift-g", 0),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            assert_eq!(offset(cx), expected, "{keys}");
+        }
+        cx.simulate_keystrokes("alt-v j");
+        cx.run_until_parked();
+        assert_eq!(typed_bytes(&rx), b"j");
+    }
+
+    #[gpui::test]
+    fn copy_mode_keeps_composition_and_bound_keys_local(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+
+        let (view, cx, rx) = keyboard_pane(cx);
+        cx.simulate_keystrokes("alt-v tab shift-tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "a", None, window, cx);
+                view.replace_text_in_range(None, "あ", window, cx);
+            });
+        });
+        cx.simulate_keystrokes("l l v h y");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("bc"));
+        assert!(typed_bytes(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn linewise_copy_includes_both_rows(cx: &mut gpui::TestAppContext) {
+        let (_view, cx, rx) = keyboard_pane(cx);
+        cx.simulate_keystrokes("alt-v shift-v k y");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref().map(str::trim_end), Some("abcd\nabcd"));
+        assert!(typed_bytes(&rx).is_empty());
     }
 
     /// A row dragged from the Files panel onto a local pane types its path
