@@ -7361,6 +7361,24 @@ fn extension_select_short_fits_without_scrolling(cx: &mut TestAppContext) {
     assert!(last.bottom() < cancel.top() && cancel.bottom() < card.bottom());
 }
 
+#[gpui::test]
+fn dialog_icon_stays_beside_the_first_line_of_its_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.simulate_resize(gpui_kit::size(px(900.), px(560.)));
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let icon = bounds(cx, "dialog-icon");
+    let title = bounds(cx, "dialog-title");
+    assert!((icon.center().y - title.center().y).abs() <= px(1.));
+
+    click(cx, "dialog-cancel");
+    let long = "A question of several paragraphs.\n\nIts second one.\n\nWhich one?";
+    show_select(&view, cx, long.into(), &["First", "Second"]);
+    let icon = bounds(cx, "dialog-icon");
+    let title = bounds(cx, "dialog-title");
+    assert!(title.size.height > icon.size.height * 2.);
+    assert_eq!(icon.top(), title.top());
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut TestAppContext) {
