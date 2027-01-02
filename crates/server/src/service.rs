@@ -431,9 +431,9 @@ pub fn status(paths: &Paths) -> Result<()> {
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
 /// command with the secret prefix, then the address to open on it; with a
-/// public host set, where the proxy forwards to and `https://<host>/<prefix>/`),
-/// or why
-/// it can't. It fails when no server answers, and never starts one.
+/// public host or a socket set, where the proxy forwards to, `unix:<path>` on
+/// a socket, and `https://<host>/<prefix>/`), or why it can't. It fails when
+/// no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
@@ -478,13 +478,24 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
             .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
         web.port,
     ));
-    // Behind the owner's own proxy, which serves it under its public host.
-    if let Some(host) = &web.proxy.host {
+    // Behind the owner's own proxy, which serves it under its public host;
+    // on a socket, there is no TCP port to forward to.
+    if web.proxy.host.is_some() || web.proxy.socket.is_some() {
+        let host = web.proxy.host.as_deref().unwrap_or("<your proxy's host>");
+        let target = match &web.proxy.socket {
+            Some(socket) => format!("unix:{} (path /{}/)", socket.display(), web.prefix),
+            None => format!("http://{behind}/{}/", web.prefix),
+        };
         text.push_str(&format!(
-            "Forward https://{host}/{prefix}/ on your reverse proxy to \
-             http://{behind}/{prefix}/\n",
+            "Forward https://{host}/{prefix}/ on your reverse proxy to {target}\n",
             prefix = web.prefix
         ));
+        if web.proxy.host.is_none() {
+            text.push_str(
+                "Your proxy must send a Host this server answers to: set --web-host to its \
+                 public name, or have it send Host: localhost.\n",
+            );
+        }
         if web.proxy.identity_header.is_some() {
             text.push_str(&format!(
                 "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy \
@@ -1580,6 +1591,39 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The socket is a proxy option too: in web.json, off the command line.
+    #[test]
+    #[cfg(unix)]
+    fn install_keeps_the_socket_in_web_json_and_off_the_service_command() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web",
+                "--web-socket=/run/gentle/phone.sock",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let service = save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(service.args(), Vec::<String>::new());
+        assert_eq!(
+            crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT),
+            (
+                crate::tailnet::Switch {
+                    enabled: true,
+                    port: crate::web::DEFAULT_PORT
+                },
+                Ok(given.proxy.unwrap())
+            )
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn serving(port: u16, bind: Option<&str>, host: Option<&str>) -> relay::WebStatus {
         relay::WebStatus {
             on: true,
@@ -1641,6 +1685,29 @@ mod tests {
                 "Forward https://phone.example.com/abc/ on your reverse proxy to \
                  http://127.0.0.1:47472/abc/"
             )
+        );
+        // On a socket: no TCP port to forward to; without a public host,
+        // which `Host` the proxy must send.
+        let mut socket = serving(47472, None, None);
+        socket.proxy.socket = Some("/run/gentle/phone.sock".into());
+        socket.proxy.identity_header = Some("X-Auth-Email".into());
+        socket.proxy.owner = Some("me@example.com".into());
+        assert_eq!(
+            phone_text(&socket, unasked),
+            "Forward https://<your proxy's host>/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Your proxy must send a Host this server answers to: set --web-host to its \
+             public name, or have it send Host: localhost.\n\
+             Then open https://<your proxy's host>/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        );
+        socket.proxy.host = Some("phone.example.com".into());
+        assert_eq!(
+            phone_text(&socket, unasked),
+            "Forward https://phone.example.com/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Then open https://phone.example.com/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
         );
     }
 
