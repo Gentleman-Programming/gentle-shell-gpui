@@ -51,6 +51,7 @@ pub mod phone_serve;
 pub mod plain;
 pub mod proxy;
 pub mod relay;
+pub mod schedule;
 mod session;
 pub mod ssh;
 pub mod tailnet;
