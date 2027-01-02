@@ -369,7 +369,8 @@ const SCHEME_SCRIPT: &str = r#"(function(){var m=document.querySelector('meta[na
 
 /// What goes behind a loaded page, from what [`SCHEME_SCRIPT`] gave. A page
 /// that sets no background counts on the browser's white, as its text is
-/// black; one that is dark by its `color-scheme` keeps the card's color.
+/// black; one that is dark by its `color-scheme` keeps the card's color when
+/// that is dark, or else gets a browser's own dark one, as its text is white.
 #[cfg(any(not(target_os = "macos"), test))]
 fn loaded_background(scheme: &str, card: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
     let (css, meta, prefers_dark): (String, String, bool) =
@@ -386,7 +387,8 @@ fn loaded_background(scheme: &str, card: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
             .any(|scheme| scheme.eq_ignore_ascii_case(name))
     };
     if has("dark") && (prefers_dark || !has("light")) {
-        card
+        let light = u16::from(card.0) + u16::from(card.1) + u16::from(card.2) > 3 * 127;
+        if light { (18, 18, 18, 255) } else { card }
     } else {
         (255, 255, 255, 255)
     }
@@ -1961,6 +1963,10 @@ mod tests {
         ] {
             assert_eq!(super::loaded_background(scheme, card), expected, "{scheme}");
         }
+        // A light theme's card would hide a dark page's white text.
+        let light = (246, 248, 250, 255);
+        let dark = super::loaded_background(r#"["dark","",false]"#, light);
+        assert_eq!(dark, (18, 18, 18, 255));
     }
 
     /// The native page monitor's rule: the configured prefix, with or
