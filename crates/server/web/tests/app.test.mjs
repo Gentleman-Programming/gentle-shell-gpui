@@ -6841,6 +6841,7 @@ function optionsEnv(t, opts = {}) {
   const o = {
     models: modelList,
     levels: ['low', 'medium', 'high'],
+    levelsFail: false,
     agents: [{ id: 'a0', agent: 'worker', status: 'running' }],
     jobs: [{ id: 'j1', label: 'tests', status: 'running' }, { id: 'j2', label: 'fmt', status: 'completed' }],
     changes: { roots: [{ id: 'r', label: 'repo' }], files: [
@@ -6857,7 +6858,7 @@ function optionsEnv(t, opts = {}) {
       const { command } = JSON.parse(request.body);
       sent.push(command);
       if (command.type === 'get_available_models') return answer({ data: { models: o.models } });
-      if (command.type === 'get_available_thinking_levels') return answer({ data: { levels: o.levels } });
+      if (command.type === 'get_available_thinking_levels') return o.levelsFail ? answer({ success: false, error: 'no' }) : answer({ data: { levels: o.levels } });
       if (command.type === 'set_model') {
         o.model = o.models.find((m) => m.provider === command.provider && m.id === command.modelId) || o.model;
         return answer({ success: true, data: {} });
@@ -6937,6 +6938,20 @@ test('composer control row: model pill, context gauge, tune button and Send repl
   await settled();
   assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Session');
   assert.equal(env.sent.filter((c) => c.type === 'get_session_stats').length, beforeStats + 1);
+});
+
+test('the model pill shrinks inside the composer row instead of overflowing its chips', () => {
+  const pill = rule('.chip-btn.model-pill');
+  assert.match(pill, /flex: 0 1 auto/, 'wins over the shared .chip-btn flex: none');
+  assert.match(pill, /padding: 0(?:;|\s*$)/, 'keeps the pill’s own padding');
+});
+
+test('the first options pane scrolls inside the popover so its session actions stay reachable', () => {
+  assert.match(rule('.opts-move'), /height: 100%/);
+  const pane = rule('.opts-pane[data-level="1"]');
+  assert.match(pane, /max-height: 100%/);
+  assert.match(pane, /overflow-y: auto/);
+  assert.match(pane, /overscroll-behavior: contain/);
 });
 
 test('tune button marks non-default options and opens the inset-grouped sheet on touch', async (t) => {
@@ -7125,6 +7140,63 @@ test('desktop options: Effort segmented sends the thinking command and the Model
   await new Promise((resolve) => setTimeout(resolve, 220));
   assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
   assert.equal(document.activeElement, tune, 'Esc in level 1 restores focus to tune');
+});
+
+test('desktop options: the effort choices are the levels the session supports', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t, { levels: ['off', 'xhigh'], thinking: 'xhigh' });
+  await settled();
+  await tuneOf(env.root).click();
+  await settled();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const seg = ofClass(pop, 'opts-seg')[0];
+  const buttons = byTag(seg, 'BUTTON');
+  assert.deepEqual(buttons.map(textOf), ['off', 'xhigh'], 'not the fixed low, medium, high');
+  assert.deepEqual(buttons.map((b) => b.getAttribute('aria-pressed')), ['false', 'true'], 'the current unsupported level is pressed');
+  await buttons[0].click();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'off' }]);
+  assert.equal(buttons[0].getAttribute('aria-pressed'), 'true');
+});
+
+test('desktop options: a failed level read falls back to the model’s supported levels', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
+  const env = optionsEnv(t, { levelsFail: true, thinking: 'high', model: { provider: 'claude-code', id: 'm', name: 'Mine', reasoning: true, thinkingLevelMap } });
+  await settled();
+  await tuneOf(env.root).click();
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.deepEqual(byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').map(textOf), ['low', 'high', 'max']);
+});
+
+test('desktop options: reopening during the exit refreshes the rows and model marks', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.click();
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const gpt = all(pop).find((n) => hasClass(n, 'opts-model') && textOf(n).includes('GPT-5.2'));
+  await gpt.click();
+  await settle();
+  assert.equal(pop.classList.contains('open'), false, 'picking a model starts closing');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · medium');
+  await tune.click();
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop')[0], pop, 'reuses the node');
+  assert.equal(textOf(ofClass(optionRowOf(pop, 'model'), 'ov')[0]), 'GPT-5.2', 'the Model row shows the new model');
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const marks = all(pop).filter((n) => hasClass(n, 'opts-model')).map((n) => [textOf(ofClass(n, 'ol')[0]), n.getAttribute('aria-pressed')]);
+  assert.deepEqual(marks, [['GPT-5.2', 'true'], ['Opus 5.5', 'false'], ['Sonnet 5.5', 'false'], ['Gemini 3 Flash', 'false'], ['Gemini 3 Pro', 'false']]);
 });
 
 test('the in-place Model row exposes its submenu with aria-expanded and aria-controls, not aria-haspopup', async (t) => {
@@ -12111,6 +12183,34 @@ test('a refreshed command list starts a fresh read and ignores the one it replac
   assert.equal(pending.length, 3, '/resume refreshes the commands the same way');
 });
 
+test('a failed command refresh keeps the list the session last gave', async (t) => {
+  let reads = 0;
+  const env = await slashOf(t, {
+    commands: () => {
+      reads += 1;
+      return reads === 1
+        ? answer({ success: true, data: { commands: [{ name: 'gentle:keep', description: 'Still here', source: 'extension' }] } })
+        : answer({ success: false, error: 'agent restarting' });
+    },
+  });
+  const root = env.root;
+  const field = env.field;
+  field.focus();
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/keep');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:keep']);
+  await env.submit('/reload');
+  await settled();
+  assert.equal(reads, 2, 'the reload asked again and failed');
+  await type('/keep');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:keep'], 'the last list is still there to suggest');
+});
+
 test('the slash panel stays open while focus moves to its own controls, and closes when it leaves them', async (t) => {
   const env = slashPage(t);
   await settled();
@@ -12214,6 +12314,9 @@ test('an input method confirming a composition keeps its Enter, arrows and Escap
   const field = slashField(root);
   await typeInto(field, '/jo');
   assert.equal(slashRows(root).length, 2);
+  const legacy = await keyOn(field, 'Enter', { keyCode: 229 });
+  assert.equal(legacy.prevented, 0, 'a legacy IME Enter with keyCode 229 keeps its meaning');
+  assert.equal(field.value, '/jo', 'and completes nothing');
   for (const key of ['Enter', 'Tab', 'ArrowDown', 'ArrowUp', 'Escape']) {
     const seen = await keyOn(field, key, { isComposing: true });
     assert.equal(seen.prevented, 0, `the composition keeps ${key}`);
@@ -12316,6 +12419,28 @@ test('contextual keyboard bar: writing state A, insertions, caret moves and last
   assert.equal(field.value, 'last prompt I sent');
   assert.equal(field.selectionStart, 'last prompt I sent'.length);
   assert.equal(document.activeElement, field, 'the composer keeps the keyboard');
+});
+
+test('contextual keyboard bar: ←/→ step over whole characters', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-emoji' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'A😀B';
+  field.selectionStart = field.selectionEnd = 3;
+  field.focus();
+  await barKey(env.root, '←').click();
+  assert.equal(field.selectionStart, 1, 'left lands before the emoji, not between its halves');
+  await barKey(env.root, '→').click();
+  assert.equal(field.selectionStart, 3, 'right lands after the emoji');
+  field.selectionStart = field.selectionEnd = 1;
+  await barKey(env.root, '→').click();
+  assert.equal(field.selectionStart, 3, 'right from before skips the whole emoji');
+  field.selectionStart = field.selectionEnd = 4;
+  await barKey(env.root, '←').click();
+  assert.equal(field.selectionStart, 3, 'left still moves one ordinary character');
+  field.selectionStart = field.selectionEnd = 1;
+  await barKey(env.root, '@').click();
+  assert.equal(field.value, 'A@😀B', 'inserting at the boundary keeps the emoji whole');
 });
 
 test('contextual keyboard bar: ←/→ repeat after 350 ms, then every 60 ms', async (t) => {
@@ -12535,6 +12660,8 @@ test('Session options has a Keyboard bar switch that shares the setting, with no
   field.focus();
   await field.fire('focus');
   const sheet = await openOptionsOf(env);
+  await field.fire('blur', { relatedTarget: byTag(sheet, 'H2')[0] });
+  assert.equal(hasClass(document.documentElement, 'typing'), false, 'opening the sheet moves focus off the composer');
   const row = optionRowOf(sheet, 'keybar');
   assert.ok(row);
   assert.equal(row.getAttribute('role'), 'switch');
@@ -12555,7 +12682,13 @@ test('Session options has a Keyboard bar switch that shares the setting, with no
   assert.equal(row.getAttribute('aria-checked'), 'true');
   assert.equal(hasClass(mark(), 'on'), true);
   assert.equal(kept.get('gentle-shell.keybar'), 'on');
-  assert.equal(hasClass(document.documentElement, 'typing'), true);
+  assert.equal(hasClass(document.documentElement, 'typing'), false, 'the sheet still holds the focus');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  await settle();
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(document.documentElement, 'typing'), true, 'back in the composer the bar shows');
 });
 
 test('machine button: round header icon, label, disclosure bubble with This computer/Remote, and its close paths', async (t) => {

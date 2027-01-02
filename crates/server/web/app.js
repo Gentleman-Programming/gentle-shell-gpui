@@ -4959,11 +4959,10 @@ export function conversation(machineId, sessionId) {
   }
   // A refresh never reuses a read that was already out: its answer is from
   // before the reload or the switch, and the list it carries is the old one.
+  // The last list stays until the new one arrives, and on failure.
   function refreshCommands() {
     commandsGeneration += 1;
     commandsAsked = null;
-    slashCommands = null;
-    slashItems = [];
     return readCommands();
   }
 
@@ -5322,7 +5321,7 @@ export function conversation(machineId, sessionId) {
     if (slashPop.hidden) return;
     // An input method's Enter, arrows and Tab confirm or move its composition,
     // not the list.
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -5411,7 +5410,12 @@ export function conversation(machineId, sessionId) {
   }
   function moveCaret(delta) {
     const value = input.value;
-    const pos = Math.min(value.length, Math.max(0, (input.selectionStart ?? value.length) + delta));
+    let pos = Math.min(value.length, Math.max(0, (input.selectionStart ?? value.length) + delta));
+    const high = (at) => value.charCodeAt(at) >= 0xD800 && value.charCodeAt(at) <= 0xDBFF;
+    const low = (at) => value.charCodeAt(at) >= 0xDC00 && value.charCodeAt(at) <= 0xDFFF;
+    // Step over the two halves of a surrogate pair, never between them.
+    if (delta < 0 && pos > 0 && pos < value.length && low(pos) && high(pos - 1)) pos -= 1;
+    else if (delta > 0 && pos > 0 && pos < value.length && high(pos - 1) && low(pos)) pos += 1;
     input.focus();
     input.setSelectionRange?.(pos, pos);
   }
@@ -6627,6 +6631,17 @@ export function conversation(machineId, sessionId) {
 
   const modelNow = () => bar.model || c.state?.model;
   const thinkingNow = () => bar.thinking ?? c.state?.thinkingLevel;
+  const defaultLevels = ['off', 'minimal', 'low', 'medium', 'high'];
+  const fallbackLevels = (model = modelNow()) => rules.SUBSCRIPTIONS.includes(model?.provider)
+    ? (rules.supportedLevels([model], `${model.provider}/${model.id}`) || defaultLevels)
+    : defaultLevels;
+  async function readLevels() {
+    let levels;
+    try {
+      levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
+    } catch { /* the defaults */ }
+    return Array.isArray(levels) && levels.length ? levels : fallbackLevels();
+  }
   const shortModelName = (model) => modelName(model).replace(/^Claude\s+/i, '');
   let runAgents = [];
   const agentsOf = () => [...bar.agents || [], ...runAgents];
@@ -6968,9 +6983,16 @@ export function conversation(machineId, sessionId) {
     if (focusBack) tuneButton.focus();
   }
 
-  function buildOptionsPopover() {
-    const pop = h('div', { class: 'opts-pop', role: 'dialog', 'aria-modal': 'false', 'aria-label': ui('bar_label'),
-      tabindex: '-1', id: 'opts-pop', 'data-level': '1' });
+  function buildOptionsPopover(pop = null) {
+    pop ??= h('div', { class: 'opts-pop' });
+    pop.className = 'opts-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-modal', 'false');
+    pop.setAttribute('aria-label', ui('bar_label'));
+    pop.setAttribute('tabindex', '-1');
+    pop.setAttribute('id', 'opts-pop');
+    pop.setAttribute('data-level', '1');
+    pop.replaceChildren();
     const pane1 = h('div', { class: 'opts-pane', 'data-level': '1' });
     const pane2 = h('div', { class: 'opts-pane', 'data-level': '2' });
     pane2.inert = true;
@@ -6991,7 +7013,6 @@ export function conversation(machineId, sessionId) {
       return row;
     };
     const model = modelNow();
-    const thinking = thinkingNow();
     const modelRow = popRow({ key: 'model', iconName: 'brain', label: ui('profiles_model'),
       value: model ? modelName(model) : '…',
       aria: model ? ui('bar_model_only', { model: modelName(model) }) : ui('options_row', { label: ui('profiles_model'), value: ui('options_loading') }) });
@@ -7001,10 +7022,10 @@ export function conversation(machineId, sessionId) {
       event?.preventDefault?.();
       goLevel(2, true);
     });
-    const currentLevel = String(thinking || '').toLowerCase();
-    const segList = ['low', 'medium', 'high'].map((level) => ({ level, el: null }));
+    const seg = h('span', { class: 'opts-seg', role: 'group', 'aria-label': ui('profiles_effort') });
+    let segEntries = [];
     const setPressed = (level) => {
-      for (const entry of segList) entry.el?.setAttribute('aria-pressed', String(entry.level === level));
+      for (const entry of segEntries) entry.el?.setAttribute('aria-pressed', String(entry.level === level));
     };
     async function chooseEffort(level) {
       try {
@@ -7016,15 +7037,20 @@ export function conversation(machineId, sessionId) {
         showError(error.message);
       }
     }
-    for (const entry of segList) {
-      entry.el = h('button', { type: 'button', 'aria-pressed': String(entry.level === currentLevel),
-        onclick: (event) => {
-          event?.preventDefault?.();
-          chooseEffort(entry.level);
-        } }, entry.level);
-    }
-    const seg = h('span', { class: 'opts-seg', role: 'group', 'aria-label': ui('profiles_effort') },
-      segList.map((entry) => entry.el));
+    const drawLevels = (levels) => {
+      const current = String(thinkingNow() || '').toLowerCase();
+      segEntries = [...new Set(levels)].map((level) => ({
+        level,
+        el: h('button', { type: 'button', 'aria-pressed': String(level === current),
+          onclick: (event) => {
+            event?.preventDefault?.();
+            chooseEffort(level);
+          } }, level),
+      }));
+      seg.replaceChildren(...segEntries.map((entry) => entry.el));
+    };
+    drawLevels(fallbackLevels(model));
+    readLevels().then(drawLevels);
     const effortRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'effort' },
       h('span', { class: 'oi' }, icon('gauge')), h('span', { class: 'ol' }, ui('profiles_effort')), seg);
     const modeRow = bar.mode && offers('set_permission_mode')
@@ -7159,31 +7185,25 @@ export function conversation(machineId, sessionId) {
 
   function openOptionsPopover(viaKeyboard = false) {
     const host = document.querySelector('.app') || document.body;
+    let refs;
     if (optPopRefs && !optPopOpen && optPopExit) {
-      const refs = optPopRefs;
+      // Reopened while its exit plays: keep the node, but its rows and marks
+      // come from the state as it is now.
+      const pop = optPopRefs.pop;
       optPopExit.cancel();
       optPopExit = null;
-      optPopOpen = true;
-      optPopLevel = 1;
-      refs.goLevel(1);
-      placeOptionsPopover(refs.pop);
-      refs.pop.classList.toggle('open', true);
-      tuneButton.setAttribute('aria-controls', refs.pop.id);
-      tuneButton.setAttribute('aria-expanded', 'true');
-      document.addEventListener('keydown', refs.onKey, true);
-      document.addEventListener('pointerdown', refs.onOutside, true);
-      if (viaKeyboard) refs.modelRow.focus();
-      else refs.pop.focus();
-      return;
+      optPopRefs = null;
+      refs = buildOptionsPopover(pop);
+    } else {
+      optPopExit?.cancel();
+      optPopExit = null;
+      for (let old = host.querySelector?.('.opts-pop'); old; old = host.querySelector?.('.opts-pop')) old.remove();
+      refs = buildOptionsPopover();
+      host.append(refs.pop);
     }
-    optPopExit?.cancel();
-    optPopExit = null;
-    for (let old = host.querySelector?.('.opts-pop'); old; old = host.querySelector?.('.opts-pop')) old.remove();
-    const refs = buildOptionsPopover();
     optPopOpen = true;
     optPopLevel = 1;
     optPopRefs = refs;
-    host.append(refs.pop);
     refs.goLevel(1);
     refs.fit();
     placeOptionsPopover(refs.pop);
@@ -7404,16 +7424,8 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showLevels() {
-    let levels;
-    try {
-      levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
-    } catch { /* the defaults */ }
-    if (!Array.isArray(levels) || !levels.length) {
-      const model = bar.model || c.state?.model;
-      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
-      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
-    }
-    const current = bar.thinking ?? c.state?.thinkingLevel;
+    const levels = await readLevels();
+    const current = thinkingNow();
     const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),
       onclick: async () => {

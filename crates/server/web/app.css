@@ -968,7 +968,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .thumbs .x { position: absolute; top: -4px; right: -4px; width: 44px; height: 44px; display: grid; place-items: center }
 .thumbs .x svg { width: 1.375rem; height: 1.375rem; padding: 4px; border-radius: 999px; background: var(--raised); border: 1px solid var(--edge); stroke-width: 2.5 }
 .bar-row { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 2px; padding-left: 4px }
-.model-pill { flex: 0 1 auto; min-width: 0; padding: 0; transition: transform 140ms var(--spring-press), background-color 140ms var(--spring-ui), color 140ms var(--spring-ui) }
+.model-pill { min-width: 0; transition: transform 140ms var(--spring-press), background-color 140ms var(--spring-ui), color 140ms var(--spring-ui) }
 .model-pill:active { transform: scale(.97) }
 .model-pill > span.pill { padding: 0 11px; height: 30px }
 .model-pill .model-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -1056,9 +1056,10 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .opts-pop.open { opacity: 1; visibility: visible; transform: none; transition: opacity 190ms var(--spring-ui), transform 190ms var(--spring-ui), visibility 0s 0s; pointer-events: auto }
 .opts-pop::after { content: ''; position: absolute; bottom: -5px; left: var(--opts-caret-x, 50%); width: 10px; height: 10px; margin-left: -5px; background: color-mix(in srgb, var(--panel) 94%, transparent); border-right: 1px solid var(--edge); border-bottom: 1px solid var(--edge); transform: rotate(45deg) }
 .opts-view { flex: 1; min-height: 0; overflow: hidden }
-.opts-move { display: flex; align-items: flex-start; transition: transform 170ms var(--spring-ui) }
+.opts-move { display: flex; align-items: flex-start; height: 100%; transition: transform 170ms var(--spring-ui) }
 .opts-pop.level2 .opts-move { transform: translateX(-100%); transition: transform 200ms var(--spring-ui) }
 .opts-pane { flex: 0 0 100%; min-width: 0 }
+.opts-pane[data-level="1"] { max-height: 100%; overflow-y: auto; overscroll-behavior: contain }
 .opts-pane[data-level="2"] { max-height: var(--opts-h, none); overflow-y: auto; overscroll-behavior: contain }
 .opts-cap { padding: 4px 12px 2px; margin: 0; font: 600 var(--group-size) / 1.6 var(--ui); letter-spacing: .02em; color: var(--muted) }
 .opts-sep { height: 1px; margin: 8px 0; background: var(--edge) }
@@ -1090,6 +1091,7 @@ button.opts-row2:focus-visible { outline: 2px solid var(--petal); outline-offset
 .opts-loading, .opts-empty { padding: 8px 12px; color: var(--muted); font-size: var(--tab-size) }
 .opts-err { padding: 8px 12px; color: var(--error); font-size: var(--tab-size) }
 .chip-btn { flex: none; display: flex; align-items: center; min-height: 44px; padding: 0 2px; max-width: 14rem }
+.chip-btn.model-pill { flex: 0 1 auto; padding: 0 }
 .chip-btn > span.pill { display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 10px; border-radius: 999px; background: var(--hover); border: 1px solid var(--edge); font-size: var(--tab-size); white-space: nowrap; max-width: 100%; color: var(--fg) }
 /* Two models: the one it goes on with is what matters, and comes last. */
 .chip-btn.next { max-width: 22rem }
