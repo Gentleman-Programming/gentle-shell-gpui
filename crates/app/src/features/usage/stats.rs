@@ -1,8 +1,9 @@
-//! Local stats input: the session files under `sessions/` (streamed once,
-//! then cached by mtime and length) and the local UTC offset.
+//! Local stats input: parent and subagent session files, streamed once and
+//! cached by mtime and length, and the local UTC offset.
 
 use std::collections::HashMap;
-use std::io::BufRead as _;
+use std::fs::{DirEntry, FileType};
+use std::io::{BufRead as _, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,7 +26,11 @@ pub struct StatsData {
 
 /// Streams one session file: the header line, then only lines that mention
 /// `"assistant"`. `None` for a file without a session header.
-fn read_session_file(path: &Path, dir: &str) -> std::io::Result<Option<SessionRecord>> {
+fn read_session_file(
+    path: &Path,
+    dir: &str,
+    has_parent_file: bool,
+) -> std::io::Result<Option<SessionRecord>> {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut line = Vec::new();
     let mut record: Option<SessionRecord> = None;
@@ -47,6 +52,7 @@ fn read_session_file(path: &Path, dir: &str) -> std::io::Result<Option<SessionRe
                 id: text_or(header.get("id"), UNKNOWN),
                 cwd: text_or(header.get("cwd"), ""),
                 dir: dir.to_string(),
+                has_parent_file,
                 started_at: header
                     .get("timestamp")
                     .and_then(Value::as_str)
@@ -74,24 +80,25 @@ fn read_session_file(path: &Path, dir: &str) -> std::io::Result<Option<SessionRe
     Ok(record)
 }
 
-fn last_usage_at(record: &SessionRecord) -> i64 {
-    record
+fn usage_rank(record: &SessionRecord) -> (usize, i64) {
+    let latest = record
         .messages
         .iter()
         .map(|m| m.timestamp)
         .max()
-        .unwrap_or(i64::MIN)
+        .unwrap_or(i64::MIN);
+    (record.messages.len(), latest)
 }
 
 /// Parsed session files, so refreshing Stats only reads new or changed ones.
 /// Freed when the Usage screen closes ([`forget_sessions`]).
 static SESSION_RECORDS: FileCache<Option<SessionRecord>> = FileCache::new(16_384);
 
-/// Top-level session files only (`sessions/<dir>/*.jsonl`; nested subagent
-/// runs live deeper and are excluded, like Pi's `listSessionFiles`). Copies
-/// of one session id keep the richer one.
-pub fn load_sessions(root: &Path, max_bytes: u64) -> StatsData {
-    load_sessions_in(&SESSION_RECORDS, root, max_bytes)
+/// Parent sessions live at `sessions/<dir>/*.jsonl`. Pi writes subagent
+/// files directly into Gentle Agents' `gentle-agents/sessions` directory.
+/// Keep the richest copy per id, while preserving parent-store membership and project.
+pub fn load_sessions(agent_home: &Path, max_bytes: u64) -> StatsData {
+    load_sessions_in(&SESSION_RECORDS, agent_home, max_bytes)
 }
 
 /// Drop the parsed sessions: nothing reads them until Stats opens again.
@@ -99,37 +106,73 @@ pub fn forget_sessions() {
     SESSION_RECORDS.clear();
 }
 
+fn directory_entries<'a>(
+    path: &Path,
+    optional: bool,
+    unreadable: &'a mut usize,
+) -> impl Iterator<Item = (DirEntry, FileType)> + use<'a> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            // Only absence is allowed, not an existing path that fails enumeration.
+            let absent = optional
+                && err.kind() == ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound);
+            if !absent {
+                *unreadable += 1;
+            }
+            None
+        }
+    };
+    entries.into_iter().flatten().filter_map(move |entry| {
+        match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
+            Ok(typed) => Some(typed),
+            Err(_) => {
+                *unreadable += 1;
+                None
+            }
+        }
+    })
+}
+
 fn load_sessions_in(
     cache: &FileCache<Option<SessionRecord>>,
-    root: &Path,
+    agent_home: &Path,
     max_bytes: u64,
 ) -> StatsData {
+    let mut data = StatsData::default();
+    let mut dirs: Vec<_> =
+        directory_entries(&agent_home.join("sessions"), false, &mut data.unreadable)
+            .filter(|(_, kind)| kind.is_dir())
+            .map(|(entry, _)| {
+                (
+                    entry.path(),
+                    entry.file_name().to_string_lossy().into_owned(),
+                    true,
+                )
+            })
+            .collect();
+    dirs.push((
+        agent_home.join("gentle-agents").join("sessions"),
+        "gentle-agents".into(),
+        false,
+    ));
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let dir = entry.file_name().to_string_lossy().into_owned();
-        for child in std::fs::read_dir(entry.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+    for (path, dir, has_parent_file) in dirs {
+        for (child, kind) in directory_entries(&path, !has_parent_file, &mut data.unreadable) {
             let path = child.path();
-            if child.file_type().is_ok_and(|t| t.is_file())
-                && path.extension().is_some_and(|e| e == "jsonl")
-            {
-                files.push((path, dir.clone()));
+            if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+                files.push((path, dir.clone(), has_parent_file));
             }
         }
     }
     files.sort();
-    let mut data = StatsData {
-        files: files.len(),
-        ..StatsData::default()
-    };
-    let mut by_id: HashMap<String, usize> = HashMap::new();
-    for (path, dir) in files {
+    data.files = files.len();
+    // The parent project's rank can differ from the retained transcript's.
+    let mut by_id: HashMap<_, (usize, Option<(usize, i64)>)> = HashMap::new();
+    for (path, dir, has_parent_file) in files {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(_) => {
@@ -146,7 +189,7 @@ fn load_sessions_in(
         let read = match cache.get(&path, stamp) {
             Some(cached) => Ok(cached),
             // Read errors are not cached; the next load tries again.
-            None => read_session_file(&path, &dir)
+            None => read_session_file(&path, &dir, has_parent_file)
                 .inspect(|record| cache.insert(&path, stamp, record.clone())),
         };
         let record = match read {
@@ -161,20 +204,28 @@ fn load_sessions_in(
             data.sessions.push(record);
             continue;
         }
-        match by_id.get(&record.id) {
-            Some(&index) => {
-                let kept = &data.sessions[index];
-                let replace = if record.messages.len() != kept.messages.len() {
-                    record.messages.len() > kept.messages.len()
-                } else {
-                    last_usage_at(&record) > last_usage_at(kept)
-                };
-                if replace {
-                    data.sessions[index] = record;
+        match by_id.get_mut(&record.id) {
+            Some((index, parent_rank)) => {
+                let kept = &mut data.sessions[*index];
+                let rank = usage_rank(&record);
+                let replace_usage = rank > usage_rank(kept);
+                let replace_parent = record.has_parent_file && Some(rank) > *parent_rank;
+                if replace_parent {
+                    *parent_rank = Some(rank);
+                }
+                if replace_parent || (parent_rank.is_none() && replace_usage) {
+                    kept.cwd = record.cwd;
+                    kept.dir = record.dir;
+                    kept.has_parent_file = record.has_parent_file;
+                }
+                if replace_usage {
+                    kept.messages = record.messages;
+                    kept.started_at = record.started_at;
                 }
             }
             None => {
-                by_id.insert(record.id.clone(), data.sessions.len());
+                let parent_rank = record.has_parent_file.then(|| usage_rank(&record));
+                by_id.insert(record.id.clone(), (data.sessions.len(), parent_rank));
                 data.sessions.push(record);
             }
         }
@@ -320,6 +371,59 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_store_is_counted_without_losing_subagent_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-missing-parent-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let children = home.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&children).unwrap();
+        std::fs::write(
+            children.join("child.jsonl"),
+            r#"{"type":"session","id":"child"}"#,
+        )
+        .unwrap();
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(data.unreadable, 1);
+        assert_eq!((data.files, data.sessions.len()), (1, 1));
+        assert_eq!(data.sessions[0].id, "child");
+        assert!(!data.sessions[0].has_parent_file);
+        assert!(data.skipped_large.is_empty());
+    }
+
+    #[test]
+    fn invalid_optional_store_is_counted_without_losing_parent_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-invalid-subagents-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let parents = home.join("sessions/--project--");
+        std::fs::create_dir_all(&parents).unwrap();
+        std::fs::write(
+            parents.join("parent.jsonl"),
+            r#"{"type":"session","id":"parent"}"#,
+        )
+        .unwrap();
+        let agents = home.join("gentle-agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(agents.join("sessions"), "not a directory").unwrap();
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(data.unreadable, 1);
+        assert_eq!((data.files, data.sessions.len()), (1, 1));
+        assert_eq!(data.sessions[0].id, "parent");
+        assert!(data.sessions[0].has_parent_file);
+        assert!(data.skipped_large.is_empty());
+    }
+
+    #[test]
     fn stats_aggregate_over_synthetic_session_dir() {
         let root = std::env::temp_dir().join(format!(
             "gentle-usage-test-{}-{}",
@@ -328,7 +432,7 @@ mod tests {
         ));
         let day = DAY * 1000;
         let write = |dir: &str, name: &str, lines: &[String]| {
-            let path = root.join(dir);
+            let path = root.join("sessions").join(dir);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join(name), lines.join("\n")).unwrap();
         };
@@ -381,6 +485,7 @@ mod tests {
 
         let data = load_sessions(&root, MAX_SESSION_BYTES);
         assert_eq!(data.files, 4, "only sessions/<dir>/*.jsonl");
+        assert_eq!(data.unreadable, 0, "the optional subagent store is absent");
         assert_eq!(data.sessions.len(), 2);
         assert!(data.skipped_large.is_empty());
 
@@ -423,6 +528,219 @@ mod tests {
     }
 
     #[test]
+    fn keeps_richer_subagent_usage_and_parent_membership() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-subagents-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let parents = home.join("sessions/--project--");
+        let children = home.join("gentle-agents/sessions");
+        let day = DAY * 1000;
+        let write = |dir: &std::path::Path, id: &str, cwd: &str, ms, model, tokens, cost| {
+            std::fs::create_dir_all(dir).unwrap();
+            let header = json!({ "type": "session", "id": id, "cwd": cwd, "timestamp": iso(ms) });
+            let usage = assistant(ms, "provider", model, tokens, 0, cost);
+            std::fs::write(
+                dir.join(format!("{id}.jsonl")),
+                format!("{header}\n{usage}"),
+            )
+            .unwrap();
+        };
+        write(
+            &parents,
+            "parent",
+            "/project",
+            NOW,
+            "parent-model",
+            100,
+            0.5,
+        );
+        write(
+            &parents,
+            "older",
+            "/other",
+            NOW - 8 * day,
+            "parent-model",
+            10,
+            0.25,
+        );
+        write(
+            &children,
+            "child",
+            "/other",
+            NOW - day,
+            "child-model",
+            30,
+            0.125,
+        );
+        write(
+            &children,
+            "older-child",
+            "/other",
+            NOW - 8 * day,
+            "child-model",
+            20,
+            0.25,
+        );
+
+        // The parent store has a stale copy of this transcript. The child
+        // store has the same history plus a new model response.
+        let stale = std::fs::read_to_string(parents.join("older.jsonl")).unwrap();
+        let response = assistant(NOW, "provider", "child-model", 40, 0, 0.125);
+        std::fs::write(children.join("older.jsonl"), format!("{stale}\n{response}")).unwrap();
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        let all = aggregate_stats(&data.sessions, StatsRange::All, NOW, 0);
+        let week = aggregate_stats(&data.sessions, StatsRange::Week, NOW, 0);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(data.files, 5);
+        assert_eq!(
+            (all.messages, all.totals.total, all.totals.cost),
+            (5, 250, 1.25)
+        );
+        assert_eq!((all.sessions, week.sessions), (2, 2));
+        assert_eq!(
+            (week.messages, week.totals.total, week.totals.cost),
+            (3, 200, 0.75)
+        );
+        assert_eq!((week.daily[29].tokens, week.daily[29].cost), (160, 0.625));
+        assert_eq!((week.daily[28].tokens, week.daily[28].cost), (40, 0.125));
+        assert_eq!((week.daily[21].tokens, week.daily[21].cost), (50, 0.5));
+        assert_eq!(week.active_days, 2);
+        assert_eq!(week.models.len(), 2);
+        let child = &week.models[1];
+        assert_eq!(child.model, "child-model");
+        assert_eq!(child.provider, "provider");
+        assert_eq!((child.messages, child.tokens, child.cost), (2, 90, 0.25));
+        let other = &week.projects[1];
+        assert_eq!(other.project, "/other");
+        assert_eq!(
+            (other.sessions, other.messages, other.tokens, other.cost),
+            (1, 2, 90, 0.25)
+        );
+    }
+
+    #[test]
+    fn duplicate_sessions_without_cwd_keep_the_parent_project() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-parent-project-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let parents = home.join("sessions/--checkout--");
+        let children = home.join("gentle-agents/sessions");
+        std::fs::create_dir_all(&parents).unwrap();
+        std::fs::create_dir_all(&children).unwrap();
+        let response = assistant(NOW, "provider", "model", 10, 0, 0.125);
+        for (id, richer_store) in [
+            ("identical", None),
+            ("parent", Some(&parents)),
+            ("child", Some(&children)),
+        ] {
+            let header = json!({ "type": "session", "id": id, "timestamp": iso(NOW) });
+            let base = format!("{header}\n{response}");
+            for store in [&parents, &children] {
+                let transcript = if richer_store == Some(store) {
+                    format!("{base}\n{response}")
+                } else {
+                    base.clone()
+                };
+                std::fs::write(store.join(format!("{id}.jsonl")), transcript).unwrap();
+            }
+        }
+
+        let data = load_sessions(&home, MAX_SESSION_BYTES);
+        let all = aggregate_stats(&data.sessions, StatsRange::All, NOW, 0);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!((data.files, data.sessions.len()), (6, 3));
+        assert_eq!((all.sessions, all.messages, all.totals.total), (3, 5, 100));
+        let projects: Vec<_> = all
+            .projects
+            .iter()
+            .map(|p| (p.project.as_str(), p.sessions, p.messages, p.tokens, p.cost))
+            .collect();
+        assert_eq!(projects, [("--checkout--", 3, 5, 100, 0.625)]);
+    }
+
+    #[test]
+    fn duplicate_sessions_keep_the_richest_parent_project_independently_of_usage() {
+        let home = std::env::temp_dir().join(format!(
+            "gentle-usage-richest-parent-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut projects = Vec::new();
+        for (id, a, z, child, expected) in [
+            ("dir", ("", 1, NOW), ("", 2, NOW - 1000), 3, "--z--"),
+            ("cwd", ("/a", 1, NOW), ("/z", 2, NOW - 1000), 3, "/z"),
+            ("recent", ("/a", 2, NOW - 1000), ("/z", 2, NOW), 3, "/z"),
+            ("tie", ("/a", 2, NOW), ("/z", 2, NOW), 2, "/a"),
+        ] {
+            let root = home.join(id);
+            for (store, (cwd, count, time), model, tokens) in [
+                ("sessions/--a--", a, "parent", 1),
+                ("sessions/--z--", z, "parent", 1),
+                (
+                    "gentle-agents/sessions",
+                    ("/child", child, NOW),
+                    "child",
+                    10,
+                ),
+            ] {
+                let dir = root.join(store);
+                std::fs::create_dir_all(&dir).unwrap();
+                let header =
+                    json!({ "type": "session", "id": id, "cwd": cwd, "timestamp": iso(time) });
+                let response =
+                    format!("\n{}", assistant(time, "provider", model, tokens, 0, 0.125));
+                let transcript = format!("{header}{}", response.repeat(count));
+                std::fs::write(dir.join("session.jsonl"), transcript).unwrap();
+            }
+
+            let data = load_sessions(&root, MAX_SESSION_BYTES);
+            let all = aggregate_stats(&data.sessions, StatsRange::All, NOW, 0);
+            std::fs::remove_dir_all(&root).unwrap();
+
+            let tokens = child as u64 * 20;
+            let cost = child as f64 * 0.125;
+            assert_eq!((data.files, data.sessions.len(), all.sessions), (3, 1, 1));
+            assert_eq!(
+                (all.messages, all.totals.total, all.totals.cost),
+                (child, tokens, cost)
+            );
+            assert_eq!(
+                (all.models.len(), all.models[0].model.as_str()),
+                (1, "child")
+            );
+            assert_eq!(all.projects.len(), 1);
+            let project = &all.projects[0];
+            assert_eq!(
+                (
+                    project.sessions,
+                    project.messages,
+                    project.tokens,
+                    project.cost
+                ),
+                (1, child, tokens, cost)
+            );
+            projects.push((id, project.project.clone(), expected));
+        }
+        std::fs::remove_dir(&home).unwrap();
+
+        let mismatches: Vec<_> = projects
+            .iter()
+            .filter(|(_, actual, expected)| actual != expected)
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "(fixture, actual, expected): {mismatches:?}"
+        );
+    }
+
+    #[test]
     fn session_records_are_cached_by_mtime_and_len() {
         use pi_rpc::file_cache::FileCache;
         use std::time::{Duration, UNIX_EPOCH};
@@ -431,7 +749,7 @@ mod tests {
             std::process::id(),
             now_ms()
         ));
-        let dir = root.join("--w--");
+        let dir = root.join("sessions").join("--w--");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.jsonl");
         let write = |cost: f64| {

@@ -28,8 +28,10 @@ pub struct SessionRecord {
     pub id: String,
     /// The session's working directory from its header; empty when absent.
     pub cwd: String,
-    /// The session directory name under `sessions/`.
+    /// The source directory label used when the header has no cwd.
     pub dir: String,
+    /// Whether this record has a parent-store file, even if another copy supplies its usage.
+    pub has_parent_file: bool,
     pub started_at: Option<i64>,
     pub messages: Vec<UsageRecord>,
 }
@@ -211,7 +213,7 @@ pub fn aggregate_stats(
             if start.is_some_and(|start| day < start) {
                 continue;
             }
-            counted = true;
+            counted |= session.has_parent_file;
             messages += 1;
             active.insert(day);
             totals.add(message);
