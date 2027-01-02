@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::{SessionEvent, SessionView};
+use super::links::is_network_path;
 use crate::features::files::REVEAL;
 use crate::shared::{language, ui};
 
@@ -125,6 +126,11 @@ impl PathLookup {
 fn probe_path(span: paths::SpanPath) -> Option<Found> {
     let meta = std::fs::metadata(&span.path).ok()?;
     let dir = meta.is_dir();
+    // As in a link's probe: a FIFO or other special file never becomes a
+    // path span (reading one in the viewer would block).
+    if !dir && !meta.is_file() {
+        return None;
+    }
     // Opening a symlink opens its target: its name has to pass too.
     let system_open = !executable(&meta)
         && safe_to_open(&span.path, dir)
@@ -350,22 +356,88 @@ pub(super) fn system_open_modifier(modifiers: Modifiers) -> bool {
     }
 }
 
-/// A click on a path: a file opens in the file viewer (at its line) or,
-/// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
-/// app; a folder in the file manager. A path its default app might run
-/// ([`Found::system_open`]) never goes to the system: a file opens in the
-/// viewer, a folder (maybe an app bundle) is revealed.
-pub(super) fn open_path(
+/// Re-ask the disk about a place the probe vetted earlier, with the
+/// probe's own rules: still the same kind of object, not executable,
+/// and both its name and its canonical target allowed for the system.
+/// A probe answer can stand for up to [`RECHECK`] (and a clicked link's
+/// probe finishes before the click lands), so the click rechecks rather
+/// than trusting the cached verdict. Callers run this on the click
+/// thread for a local place and on the background executor for a
+/// network one ([`needs_network_recheck`]).
+///
+/// This narrows the probe-to-open window; it does not close it.
+/// Residual risk, API-limited: gpui 0.3.0's only system opener is
+/// `Platform::open_with_system(&self, path: &Path)` (and `App`'s),
+/// and the platform openers act on the pathname — there is no
+/// handle/fd-based variant to bind the checked object to, and the
+/// OS default-app openers take a pathname, not a handle. A writer
+/// with access to the folder can still swap the file between this
+/// recheck and the opener's own pathname lookup. Exploiting that
+/// needs that write access plus the timing; the viewer path does
+/// not share it, since it reads from the one handle it vetted.
+fn system_open_still_safe(found: &Found) -> bool {
+    let Ok(meta) = std::fs::metadata(&found.path) else {
+        return false;
+    };
+    let dir = meta.is_dir();
+    // A FIFO or other special file is neither a vetted file nor folder.
+    if dir != found.dir || (!dir && !meta.is_file()) {
+        return false;
+    }
+    !executable(&meta)
+        && safe_to_open(&found.path, dir)
+        && std::fs::canonicalize(&found.path).is_ok_and(|target| safe_to_open(&target, dir))
+}
+
+/// Where a click on a path goes once any recheck has spoken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenRoute {
+    /// The system's default app (the file manager, for a folder).
+    System,
+    /// Reveal the place without opening it with the system.
+    Reveal,
+    /// Open the file in the file viewer.
+    Viewer,
+}
+
+/// The routing of [`open_path`] for a recheck outcome: only a place
+/// that still passes ([`system_open_still_safe`]) goes to the system;
+/// one that no longer passes falls back to the viewer (a file) or
+/// reveal (a folder), exactly as a place the probe never vetted for
+/// the system does.
+fn route_after_recheck(found: &Found, with_system: bool, system_safe: bool) -> OpenRoute {
+    match (found.dir, found.system_open) {
+        (true, true) if system_safe => OpenRoute::System,
+        (true, _) => OpenRoute::Reveal,
+        (false, true) if with_system && system_safe => OpenRoute::System,
+        (false, _) => OpenRoute::Viewer,
+    }
+}
+
+/// Whether this click's system open must revalidate on the background
+/// executor instead of the click thread: only a network (UNC) place
+/// going to the system can stall in `metadata`/`canonicalize` until
+/// the share answers, and only the system arms recheck at all — a
+/// viewer or reveal routing touches no disk here. Every entry point
+/// that opens through [`open_path`] (a link click, a path chip, the
+/// paths menu) gets the off-thread recheck through this one gate;
+/// local places keep the synchronous recheck they had.
+fn needs_network_recheck(found: &Found, with_system: bool) -> bool {
+    found.system_open && (found.dir || with_system) && is_network_path(&found.path)
+}
+
+/// Apply a click's routing once its recheck outcome is known.
+fn apply_open_path(
     found: &Found,
     with_system: bool,
+    system_safe: bool,
     view: &WeakEntity<SessionView>,
     cx: &mut App,
 ) {
-    match (found.dir, found.system_open) {
-        (true, true) => cx.open_with_system(&found.path),
-        (true, false) => cx.reveal_path(&found.path),
-        (false, true) if with_system => cx.open_with_system(&found.path),
-        (false, _) => {
+    match route_after_recheck(found, with_system, system_safe) {
+        OpenRoute::System => cx.open_with_system(&found.path),
+        OpenRoute::Reveal => cx.reveal_path(&found.path),
+        OpenRoute::Viewer => {
             let open = SessionEvent::OpenFile {
                 path: found.path.clone(),
                 line: found.line,
@@ -373,6 +445,61 @@ pub(super) fn open_path(
             let _ = view.update(cx, |_, cx| cx.emit(open));
         }
     }
+}
+
+/// Dispatch a network place's click-time revalidation to the
+/// background executor and apply its routing afterwards, on the UI
+/// thread. The recheck is the seam: production passes
+/// [`system_open_still_safe`], and a test can pass a prober it controls
+/// (one that blocks until released, as a stalled share would) to prove
+/// dispatch returns without waiting and the open/fallback lands only
+/// once the prober answers.
+fn spawn_network_recheck<F>(
+    found: &Found,
+    with_system: bool,
+    view: &WeakEntity<SessionView>,
+    cx: &mut App,
+    recheck: F,
+) where
+    F: FnOnce(&Found) -> bool + Send + 'static,
+{
+    let (found_recheck, found_apply) = (found.clone(), found.clone());
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        let safe = cx
+            .background_executor()
+            .spawn(async move { recheck(&found_recheck) })
+            .await;
+        cx.update(|cx| apply_open_path(&found_apply, with_system, safe, &view, cx));
+    })
+    .detach();
+}
+
+/// A click on a path: a file opens in the file viewer (at its line) or,
+/// `with_system` (⌘-click on macOS, Ctrl-click elsewhere), in its default
+/// app; a folder in the file manager. A path its default app might run
+/// ([`Found::system_open`]) never goes to the system: a file opens in the
+/// viewer, a folder (maybe an app bundle) is revealed. The system arms
+/// recheck at click time ([`system_open_still_safe`]); a place that no
+/// longer passes falls back to those same safe routings. A network
+/// place's recheck runs on the background executor instead (see
+/// [`needs_network_recheck`]); the checks themselves are unchanged.
+pub(super) fn open_path(
+    found: &Found,
+    with_system: bool,
+    view: &WeakEntity<SessionView>,
+    cx: &mut App,
+) {
+    // A network place's revalidation runs on the background executor:
+    // the share may have stalled since the probe, and neither this
+    // click thread nor the UI thread it returns to may wait it out.
+    // The open or fallback lands afterwards, on the UI thread.
+    if needs_network_recheck(found, with_system) {
+        spawn_network_recheck(found, with_system, view, cx, system_open_still_safe);
+        return;
+    }
+    let safe = found.system_open && (found.dir || with_system) && system_open_still_safe(found);
+    apply_open_path(found, with_system, safe, view, cx);
 }
 
 /// Tern's menu for a path: open it (here for a file; a folder opens in the
@@ -403,11 +530,14 @@ pub(super) fn menu_for(
         ),
     };
     let menu = if !found.dir && found.system_open {
-        let path = found.path.clone();
+        // Through `open_path`, so the menu's system open gets the same
+        // click-time recheck as a ⌘/Ctrl-click, instead of trusting the
+        // `Found` the menu was rendered from.
+        let (found, view) = (found.clone(), view.clone());
         menu.item(
             PopupMenuItem::new(language::text(cx, "session.paths.open_default"))
                 .icon(Icon::new(IconName::ArrowUpRight))
-                .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                .on_click(move |_, _, cx| open_path(&found, true, &view, cx)),
         )
     } else {
         menu
@@ -565,5 +695,236 @@ mod tests {
             assert!(!opens("link.md"));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The routing after a recheck: a place that still passes goes to
+    /// the system; one that no longer passes falls back to the viewer
+    /// (file) or reveal (folder), never to the system opener.
+    #[test]
+    fn system_open_routes_fall_back_when_the_recheck_fails() {
+        use std::path::PathBuf;
+
+        use super::{Found, OpenRoute, route_after_recheck};
+
+        let file = Found {
+            path: PathBuf::from("notes.md"),
+            line: None,
+            dir: false,
+            system_open: true,
+        };
+        assert_eq!(route_after_recheck(&file, true, true), OpenRoute::System);
+        assert_eq!(route_after_recheck(&file, true, false), OpenRoute::Viewer);
+        assert_eq!(route_after_recheck(&file, false, true), OpenRoute::Viewer);
+        let folder = Found {
+            dir: true,
+            ..file.clone()
+        };
+        assert_eq!(route_after_recheck(&folder, false, true), OpenRoute::System);
+        assert_eq!(
+            route_after_recheck(&folder, false, false),
+            OpenRoute::Reveal
+        );
+        let runnable = Found {
+            system_open: false,
+            ..file.clone()
+        };
+        assert_eq!(
+            route_after_recheck(&runnable, true, true),
+            OpenRoute::Viewer
+        );
+        let bundled = Found {
+            system_open: false,
+            ..folder
+        };
+        assert_eq!(route_after_recheck(&bundled, true, true), OpenRoute::Reveal);
+    }
+
+    /// Only a system open of a network place needs its revalidation
+    /// off the UI thread: a share that stalls after the probe would
+    /// otherwise block the click handler in `metadata`/`canonicalize`.
+    #[cfg(windows)]
+    #[test]
+    fn only_system_network_opens_need_background_revalidation() {
+        use std::path::PathBuf;
+
+        use super::{Found, needs_network_recheck};
+
+        let network_file = Found {
+            path: PathBuf::from(r"\\server\share\notes.md"),
+            line: None,
+            dir: false,
+            system_open: true,
+        };
+        assert!(needs_network_recheck(&network_file, true));
+        assert!(!needs_network_recheck(&network_file, false));
+        let network_folder = Found {
+            dir: true,
+            ..network_file.clone()
+        };
+        assert!(needs_network_recheck(&network_folder, false));
+        assert!(!needs_network_recheck(
+            &Found {
+                path: PathBuf::from(r"C:\docs\notes.md"),
+                ..network_file.clone()
+            },
+            true
+        ));
+        assert!(!needs_network_recheck(
+            &Found {
+                system_open: false,
+                ..network_file
+            },
+            true
+        ));
+    }
+
+    /// A place vetted by the probe can stop being safe before the click
+    /// lands on it (the probe's answer stands for up to `RECHECK`, and a
+    /// writer in the folder can swap the file meanwhile): the click-time
+    /// recheck refuses what the probe would refuse now.
+    #[test]
+    fn system_open_recheck_catches_a_place_swapped_after_the_probe() {
+        let dir = std::env::temp_dir().join(format!("system-recheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "").unwrap();
+        let span = gentle_core::markdown::paths::SpanPath {
+            path: dir.join("notes.md"),
+            line: None,
+        };
+        let found = super::probe_path(span).expect("exists");
+        assert!(found.system_open);
+        assert!(super::system_open_still_safe(&found));
+        // Swapped for a folder after the probe: no longer the vetted file.
+        std::fs::remove_file(&found.path).unwrap();
+        std::fs::create_dir(&found.path).unwrap();
+        assert!(!super::system_open_still_safe(&found));
+        // Gone entirely: nothing safe to hand over.
+        std::fs::remove_dir(&found.path).unwrap();
+        assert!(!super::system_open_still_safe(&found));
+        // Restored: safe again.
+        std::fs::write(&found.path, "").unwrap();
+        assert!(super::system_open_still_safe(&found));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Gaining an execute bit after the probe also fails the recheck.
+            std::fs::set_permissions(&found.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!super::system_open_still_safe(&found));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stalled share cannot stall the click: the network recheck runs
+    /// behind the background executor, so dispatch returns while the
+    /// prober is still blocked, and the open/fallback is applied only
+    /// after the prober answers. The prober is channel-gated: it signals
+    /// entry and waits for a releaser thread, which first records that
+    /// dispatch had already returned and that nothing had been applied
+    /// yet, then releases it. The bounded timeouts are failure guards
+    /// only, never ordering. A prober answering `false` falls back to
+    /// the viewer (an `OpenFile` on the real view); one answering `true`
+    /// goes to the system opener.
+    #[gpui::test]
+    fn a_stalled_network_recheck_neither_blocks_dispatch_nor_applies_early(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        use super::super::SessionView;
+        use super::{Found, spawn_network_recheck};
+
+        const GUARD: Duration = Duration::from_secs(10);
+        let network = PathBuf::from(r"\\server\share\notes.md");
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SessionView::new(std::env::temp_dir(), None, window, cx, false)
+        });
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let seen = shown.clone();
+        let applied = Arc::new(AtomicUsize::new(0));
+        let applied_seen = applied.clone();
+        let _subscription = cx.cx.update(|cx| {
+            cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+                if let super::SessionEvent::OpenFile { path, .. } = event {
+                    seen.borrow_mut().push(path.clone());
+                    applied_seen.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        let dispatch_returned = Arc::new(AtomicBool::new(false));
+        let run_phase = |verdict: bool| -> (bool, bool, usize) {
+            dispatch_returned.store(false, Ordering::SeqCst);
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (dr, ap) = (dispatch_returned.clone(), applied.clone());
+            let releaser = std::thread::spawn(move || {
+                let entered = entered_rx.recv_timeout(GUARD).is_ok();
+                let seen = (
+                    entered,
+                    dr.load(Ordering::SeqCst),
+                    ap.load(Ordering::SeqCst),
+                );
+                let _ = release_tx.send(());
+                seen
+            });
+            let found = Found {
+                path: network.clone(),
+                line: None,
+                dir: false,
+                system_open: true,
+            };
+            let weak = view.downgrade();
+            cx.cx.update(|cx| {
+                spawn_network_recheck(&found, true, &weak, cx, move |_: &Found| {
+                    let _ = entered_tx.send(());
+                    match release_rx.recv_timeout(GUARD) {
+                        Ok(()) => verdict,
+                        Err(_) => false,
+                    }
+                });
+            });
+            dispatch_returned.store(true, Ordering::SeqCst);
+            cx.run_until_parked();
+            releaser.join().expect("releaser thread")
+        };
+
+        let (entered, returned, applied_at_entry) = run_phase(false);
+        assert!(entered, "the recheck prober ran");
+        assert!(
+            returned,
+            "dispatch returned while the revalidation was still blocked"
+        );
+        assert_eq!(applied_at_entry, 0, "nothing applied before the answer");
+        assert_eq!(
+            shown.borrow().len(),
+            1,
+            "after release, a refused recheck falls back to the viewer"
+        );
+        assert_eq!(shown.borrow()[0], network);
+        assert_eq!(cx.opened_path(), None);
+
+        let (entered, returned, applied_at_entry) = run_phase(true);
+        assert!(entered, "the recheck prober ran");
+        assert!(
+            returned,
+            "dispatch returned while the revalidation was still blocked"
+        );
+        assert_eq!(
+            applied_at_entry, 1,
+            "the second dispatch applied nothing before its answer"
+        );
+        assert_eq!(
+            cx.opened_path(),
+            Some(network.clone()),
+            "after release, a passing recheck opens with the system"
+        );
+        assert_eq!(shown.borrow().len(), 1, "no second viewer open");
     }
 }
