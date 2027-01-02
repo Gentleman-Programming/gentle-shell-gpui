@@ -407,6 +407,25 @@ fn needs_utf8_locale(
         .all(|value| value.is_none_or(std::ffi::OsStr::is_empty))
 }
 
+/// What every terminal of this app has in its environment, its `record` too:
+/// the title bar's meter tells by it what a command leaves running.
+fn base_env(record: Option<PathBuf>) -> HashMap<String, String> {
+    let mut env = HashMap::from([
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
+        // What is typed here is the user's, even if an agent started this app.
+        (
+            crate::platform::instance::AGENT_ENV.to_string(),
+            String::new(),
+        ),
+    ]);
+    if let Some(record) = record.and_then(|record| record.into_os_string().into_string().ok()) {
+        env.insert(crate::platform::instance::STARTED_BY_ENV.into(), record);
+    }
+    env
+}
+
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
 /// idle, its process (Linux and macOS) and the PTY's master side, for the
 /// local login shell only: a backend's shell (`wsl.exe`, `ssh`) runs its
@@ -448,16 +467,7 @@ fn spawn_pty(
             (program, args, working_directory, true)
         }
     };
-    let mut env = HashMap::from([
-        ("TERM".to_string(), "xterm-256color".to_string()),
-        ("COLORTERM".to_string(), "truecolor".to_string()),
-        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
-        // What is typed here is the user's, even if an agent started this app.
-        (
-            crate::platform::instance::AGENT_ENV.to_string(),
-            String::new(),
-        ),
-    ]);
+    let mut env = base_env(crate::platform::instance::record_path());
     #[cfg(target_os = "macos")]
     if local
         && needs_utf8_locale(
@@ -6129,6 +6139,18 @@ mod tests {
             "{}",
             version[0]
         );
+    }
+
+    #[test]
+    fn a_terminal_says_which_app_opened_it() {
+        let said = |record| {
+            let env = super::base_env(record);
+            assert_eq!(env["TERM_PROGRAM"], "GentleShell");
+            env.get("GENTLE_SHELL_GPUI_STARTED_BY").cloned()
+        };
+        let record = "/data/instance.json";
+        assert_eq!(said(Some(record.into())).as_deref(), Some(record));
+        assert_eq!(said(None), None);
     }
 
     /// A pasted image whose file is `path`, with a 2 x 2 picture.

@@ -3,6 +3,7 @@
 use super::*;
 use crate::features::browser::popover_open;
 use crate::features::command_center::{NEW_MENU, PROFILE_MENU, TARGET_MENU};
+use crate::features::resource_meter;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -708,6 +709,10 @@ impl Render for Workspace {
                             .relative()
                             .child(
                                 h_flex()
+                                    .on_children_prepainted(move |parts, _, cx| {
+                                        let tabs = horizontal_tabs.then_some(view::TABS_MIN_WIDTH);
+                                        resource_meter::measure_left(&parts, tabs, cx);
+                                    })
                                     .id("title-bar-chip-strip")
                                     .gap_2()
                                     .flex_1()
@@ -772,6 +777,12 @@ impl Render for Workspace {
                                     .debug_selector(|| "title-bar-actions".into())
                                     .flex_none()
                                     .gap_1()
+                                    .relative()
+                                    .children(resource_meter::probe(
+                                        resource_meter::Part::Actions,
+                                        &cx.entity(),
+                                        cx,
+                                    ))
                                     // Without this, Windows answers clicks on these
                                     // buttons as title-bar drags (HTCAPTION).
                                     .occlude()
@@ -835,6 +846,7 @@ impl Render for Workspace {
                                             )
                                         },
                                     )
+                                    .children(resource_meter::title_meter(&cx.entity(), window, cx))
                                     .when(title_utilities || self.music.read(cx).is_open(), |d| {
                                         d.children(crate::features::music::title_button(
                                             &self.music,
@@ -941,6 +953,11 @@ impl Render for Workspace {
                                         )
                                     }),
                             )
+                            .children(resource_meter::probe(
+                                resource_meter::Part::Bar,
+                                &cx.entity(),
+                                cx,
+                            ))
                             .when(self.overlay.is_some(), |bar| {
                                 bar.child(title_bar_cover(window, cx))
                             }),
@@ -1353,8 +1370,13 @@ pub(super) mod tests {
     /// times the interface size, with more long-named tabs than the title
     /// bar has room for.
     fn title_bar(cx: &mut TestAppContext, width: f32, scale: f32) -> VisualTestContext {
+        drawn_workspace(cx, long_named_space(12), width, scale).1
+    }
+
+    /// A workspace of `tabs` tabs, all of them with a long name.
+    pub(in crate::features::workspace) fn long_named_space(tabs: usize) -> Space {
         let mut space = Space::new("A workspace with a long name".into(), std::env::temp_dir());
-        space.tabs = (1..=12)
+        space.tabs = (1..=tabs)
             .map(|id| Tab {
                 id,
                 pinned: false,
@@ -1374,7 +1396,7 @@ pub(super) mod tests {
                 }),
             })
             .collect();
-        drawn_workspace(cx, space, width, scale).1
+        space
     }
 
     fn draw(cx: &mut VisualTestContext) {

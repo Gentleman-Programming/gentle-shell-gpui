@@ -1280,6 +1280,9 @@ impl Workspace {
 pub(super) const TITLE_ITEM: f32 = 28.;
 /// Widest a horizontal tab grows (at 100%); longer titles end in …
 const TAB_MAX_WIDTH: f32 = 200.;
+/// The least the title bar's meter leaves the tabs (at 100%): the widest one
+/// whole, and the + after them with its gaps.
+pub(super) const TABS_MIN_WIDTH: f32 = TAB_MAX_WIDTH + TITLE_ITEM;
 
 /// A quiet square icon button for the title bar.
 pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {

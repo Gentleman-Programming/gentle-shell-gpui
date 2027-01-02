@@ -355,6 +355,13 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
     if let Some(dir) = own_server_dir() {
         env.push((SERVER_DIR.to_string(), dir.into_os_string()));
     }
+    // The sessions it starts for a phone have it too, with no app's launch.
+    if let Some(record) = crate::platform::instance::record_path() {
+        env.push((
+            crate::platform::instance::STARTED_BY_ENV.to_string(),
+            record.into_os_string(),
+        ));
+    }
     Ok((program, env))
 }
 

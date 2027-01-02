@@ -74,6 +74,7 @@ pub mod remote_host;
 pub mod remote_machines;
 pub mod remote_path;
 pub mod remote_tab_close;
+pub mod resource_meter;
 pub mod resources;
 pub mod rose;
 pub mod screen;

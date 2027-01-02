@@ -74,6 +74,8 @@ mod picked_session_tests;
 mod quit;
 pub(crate) mod remote_close;
 mod render;
+#[cfg(test)]
+mod resource_meter;
 mod responsive;
 mod right_sidebar;
 mod shell_watch;
