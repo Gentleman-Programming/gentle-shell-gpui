@@ -3763,6 +3763,25 @@ impl Server {
                 self.apply_web(enabled, port, proxy);
                 Ok(None)
             }
+            DeviceMessage::Enroll { make, revoke } => {
+                only_here("manage phone enrollment")?;
+                let enroll = crate::web::enroll(&self.paths.dir);
+                if let Some(device_id) = revoke {
+                    // Its push subscriptions die with it, for good, before
+                    // the record goes: a revocation that cannot drop them is
+                    // no revocation, and one that drops the record but not
+                    // them would leave a device refused that still hears of
+                    // its sessions.
+                    crate::web::drop_device_subscriptions(&self.paths.dir, &device_id)?;
+                    enroll.revoke(&device_id)?;
+                } else if make {
+                    enroll.make()?;
+                }
+                Ok(Some(wire::enroll_status(&wire::EnrollStatus {
+                    pending: enroll.pending(),
+                    devices: enroll.devices()?,
+                })))
+            }
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
@@ -8190,6 +8209,7 @@ mod tests {
                     endpoint: "https://push.invalid/send/1".into(),
                     p256dh: vec![4u8; 65],
                     auth: vec![7u8; 16],
+                    device_id: None,
                 })
                 .unwrap();
         };
@@ -8264,6 +8284,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         server.apply_web(None, None, Some(WebProxy::default()));
@@ -8294,6 +8315,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         let kept = std::fs::read_to_string(&file).unwrap();
@@ -8380,6 +8402,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         let kept = std::fs::read_to_string(&file).unwrap();

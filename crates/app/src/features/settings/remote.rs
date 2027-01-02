@@ -4,11 +4,12 @@
 //! other machines reach it by), its pairing code, the device asking to pair
 //! and its paired devices, and whether it is reachable from the tailnet,
 //! with its tailnet address as a QR, and while it is the host, Phone
-//! access with the `tailscale serve` command and Notifications (the Web Push
-//! phones and ntfy, each with a test). Each machine may be made the host,
-//! which keeps the machine list every computer shares. Listening, pairing,
-//! revoking, keeping machines connected and the host are
-//! `features::remote`'s.
+//! access with the `tailscale serve` command, the one-time codes its
+//! phones enroll with and the phones they enrolled, and Notifications (the
+//! Web Push phones and ntfy, each with a test). Each machine may be made
+//! the host, which keeps the machine list every computer shares.
+//! Listening, pairing, revoking, keeping machines connected and the host
+//! are `features::remote`'s.
 
 use gentle_core::remote_host::{RemoteHost, parse_listen, parse_port, parse_reach};
 use gentle_core::remote_machines::{HostOffer, NewMachine, THIS_MACHINE};
@@ -22,7 +23,9 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::proxy::WebProxy;
-use pi_rpc::remote::relay::{NotifyChannel, NtfySetting, WebStatus};
+use pi_rpc::remote::relay::{
+    EnrollCode, EnrollStatus, EnrolledDevice, NotifyChannel, NtfySetting, WebStatus,
+};
 
 use super::SettingsView;
 use super::layout::{control, field, section, section_described, setting, stacked, switch};
@@ -332,6 +335,35 @@ fn phone_outcome(
     )
 }
 
+/// A phone URL as a QR the phone scans, drawn like the other Phone
+/// access QRs; `selector` names the one, for tests and debugging.
+fn phone_url_qr(url: &str, selector: &'static str) -> Option<Stateful<Div>> {
+    qr::Qr::new(url).map(|code| {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_string())
+            .child(qr::view(std::rc::Rc::new(code), rems(184. / 16.)))
+    })
+}
+
+/// The public phone URL behind the owner's own proxy: the address the
+/// phone opens, its copy action, and — as tailscale serve mode shows its
+/// QR beside the link — the QR the phone scans beside the address.
+fn proxy_public_block(public: &str, cx: &App) -> Div {
+    h_flex()
+        .pt_2()
+        .gap_4()
+        .flex_wrap()
+        .children(phone_url_qr(public, "remote-phone-qr-proxy"))
+        .child(v_flex().flex_1().min_w_0().child(copyable(
+            "remote-web-public",
+            language::text(cx, "settings.remote.web.proxy.public"),
+            public.to_owned(),
+            language::text(cx, "settings.remote.web.proxy.copy"),
+            cx,
+        )))
+}
+
 fn phone_target(cx: &App) -> Option<String> {
     let state = remote::get(cx)?;
     if state.host() != Some(THIS_MACHINE) {
@@ -385,6 +417,181 @@ fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
             )
         }),
     }
+}
+
+/// The phone enrollment block, next to the proxy URL: the pending one-time
+/// code with its expiry and the action that makes one (another replaces
+/// it), and the enrolled phones with the action that revokes each. The
+/// server answers every `enroll` message with the full status, so the
+/// block shows what it last said, and a refusal of the last operation
+/// shows in it. `None` until the server has answered.
+fn enroll_block(status: Option<&EnrollStatus>, error: Option<&str>, cx: &App) -> Option<Div> {
+    let status = status?;
+    Some(stacked(
+        language::text(cx, "settings.remote.web.enroll.title"),
+        Some(language::text(cx, "settings.remote.web.enroll.hint").into()),
+        v_flex()
+            .gap_2()
+            .children(error.map(|why| error_notice(why.to_string())))
+            .child(enroll_code(status.pending.as_ref(), cx))
+            .child(enroll_devices(&status.devices, cx)),
+    ))
+}
+
+/// The pending one-time code: its digits in a well, how long is left of
+/// them, and the action that makes one — another when one is pending (it
+/// replaces it), the first when none is.
+fn enroll_code(pending: Option<&EnrollCode>, cx: &App) -> Div {
+    let make = Button::new("remote-enroll-make")
+        .debug_selector(|| "remote-enroll-make".into())
+        .primary()
+        .small()
+        .icon(Icon::new(IconName::KeyRound))
+        .label(language::text(
+            cx,
+            if pending.is_some() {
+                "settings.remote.web.enroll.make_another"
+            } else {
+                "settings.remote.web.enroll.make"
+            },
+        ))
+        .on_click(move |_, _, cx| remote::enroll_make(cx));
+    let Some(pending) = pending else {
+        return v_flex()
+            .gap_2()
+            .child(status_line(
+                IconName::KeyRound,
+                ui::muted(),
+                language::text(cx, "settings.remote.web.enroll.none"),
+            ))
+            .child(h_flex().child(make));
+    };
+    let code = pending.code.clone();
+    let selector = format!("remote-enroll-code:{code}");
+    v_flex()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.enroll.code_label")),
+        )
+        .child(
+            div()
+                .debug_selector(move || selector.clone())
+                .p_2()
+                .rounded_md()
+                .bg(ui::well())
+                .font_family(ui::mono())
+                .text_size(ui::code_rems(20.))
+                .text_color(ui::fg())
+                .child(code),
+        )
+        .child(status_line(
+            IconName::Info,
+            ui::muted(),
+            enroll_expiry(pending.expires_at, cx),
+        ))
+        .child(h_flex().child(make))
+}
+
+/// The pending code's expiry, told from now: how long is left of it, or
+/// that it has expired (the server drops it at its next answer).
+fn enroll_expiry(expires_at: u64, cx: &App) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let remaining = expires_at.saturating_sub(now);
+    if remaining == 0 {
+        return language::text(cx, "settings.remote.web.enroll.expired");
+    }
+    let secs = remaining / 1000;
+    if secs < 60 {
+        language::text(cx, "settings.remote.web.enroll.expires_soon")
+    } else {
+        language::text(cx, "settings.remote.web.enroll.expires_in").replace(
+            "{when}",
+            &format!(
+                "{}{}",
+                secs / 60,
+                language::text(cx, "date.relative.minutes")
+            ),
+        )
+    }
+}
+
+/// The enrolled phones: each one's name (or its id, when it gave none),
+/// when it enrolled, and the action that revokes it — its record and its
+/// push subscriptions go, and its id is refused until it enrolls again.
+fn enroll_devices(devices: &[EnrolledDevice], cx: &App) -> Div {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let rows = devices.iter().enumerate().map(|(ix, device)| {
+        let device_id = device.device_id.clone();
+        let title = device
+            .name
+            .clone()
+            .unwrap_or_else(|| device.device_id.clone());
+        let name_selector = format!("remote-enroll-device:{title}");
+        let when =
+            gentle_core::sessions::relative_time(now_ms, device.enrolled_at as i64, &|key| {
+                language::text(cx, key)
+            });
+        let enrolled =
+            language::text(cx, "settings.remote.web.enroll.enrolled").replace("{when}", &when);
+        let enrolled_selector = format!("remote-enroll-enrolled:{enrolled}");
+        h_flex()
+            .py_1()
+            .gap_2()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .debug_selector(move || name_selector.clone())
+                            .truncate()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || enrolled_selector.clone())
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::faint())
+                            .child(enrolled),
+                    ),
+            )
+            .child(
+                Button::new(("remote-enroll-revoke", ix))
+                    .debug_selector(move || format!("remote-enroll-revoke-{ix}"))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Unlink))
+                    .label(language::text(cx, "settings.remote.web.enroll.revoke"))
+                    .tooltip(language::text(cx, "settings.remote.web.enroll.revoke_tip"))
+                    .on_click(move |_, _, cx| remote::enroll_revoke(&device_id, cx)),
+            )
+    });
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.remote.web.enroll.devices")),
+        )
+        .when(devices.is_empty(), |block| {
+            block.child(status_line(
+                IconName::Smartphone,
+                ui::muted(),
+                language::text(cx, "settings.remote.web.enroll.devices_none"),
+            ))
+        })
+        .children(rows)
 }
 
 pub(super) struct RemoteUi {
@@ -601,6 +808,10 @@ impl RemoteUi {
         );
         // How many phones subscribed changes on the phone: asked afresh.
         remote::ask_notify(cx);
+        // The pending code and the enrolled phones change too — a code
+        // may have expired or a phone enrolled while the page was closed:
+        // asked afresh.
+        remote::ask_enroll(cx);
         Self {
             inputs,
             refused: [None; Field::ALL.len()],
@@ -1122,6 +1333,8 @@ impl SettingsView {
             );
         }
         let web = state.web().cloned();
+        let enroll = state.enroll().cloned();
+        let enroll_error = state.enroll_error().map(str::to_owned);
         let on = web.as_ref().map(|web| web.on);
         let status = web.as_ref().and_then(|web| web_status(web, cx));
         let switch = cx.listener(|this, index: &usize, _, cx| {
@@ -1170,13 +1383,10 @@ impl SettingsView {
                 cx,
             ));
             if let Some(public) = remote::web_public_url(&serving) {
-                rows = rows.child(copyable(
-                    "remote-web-public",
-                    language::text(cx, "settings.remote.web.proxy.public"),
-                    public,
-                    language::text(cx, "settings.remote.web.proxy.copy"),
-                    cx,
-                ));
+                rows = rows.child(proxy_public_block(&public, cx));
+            }
+            if let Some(block) = enroll_block(enroll.as_ref(), enroll_error.as_deref(), cx) {
+                rows = rows.child(block);
             }
             return Some(rows);
         }
@@ -2300,6 +2510,7 @@ fn copyable(
                 .child(
                     div()
                         .id(id)
+                        .debug_selector(move || id.to_string())
                         .p_2()
                         .rounded_md()
                         .bg(ui::well())
@@ -2375,6 +2586,8 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
     notice_contents(icon, color, text.into(), color).pt_2()
 }
 
+#[cfg(test)]
+mod enroll_tests;
 #[cfg(test)]
 mod notice_alignment_tests;
 #[cfg(test)]

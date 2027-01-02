@@ -10,8 +10,9 @@ use serde_json::json;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use super::{
-    KEY, decide, get, heard_from_this_machine, listening, load, set, test_notify,
-    this_machine_lost, web_forward_url, web_proxy_from_text, web_public_url, web_serve_target,
+    KEY, decide, enroll_make, enroll_revoke, get, heard_from_this_machine, listening, load, set,
+    test_notify, this_machine_lost, web_forward_url, web_proxy_from_text, web_public_url,
+    web_serve_target,
 };
 use crate::shared::themes;
 
@@ -318,6 +319,101 @@ fn the_notification_channels_and_the_last_test_show_as_the_server_says(cx: &mut 
     cx.update(|cx| {
         let remote = get(cx).unwrap();
         assert!(remote.notify().is_none() && remote.notify_test().is_none());
+    });
+}
+
+/// Phone enrollment stands as this machine's server says it: the pending
+/// code and the enrolled phones, the refusal of an operation it could not
+/// send, and where a bare error of its host lands while an `enroll`
+/// operation waits for its answer.
+#[gpui_kit::test]
+fn phone_enrollment_stands_as_this_machines_server_says(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("enroll");
+    scratch.start(cx);
+    cx.update(|cx| assert!(get(cx).unwrap().enroll().is_none()));
+    let status = wire::EnrollStatus {
+        pending: Some(wire::EnrollCode {
+            code: "483920".into(),
+            expires_at: 1_770_000_000_000,
+        }),
+        devices: vec![wire::EnrolledDevice {
+            device_id: "d1".into(),
+            name: Some("Pixel".into()),
+            enrolled_at: 1_769_000_000_000,
+        }],
+    };
+    assert!(hear(wire::enroll_status(&status), cx));
+    cx.update(|cx| assert_eq!(get(cx).unwrap().enroll(), Some(&status)));
+
+    // No server to send it: making a code and revoking a phone say so at
+    // once.
+    cx.update(enroll_make);
+    cx.update(|cx| {
+        assert!(
+            get(cx)
+                .unwrap()
+                .enroll_error()
+                .is_some_and(|why| why.contains("gentle-shell-server"))
+        );
+    });
+    cx.update(|cx| enroll_revoke("d1", cx));
+    cx.update(|cx| {
+        assert!(
+            get(cx)
+                .unwrap()
+                .enroll_error()
+                .is_some_and(|why| why.contains("gentle-shell-server"))
+        );
+    });
+
+    // A bare error of its host (no session, no id) while an enroll
+    // operation waits for its answer is that operation's refusal — the
+    // wire carries no id to tell them apart.
+    cx.update(|cx| cx.global_mut::<super::Remote>().enroll_inflight = true);
+    assert!(hear(
+        json!({"type": "error", "message": "no device is enrolled with that id"}),
+        cx
+    ));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(
+            remote.enroll_error(),
+            Some("no device is enrolled with that id")
+        );
+        assert_eq!(remote.devices_error(), None);
+    });
+    // With none waiting, the same error belongs to the paired devices.
+    assert!(hear(
+        json!({"type": "error", "message": "could not revoke"}),
+        cx
+    ));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.devices_error(), Some("could not revoke"));
+        // The enroll refusal stays until a later enroll answer clears it.
+        assert_eq!(
+            remote.enroll_error(),
+            Some("no device is enrolled with that id")
+        );
+    });
+
+    // A later answer replaces the status and clears the refusal.
+    let quiet = wire::EnrollStatus {
+        pending: None,
+        devices: vec![],
+    };
+    assert!(hear(wire::enroll_status(&quiet), cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.enroll(), Some(&quiet));
+        assert_eq!(remote.enroll_error(), None);
+    });
+
+    // The server gone, nothing of it is shown.
+    cx.update(this_machine_lost);
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert!(remote.enroll().is_none() && remote.enroll_error().is_none());
     });
 }
 

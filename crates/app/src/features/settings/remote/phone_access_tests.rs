@@ -1,4 +1,4 @@
-use super::{PhoneChecks, phone_check_step, phone_outcome};
+use super::{PhoneChecks, phone_check_step, phone_outcome, proxy_public_block};
 use gpui_kit::component::button::Button;
 use gpui_kit::{
     ClipboardItem, Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
@@ -114,6 +114,10 @@ fn phone_access_success_renders_qr_and_copies_the_verified_url(cx: &mut TestAppC
     cx.run_until_parked();
     let check = cx.debug_bounds("remote-phone-check-action").unwrap();
     let qr = cx.debug_bounds("remote-phone-qr").unwrap();
+    assert!(
+        cx.debug_bounds("remote-phone-qr-proxy").is_none(),
+        "the tailscale serve QR must keep its own selector, not the proxy's"
+    );
     let link = cx.debug_bounds("remote-copy-phone-link").unwrap();
     assert!(qr.origin.y >= check.origin.y + check.size.height);
     assert!(link.origin.y >= check.origin.y + check.size.height);
@@ -218,6 +222,68 @@ fn remote_error_notice_keeps_full_detail_and_wraps(cx: &mut TestAppContext) {
         "long detail should wrap"
     );
     assert!(narrow.origin.x + narrow.size.width <= px(320.));
+}
+
+/// The public phone URL the phone opens behind the owner's own proxy, as
+/// the Phone access row renders it.
+const PUBLIC: &str = "https://phone.example.com/fixture-prefix/";
+
+/// The public URL block as it renders: the copyable address and, beside
+/// it, the QR the phone scans.
+struct ProxyUrlCard(String);
+
+impl Render for ProxyUrlCard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        proxy_public_block(&self.0, cx)
+    }
+}
+
+fn open_proxy_url<'a>(cx: &'a mut TestAppContext, public: &str) -> &'a mut VisualTestContext {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::shared::language::use_for_test("en", cx);
+    });
+    let (_, cx) = cx.add_window_view(|_, _| ProxyUrlCard(public.to_owned()));
+    cx
+}
+
+/// The proxy's public URL shows the QR the phone scans beside it, as
+/// tailscale serve mode shows its QR beside the link.
+#[gpui::test]
+fn the_proxy_public_url_shows_its_qr_beside_it(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let cx = open_proxy_url(cx, PUBLIC);
+    cx.simulate_resize(size(px(960.), px(900.)));
+    cx.run_until_parked();
+    let qr = cx
+        .debug_bounds("remote-phone-qr-proxy")
+        .expect("the public URL must show a QR");
+    assert!(
+        qr.size.width > px(0.) && qr.size.height > px(0.),
+        "the QR must be drawn"
+    );
+    let well = cx
+        .debug_bounds("remote-web-public")
+        .expect("the public address must stay copyable");
+    assert!(
+        qr.origin.y < well.origin.y + well.size.height
+            && well.origin.y < qr.origin.y + qr.size.height,
+        "the QR must sit on the address' row"
+    );
+    assert!(
+        qr.origin.x + qr.size.width <= well.origin.x,
+        "the QR must sit beside the address, as tailscale serve mode does"
+    );
+}
+
+/// An address too long for a QR symbol shows the address alone — never a
+/// promise the phone can't scan.
+#[gpui::test]
+fn an_address_too_long_for_a_qr_shows_no_qr(cx: &mut TestAppContext) {
+    let long = format!("https://{}", "a".repeat(4_000));
+    let cx = open_proxy_url(cx, &long);
+    assert!(cx.debug_bounds("remote-phone-qr-proxy").is_none());
+    assert!(cx.debug_bounds("remote-web-public").is_some());
 }
 
 #[gpui::test]

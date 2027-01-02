@@ -1273,6 +1273,7 @@ mod tests {
                     endpoint: "https://push.invalid/send/1".into(),
                     p256dh: vec![4u8; 65],
                     auth: vec![7u8; 16],
+                    device_id: None,
                 })
                 .unwrap();
         };
@@ -1335,6 +1336,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         let kept = std::fs::read_to_string(&push).unwrap();
@@ -1401,6 +1403,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
         };
         let given = |owner: &str| {
@@ -1456,6 +1459,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         save_web_options(&paths, &given, || Ok(())).unwrap();

@@ -50,6 +50,11 @@ pub struct Subscription {
     pub p256dh: Vec<u8>,
     /// Its 16-byte authentication secret.
     pub auth: Vec<u8>,
+    /// The enrolled device it belongs to, when the phone named one while
+    /// subscribing; revoking that device drops it
+    /// ([`Store::remove_device`]). None: it belongs to no device in
+    /// particular, and a revocation leaves it.
+    pub device_id: Option<String>,
 }
 
 impl Subscription {
@@ -76,6 +81,7 @@ impl Subscription {
             endpoint: endpoint.to_string(),
             p256dh,
             auth,
+            device_id: None,
         })
     }
 
@@ -258,7 +264,14 @@ impl Store {
                 };
                 whose == identity
             })
-            .filter_map(|value| Subscription::parse(value).ok())
+            .filter_map(|value| {
+                let mut subscription = Subscription::parse(value).ok()?;
+                subscription.device_id = value
+                    .get("deviceId")
+                    .and_then(|device| device.as_str())
+                    .map(str::to_string);
+                Some(subscription)
+            })
             .collect();
         Self {
             file,
@@ -313,6 +326,24 @@ impl Store {
         self.save(&kept)
     }
 
+    /// Drop every subscription of the enrolled device `device_id`: what a
+    /// revocation takes with the device's record. A save that cannot land
+    /// changes nothing, as [`Self::clear`] says.
+    pub fn remove_device(&self, device_id: &str) -> Result<()> {
+        let mut kept = self.kept.lock().unwrap();
+        let before = kept.list.clone();
+        kept.list
+            .retain(|s| s.device_id.as_deref() != Some(device_id));
+        if kept.list.len() == before.len() {
+            return Ok(());
+        }
+        if let Err(error) = self.save(&kept) {
+            kept.list = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Be `identity`'s from now on: what another one subscribed goes, and a
     /// request let in as another subscribes nothing more. One that can't be
     /// dropped from the file still says there whose it is, so it is never
@@ -351,6 +382,9 @@ impl Store {
             let mut value = subscription.to_value();
             if kept.identity != Some(Identity::default()) {
                 value["identity"] = json!(kept.identity.as_ref().map(Identity::to_json));
+            }
+            if let Some(device) = &subscription.device_id {
+                value["deviceId"] = json!(device);
             }
             value
         };
@@ -673,6 +707,7 @@ mod tests {
             endpoint: format!("https://push.invalid/send/{n}"),
             p256dh: vec![4u8; 65],
             auth: vec![7u8; 16],
+            device_id: None,
         };
         store.add(phone(1)).unwrap();
         store.add(phone(2)).unwrap();
@@ -702,6 +737,7 @@ mod tests {
             endpoint: format!("https://push.invalid/send/{n}"),
             p256dh: vec![4u8; 65],
             auth: vec![7u8; 16],
+            device_id: None,
         };
         let old = Identity::default();
         let new = Identity::from_json(&json!({"header": "x-auth-email", "owner": "b@x"})).unwrap();
@@ -730,6 +766,7 @@ mod tests {
                 endpoint: "https://push.invalid/send/1".into(),
                 p256dh: vec![4u8; 65],
                 auth: vec![7u8; 16],
+                device_id: None,
             })
             .unwrap();
         // A directory stands where the subscriptions are saved: the
@@ -752,6 +789,37 @@ mod tests {
         assert!(store.list().is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revoked_device_loses_only_its_subscriptions() {
+        let dir = std::env::temp_dir().join(format!("gss-push-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::load(&dir);
+        let phone = |n: u8, device: Option<&str>| Subscription {
+            endpoint: format!("https://push.invalid/send/{n}"),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+            device_id: device.map(str::to_string),
+        };
+        store.add(phone(1, Some("d1"))).unwrap();
+        store.add(phone(2, None)).unwrap();
+        store.add(phone(3, Some("d2"))).unwrap();
+        // Revoking d1 drops its subscription, and only those named for it.
+        store.remove_device("d1").unwrap();
+        assert_eq!(store.list(), [phone(2, None), phone(3, Some("d2"))]);
+        // The file keeps which device each is of, and a reloaded store
+        // reads them.
+        assert_eq!(
+            Store::of(&dir, crate::web::saved_identity(&dir)).list(),
+            [phone(2, None), phone(3, Some("d2"))]
+        );
+        // Revoking one with none left changes nothing, and says nothing of
+        // an error.
+        store.remove_device("d1").unwrap();
+        assert_eq!(store.list(), [phone(2, None), phone(3, Some("d2"))]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -780,6 +848,7 @@ mod tests {
                 "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
             ),
             auth: d("BTBZMqHH6r4Tts7J_aSIgg"),
+            device_id: None,
         };
         let salt: [u8; 16] = d("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
         let shared = d("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs");

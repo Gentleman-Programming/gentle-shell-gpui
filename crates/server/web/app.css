@@ -587,6 +587,11 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .unsupported b { font-weight: 600 }
 .unsupported p { color: var(--muted); font-size: var(--tab-size) }
 
+/* The enrolled state of the ask-for-code sheet: a tick and the words. */
+.enrolled { display: grid; justify-items: center; gap: var(--gap); padding: var(--gutter) var(--inset) var(--inset); text-align: center }
+.enrolled svg { width: 2rem; height: 2rem; color: var(--success) }
+.enrolled p { margin: 0; font-weight: 600 }
+
 /* Conversation, in Gentle Shell's transcript style */
 .convhead { flex: none; display: flex; align-items: center; gap: var(--gutter); min-height: 52px; padding: 0 var(--gap) 0 var(--gutter) }
 .convhead .tw { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--gap) }
