@@ -654,7 +654,10 @@ type Bound = (Tailscale, tailnet::Policy, Vec<TcpListener>, Option<String>);
 /// there (`tailscale://<name>:<port>`).
 fn listen_on_tailnet(port: u16, allow_identified: bool) -> Result<Bound> {
     let tailscale = Tailscale::find()?;
-    let status = tailscale.status()?;
+    // The policy below is keyed on the numeric owner id, so startup
+    // never waits on the `whois` login lookup (the phone-access path
+    // resolves the login itself, within its shared budget).
+    let status = tailscale.status_with_login_lookup(false)?;
     let policy = tailnet::Policy::new(&status, allow_identified)?;
     let mut listeners = Vec::new();
     for ip in &status.addresses {
@@ -1009,6 +1012,15 @@ impl Session {
         }
     }
 
+    /// The id of the first yes/no question this session waits on, if
+    /// any: the question [`Self::current`]'s `Waiting` is waiting on.
+    fn confirm_question(&self) -> Option<String> {
+        self.questions
+            .first()
+            .filter(|(question, _)| matches!(question.method, UiMethod::Confirm { .. }))
+            .map(|(question, _)| question.id.clone())
+    }
+
     /// Whether a turn or work it left in the background is under way, or
     /// waits for an answer: what it last said of its work still holds.
     fn at_work(&self) -> bool {
@@ -1032,6 +1044,9 @@ impl Session {
             .and_then(|(q, at)| wire::Question::of(q, *at))
         {
             extras.insert("question".into(), question.to_json());
+        }
+        if let Some(question) = self.confirm_question() {
+            extras.insert("confirmQuestion".into(), json!(question));
         }
         if let Some(model) = self.change.as_ref().and_then(Change::listed) {
             extras.insert("nextModel".into(), json!(model));
@@ -1816,6 +1831,10 @@ impl State {
     }
 
     fn sessions(&self) -> Value {
+        // The list and each entry's extras (its confirm question among
+        // them) are read from `self.sessions` under the caller's state
+        // lock: the id named is the question the listed session waits
+        // on at list-build time, never a later replacement.
         let list: Vec<SessionInfo> = self
             .sessions
             .iter()
@@ -7648,6 +7667,191 @@ mod tests {
         assert!(!session.work.skip_probe());
     }
 
+    #[test]
+    fn a_listed_waiting_session_carries_its_confirm_question_and_no_other_does() {
+        // The list a host sends must name, on the waiting session's own
+        // entry, the confirm question it waits on — read from the same
+        // state the list was built from — so a reader can bind an action
+        // to that question. A session waiting on any other kind of
+        // question, or on none, carries no such field (fail closed).
+        fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
+            Session {
+                id: id.into(),
+                title: id.into(),
+                cwd: PathBuf::new(),
+                process: None,
+                generation: 0,
+                wake: Arc::default(),
+                launch: None,
+                agent: None,
+                change: None,
+                permissions: Permissions::default(),
+                profile: None,
+                notice: None,
+                chosen: Vec::new(),
+                commands: HashMap::new(),
+                waking: None,
+                left: false,
+                unasked: false,
+                bot_id: None,
+                questions: questions
+                    .into_iter()
+                    .map(|question| (question, 0))
+                    .collect(),
+                told: Told::default(),
+                extras: Map::new(),
+                running: false,
+                background: Default::default(),
+                ended: None,
+                closing: false,
+                closed: None,
+                activity: Activity::Waiting,
+                since: 0,
+                awake_since: Instant::now(),
+                last_activity: None,
+                asleep_since: None,
+                last_followed: Instant::now(),
+                work: Work::default(),
+                session_file: None,
+                restored: false,
+                interrupted: false,
+                named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
+                cancels: Default::default(),
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
+            }
+        }
+        let confirm = UiRequest {
+            id: "q1".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Confirm {
+                title: String::new(),
+                message: String::new(),
+            },
+        };
+        let input = UiRequest {
+            id: "q2".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Input {
+                title: String::new(),
+                placeholder: None,
+            },
+        };
+        let mut state = State::default();
+        state
+            .sessions
+            .push(listed("waiting-confirm", vec![confirm]));
+        state.sessions.push(listed("waiting-input", vec![input]));
+        state.sessions.push(listed("waiting-none", vec![]));
+        let sent = state.sessions();
+        assert_eq!(sent["sessions"][0]["state"], json!("waiting"));
+        assert_eq!(sent["sessions"][0]["confirmQuestion"], json!("q1"));
+        assert_eq!(sent["sessions"][1].get("confirmQuestion"), None);
+        assert_eq!(sent["sessions"][2].get("confirmQuestion"), None);
+    }
+
+    #[test]
+    fn a_confirm_behind_an_input_does_not_bind_or_reannounce() {
+        // Review R3-001: only the FIRST pending question is the one the
+        // session waits on. A Confirm queued behind an active Input is
+        // neither advertised as `confirmQuestion` nor a change to
+        // announce; answering it while the Input stays active changes
+        // nothing either.
+        fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
+            Session {
+                id: id.into(),
+                title: id.into(),
+                cwd: PathBuf::new(),
+                process: None,
+                generation: 0,
+                wake: Arc::default(),
+                launch: None,
+                agent: None,
+                change: None,
+                permissions: Permissions::default(),
+                profile: None,
+                notice: None,
+                chosen: Vec::new(),
+                commands: HashMap::new(),
+                waking: None,
+                left: false,
+                unasked: false,
+                bot_id: None,
+                questions: questions
+                    .into_iter()
+                    .map(|question| (question, 0))
+                    .collect(),
+                told: Told::default(),
+                extras: Map::new(),
+                running: false,
+                background: Default::default(),
+                ended: None,
+                closing: false,
+                closed: None,
+                activity: Activity::Waiting,
+                since: 0,
+                awake_since: Instant::now(),
+                last_activity: None,
+                asleep_since: None,
+                last_followed: Instant::now(),
+                work: Work::default(),
+                session_file: None,
+                restored: false,
+                interrupted: false,
+                named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
+                cancels: Default::default(),
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
+            }
+        }
+        let input = UiRequest {
+            id: "in1".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Input {
+                title: String::new(),
+                placeholder: None,
+            },
+        };
+        let confirm = UiRequest {
+            id: "q1".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::Confirm {
+                title: String::new(),
+                message: String::new(),
+            },
+        };
+        let mut state = State::default();
+        state.sessions.push(listed("s1", vec![input]));
+        state.sessions[0].extras = state.sessions[0].extras();
+        assert!(!state.refresh("s1"), "nothing changed since the last list");
+        state.sessions[0].questions.push((confirm, 0));
+        assert!(
+            !state.refresh("s1"),
+            "a Confirm behind the active Input is not the question waited on"
+        );
+        assert_eq!(
+            state.sessions()["sessions"][0].get("confirmQuestion"),
+            None,
+            "the queued Confirm is not bound while the Input is active"
+        );
+        state.sessions[0]
+            .questions
+            .retain(|(question, _)| question.id != "q1");
+        assert!(
+            !state.refresh("s1"),
+            "answering the queued Confirm while the Input stays active changes nothing"
+        );
+        assert_eq!(
+            state.sessions()["sessions"][0].get("confirmQuestion"),
+            None,
+            "no Confirm is waited on any more"
+        );
+    }
+
     /// A client admitted to `server` as `via`: its connection, the `hello`
     /// it got and the task serving it.
     #[cfg(unix)]
@@ -8780,5 +8984,120 @@ mod tests {
         ] {
             assert!(Options::parse(&args(wrong)).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn verifier_probe_host_sessions_confirm_binding_edges() {
+        // Pins the host-side binding edges (authored equivalent probe,
+        // parent option B; verifier scratch unavailable):
+        // - a mixed input+confirm waiting session binds only when the
+        //   FIRST pending question is a Confirm: an Input first carries
+        //   its own `question` and no `confirmQuestion`, so a queued
+        //   Confirm behind it is never advertised as actionable;
+        // - an input-only waiting session emits no confirmQuestion;
+        // - an empty Confirm id is emitted verbatim as "" (current
+        //   behavior, pinned honestly, not endorsed as valid).
+        fn listed(id: &str, questions: Vec<UiRequest>) -> Session {
+            Session {
+                id: id.into(),
+                title: id.into(),
+                cwd: PathBuf::new(),
+                process: None,
+                generation: 0,
+                wake: Arc::default(),
+                launch: None,
+                agent: None,
+                change: None,
+                permissions: Permissions::default(),
+                profile: None,
+                notice: None,
+                chosen: Vec::new(),
+                commands: HashMap::new(),
+                waking: None,
+                left: false,
+                unasked: false,
+                bot_id: None,
+                questions: questions
+                    .into_iter()
+                    .map(|question| (question, 0))
+                    .collect(),
+                told: Told::default(),
+                extras: Map::new(),
+                running: false,
+                background: Default::default(),
+                ended: None,
+                closing: false,
+                closed: None,
+                activity: Activity::Waiting,
+                since: 0,
+                awake_since: Instant::now(),
+                last_activity: None,
+                asleep_since: None,
+                last_followed: Instant::now(),
+                work: Work::default(),
+                session_file: None,
+                restored: false,
+                interrupted: false,
+                named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
+                cancels: Default::default(),
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
+            }
+        }
+        fn confirm(id: &str) -> UiRequest {
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Confirm {
+                    title: String::new(),
+                    message: String::new(),
+                },
+            }
+        }
+        fn input(id: &str) -> UiRequest {
+            UiRequest {
+                id: id.into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Input {
+                    title: String::new(),
+                    placeholder: None,
+                },
+            }
+        }
+        let mut state = State::default();
+        state.sessions.push(listed(
+            "mixed",
+            vec![input("in1"), confirm("q-mixed"), confirm("q-second")],
+        ));
+        state
+            .sessions
+            .push(listed("input-only", vec![input("in-only")]));
+        state.sessions.push(listed("empty-id", vec![confirm("")]));
+        let sent = state.sessions();
+        assert_eq!(sent["sessions"][0]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][0]["question"]["id"],
+            json!("in1"),
+            "the listed question is the active Input"
+        );
+        assert_eq!(
+            sent["sessions"][0].get("confirmQuestion"),
+            None,
+            "an Input first hides every queued Confirm from confirmQuestion"
+        );
+        assert_eq!(sent["sessions"][1]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][1].get("confirmQuestion"),
+            None,
+            "input-only waiting session carries no confirmQuestion"
+        );
+        assert_eq!(sent["sessions"][2]["state"], json!("waiting"));
+        assert_eq!(
+            sent["sessions"][2]["confirmQuestion"],
+            json!(""),
+            "current behavior: an empty Confirm id is emitted verbatim"
+        );
     }
 }
