@@ -4,7 +4,8 @@
 //! delete); double-click to edit; Alt-arrows move the selected card. A
 //! card moved into a `starts` column goes to the agent at once, which
 //! dispatches a subagent for it; a card with an `agentId` shows that
-//! subagent's live status, and its details can stop it.
+//! subagent's live status, and its details can stop it. The app's own board
+//! of the todo list is read-only: a click still shows a card's details.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -13,6 +14,7 @@ use std::rc::Rc;
 
 use gentle_core::genui::edits::{Editable as _, Edits};
 use gentle_core::genui::kanban::{Board, Card, CardPatch, Change, drop_index};
+use gentle_core::genui::live::DROPPED;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -329,6 +331,9 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked() {
+            return;
+        }
         let Some(column) = column.or_else(|| {
             self.kanban()
                 .and_then(|s| s.edits.working().columns.first())
@@ -395,6 +400,9 @@ impl PanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.locked() {
+            return;
+        }
         let Some(card) = self
             .kanban()
             .and_then(|s| s.edits.working().card(id))
@@ -520,6 +528,9 @@ impl PanelView {
         let Some(id) = s.selected.clone() else {
             return false;
         };
+        if self.locked() && keystroke.key != "escape" {
+            return false;
+        }
         let alt = keystroke.modifiers.alt;
         match keystroke.key.as_str() {
             "backspace" | "delete" => self.remove_card(&id, cx),
@@ -581,6 +592,13 @@ impl PanelView {
             let d = event.position - drag.from;
             f32::from(d.x).hypot(f32::from(d.y)) >= DRAG_SLOP
         };
+        if self.locked() {
+            // A read-only card stays put: this is no move, nor a click.
+            if moved && let Some(s) = state(self) {
+                s.drag = None;
+            }
+            return;
+        }
         let card = drag.card.clone();
         let board = s.edits.working();
         let before = places(&layout(&s.shown(), Some(&card)));
@@ -693,6 +711,7 @@ impl PanelView {
         let starts_tip = language::text(cx, "genui.kanban.starts_tip");
         let add_card_label = language::text(cx, "genui.kanban.add_card");
         let add_card_to = language::text(cx, "genui.kanban.add_card_to");
+        let locked = self.locked();
         for (column, &(x, _)) in shown.columns.iter().zip(&geometry.columns) {
             let count = shown.ids(&column.id).len();
             let over = column.limit.is_some_and(|l| count > l as usize);
@@ -755,7 +774,7 @@ impl PanelView {
                             )),
                     )
                     .child(div().flex_1())
-                    .child(
+                    .children((!locked).then(|| {
                         h_flex()
                             .id(SharedString::from(format!("genui-add-card-{}", column.id)))
                             .h(r(ADD_H))
@@ -772,8 +791,8 @@ impl PanelView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_add_card(Some(column_id.clone()), window, cx)
                             }))
-                            .test_support(),
-                    ),
+                            .test_support()
+                    })),
             );
         }
         if let Some(adding) = &s.adding
@@ -849,6 +868,19 @@ impl PanelView {
             .into_any_element()
     }
 
+    /// A task the agent dropped (only the app's own board tells).
+    fn dropped(&self, tag: &str) -> bool {
+        self.read_only && tag == DROPPED
+    }
+
+    fn tag_chip(&self, tag: &str, cx: &App) -> Div {
+        if self.dropped(tag) {
+            ui::chip(language::text(cx, "genui.kanban.todo.dropped"), ui::muted())
+        } else {
+            ui::chip(tag.to_string(), ui::provider_color(tag))
+        }
+    }
+
     fn render_card(
         &self,
         card: &Card,
@@ -892,6 +924,9 @@ impl PanelView {
                     .text_size(rems(12.5 / 16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ui::fg())
+                    .when(card.tags.iter().any(|tag| self.dropped(tag)), |d| {
+                        d.line_through().text_color(ui::faint())
+                    })
                     .child(card.title.clone()),
             )
             .children(card.description.clone().map(|d| {
@@ -913,7 +948,7 @@ impl PanelView {
                             .overflow_hidden()
                             .children(card.tags.iter().take(3).enumerate().map(|(i, t)| {
                                 let selector = format!("genui-card-tag-{}-{i}", card.id);
-                                ui::chip(t.clone(), ui::provider_color(t))
+                                self.tag_chip(t, cx)
                                     .debug_selector(move || selector)
                                     .min_w_0()
                                     .truncate()
@@ -1107,11 +1142,7 @@ impl PanelView {
                         .gap_1()
                         .flex_wrap()
                         .child(ui::chip(column, ui::info()))
-                        .children(
-                            card.tags
-                                .iter()
-                                .map(|t| ui::chip(t.clone(), ui::provider_color(t))),
-                        )
+                        .children(card.tags.iter().map(|t| self.tag_chip(t, cx)))
                         .children(
                             card.assignee
                                 .clone()
@@ -1144,7 +1175,7 @@ impl PanelView {
                     h_flex()
                         .gap_1()
                         .flex_wrap()
-                        .child(
+                        .children((!self.locked()).then(|| {
                             button(
                                 "genui-card-edit",
                                 IconName::Pencil,
@@ -1154,21 +1185,22 @@ impl PanelView {
                                 move |this, _, window, cx| {
                                     this.start_edit_card(&edit_id, window, cx)
                                 },
-                            )),
-                        )
+                            ))
+                        }))
                         .child(
                             button(
                                 "genui-card-ask",
                                 IconName::MessageSquare,
                                 language::text(cx, "genui.kanban.ask_card"),
                             )
+                            .debug_selector(|| "genui-card-ask".into())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.ask(&format!("the card “{title}” ({ask_id})"), cx)
                                 },
                             )),
                         )
-                        .child(
+                        .children((!self.locked()).then(|| {
                             button(
                                 "genui-card-delete",
                                 IconName::Trash,
@@ -1176,8 +1208,8 @@ impl PanelView {
                             )
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.remove_card(&remove_id, cx)),
-                            ),
-                        )
+                            )
+                        }))
                         .when_some(
                             card.agent_id
                                 .as_ref()

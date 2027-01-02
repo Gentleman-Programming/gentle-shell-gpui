@@ -201,7 +201,7 @@ pub fn panel_floats(pane: f32, chat_width: ChatWidth) -> bool {
 
 /// The folded island's width, and what it keeps from the pane's right edge
 /// where it is docked there (px at 100 %).
-pub const ISLAND_W: f32 = 200.;
+pub const ISLAND_W: f32 = 252.;
 pub const ISLAND_EDGE: f32 = 24.;
 /// The agent pane width (px at 100 %) from which the folded island fits in
 /// the Reading column's right margin.
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn the_island_sits_beside_the_messages_only_in_their_margin() {
         let fits = |pane: f32| (pane + READING_WIDTH) / 2. <= pane - ISLAND_EDGE - ISLAND_W;
-        for pane in [360., 799., 800., 1200., 1207., 1208., 1600.] {
+        for pane in [360., 799., 800., 1208., 1311., 1312., 1600.] {
             assert_eq!(
                 island_beside(pane, ChatWidth::Reading),
                 fits(pane),

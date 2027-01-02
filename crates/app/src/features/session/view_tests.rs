@@ -12,6 +12,7 @@ mod remote_files;
 pub(in crate::features) mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod todo_board;
 mod todo_panel_layout;
 pub(in crate::features) mod voice;
 

@@ -466,7 +466,8 @@ pub struct PanelView {
     pub(super) live_env: Option<SharedEnv>,
     /// The session's subagents, for kanban cards with an `agentId`.
     pub(super) agents: Vec<AgentStatus>,
-    /// Shown by the app, not the agent (the todo list): nothing to edit or send.
+    /// Shown by the app, not the agent (the todo list, as a checklist or a
+    /// board): nothing to edit or send.
     pub(super) read_only: bool,
 }
 
@@ -508,6 +509,30 @@ impl PanelView {
             kind: "checklist".into(),
             title: language::text(cx, "genui.panel.title.todos"),
             spec: serde_json::json!({"items": [], "live": "todo"}),
+            closed: false,
+        };
+        Self {
+            read_only: true,
+            ..Self::new(&snapshot, cx)
+        }
+    }
+
+    /// The same list as a read-only board: a column for each status. A
+    /// task the agent dropped is among the done ones, struck through as in
+    /// the checklist.
+    pub fn todo_board(id: &str, cx: &mut Context<Self>) -> Self {
+        let column = |id: &str, key: &'static str| serde_json::json!({"id": id, "label": language::text(cx, key)});
+        let snapshot = Snapshot {
+            id: id.to_string(),
+            version: 0,
+            kind: "kanban".into(),
+            title: language::text(cx, "genui.panel.title.todos"),
+            spec: serde_json::json!({"columns": [
+                column("pending", "genui.kanban.todo.pending"),
+                column("in_progress", "genui.kanban.todo.in_progress"),
+                column("blocked", "genui.kanban.todo.blocked"),
+                column("done", "genui.kanban.todo.done"),
+            ]}),
             closed: false,
         };
         Self {
@@ -766,7 +791,7 @@ impl PanelView {
         let editable = !locked && !matches!(self.body, Some(Body::Chart(_)) | None);
         let add = match &self.body {
             Some(Body::Checklist(_)) if !locked => Some(language::text(cx, "genui.panel.add_item")),
-            Some(Body::Kanban(_)) => Some(language::text(cx, "genui.panel.add_card")),
+            Some(Body::Kanban(_)) if !locked => Some(language::text(cx, "genui.panel.add_card")),
             Some(Body::Sequence(_)) => Some(language::text(cx, "genui.panel.add_participant")),
             Some(Body::Erd(_)) => Some(language::text(cx, "genui.panel.add_table")),
             Some(Body::State(_)) => Some(language::text(cx, "genui.panel.add_state")),
@@ -886,7 +911,11 @@ impl PanelView {
                         )
                     })
                     // The app's own todo list isn't the agent's: nothing to
-                    // pin, template or hand back.
+                    // template or hand back. Its board can be pinned.
+                    .when(
+                        self.read_only && matches!(self.body, Some(Body::Kanban(_))),
+                        |d| d.child(super::share::pin(&self.env, cx)),
+                    )
                     .when(!self.read_only, |d| {
                         d.child(super::share::tools(
                             &self.env,
@@ -905,6 +934,7 @@ impl PanelView {
                             },
                             expand_tip,
                         )
+                        .debug_selector(|| "genui-panel-expand".into())
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.emit(if this.expanded {
                                 DiagramEvent::Collapse
@@ -1138,6 +1168,9 @@ impl PanelView {
         match &self.body {
             Some(Body::Checklist(_)) if self.read_only => {
                 language::text(cx, "genui.panel.hint.todo")
+            }
+            Some(Body::Kanban(_)) if self.read_only => {
+                language::text(cx, "genui.panel.hint.todo_board")
             }
             Some(Body::Checklist(_)) if self.locked() => {
                 language::text(cx, "genui.panel.hint.live")
