@@ -6254,7 +6254,7 @@ export function conversation(machineId, sessionId) {
             h('div', { class: 'rh' }, h('b', {}, j.label || j.id), h('span', { class: `st ${live ? 'working' : j.exitCode && j.exitCode !== 0 ? 'error' : 'on'}` }, j.exitCode != null && !live ? `${j.status} · ${typeof j.exitCode === 'object' ? JSON.stringify(j.exitCode) : j.exitCode}` : j.status)),
             h('p', { class: 'meta' }, [validTime(j.startedAt) ? ui('job_started', { ago: ago(j.startedAt) }) : '', validTime(j.endedAt) ? ui('job_ended', { ago: ago(j.endedAt) }) : ''].filter(Boolean).join(' · ')),
             h('div', { class: 'acts' },
-              h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
+              offers('get_job_output') ? h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
                 out.hidden = !out.hidden;
                 if (out.hidden) return;
                 out.replaceChildren(h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading_output')));
@@ -6264,8 +6264,8 @@ export function conversation(machineId, sessionId) {
                 } catch (error) {
                   out.replaceChildren(h('p', { class: 'err' }, error.message));
                 }
-              } }, ui('output')),
-              live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
+              } }, ui('output')) : null,
+              live && offers('cancel_job') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
                 e.currentTarget.disabled = true;
                 try {
                   await ask('cancel_job', { id: j.id });
