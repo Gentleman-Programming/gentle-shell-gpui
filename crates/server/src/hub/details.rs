@@ -830,8 +830,10 @@ mod tests {
     #[test]
     fn a_feed_that_says_no_phase_drops_the_phase_a_tool_implied() {
         let mut told = Told::default();
-        told.note(&json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "read",
-            "args": {"path": "a"}}));
+        told.note(
+            &json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "read",
+            "args": {"path": "a"}}),
+        );
         assert_eq!(told.details(false, None)["phase"], json!("exploring"));
         told.note(&feed_snapshot(
             1,
