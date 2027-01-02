@@ -1389,18 +1389,24 @@ fn approve(hub: &Hub, request: &Request) -> Answer {
 }
 
 /// `GET /api/push?endpoint=…`: the key to subscribe with, and whether that
-/// subscription is kept.
+/// subscription is kept and the events it chose.
 fn push_state(auth: &Auth, request: &Request) -> Answer {
     let push = auth
         .push
         .as_ref()
         .ok_or((503, "notifications are not available".to_string()))?;
-    let subscribed = request.query("endpoint").is_some_and(|e| push.store.has(e));
-    Ok(json!({"key": push.vapid.public(), "subscribed": subscribed}))
+    let endpoint = request.query("endpoint");
+    let subscribed = endpoint.is_some_and(|endpoint| push.store.has(endpoint));
+    let events = endpoint.and_then(|endpoint| push.store.events(endpoint));
+    Ok(json!({
+        "key": push.vapid.public(),
+        "subscribed": subscribed,
+        "events": events.map(crate::push::Events::to_value),
+    }))
 }
 
 /// `POST /api/push` `{subscribe: <PushSubscription>}`, `{unsubscribe:
-/// <endpoint>}` or `{test: <endpoint>}`.
+/// <endpoint>}`, `{test: <endpoint>}` or `{events: {endpoint, needsYou, failed, finished}}`.
 fn push_change(auth: &Auth, request: &Request) -> Answer {
     let push = auth
         .push
@@ -1433,7 +1439,35 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
             Err(why) => Err((502, why)),
         };
     }
-    Err((400, "say subscribe, unsubscribe or test".into()))
+    if let Some(value) = body.get("events") {
+        let fields = value
+            .as_object()
+            .ok_or((400, "events must be a JSON object".to_string()))?;
+        let endpoint = fields
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .ok_or((400, "endpoint must be text".to_string()))?;
+        let event = |name: &str| {
+            fields
+                .get(name)
+                .and_then(Value::as_bool)
+                .ok_or((400, format!("{name} must be true or false")))
+        };
+        let events = crate::push::Events {
+            needs_you: event("needsYou")?,
+            failed: event("failed")?,
+            finished: event("finished")?,
+        };
+        let kept = push
+            .store
+            .set_events(endpoint, events)
+            .map_err(|error| (500, format!("{error:#}")))?;
+        if !kept {
+            return Err((404, "this phone isn't subscribed".into()));
+        }
+        return Ok(json!({"ok": true}));
+    }
+    Err((400, "say subscribe, unsubscribe, test or events".into()))
 }
 
 /// `POST /api/desktop`: one of [`DESKTOP_METHODS`] for a session, answered
@@ -2220,6 +2254,130 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gss-web-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn push_get(endpoint: &str) -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/api/push".into(),
+            query: HashMap::from([("endpoint".to_string(), endpoint.to_string())]),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn push_post(body: Value) -> Request {
+        Request {
+            method: "POST".into(),
+            path: "/api/push".into(),
+            query: HashMap::new(),
+            headers: Vec::new(),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    fn push_auth(dir: &std::path::Path) -> Auth {
+        Auth {
+            local: true,
+            proxy: WebProxy::default(),
+            prefix: "test".into(),
+            machine: Mutex::default(),
+            push: Some(Arc::new(crate::push::Sender::new(dir).unwrap())),
+        }
+    }
+
+    #[test]
+    fn the_push_route_reads_and_updates_only_the_subscription_its_endpoint_names() {
+        let dir = scratch("pushevents");
+        let phone = |name: &str| crate::push::Subscription {
+            endpoint: format!("https://push.invalid/send/{name}"),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+        };
+        let auth = push_auth(&dir);
+        let sender = auth.push.as_ref().unwrap();
+        sender.store.add(phone("a")).unwrap();
+        sender.store.add(phone("b")).unwrap();
+        let (a, b) = ("https://push.invalid/send/a", "https://push.invalid/send/b");
+        let all = json!({"needsYou": true, "failed": true, "finished": true});
+        let state = push_state(&auth, &push_get(a)).unwrap();
+        assert_eq!(
+            (&state["subscribed"], &state["events"]),
+            (&json!(true), &all)
+        );
+        let chosen = json!({"needsYou": true, "failed": false, "finished": false});
+        let body = json!({"events": {"endpoint": a, "needsYou": true, "failed": false, "finished": false}});
+        assert_eq!(
+            push_change(&auth, &push_post(body)),
+            Ok(json!({"ok": true}))
+        );
+        assert_eq!(push_state(&auth, &push_get(a)).unwrap()["events"], chosen);
+        assert_eq!(push_state(&auth, &push_get(b)).unwrap()["events"], all);
+        let unknown = json!({"events": {"endpoint": "https://push.invalid/send/other",
+            "needsYou": false, "failed": false, "finished": false}});
+        assert_eq!(
+            push_change(&auth, &push_post(unknown)),
+            Err((404, "this phone isn't subscribed".into()))
+        );
+        let missing = push_state(&auth, &push_get("https://push.invalid/send/other")).unwrap();
+        assert_eq!(
+            (&missing["subscribed"], &missing["events"]),
+            (&json!(false), &Value::Null)
+        );
+        for (body, why) in [
+            (
+                json!({"events": {"endpoint": a, "failed": true, "finished": true}}),
+                "needsYou must be true or false",
+            ),
+            (
+                json!({"events": {"endpoint": a, "needsYou": true, "failed": "yes", "finished": true}}),
+                "failed must be true or false",
+            ),
+            (
+                json!({"events": {"endpoint": a, "needsYou": true, "failed": true}}),
+                "finished must be true or false",
+            ),
+            (
+                json!({"events": {"needsYou": true, "failed": true, "finished": true}}),
+                "endpoint must be text",
+            ),
+            (json!({"events": true}), "events must be a JSON object"),
+        ] {
+            assert_eq!(push_change(&auth, &push_post(body)), Err((400, why.into())));
+        }
+        assert_eq!(push_state(&auth, &push_get(a)).unwrap()["events"], chosen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_push_device_kept_for_another_owner_cannot_be_read_or_changed() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+        let dir = scratch("pushother");
+        let keys = json!({"p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])});
+        let file = json!([
+            {"endpoint": "https://push.invalid/send/mine", "keys": keys},
+            {"endpoint": "https://push.invalid/send/theirs", "keys": keys,
+             "identity": {"header": "X-Auth-Email", "owner": "other@example.com"}}
+        ]);
+        std::fs::write(dir.join("web-push.json"), file.to_string()).unwrap();
+        let auth = push_auth(&dir);
+        let theirs = "https://push.invalid/send/theirs";
+        let state = push_state(&auth, &push_get(theirs)).unwrap();
+        assert_eq!(
+            (&state["subscribed"], &state["events"]),
+            (&json!(false), &Value::Null)
+        );
+        let body = json!({"events": {"endpoint": theirs, "needsYou": false, "failed": false, "finished": false}});
+        assert_eq!(
+            push_change(&auth, &push_post(body)),
+            Err((404, "this phone isn't subscribed".into()))
+        );
+        assert_eq!(
+            push_state(&auth, &push_get("https://push.invalid/send/mine")).unwrap()["subscribed"],
+            true
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

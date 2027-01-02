@@ -8728,6 +8728,42 @@ async function openSettings(t, stored = {}, { host = HOST_THEME, themes = () => 
 }
 const FIVE = PRESETS.map((theme) => theme.name);
 
+const PUSH_KEYS = ['push-needsYou', 'push-failed', 'push-finished'];
+async function openNotifications(t, { subscribed = true, events = {}, serverHasEvents = true, endpoint = 'https://push.invalid/device-1' } = {}) {
+  const state = { subscribed, events: { needsYou: true, failed: true, finished: true, ...events } };
+  const calls = [];
+  const env = page(t, [studio([])], async (path, request) => {
+    const url = new URL(path, 'https://phone.invalid/');
+    if (url.pathname === '/api/push' && !request?.method) {
+      calls.push(['GET', url.searchParams.get('endpoint')]);
+      const payload = { key: 'k', subscribed: state.subscribed };
+      if (serverHasEvents) payload.events = state.subscribed ? { ...state.events } : null;
+      return answer(payload);
+    }
+    if (url.pathname === '/api/push' && request?.method === 'POST') {
+      const body = JSON.parse(request.body);
+      calls.push(['POST', body]);
+      if (body.events) state.events = { needsYou: body.events.needsYou, failed: body.events.failed, finished: body.events.finished };
+      return answer({ ok: true });
+    }
+    return answer({ ok: true });
+  });
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const registration = { pushManager: { getSubscription: async () => (state.subscribed ? subscription : null) } };
+  const saved = ['window', 'Notification', 'PushManager', 'navigator'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  const notification = { permission: 'granted' };
+  globalThis.window = { isSecureContext: true, PushManager: () => {}, Notification: notification };
+  Object.defineProperty(globalThis, 'Notification', { configurable: true, writable: true, value: notification });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { serviceWorker: { ready: Promise.resolve(registration) } } });
+  t.after(() => { for (const [name, d] of saved) if (d) Object.defineProperty(globalThis, name, d); else delete globalThis[name]; });
+  app.settingsScreen();
+  await settled();
+  const toggle = (key) => all(env.root).find((n) => n.getAttribute?.('data-key') === key);
+  const named = (key) => textOf(byTag(toggle(key), 'B')[0]);
+  const checked = (key) => toggle(key).getAttribute('aria-checked');
+  return { ...env, calls, toggle, named, checked };
+}
+
 test('Settings lists Follow the host and the five themes, and a tap applies and keeps one on this phone alone', async (t) => {
   const env = await openSettings(t);
   assert.deepEqual(env.names(), ['Follow the host', ...FIVE]);
@@ -8967,6 +9003,37 @@ test('the theme editor fits a 320 px phone: two color columns, 44 px fields', ()
   assert.match(rule('.theme-colors'), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(rule('.gform input'), /min-height: 44px/);
   assert.match(rule('.opt'), /min-height: 52px/);
+});
+
+test('Settings shows this phone’s three push events with its saved choices and saves each toggle for its own subscription', async (t) => {
+  const env = await openNotifications(t, { events: { needsYou: true, failed: false, finished: true } });
+  assert.deepEqual(PUSH_KEYS.map((key) => env.named(key)), ['Needs you', 'Stopped with an error', 'Finished']);
+  assert.deepEqual(PUSH_KEYS.map((key) => env.checked(key)), ['true', 'false', 'true']);
+  assert.deepEqual(env.calls[0], ['GET', 'https://push.invalid/device-1']);
+  await env.toggle('push-failed').click();
+  await env.toggle('push-needsYou').click();
+  const posts = env.calls.filter(([method]) => method === 'POST').map(([, body]) => body);
+  assert.deepEqual(posts, [
+    { events: { endpoint: 'https://push.invalid/device-1', needsYou: true, failed: true, finished: true } },
+    { events: { endpoint: 'https://push.invalid/device-1', needsYou: false, failed: true, finished: true } },
+  ]);
+  assert.deepEqual(PUSH_KEYS.map((key) => env.checked(key)), ['false', 'true', 'true']);
+});
+
+test('a host that doesn’t report event choices shows all three on, and none are offered before this phone is subscribed', async (t) => {
+  const older = await openNotifications(t, { serverHasEvents: false });
+  assert.deepEqual(PUSH_KEYS.map((key) => older.checked(key)), ['true', 'true', 'true']);
+  const off = await openNotifications(t, { subscribed: false });
+  assert.equal(off.toggle('push-needsYou'), undefined);
+  assert.equal(off.toggle('push').getAttribute('aria-checked'), 'false');
+});
+
+test('Send a test still goes to this phone when every event choice is off', async (t) => {
+  const env = await openNotifications(t, { events: { needsYou: false, failed: false, finished: false } });
+  await buttonNamed(env.root, 'Send a test').click();
+  const posts = env.calls.filter(([method]) => method === 'POST').map(([, body]) => body);
+  assert.deepEqual(posts, [{ test: 'https://push.invalid/device-1' }]);
+  assert.match(env.root.textContent, /The push service took it/);
 });
 
 // ---------------------------------------------------------------------------
