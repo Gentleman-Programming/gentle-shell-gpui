@@ -132,10 +132,37 @@ struct Relays {
     paint: Option<async_channel::Sender<Paint>>,
 }
 
+impl Relays {
+    /// A page has something to say here; without it, it gets no `window.ipc`.
+    fn hears(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if self.paint.is_some() {
+            return true;
+        }
+        self.escapes.is_some()
+    }
+
+    /// What a page's message asks for; anything else it posts is ignored.
+    fn hear(&self, message: &str) {
+        #[cfg(not(target_os = "macos"))]
+        if message == READY_MESSAGE
+            && let Some(paint) = &self.paint
+        {
+            let _ = paint.try_send(Paint::Loaded);
+        }
+        if message == ESCAPE_MESSAGE
+            && let Some(escapes) = &self.escapes
+        {
+            let _ = escapes.try_send(());
+        }
+    }
+}
+
 /// What a page tells its surface, to paint behind it.
 #[cfg(not(target_os = "macos"))]
 enum Paint {
     Started,
+    /// It shows something, and again as its HTML, styles and the rest come.
     Loaded,
     /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
     Scheme(u64, String),
@@ -215,25 +242,39 @@ const ESCAPE_SCRIPT: &str = r#"addEventListener("keydown",function(e){if(e.key==
 /// The message [`ESCAPE_SCRIPT`] posts.
 const ESCAPE_MESSAGE: &str = "gentle:escape";
 
+/// A page shows its text long before it finishes loading, which waits for
+/// every image. This tells when its body starts (a slow script can hold the
+/// rest of it), when its HTML is there, and when a stylesheet comes later:
+/// each can change its color scheme.
+#[cfg(not(target_os = "macos"))]
+const READY_SCRIPT: &str = r#"(function(){if(location.href==="about:blank")return;function ready(){if(window.ipc)window.ipc.postMessage("gentle:ready")}addEventListener("DOMContentLoaded",ready);var body=new MutationObserver(function(){if(document.body&&document.body.firstChild){body.disconnect();ready()}});body.observe(document,{childList:true,subtree:true});document.addEventListener("load",function(e){if(e.target.tagName==="LINK")ready()},true)})()"#;
+
+/// The message [`READY_SCRIPT`] posts.
+#[cfg(not(target_os = "macos"))]
+const READY_MESSAGE: &str = "gentle:ready";
+
 /// `builder` handing `relays` what the page asks for: new-window requests,
 /// instead of opening a window (a sandbox's own rule, set after, still
-/// denies them), and Esc the page didn't use. Any page could post that
-/// message itself; all it can do is restore its own card.
+/// denies them), when it loaded, and Esc it didn't use. Any page could post
+/// those messages itself; all they can do is paint behind it again and
+/// restore its own card.
 fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBuilder<'a> {
     #[cfg(not(target_os = "macos"))]
-    let builder = match relays.paint {
-        Some(paint) => builder.with_on_page_load_handler(move |event, url| {
-            let _ = match event {
-                wry::PageLoadEvent::Started => paint.try_send(Paint::Started),
-                wry::PageLoadEvent::Finished if url != "about:blank" => {
-                    paint.try_send(Paint::Loaded)
-                }
-                wry::PageLoadEvent::Finished => return,
-            };
-        }),
+    let builder = match relays.paint.clone() {
+        Some(paint) => builder
+            .with_initialization_script(READY_SCRIPT)
+            .with_on_page_load_handler(move |event, url| {
+                let _ = match event {
+                    wry::PageLoadEvent::Started => paint.try_send(Paint::Started),
+                    wry::PageLoadEvent::Finished if url != "about:blank" => {
+                        paint.try_send(Paint::Loaded)
+                    }
+                    wry::PageLoadEvent::Finished => return,
+                };
+            }),
         None => builder,
     };
-    let builder = match relays.popups {
+    let builder = match relays.popups.clone() {
         Some(popups) => builder.with_new_window_req_handler(move |url, _| {
             if url.starts_with("http://") || url.starts_with("https://") {
                 let _ = popups.try_send(url);
@@ -242,16 +283,14 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
         }),
         None => builder,
     };
-    match relays.escapes {
-        Some(escapes) => builder
-            .with_initialization_script(ESCAPE_SCRIPT)
-            .with_ipc_handler(move |request| {
-                if request.body() == ESCAPE_MESSAGE {
-                    let _ = escapes.try_send(());
-                }
-            }),
+    let builder = match relays.escapes {
+        Some(_) => builder.with_initialization_script(ESCAPE_SCRIPT),
         None => builder,
+    };
+    if !relays.hears() {
+        return builder;
     }
+    builder.with_ipc_handler(move |request| relays.hear(request.body()))
 }
 
 /// `builder` locked down for `sandbox` (see [`Sandbox`]).
@@ -1940,6 +1979,36 @@ mod tests {
         assert_eq!(pump_interval(true, false), PUMP_EVERY);
         assert_eq!(pump_interval(true, true), PUMP_EVERY);
         assert_eq!(pump_interval(false, false), PUMP_IDLE);
+    }
+
+    /// A page that shows something is painted behind, without waiting for its
+    /// images; Esc and its own messages don't do that.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_page_is_painted_behind_as_soon_as_it_says_it_shows() {
+        let (paint, paints) = async_channel::unbounded();
+        let (escapes, escaped) = async_channel::unbounded();
+        let relays = super::Relays {
+            popups: None,
+            escapes: Some(escapes),
+            paint: Some(paint),
+        };
+        for (message, painted, escape) in [
+            ("gentle:ready", true, false),
+            ("gentle:escape", false, true),
+            ("hello", false, false),
+        ] {
+            relays.hear(message);
+            let loaded = matches!(paints.try_recv(), Ok(super::Paint::Loaded));
+            assert_eq!(loaded, painted, "{message}");
+            assert_eq!(escaped.try_recv().is_ok(), escape, "{message}");
+        }
+        for (script, message) in [
+            (super::READY_SCRIPT, super::READY_MESSAGE),
+            (super::ESCAPE_SCRIPT, super::ESCAPE_MESSAGE),
+        ] {
+            assert!(script.contains(&format!("\"{message}\"")), "{message}");
+        }
     }
 
     /// Only a page that is dark by its own `color-scheme` keeps the card's
