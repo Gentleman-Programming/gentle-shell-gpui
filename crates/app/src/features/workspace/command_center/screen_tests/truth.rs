@@ -124,6 +124,15 @@ fn a_message_that_never_arrived_comes_back(cx: &mut TestAppContext) {
             act(&home.workspace, &mut home.cx, |ws, window, cx| {
                 ws.close_tab_by_id(tab, window, cx)
             });
+            // The X asks first: confirm the plain close so the tab closes and
+            // the queued message returns.
+            home.cx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                let _ = window.draw(cx);
+                assert!(window.has_active_dialog(cx), "the X asks first");
+            });
+            home.keys("enter");
+            home.cx.executor().advance_clock(Duration::from_millis(500));
         } else {
             home.feed(new, [Incoming::Exited(Some(1))]);
         }

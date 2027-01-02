@@ -2405,6 +2405,23 @@ pub(super) mod tests {
                 }
                 ws.close_tab_by_id(11, window, cx);
             });
+            if !home {
+                // The shown built tab's X asks first: confirm the plain close,
+                // and the last-tab question follows it.
+                cx.update(|window, cx| {
+                    use gpui_kit::component::WindowExt as _;
+                    let _ = window.draw(cx);
+                    assert!(window.has_active_dialog(cx), "the X asks first");
+                });
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(500));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
             let said = heard(&mut cx);
             assert!(said.contains("That was its last tab."), "{said}");
             assert_eq!(said.contains("Closing it shows"), !home, "{said}");
