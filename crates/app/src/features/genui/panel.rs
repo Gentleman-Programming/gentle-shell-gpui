@@ -837,7 +837,7 @@ impl PanelView {
                         d.child(
                             div().debug_selector(|| "genui-run-plan".into()).child(
                                 tool("genui-run-plan", IconName::ListChecks, run_plan_tip)
-                                    .when(on, |b| b.text_color(ui::accent()))
+                                    .when(on, |b| b.text_color(ui::accent_icon()))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_run_mode(cx)),
                                     ),
@@ -1079,6 +1079,8 @@ impl PanelView {
                     .cursor_pointer()
                     .text_color(ui::faint())
                     .hover(|d| d.text_color(ui::muted()))
+                    .role(Role::Button)
+                    .aria_label(note_placeholder.clone())
                     .child(note_placeholder)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.note_input(window, cx);
@@ -1087,6 +1089,7 @@ impl PanelView {
                         }
                         cx.notify();
                     }))
+                    .test_support()
                     .into_any_element(),
             })
             .when_some(

@@ -116,12 +116,14 @@ impl Status {
 
 impl Tailscale {
     /// `$GENTLE_SHELL_TAILSCALE`, else `tailscale` on the PATH, else the
-    /// macOS app's CLI.
+    /// macOS app's CLI. Never from the PATH `install` kept for the launch
+    /// agent: it says who a caller is, and that PATH isn't the login
+    /// shell's now.
     pub fn find() -> Result<Self> {
         let program = std::env::var_os("GENTLE_SHELL_TAILSCALE")
             .filter(|program| !program.is_empty())
             .map(PathBuf::from)
-            .or_else(|| pi_rpc::find_program("tailscale"))
+            .or_else(|| pi_rpc::find_program_unaided("tailscale"))
             .or_else(|| {
                 let app = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
                 app.is_file().then_some(app)
@@ -153,6 +155,9 @@ impl Tailscale {
         // listener spawns one of these on every request, and the screen would
         // flicker with them while a phone is connected.
         let mut command = pi_rpc::command(&self.program);
+        // The server's CLI may be relative to its inherited working directory.
+        #[cfg(windows)]
+        command.current_dir(std::env::current_dir().context("reading server working directory")?);
         // Its complaints go to the server's log.
         command
             .args(args)

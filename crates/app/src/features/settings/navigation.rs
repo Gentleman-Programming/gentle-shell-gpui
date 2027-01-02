@@ -138,6 +138,7 @@ pub(super) enum SettingsPage {
     ModelsProviders,
     DevicesDevices,
     DevicesBrowser,
+    DevicesDictation,
     IntegrationsMcp,
     IntegrationsMaestro,
     IntegrationsMusic,
@@ -166,7 +167,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -186,6 +187,7 @@ impl SettingsPage {
         Self::ModelsProviders,
         Self::DevicesDevices,
         Self::DevicesBrowser,
+        Self::DevicesDictation,
         Self::IntegrationsMcp,
         Self::IntegrationsMaestro,
         Self::IntegrationsMusic,
@@ -266,7 +268,7 @@ impl SettingsPage {
                 "settings-nav-appearance-themes",
                 "settings.nav.appearance.themes",
                 "settings.nav.appearance.themes.description",
-                "theme themes color colors dark light import share link library animated background backgrounds picture image photo wallpaper video movie custom fit cover contain tile position dim parallax drop gentle pi popular fondo fondos imagen paralaje",
+                "agent cursors pointer puntero pétalo theme themes color colors dark light import share link library animated background backgrounds picture image photo wallpaper video movie custom fit cover contain tile position dim parallax drop gentle pi popular fondo fondos imagen paralaje",
             ),
             Self::AppearanceEffects => (
                 C::Appearance,
@@ -337,6 +339,13 @@ impl SettingsPage {
                 "settings.nav.devices.browser",
                 "settings.nav.devices.browser.description",
                 "browser browsers web page pages link links url open external default system safari chrome chromium canary arc dia firefox zen librewolf brave edge opera vivaldi orion inside app",
+            ),
+            Self::DevicesDictation => (
+                C::Devices,
+                "settings-nav-devices-dictation",
+                "settings.nav.devices.dictation",
+                "settings.nav.devices.dictation.description",
+                "dictation dictate voice speech microphone mic input test level vocabulary words names dictado voz micrófono palabras",
             ),
             Self::IntegrationsMcp => (
                 C::Integrations,
@@ -528,10 +537,14 @@ fn nav_row(
     active: bool,
     chevron: Option<bool>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let nested = icon.is_none();
     div()
         .id(id)
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .when_some(chevron, |row, open| row.aria_expanded(open))
         .debug_selector(move || id.to_string())
         .w_full()
         .rounded_md()
@@ -565,7 +578,7 @@ fn nav_row(
                 })
                 .children(icon.map(|icon| {
                     Icon::new(icon).small().text_color(if active {
-                        ui::accent()
+                        ui::accent_icon_tinted()
                     } else {
                         ui::muted()
                     })
@@ -590,6 +603,7 @@ fn nav_row(
                     .text_color(ui::faint())
                 })),
         )
+        .test_support()
 }
 
 fn navigation_items(selected: SettingsPage, query: &str, cx: &mut Context<SettingsView>) -> Div {
@@ -680,6 +694,8 @@ pub(super) fn sidebar(
         .child(
             v_flex()
                 .id("settings-navigation-scroll")
+                .role(Role::TabList)
+                .aria_label(language::text(cx, "settings.nav.categories"))
                 .flex_1()
                 .min_h_0()
                 .scroll_y()
@@ -854,6 +870,8 @@ mod tests {
 
     #[test]
     fn settings_are_found_on_the_page_that_shows_them() {
+        assert_eq!(first("agent cursors"), Some(SettingsPage::AppearanceThemes));
+        assert_eq!(first("puntero"), Some(SettingsPage::AppearanceThemes));
         let locations = [
             ("water reminder", SettingsPage::NotificationsWater),
             ("hydration", SettingsPage::NotificationsWater),
@@ -877,6 +895,8 @@ mod tests {
             ("composer", SettingsPage::AppearanceWorkspace),
             ("ffmpeg", SettingsPage::DevicesDevices),
             ("firefox", SettingsPage::DevicesBrowser),
+            ("microphone", SettingsPage::DevicesDictation),
+            ("vocabulary", SettingsPage::DevicesDictation),
             ("persona", SettingsPage::AgentsGentleAi),
             ("agent ui", SettingsPage::AgentsAgentUi),
             ("packages npm", SettingsPage::Extensions),
@@ -902,6 +922,7 @@ mod tests {
             ("blur", SettingsPage::AppearanceEffects),
             ("font", SettingsPage::AppearanceTypography),
             ("hydration", SettingsPage::NotificationsWater),
+            ("dictation", SettingsPage::DevicesDictation),
             ("vim keys", SettingsPage::KeyboardKeymap),
             ("wsl", SettingsPage::GeneralBackend),
             ("engram version", SettingsPage::UpdatesTools),

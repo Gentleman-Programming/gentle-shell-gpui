@@ -12,14 +12,8 @@ use super::Surface;
 use super::diagram::DiagramEvent;
 use crate::shared::{language, ui};
 
-/// `pinned` as (id, surface, title), `shown` the tab on top; a surface
-/// shown expanded gets a note in its place (a view is drawn in one place).
-pub fn panel(
-    pinned: &[(String, Surface, String)],
-    shown: &str,
-    expanded: Option<&str>,
-    cx: &App,
-) -> AnyElement {
+/// `pinned` as (id, surface, title), `shown` the tab on top.
+pub fn panel(pinned: &[(String, Surface, String)], shown: &str, cx: &App) -> AnyElement {
     let unpin_tip = language::text(cx, "genui.pinned.unpin");
     let tabs = h_flex()
         .id("genui-pinned-tabs")
@@ -43,6 +37,9 @@ pub fn panel(
             h_flex()
                 .id(("genui-pinned-tab", i))
                 .debug_selector(move || tab_selector)
+                .role(Role::Tab)
+                .aria_label(title.clone())
+                .aria_selected(active)
                 .flex_shrink_0()
                 .max_w(rems(180. / 16.))
                 .gap_1()
@@ -65,6 +62,8 @@ pub fn panel(
                         .text_color(ui::faint())
                         .hover(|d| d.text_color(ui::fg()))
                         .child(Icon::new(IconName::X).xsmall())
+                        .role(Role::Button)
+                        .aria_label(tip.clone())
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                 .build(window, cx)
@@ -72,28 +71,21 @@ pub fn panel(
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             unpin.emit(DiagramEvent::Pin(false), cx);
-                        }),
+                        })
+                        .test_support(),
                 )
                 // Pinning again brings it to the front.
                 .on_click(move |_, _, cx| show.emit(DiagramEvent::Pin(true), cx))
+                .test_support()
         }));
     let body = pinned
         .iter()
         .find(|(id, ..)| id == shown)
-        .map(|(id, surface, _)| {
-            if expanded == Some(id.as_str()) {
-                div()
-                    .p_4()
-                    .text_size(rems(12. / 16.))
-                    .text_color(ui::faint())
-                    .child(language::text(cx, "genui.pinned.expanded"))
-                    .into_any_element()
-            } else {
-                surface
-                    .view()
-                    .cached(StyleRefinement::default().size_full())
-                    .into_any_element()
-            }
+        .map(|(_, surface, _)| {
+            surface
+                .view()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
         });
     v_flex()
         .id("genui-pinned")

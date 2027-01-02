@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, MachineItem, ProjectGroupStyle, SavedMachinePin,
+    SavedMachineWorkspace, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout, TabStamps,
+    VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -15,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        agent: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -23,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        agent: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -31,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        agent: None,
     };
     SavedState {
         version: VERSION,
@@ -49,6 +53,7 @@ fn sample() -> SavedState {
                 last_active: 10,
                 badge: Badge::default(),
                 sidebar_expanded: true,
+                project_group: None,
             },
             SavedWorkspace {
                 name: "project".into(),
@@ -72,6 +77,7 @@ fn sample() -> SavedState {
                 active_tab: 0,
                 last_active: 20,
                 sidebar_expanded: false,
+                project_group: None,
                 badge: Badge {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
@@ -86,6 +92,12 @@ fn sample() -> SavedState {
         sidebar_compact: true,
         tabs_sidebar_hidden: true,
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
+        collapsed_project_groups: Vec::new(),
+        project_groups: Vec::new(),
+        machine_workspaces: Vec::new(),
+        machine_pins: Vec::new(),
+        folded_machines: Vec::new(),
+        command_center: Vec::new(),
     }
 }
 
@@ -108,6 +120,128 @@ fn recent_folders_are_optional() {
     assert_eq!(old.workspaces, state.workspaces);
     let empty = serde_json::to_value(SavedState::default()).unwrap();
     assert!(empty.get("recent_folders").is_none());
+}
+
+/// Workspaces on another machine round-trip in order, each with its machine,
+/// name, folder as that machine spells it, fold and badge; a file from before them
+/// loads with none and keeps its workspaces, and an empty list stays out of
+/// the file.
+#[test]
+fn machine_workspaces_are_optional() {
+    let mut state = sample();
+    state.machine_workspaces = vec![
+        SavedMachineWorkspace {
+            machine: "SHA256:wsl".into(),
+            name: "app".into(),
+            root: "/home/me/code/app".into(),
+            sidebar_expanded: true,
+            badge: Badge {
+                icon: Some(BadgeIcon::Rocket),
+                color: Some(BadgeColor::Teal),
+            },
+        },
+        SavedMachineWorkspace {
+            machine: "SHA256:box".into(),
+            name: "site".into(),
+            root: "C:/Work/Site".into(),
+            sidebar_expanded: false,
+            badge: Badge::default(),
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    // A badge left as its name picks it stays out of the file.
+    assert_eq!(
+        json["machine_workspaces"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true,
+             "badge": {"icon": "rocket", "color": "teal"}},
+            {"machine": "SHA256:box", "name": "site", "root": "C:/Work/Site", "sidebar_expanded": false},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    // A machine workspace saved without its fold shows expanded.
+    let unfolded: SavedMachineWorkspace = serde_json::from_value(
+        serde_json::json!({"machine": "SHA256:wsl", "name": "app", "root": "/a"}),
+    )
+    .unwrap();
+    assert!(unfolded.sidebar_expanded);
+    // One saved before badges reads with the badge its name picks.
+    assert!(unfolded.badge.is_default());
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_workspaces");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_workspaces.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_workspaces").is_none());
+    assert!(SavedState::default().machine_workspaces.is_empty());
+}
+
+/// Where a machine's sessions and shells were dragged round-trips in
+/// order: each with its machine, kind and id, and the workspace root it
+/// lists under (none: the machine's own list). A file from before them
+/// loads with none, an empty list stays out of the file, and one of a kind
+/// this build doesn't know is skipped, keeping the rest of the file.
+#[test]
+fn folded_machines_are_saved_and_optional() {
+    let mut state = sample();
+    let open = serde_json::to_value(&state).unwrap();
+    assert!(open.get("folded_machines").is_none());
+    let read: SavedState = serde_json::from_value(open).unwrap();
+    assert!(read.folded_machines.is_empty());
+    state.folded_machines = vec!["box".into()];
+    let json = serde_json::to_value(&state).unwrap();
+    let read: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(read.folded_machines, ["box"]);
+}
+
+#[test]
+fn machine_pins_are_optional() {
+    let mut state = sample();
+    state.machine_pins = vec![
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Terminal("t1".into()),
+            root: Some("/srv/app".into()),
+        },
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Session("s1".into()),
+            root: None,
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["machine_pins"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "terminal": "t1", "root": "/srv/app"},
+            {"machine": "SHA256:wsl", "session": "s1"},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    let mut newer = json.clone();
+    newer["machine_pins"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"machine": "SHA256:wsl", "browser": "b1"}));
+    let read: SavedState = serde_json::from_value(newer).unwrap();
+    assert_eq!(read.machine_pins, state.machine_pins);
+    assert_eq!(read.workspaces, state.workspaces);
+    // A hand-edited null reads as none and keeps the rest of the file.
+    let mut nulled = json.clone();
+    nulled["machine_pins"] = serde_json::Value::Null;
+    let read: SavedState = serde_json::from_value(nulled).unwrap();
+    assert!(read.machine_pins.is_empty());
+    assert_eq!(read.workspaces, state.workspaces);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_pins");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_pins.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_pins").is_none());
 }
 
 /// An icon or color saved by a newer build reads as unset, keeping the rest
@@ -174,6 +308,9 @@ fn json_round_trip() {
     // A file from before the sidebar was saved keeps it showing.
     assert!(minimal.sidebar);
     assert!(minimal.workspaces[0].sidebar_expanded);
+    assert!(minimal.workspaces[0].project_group.is_none());
+    assert!(minimal.collapsed_project_groups.is_empty());
+    assert!(!json.contains("project_group"));
     assert_eq!(minimal.tab_layout, TabLayout::Horizontal);
     assert!(!minimal.sidebar_compact);
     assert!(back.sidebar_compact);
@@ -211,6 +348,75 @@ fn json_round_trip() {
     assert_eq!(old.tabs_sidebar_width, 260.);
     assert_eq!(old.files_sidebar_width, 260.);
     assert_eq!(SavedState::default().sidebar, minimal.sidebar);
+}
+
+#[test]
+fn project_groups_round_trip() {
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            { "name": "General", "root": "/general", "project_group": "Example" },
+            { "name": "Portal", "root": "/portal", "project_group": "Example" },
+            { "name": "Other", "root": "/other" }
+        ],
+        "collapsed_project_groups": ["Example"]
+    }))
+    .unwrap();
+    let saved = serde_json::to_value(state).unwrap();
+    assert_eq!(saved["workspaces"][0]["project_group"], "Example");
+    assert_eq!(saved["workspaces"][1]["project_group"], "Example");
+    assert!(saved["workspaces"][2].get("project_group").is_none());
+    assert_eq!(
+        saved["collapsed_project_groups"],
+        serde_json::json!(["Example"])
+    );
+}
+
+#[test]
+fn project_group_styles_round_trip_and_default_to_none() {
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general", "project_group": "Example" }],
+        "project_groups": [
+            { "name": "Example", "badge": { "icon": "rocket", "color": "teal" } },
+            { "name": "Logo", "logo": "abc.png" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(state.project_groups.len(), 2);
+    assert_eq!(state.project_groups[1].logo.as_deref(), Some("abc.png"));
+    let saved = serde_json::to_value(&state).unwrap();
+    assert_eq!(saved["project_groups"][0]["badge"]["icon"], "rocket");
+    assert!(saved["project_groups"][0].get("logo").is_none());
+    assert!(saved["project_groups"][1].get("badge").is_none());
+    let legacy: SavedState =
+        serde_json::from_str(r#"{"workspaces":[{"name":"x","root":"/x"}]}"#).unwrap();
+    assert!(legacy.project_groups.is_empty());
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("project_groups")
+            .is_none()
+    );
+}
+
+#[test]
+fn choosing_a_glyph_replaces_a_group_logo_and_keeps_its_color() {
+    let mut style = ProjectGroupStyle {
+        name: "Example".into(),
+        badge: Badge {
+            icon: None,
+            color: Some(BadgeColor::Teal),
+        },
+        logo: Some("abc.png".into()),
+    };
+    style.choose_glyph(Some(BadgeIcon::Rocket));
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, Some(BadgeIcon::Rocket));
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
+    style.logo = Some("abc.png".into());
+    style.choose_glyph(None);
+    assert_eq!(style.logo, None);
+    assert_eq!(style.badge.icon, None);
+    assert_eq!(style.badge.color, Some(BadgeColor::Teal));
 }
 
 #[test]
@@ -363,4 +569,70 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// What is written in the Command center round-trips. A file from before it
+/// loads with none, and a value that doesn't read, whole or in part, leaves
+/// the rest of the state as it was.
+#[test]
+fn a_damaged_command_center_message_keeps_the_rest() {
+    use serde_json::{Value, json};
+    let state = serde_json::to_value(sample()).unwrap();
+    assert!(state.get("command_center").is_none());
+    let old: SavedState = serde_json::from_value(state.clone()).unwrap();
+    assert_eq!(old, sample());
+    let far = json!({"text": "go on", "name": "far",
+        "to": {"session": {"machine": "SHA256:box", "session": "s1"}}});
+    let new = json!({"text": "fix it", "why": "No key", "to": "new"});
+    let odd = json!({"text": "x", "to": {"someone": 3}});
+    for (saved, read) in [
+        (json!([far, new]), json!([far, new])),
+        (json!([far, odd]), json!([far])),
+        (json!([far, 7]), json!([far])),
+        (json!(null), Value::Null),
+        (json!("damaged"), Value::Null),
+        (json!({"text": 3}), Value::Null),
+    ] {
+        let mut file = state.clone();
+        file["command_center"] = saved.clone();
+        let read_state: SavedState = serde_json::from_value(file).unwrap();
+        assert_eq!(read_state.workspaces, sample().workspaces, "{saved}");
+        let again = serde_json::to_value(&read_state).unwrap();
+        let kept = again.get("command_center").unwrap_or(&Value::Null);
+        assert_eq!(*kept, read, "{saved}");
+    }
+}
+
+/// S7: a tab says its agent only when it isn't Gentle Shell, so the file is
+/// the one there was; an older app reads past it. One this app doesn't know
+/// takes only its own pane away: it never comes back as Gentle Shell.
+#[test]
+fn a_tab_says_its_agent_only_when_it_is_not_gentle_shell() {
+    use pi_rpc::remote::relay::Agent;
+    let leaf = |state: &SavedState| {
+        let json = serde_json::to_value(state).unwrap();
+        json["workspaces"][0]["tabs"][0]["layout"]["leaf"].clone()
+    };
+    let mut state = sample();
+    assert!(leaf(&state).get("agent").is_none());
+    for (agent, name) in [
+        (Agent::Claude, "claude"),
+        (Agent::Antigravity, "antigravity"),
+    ] {
+        let PaneTree::Leaf(pane) = &mut state.workspaces[0].tabs[0].layout else {
+            panic!("the sample's first tab is one pane");
+        };
+        pane.agent = Some(agent);
+        assert_eq!(leaf(&state)["agent"], name);
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<SavedState>(&json).unwrap(), state);
+    }
+    let dir = crate::TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    let mut json = serde_json::to_value(&state).unwrap();
+    json["workspaces"][0]["tabs"][0]["layout"]["leaf"]["agent"] = "from_a_newer_build".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+    let read = load_from(&path).expect("the file still loads");
+    assert_eq!(read.workspaces.len(), state.workspaces.len());
+    assert!(read.workspaces[0].tabs.is_empty());
 }

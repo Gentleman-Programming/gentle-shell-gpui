@@ -91,6 +91,38 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch of `agent` in `cwd` through `translator`, the app's or the
+    /// server's own program, which speaks Pi's RPC for it (`agent-rpc`): its
+    /// conversations go in `sessions` and what the agent runs with in `harness`.
+    /// Of `options`, only the folders on the PATH: the rest is Gentle Shell's.
+    pub fn of_agent(
+        translator: PathBuf,
+        agent: crate::remote::relay::Agent,
+        cwd: &Path,
+        options: &LaunchOptions,
+        sessions: &Path,
+        harness: &Path,
+    ) -> Self {
+        let folder = |path: &Path| path.to_string_lossy().into_owned();
+        Self {
+            args: vec![
+                "agent-rpc".into(),
+                agent.program().into(),
+                "--mode".into(),
+                "rpc".into(),
+                "--sessions".into(),
+                folder(sessions),
+                "--harness".into(),
+                folder(harness),
+            ],
+            cwd: cwd.to_path_buf(),
+            env: vec![("PATH".into(), search_path_with(&options.extra_path))],
+            launcher: translator.clone(),
+            program: translator,
+            bundled: None,
+        }
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`
@@ -163,14 +195,17 @@ impl LaunchSpec {
         self.bundled.as_ref().is_some_and(|bundled| bundled.managed)
     }
 
+    /// Its self-contained or managed install is in a backend
+    /// ([`BundledInstall::in_backend`]).
+    pub(crate) fn install_in_backend(&self) -> bool {
+        self.bundled
+            .as_ref()
+            .is_some_and(|bundled| bundled.in_backend)
+    }
+
     /// Whether a failed launcher must be repaired by its own installer.
     pub fn requires_installer_repair(&self) -> bool {
-        let home = crate::home::home_dir();
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let registered = unix_registered_managed_targets(&home);
-        let candidates =
-            bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
-        self.bundled.is_some() || protected_launcher(&self.launcher, &candidates)
+        self.bundled.is_some() || protected_launcher(&self.launcher, &Installs::here().candidates())
     }
 }
 
@@ -208,7 +243,8 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// Resolve `gentle-shell` and build the RPC launch for `cwd`.
 ///
 /// Order: `$GENTLE_SHELL_BIN`, then an install in its own folder
-/// ([`bundled_launcher`]), then `gentle-shell` on the PATH. GUI launches
+/// ([`bundled_launcher`]), then `gentle-shell` on the PATH, then gentle-ai's
+/// Unix managed install ([`pick_launcher`]). GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
 /// version manager, so the login PATH (`login_path`) is merged in first;
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
@@ -246,18 +282,17 @@ impl LaunchOptions {
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
     let path = || search_path_with(&options.extra_path);
-    let launcher = match chosen_launcher() {
-        Some(launcher) => launcher,
-        None => find_on_path_in(path, |path| {
+    let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
+        find_on_path_in(path, |path| {
             which::which_in("gentle-shell", Some(path), cwd).ok()
         })
-        .ok_or_else(|| {
-            anyhow!(
-                "gentle-shell was not found on your PATH.\n\
-                 Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-            )
-        })?,
-    };
+    })
+    .ok_or_else(|| {
+        anyhow!(
+            "gentle-shell was not found on your PATH.\n\
+             Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+        )
+    })?;
     Ok(launch_spec(
         launcher,
         cwd,
@@ -269,9 +304,12 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
 
 /// The RPC launch of `gentle-shell` in another environment (a WSL distro, a
 /// Linux VM, a container). `launch` runs a program there in the project's
-/// folder (`gentle_core::backend::Backend::launch`), `path` is that
-/// environment's login PATH when known (its launcher's `#!/usr/bin/env node`
-/// needs the user's Node), `env` is what the tab adds (already as the
+/// folder (`gentle_core::backend::Backend::launch`), `managed` is gentle-ai's
+/// managed install when that is its `gentle-shell`
+/// ([`ManagedInstall::in_backend`]), started as [`resolve_backend`] starts one
+/// here, `path` is that environment's login PATH when known (its launcher's
+/// `#!/usr/bin/env node` needs the user's Node; for a managed install,
+/// [`ManagedInstall::path_there`]), `env` is what the tab adds (already as the
 /// backend reads it), and `map` gives each host file Pi reads (the app's
 /// instructions, its extensions) a path in the backend (a copy there).
 /// The host's
@@ -280,6 +318,7 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
 /// other commands pass on where they don't forward their own environment.
 pub fn remote_backend(
     launch: &[String],
+    managed: Option<&ManagedInstall>,
     path: Option<&str>,
     env: &[(String, String)],
     map: impl Fn(&Path) -> Option<String>,
@@ -292,9 +331,23 @@ pub fn remote_backend(
         "env".to_string(),
         "GENTLE_SHELL_INTERACTIVE_HOST=1".to_string(),
     ]);
+    // PATH only comes from `path`: what `ManagedInstall::env` makes here uses
+    // this computer's separator.
+    args.extend(
+        managed
+            .map(|managed| managed.env(OsStr::new("")))
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key != "PATH")
+            .map(|(key, value)| format!("{key}={}", there(Path::new(&value)))),
+    );
     args.extend(path.map(|path| format!("PATH={path}")));
     args.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
-    args.extend(["gentle-shell", "--mode", "rpc"].map(str::to_string));
+    match managed {
+        Some(managed) => args.extend([there(&managed.node()), there(&managed.cli())]),
+        None => args.push("gentle-shell".to_string()),
+    }
+    args.extend(["--mode", "rpc"].map(str::to_string));
     let host_file = |file: &Path| {
         map(file).ok_or_else(|| {
             anyhow!(
@@ -321,8 +374,16 @@ pub fn remote_backend(
         args,
         cwd: crate::home::home_dir(),
         env: Vec::new(),
-        launcher: PathBuf::from("gentle-shell"),
-        bundled: None,
+        launcher: PathBuf::from(managed.map_or_else(
+            || "gentle-shell".to_string(),
+            |managed| there(&managed.binding()),
+        )),
+        bundled: managed.map(|managed| BundledInstall {
+            node: there(&managed.node()).into(),
+            package: there(&managed.package()).into(),
+            managed: true,
+            in_backend: true,
+        }),
     })
 }
 
@@ -374,6 +435,7 @@ fn launch_spec(
                     node: managed.node(),
                     package: managed.package(),
                     managed: true,
+                    in_backend: false,
                 }),
             }
         }
@@ -391,19 +453,57 @@ fn launch_spec(
     }
 }
 
-/// The launcher chosen before the PATH is searched: `$GENTLE_SHELL_BIN`, else
-/// an install in its own folder ([`bundled_launcher`]).
-fn chosen_launcher() -> Option<PathBuf> {
-    match std::env::var_os("GENTLE_SHELL_BIN") {
-        Some(bin) if !bin.is_empty() => Some(PathBuf::from(bin)),
-        _ => bundled_launcher(),
-    }
+/// `$GENTLE_SHELL_BIN`, when set and not empty.
+fn shell_bin() -> Option<PathBuf> {
+    std::env::var_os("GENTLE_SHELL_BIN")
+        .filter(|bin| !bin.is_empty())
+        .map(PathBuf::from)
 }
 
-/// gentle-ai's managed install, when it is the launcher chosen without
-/// searching the PATH: the homes and the launcher config follow it.
+/// The `gentle-shell` a launch runs: `bin` (`$GENTLE_SHELL_BIN`), else an
+/// install in its own folder ([`Installs::own`]), else the one `on_path`
+/// finds (what the person runs in a terminal), else gentle-ai's Unix managed
+/// install ([`Installs::unix_managed`]). A managed install left behind after
+/// moving to an npm/pnpm global `gentle-pi` must not take over from it
+/// (#1089); when it is the one in use, its `~/.local/bin/gentle-shell`
+/// symlink is what the PATH finds anyway.
+fn pick_launcher(
+    installs: &Installs,
+    bin: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    bin.or_else(|| installs.own())
+        .or_else(on_path)
+        .or_else(|| installs.unix_managed())
+}
+
+/// gentle-ai's managed install when it is what [`pick_launcher`] runs. The
+/// PATH is searched only when a Unix managed install could be weighed
+/// against it, so other machines don't pay for a PATH lookup on every homes
+/// read; a managed install reached through the PATH alone (not registered,
+/// outside the default folder) doesn't move the homes.
+fn pick_managed_install(
+    installs: &Installs,
+    bin: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<ManagedInstall> {
+    let launcher = match bin.or_else(|| installs.own()) {
+        Some(launcher) => launcher,
+        None => {
+            let managed = installs.unix_managed()?;
+            on_path().unwrap_or(managed)
+        }
+    };
+    managed_install(&launcher)
+}
+
+/// gentle-ai's managed install, when it is the launcher a launch runs: the
+/// homes and the launcher config follow it.
 pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
-    chosen_launcher().as_deref().and_then(managed_install)
+    let installs = Installs::here();
+    pick_managed_install(&installs, shell_bin(), || {
+        find_on_path(|path| which::which_in("gentle-shell", Some(path), &installs.home).ok())
+    })
 }
 
 /// The folder of gentle-ai's managed install
@@ -415,16 +515,63 @@ pub fn managed_install_root() -> Option<PathBuf> {
 
 /// Gentle Shell installed in its own folder, when present: the self-contained
 /// install its installer and `gentle-shell upgrade` (since 4.7) set up, with
-/// its own Node and Pi, or gentle-ai's managed install. It wins over a global
-/// npm `gentle-pi` found on the PATH, which upgrading leaves behind and which
-/// may come first there.
+/// its own Node and Pi, or on Windows gentle-ai's managed install. It wins
+/// over a global npm `gentle-pi` found on the PATH, which upgrading leaves
+/// behind and which may come first there.
 pub fn bundled_launcher() -> Option<PathBuf> {
-    let home = crate::home::home_dir();
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let registered = unix_registered_managed_targets(&home);
-    let candidates =
-        bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
-    first_usable_launcher(candidates, &home, cfg!(windows))
+    Installs::here().own()
+}
+
+/// Where this computer keeps Gentle Shell installs the launcher resolution
+/// weighs against the PATH.
+struct Installs {
+    home: PathBuf,
+    local_app_data: Option<PathBuf>,
+    windows: bool,
+}
+
+impl Installs {
+    fn here() -> Self {
+        Self {
+            home: crate::home::home_dir(),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            windows: cfg!(windows),
+        }
+    }
+
+    /// The install in its own folder that wins over the PATH
+    /// ([`bundled_launcher`]).
+    fn own(&self) -> Option<PathBuf> {
+        let candidates =
+            bundled_candidates(&self.home, self.local_app_data.as_deref(), self.windows);
+        first_usable_launcher(candidates, &self.home, self.windows)
+    }
+
+    /// gentle-ai's Unix managed install, newest registered first: what runs
+    /// when nothing is on the PATH.
+    fn unix_managed(&self) -> Option<PathBuf> {
+        if self.windows {
+            return None;
+        }
+        let registered = unix_registered_managed_targets(&self.home);
+        first_usable_launcher(
+            unix_managed_candidates(&self.home, &registered),
+            &self.home,
+            false,
+        )
+    }
+
+    /// Every launcher these installs may have, usable or not: one of them
+    /// is repaired by its own installer, never replaced through npm.
+    fn candidates(&self) -> Vec<PathBuf> {
+        let mut candidates =
+            bundled_candidates(&self.home, self.local_app_data.as_deref(), self.windows);
+        if !self.windows {
+            let registered = unix_registered_managed_targets(&self.home);
+            candidates.extend(unix_managed_candidates(&self.home, &registered));
+        }
+        candidates
+    }
 }
 
 /// The first of `candidates` that is there. On macOS and Linux one outside
@@ -441,23 +588,14 @@ fn first_usable_launcher(candidates: Vec<PathBuf>, home: &Path, windows: bool) -
     })
 }
 
-/// Where those installs keep their launcher: on macOS and Linux
-/// `~/.gentle-shell/bin`, then gentle-ai's Unix managed installs registered in
-/// `~/.gentle-ai/shell-installs.json` (newest first, covering custom
-/// `--target` folders, passed in as `unix_registered_targets` to keep this
-/// function pure) and the conventional
-/// `~/.local/share/gentle-shell/install/bin`; on Windows
+/// Where the installs that win over the PATH keep their launcher: on macOS
+/// and Linux `~/.gentle-shell/bin`; on Windows
 /// `%LOCALAPPDATA%\gentle-shell\bin`, or
 /// `%USERPROFILE%\.gentle-shell-bundle\bin` when the first folder was
 /// refused, then gentle-ai's managed install (its command binding in
 /// `%LOCALAPPDATA%\gentle-shell\install\bin`, gentle-ai
 /// `DiscoverUserShellInstalls`).
-fn bundled_candidates(
-    home: &Path,
-    local_app_data: Option<&Path>,
-    unix_registered_targets: &[PathBuf],
-    windows: bool,
-) -> Vec<PathBuf> {
+fn bundled_candidates(home: &Path, local_app_data: Option<&Path>, windows: bool) -> Vec<PathBuf> {
     if windows {
         let launcher = Path::new("bin").join("gentle-shell.cmd");
         let own = local_app_data.map(|dir| dir.join("gentle-shell"));
@@ -467,25 +605,29 @@ fn bundled_candidates(
             .chain(own.iter().map(|dir| dir.join("install").join(&launcher)))
             .collect()
     } else {
-        let launcher = Path::new("bin").join("gentle-shell");
-        let mut candidates = vec![home.join(".gentle-shell").join(&launcher)];
-        for target in unix_registered_targets {
-            let candidate = target.join(&launcher);
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        let default_managed = home
-            .join(".local")
-            .join("share")
-            .join("gentle-shell")
-            .join("install")
-            .join(&launcher);
-        if !candidates.contains(&default_managed) {
-            candidates.push(default_managed);
-        }
-        candidates
+        vec![home.join(".gentle-shell").join("bin").join("gentle-shell")]
     }
+}
+
+/// Where gentle-ai's Unix managed installs keep their launcher: the targets
+/// registered in `~/.gentle-ai/shell-installs.json` (newest first, covering
+/// custom `--target` folders, passed in as `registered` to keep this
+/// function pure), then the conventional `~/.local/share/gentle-shell/install`.
+fn unix_managed_candidates(home: &Path, registered: &[PathBuf]) -> Vec<PathBuf> {
+    let launcher = Path::new("bin").join("gentle-shell");
+    let default_root = home
+        .join(".local")
+        .join("share")
+        .join("gentle-shell")
+        .join("install");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in registered.iter().chain([&default_root]) {
+        let candidate = root.join(&launcher);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 /// Read a regular (non-symlink) UTF-8 file up to `max_bytes`, avoiding
@@ -726,6 +868,9 @@ pub struct BundledInstall {
     pub package: PathBuf,
     /// gentle-ai's managed install ([`LaunchSpec::managed_by_gentle_ai`]).
     pub managed: bool,
+    /// It is in the backend a [`remote_backend`] launch runs in: `node` and
+    /// `package` are paths there, which nothing on this computer reads.
+    pub in_backend: bool,
 }
 
 /// `launcher` as Gentle Shell's self-contained install (4.7) lays it out:
@@ -756,6 +901,7 @@ pub fn bundled_install(launcher: &Path) -> Option<BundledInstall> {
         node,
         package,
         managed: false,
+        in_backend: false,
     })
 }
 
@@ -789,7 +935,7 @@ enum ManagedKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ManagedInstall {
+pub struct ManagedInstall {
     root: PathBuf,
     prefix: PathBuf,
     agent: PathBuf,
@@ -853,6 +999,96 @@ impl ManagedInstall {
             agent: self.agent(),
             config: self.config(),
         }
+    }
+
+    /// The Unix install's own folders that go before any other on its PATH.
+    fn unix_runtime_dirs(&self) -> [PathBuf; 2] {
+        let runtime = self.root.join("runtime");
+        [
+            runtime.join("node").join("bin"),
+            runtime.join("codegraph").join("bin"),
+        ]
+    }
+
+    /// `launcher`, the `gentle-shell` on a backend's login PATH, as
+    /// gentle-ai's Unix managed install there: what [`managed_install`]
+    /// recognizes here, asked through `run` (an `sh` script and its
+    /// arguments, run there: its output when it succeeded). One run for any
+    /// other launcher, three for a managed one. Its paths are the backend's:
+    /// only the `_there` methods and [`remote_backend`] read them.
+    pub fn in_backend(
+        launcher: &str,
+        run: impl Fn(&str, &[&str]) -> Option<String>,
+    ) -> Option<Self> {
+        let binding = run(
+            &format!(r#"head -c {MAX_UNIX_MANIFEST_BYTES} "$1""#),
+            &[launcher],
+        )?;
+        let root = unix_binding_root(&binding)?;
+        let found = run(
+            &format!(
+                r#"m=installation.json; cd -P "$1" && pwd -P && [ ! -L "$m" ] && [ -f "$m" ] && head -c {} "$m""#,
+                MAX_UNIX_MANIFEST_BYTES + 1
+            ),
+            &[&root],
+        )?;
+        let (canonical_root, manifest) = found.split_once('\n')?;
+        if manifest.len() as u64 > MAX_UNIX_MANIFEST_BYTES {
+            return None;
+        }
+        let (prefix, agent) = unix_manifest_paths(&root, OsStr::new(canonical_root), manifest)?;
+        // gentle-ai accepts no `\` in these; without any, `there` can tell
+        // the separators this computer joins with.
+        if [&root, &prefix, &agent]
+            .iter()
+            .any(|dir| !dir.starts_with('/') || dir.contains('\\'))
+        {
+            return None;
+        }
+        let install = Self {
+            root: root.into(),
+            prefix: prefix.into(),
+            agent: agent.into(),
+            kind: ManagedKind::Unix,
+        };
+        let files = [
+            install.root.join("supervisor"),
+            install.root.join("installation.json"),
+            install.node(),
+            install.cli(),
+        ]
+        .map(|file| there(&file));
+        run(
+            r#"for file do [ -f "$file" ] || exit 1; done"#,
+            &files.each_ref().map(String::as_str),
+        )?;
+        Some(install)
+    }
+
+    /// The PATH its processes get in its backend, whose login PATH is `login`.
+    pub fn path_there(&self, login: &str) -> String {
+        let mut dirs: Vec<String> = self
+            .unix_runtime_dirs()
+            .iter()
+            .map(|dir| there(dir))
+            .collect();
+        dirs.push(login.to_string());
+        dirs.join(":")
+    }
+
+    /// Its agent dir ([`crate::Homes::agent`]), as its backend reads it.
+    pub fn agent_there(&self) -> String {
+        there(&self.agent)
+    }
+
+    /// Its Gentle AI config ([`crate::Homes::config`]), as its backend reads it.
+    pub fn config_there(&self) -> String {
+        there(&self.config())
+    }
+
+    /// Its launcher config, with the setup marker, as its backend reads it.
+    pub fn config_file_there(&self) -> String {
+        there(&self.config_file())
     }
 
     /// gentle-ai `userWindowsEnvironment(root)` / `userEnvironment(root,
@@ -919,10 +1155,7 @@ impl ManagedInstall {
                 .collect()
             }
             ManagedKind::Unix => {
-                let own = [
-                    root.join("runtime").join("node").join("bin"),
-                    root.join("runtime").join("codegraph").join("bin"),
-                ];
+                let own = self.unix_runtime_dirs();
                 let path = merge_dirs(own.into_iter().chain(std::env::split_paths(path)))
                     .unwrap_or_else(|| path.to_os_string());
                 [
@@ -965,11 +1198,40 @@ impl ManagedInstall {
     }
 }
 
+/// `path` is absolute on this computer or in a backend, whose `/…`
+/// [`Path::is_absolute`] refuses on Windows.
+fn unix_install_path(path: &str) -> bool {
+    path.starts_with('/') || Path::new(path).is_absolute()
+}
+
+/// `path` of an install in a backend, always Unix: with `/`, whatever this
+/// computer joins paths with.
+fn there(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// `launcher` as gentle-ai's managed install: its command binding (or on
 /// Windows a shim in WindowsApps that `call`s one, or on Unix a symlink to it)
 /// into a folder with the supervisor, its manifest, its Node and its
 /// `gentle-pi`. `None` for any other launcher.
 pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
+    let (install, files) = managed_layout(launcher)?;
+    files.iter().all(|file| file.is_file()).then_some(install)
+}
+
+/// The files gentle-ai's managed install lacks when `launcher` is its
+/// command binding (or a shim to it) and one of the files the app starts it
+/// with is gone (its supervisor, manifest, Node or `gentle-pi`'s CLI), as
+/// when its supervisor refuses every launch; `None` for any other launcher.
+pub(crate) fn missing_managed_files(launcher: &Path) -> Option<Vec<PathBuf>> {
+    let (_, files) = managed_layout(launcher)?;
+    let missing: Vec<PathBuf> = files.into_iter().filter(|file| !file.is_file()).collect();
+    (!missing.is_empty()).then_some(missing)
+}
+
+/// gentle-ai's managed install `launcher` names and the files a launch
+/// needs from it, whether they are there or not.
+fn managed_layout(launcher: &Path) -> Option<(ManagedInstall, [PathBuf; 4])> {
     let script = std::fs::read_to_string(launcher).ok()?;
     let binding = match shim_target(&script) {
         Some(target) => std::fs::read_to_string(target).ok()?,
@@ -995,24 +1257,32 @@ pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
         agent,
         kind,
     };
-    let laid_out = [supervisor, manifest, install.node(), install.cli()]
-        .iter()
-        .all(|file| file.is_file());
-    laid_out.then_some(install)
+    let files = [supervisor, manifest, install.node(), install.cli()];
+    Some((install, files))
+}
+
+/// How much of a Unix `installation.json` is read, and of a launcher in a
+/// backend.
+const MAX_UNIX_MANIFEST_BYTES: u64 = 4096;
+
+/// [`unix_manifest_paths`] of the install in `root` on this computer; `None`
+/// also when `manifest` is missing or oversized.
+fn parse_unix_manifest(root: &Path, manifest: &Path) -> Option<(PathBuf, PathBuf)> {
+    let text = read_bounded_file(manifest, MAX_UNIX_MANIFEST_BYTES)?;
+    let canonical_root = dunce::canonicalize(root).ok()?;
+    let (prefix, agent) = unix_manifest_paths(root.to_str()?, canonical_root.as_os_str(), &text)?;
+    Some((prefix.into(), agent.into()))
 }
 
 /// Validate gentle-ai's Unix `installation.json` (`userManifest`,
 /// `userReadInstallationManifest`) and extract its `Prefix` and `Agent` paths
 /// (defaulting to `<root>/prefix` and `<root>/agent` when omitted). Returns
-/// `None` when the file is missing, oversized (> 4096 bytes), invalid JSON,
-/// has an unknown schema or mode, has a `Destination` that does not match the
-/// canonical `root`, uses a PNPM layout, or specifies a non-absolute
-/// `Prefix`/`Agent`.
-fn parse_unix_manifest(root: &Path, manifest: &Path) -> Option<(PathBuf, PathBuf)> {
-    const MAX_UNIX_MANIFEST_BYTES: u64 = 4096;
-
-    let text = read_bounded_file(manifest, MAX_UNIX_MANIFEST_BYTES)?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+/// `None` when `text` is invalid JSON, has an unknown schema or mode, has a
+/// `Destination` that does not match `canonical_root`, uses a PNPM layout, or
+/// specifies a non-absolute `Prefix`/`Agent`. Reads nothing: the paths may be
+/// a backend's ([`unix_install_path`]).
+fn unix_manifest_paths(root: &str, canonical_root: &OsStr, text: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?;
     let schema = obj
         .get("Schema")
@@ -1032,24 +1302,23 @@ fn parse_unix_manifest(root: &Path, manifest: &Path) -> Option<(PathBuf, PathBuf
         .get("Destination")
         .or_else(|| obj.get("destination"))
         .and_then(serde_json::Value::as_str)?;
-    let canonical_root = dunce::canonicalize(root).ok()?;
-    if canonical_root.as_os_str() != OsStr::new(destination) {
+    if canonical_root != OsStr::new(destination) {
         return None;
     }
     if obj.get("pnpm").is_some_and(|v| !v.is_null()) {
         return None;
     }
-    let field = |upper: &str, lower: &str, default: PathBuf| -> Option<PathBuf> {
+    let field = |upper: &str, lower: &str| -> Option<String> {
         match obj.get(upper).or_else(|| obj.get(lower)) {
-            None | Some(serde_json::Value::Null) => Some(default),
+            None | Some(serde_json::Value::Null) => Some(format!("{root}/{lower}")),
             Some(v) => {
                 let s = v.as_str()?;
-                (!s.is_empty() && Path::new(s).is_absolute()).then(|| PathBuf::from(s))
+                unix_install_path(s).then(|| s.to_string())
             }
         }
     };
-    let prefix = field("Prefix", "prefix", root.join("prefix"))?;
-    let agent = field("Agent", "agent", root.join("agent"))?;
+    let prefix = field("Prefix", "prefix")?;
+    let agent = field("Agent", "agent")?;
     Some((prefix, agent))
 }
 
@@ -1091,7 +1360,15 @@ fn windows_supervisor_root(script: &str) -> Option<PathBuf> {
     })
 }
 
-/// gentle-ai's Unix `userBinding` for `gentle-shell`:
+/// [`unix_binding_root`] on this computer, by its own idea of absolute: on
+/// Windows, not a backend's `/…`.
+fn unix_supervisor_root(script: &str) -> Option<PathBuf> {
+    unix_binding_root(script)
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+}
+
+/// `<root>` from gentle-ai's Unix `userBinding` for `gentle-shell`:
 /// ```sh
 /// #!/bin/sh
 /// if test "${1-}" = install; then shift; exec '<root>/supervisor' shell install "$@"; fi
@@ -1099,7 +1376,7 @@ fn windows_supervisor_root(script: &str) -> Option<PathBuf> {
 /// ```
 /// Requiring the `shell install` dispatch distinguishes `bin/gentle-shell`
 /// from `bin/pi` (which omits it).
-fn unix_supervisor_root(script: &str) -> Option<PathBuf> {
+fn unix_binding_root(script: &str) -> Option<String> {
     let has_install_dispatch = |supervisor: &str| {
         script.lines().any(|line| {
             let Some((_, after_exec)) = line.split_once("exec ") else {
@@ -1116,9 +1393,7 @@ fn unix_supervisor_root(script: &str) -> Option<PathBuf> {
         let (supervisor, rest) = parse_posix_single_quoted(rest)?;
         let after = rest.trim_start().strip_prefix("shell launch ")?;
         let (root, trailing) = parse_posix_single_quoted(after.trim_start())?;
-        let (sup_path, root_path) = (Path::new(&supervisor), Path::new(&root));
-        if !sup_path.is_absolute()
-            || !root_path.is_absolute()
+        if !unix_install_path(&root)
             || supervisor.strip_suffix("/supervisor") != Some(root.as_str())
         {
             return None;
@@ -1127,7 +1402,7 @@ fn unix_supervisor_root(script: &str) -> Option<PathBuf> {
         let names_gentle_shell = matches!(next, Some("gentle-shell") | Some("'gentle-shell'"));
         let is_gentle_shell = names_gentle_shell
             || (matches!(next, None | Some("\"$@\"")) && has_install_dispatch(&supervisor));
-        is_gentle_shell.then(|| root_path.to_path_buf())
+        is_gentle_shell.then_some(root)
     })
 }
 
@@ -1181,6 +1456,8 @@ fn is_node_script(path: &str) -> bool {
 ///   folder: `"%~dp0\<path>"` (pnpm, which doubles `%` since 11, and yarn),
 ///   `"%dp0%\<path>"` (npm), `"$basedir/<path>"`, `"$basedir_win/<path>"`,
 ///   or absolute when it is on another drive.
+/// - a shell wrapper may name it through a variable: `CHECKOUT="/abs"` then
+///   `REAL="$CHECKOUT/bin/x.mjs"`; only an absolute folder counts.
 fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     if let Some(target) = text
         .lines()
@@ -1188,9 +1465,21 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(target.trim()));
     }
+    let variables = shell_variables(text);
     text.lines()
         .flat_map(|line| line.split('"').skip(1).step_by(2))
-        .filter(|quoted| is_node_script(quoted))
+        .filter_map(move |quoted| {
+            let expanded = variables.iter().rev().find_map(|(name, value)| {
+                quoted
+                    .strip_prefix(&format!("${name}/"))
+                    .map(|rest| format!("{value}/{rest}"))
+            });
+            expanded
+                .as_deref()
+                .or(Some(quoted))
+                .filter(|q| is_node_script(q))
+                .map(str::to_string)
+        })
         .find_map(|quoted| {
             if let Some(path) = quoted.strip_prefix("%~dp0") {
                 return Some(join_relative(dir, &path.replace("%%", "%")));
@@ -1200,11 +1489,75 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
                 .find_map(|base| quoted.strip_prefix(base));
             match relative {
                 Some(path) => Some(join_relative(dir, path)),
-                None => Path::new(quoted)
+                None => Path::new(&quoted)
                     .is_absolute()
                     .then(|| PathBuf::from(quoted)),
             }
         })
+}
+
+/// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper,
+/// the last one of a name winning, as the shell runs it. Only top-level lines
+/// count: a name assigned again after the first control-flow line (an `if`,
+/// `case`, loop or function) depends on a condition, so it resolves nothing.
+/// A value counts when it is absolute, with no space, `$` or parenthesis in it.
+fn shell_variables(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let first_branch = lines.iter().position(|line| opens_branch(line));
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(name) = assigned_name(line) else {
+            continue;
+        };
+        variables.retain(|(seen, _)| seen != name);
+        if first_branch.is_some_and(|branch| index > branch) {
+            continue;
+        }
+        let value = line.split_once('=').unwrap_or_default().1;
+        if let Some(value) = absolute_value(value) {
+            variables.push((name.to_string(), value.to_string()));
+        }
+    }
+    variables
+}
+
+/// The name of an assignment on its own line: `NAME=` or `export NAME=`, for a
+/// name made of letters, digits and `_`. Whatever the value is, it replaces
+/// whatever the name held before.
+fn assigned_name(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (name, _) = line.split_once('=')?;
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(is_name))
+        .then_some(name)
+}
+
+/// The assigned value when the app can follow it: a folder that is absolute,
+/// optionally quoted, with no space, `$` or parenthesis in it.
+fn absolute_value(value: &str) -> Option<&str> {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    let plain = ![' ', '$', '(', ')'].iter().any(|c| value.contains(*c));
+    (value.starts_with('/') && plain).then_some(value)
+}
+
+/// A line that opens a conditional, a loop or a function body. A keyword is a
+/// whole word: `do`, not the `do` of `docs=...`.
+fn opens_branch(line: &str) -> bool {
+    let first = line
+        .split_whitespace()
+        .next()
+        .unwrap_or(line)
+        .trim_end_matches([';', '&', '|']);
+    [
+        "if", "then", "elif", "else", "case", "esac", "for", "while", "until", "do", "done", "{",
+        "(",
+    ]
+    .contains(&first)
+        || line.starts_with(['{', '('])
+        || line.contains("()")
 }
 
 /// `dir` joined with `relative`, a path with `\` or `/` separators.
@@ -1268,6 +1621,31 @@ pub fn resolve_node(cwd: &Path) -> Result<PathBuf> {
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();
     find_on_path(|path| which::which_in(name, Some(path), &cwd).ok())
+}
+
+/// `name` as [`find_program`] finds it, but never on the
+/// [`set_path_fallback`] PATH, which is no login PATH read now: for a
+/// program trusted to vouch for something (the Tailscale CLI that names a
+/// tailnet caller), not just run.
+pub fn find_program_unaided(name: &str) -> Option<PathBuf> {
+    let cwd = std::env::temp_dir();
+    let path = || {
+        // Computed first, as `find_program` would.
+        let _ = base_path();
+        let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        with_extra(&extra, unaided_base(&BASE_PATH))
+    };
+    find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
+}
+
+/// A PATH searched in place of the login PATH while the login shell can't
+/// be read, or `None`: the one `gentle-shell-server install` read, which
+/// its launch agent keeps (reading it right after login can time out,
+/// #1440). [`find_program_unaided`] never searches it, and `forget_cached`
+/// keeps it. Set before first use.
+pub fn set_path_fallback(path: Option<OsString>) {
+    BASE_PATH.lock().unwrap_or_else(|e| e.into_inner()).fallback =
+        path.filter(|path| !path.is_empty());
 }
 
 /// The merged search PATH handed to every child.
@@ -1335,7 +1713,11 @@ static VERSION_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// self-contained or managed install that file is its `gentle-pi`'s
 /// `package.json`: an update replaces the package, not the launcher or Node.
 /// A run that failed, or printed nothing, is not a version and is not kept.
+/// Nor is a managed install's in a backend: no file here changes with it.
 pub fn version_output(spec: &LaunchSpec) -> Option<String> {
+    if spec.install_in_backend() {
+        return run_version(spec).map(|(_, text)| text);
+    }
     let identity = spec.bundled.as_ref().map_or_else(
         || spec.program.clone(),
         |bundled| bundled.package.join("package.json"),
@@ -1504,6 +1886,16 @@ pub fn output_within(
         match exited {
             Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
             None if Instant::now() >= deadline => {
+                // A child leading its own process group (the login shell)
+                // takes what it started with it, or one that inherited stdout
+                // would outlive the run.
+                #[cfg(unix)]
+                // SAFETY: plain syscall on a pid we own; for a child that
+                // isn't a group leader there is no such group and it fails
+                // harmlessly (ESRCH).
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -1547,9 +1939,23 @@ struct BasePath {
     /// takes it, and none after `forget_cached`, which wants a fresh read.
     offered: bool,
     /// `value` is still the saved login PATH: the background read hasn't
-    /// answered yet, so a program missing from it may be in the fresh one.
+    /// answered yet, or the login shell read failed, so a program missing
+    /// from it may be in a fresh one.
     provisional: bool,
+    /// When the last login shell read failed: a miss reads it again only
+    /// [`FAILED_READ_RETRY`] later, so a shell that always fails or hangs
+    /// doesn't cost every lookup a run of up to [`LOGIN_PATH_TIMEOUT`].
+    failed_at: Option<std::time::Instant>,
+    /// Searched in place of a login PATH that couldn't be read
+    /// ([`set_path_fallback`]).
+    fallback: Option<OsString>,
+    /// `value` searches `fallback` in place of an unread login PATH.
+    on_fallback: bool,
 }
+
+/// How long after a failed login shell read a miss, or an agent about to
+/// start ([`retry_failed_login_path`]), reads it again.
+pub const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
 
 impl BasePath {
     const fn new() -> Self {
@@ -1558,6 +1964,9 @@ impl BasePath {
             generation: 0,
             offered: false,
             provisional: false,
+            failed_at: None,
+            fallback: None,
+            on_fallback: false,
         }
     }
 
@@ -1566,6 +1975,8 @@ impl BasePath {
         self.generation += 1;
         self.offered = true;
         self.provisional = false;
+        self.failed_at = None;
+        self.on_fallback = false;
     }
 }
 
@@ -1584,8 +1995,9 @@ fn base_path() -> OsString {
 /// from `source`. The run's first use takes the one saved in `file` for the
 /// same `source`, if any, and reads it again on a thread of its own: a read
 /// that succeeds replaces it in `state` and in `file`; one that fails or
-/// times out leaves both. Otherwise it reads now and saves what it found,
-/// holding `state` so concurrent callers share one run.
+/// times out leaves both. Otherwise it reads now and saves what it found
+/// (`state`'s fallback in its place when the read fails), holding `state`
+/// so concurrent callers share one run.
 fn resolve_base(
     state: &'static Mutex<BasePath>,
     file: Option<PathBuf>,
@@ -1606,13 +2018,16 @@ fn resolve_base(
         base.provisional = true;
         let generation = base.generation;
         std::thread::spawn(move || {
-            let Some(fresh) = login(&source) else {
-                return;
-            };
+            let fresh = login(&source);
             let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
             if base.generation != generation {
                 return;
             }
+            let Some(fresh) = fresh else {
+                // Still the saved PATH, read again only after the delay.
+                base.failed_at = Some(std::time::Instant::now());
+                return;
+            };
             if fresh != saved {
                 save_login_path(&file, &source, &fresh);
             }
@@ -1625,31 +2040,58 @@ fn resolve_base(
     if let (Some(file), Some(fresh)) = (&file, &fresh) {
         save_login_path(file, &source, fresh);
     }
-    let value = merge_login(fresh);
+    // A read that failed or timed out (a busy machine right after login)
+    // isn't the answer for the whole run: the next miss reads it again.
+    base.provisional = fresh.is_none();
+    base.failed_at = fresh.is_none().then(std::time::Instant::now);
+    base.on_fallback = fresh.is_none() && base.fallback.is_some();
+    let value = merge_login(fresh.or_else(|| base.fallback.clone()));
     base.value = Some(value.clone());
     value
 }
 
+/// `state`'s PATH without its fallback: while that stands in for a login
+/// PATH that couldn't be read (or the PATH was forgotten meanwhile), the
+/// inherited one alone, as when there is no fallback.
+fn unaided_base(state: &Mutex<BasePath>) -> OsString {
+    let base = state.lock().unwrap_or_else(|e| e.into_inner());
+    match &base.value {
+        Some(value) if !base.on_fallback => value.clone(),
+        _ => merge_login(None),
+    }
+}
+
 /// The run started on the saved login PATH and the fresh read hasn't
-/// answered: read the login shell now (a program wasn't found, and an
-/// install since the last launch may have added its folder) and keep what it
-/// found. Whether the PATH may have changed; `false` once it is a fresh read.
+/// answered, or the login shell read failed (again only
+/// `retry_after` a failure): read the login shell now (a
+/// program wasn't found, and an install since the last launch may have
+/// added its folder) and keep what it found. Whether the PATH may have
+/// changed; `false` once it is a fresh read.
 fn confirm_base(
     state: &'static Mutex<BasePath>,
     file: Option<PathBuf>,
     source: String,
     login: fn(&str) -> Option<OsString>,
+    retry_after: Duration,
 ) -> bool {
     let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
-    if !base.provisional {
+    if !base.provisional
+        || base
+            .failed_at
+            .is_some_and(|failed| failed.elapsed() < retry_after)
+    {
         return false;
     }
-    base.provisional = false;
     // The background read, still running, is dropped: this one answers.
     base.generation += 1;
     let Some(fresh) = login(&source) else {
+        // Still unconfirmed: a later miss tries again.
+        base.failed_at = Some(std::time::Instant::now());
         return false;
     };
+    base.provisional = false;
+    base.failed_at = None;
+    base.on_fallback = false;
     if let Some(file) = &file {
         save_login_path(file, &source, &fresh);
     }
@@ -1668,14 +2110,33 @@ fn find_on_path_in<T>(
     path: impl Fn() -> OsString,
     find: impl Fn(&OsString) -> Option<T>,
 ) -> Option<T> {
-    let confirm = || {
-        let file = LOGIN_PATH_FILE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        confirm_base(&BASE_PATH, file, login_source(), login_path);
-    };
-    retry_when_changed(path, confirm, find)
+    retry_when_changed(path, || confirm_login_path(FAILED_READ_RETRY), find)
+}
+
+/// [`confirm_base`] for this process's PATH.
+fn confirm_login_path(retry_after: Duration) {
+    let file = LOGIN_PATH_FILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    confirm_base(&BASE_PATH, file, login_source(), login_path, retry_after);
+}
+
+/// Read the login PATH again if its last read failed at least `retry_after`
+/// ([`FAILED_READ_RETRY`]) ago, waiting for it (up to [`LOGIN_PATH_TIMEOUT`]).
+/// For a host about to start an agent, which keeps the PATH it starts with:
+/// a self-contained `gentle-shell` is found without the PATH, so no lookup
+/// would miss and read it again (#1424).
+pub fn retry_failed_login_path(retry_after: Duration) {
+    let failed = BASE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed_at
+        .is_some();
+    // A saved PATH whose first background read still runs is no failure.
+    if failed {
+        confirm_login_path(retry_after);
+    }
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -1732,7 +2193,7 @@ fn save_login_path(file: &Path, source: &str, login: &OsStr) {
 }
 
 /// `login` (the login PATH, if read), then the inherited PATH, then the
-/// `go install` folder, each directory once.
+/// `go install` folder and `~/.local/bin`, each directory once.
 fn merge_login(login: Option<OsString>) -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
     // Last, filling a gap only: where `go install` puts programs (gentle-ai,
@@ -1747,7 +2208,24 @@ fn merge_login(login: Option<OsString>) -> OsString {
         .flat_map(std::env::split_paths)
         .chain(std::env::split_paths(&current))
         .chain(go.is_dir().then_some(go));
-    merge_dirs(dirs).unwrap_or(current)
+    let path = merge_dirs(dirs)
+        .or_else(|| merge_dirs(std::env::split_paths(&current)))
+        .unwrap_or_default();
+    let path = or_system_dirs(path);
+    // Where the installers of Claude and Antigravity put them, also when no
+    // shell has it on its PATH. The folder can come later, and never stands
+    // for the system's.
+    let local = crate::home::home_dir().join(".local").join("bin");
+    merge_dirs(std::env::split_paths(&path).chain([local])).unwrap_or(path)
+}
+
+/// `path`, or the system's folders when it is empty: on Unix an empty PATH is
+/// the folder a program runs in. On Windows it is just empty.
+fn or_system_dirs(path: OsString) -> OsString {
+    if cfg!(unix) && path.is_empty() {
+        return "/usr/bin:/bin".into();
+    }
+    path
 }
 
 /// Where `go install` puts programs (`go help environment`): `GOBIN`, else
@@ -1763,15 +2241,43 @@ fn go_bin_dir(gobin: Option<OsString>, gopath: Option<OsString>, home: &Path) ->
         .join("bin")
 }
 
-/// `dirs` in order, each once, as one PATH value.
+/// `dirs` in order, each once, as one PATH value. Only absolute ones (`~` is
+/// the home): a relative or empty entry is searched in the folder a program
+/// runs in, the project, whose files must never pass for `gentle-shell`,
+/// `node` or a tool (#1509).
 fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
     let mut unique: Vec<PathBuf> = Vec::new();
     for dir in dirs {
+        let dir = match dir.strip_prefix("~") {
+            Ok(rest) => crate::home::home_dir().join(rest),
+            Err(_) => dir,
+        };
+        if !dir.is_absolute() {
+            continue;
+        }
         if !unique.contains(&dir) {
             unique.push(dir);
         }
     }
     std::env::join_paths(unique).ok()
+}
+
+/// Take the relative and empty entries out of this process's own PATH, as
+/// [`merge_dirs`] does: programs started by their name (`git` in a project's
+/// folder) are searched on it, and children that get no other inherit it.
+///
+/// # Safety
+/// As [`std::env::set_var`]: call it first in `main`, before any thread.
+pub unsafe fn drop_relative_path_entries() {
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    if std::env::split_paths(&path).all(|dir| dir.is_absolute()) {
+        return;
+    }
+    let path = or_system_dirs(merge_dirs(std::env::split_paths(&path)).unwrap_or_default());
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var("PATH", path) };
 }
 
 fn search_path() -> OsString {
@@ -1781,21 +2287,85 @@ fn search_path() -> OsString {
 
 /// The login PATH with `extra` first.
 fn search_path_with(extra: &[PathBuf]) -> OsString {
-    let base = base_path();
+    with_extra(extra, base_path())
+}
+
+/// `base` with `extra` first.
+fn with_extra(extra: &[PathBuf], base: OsString) -> OsString {
     if extra.is_empty() {
         return base;
     }
     merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
 }
 
-/// What the login PATH is read from: the user's shell (`$SHELL`), or on
-/// Windows the registry. A saved login PATH counts only for the same one.
+/// What the login PATH is read from: the user's shell (`$SHELL`, else
+/// [`account_shell`], else `/bin/sh`), or on Windows the registry. A saved
+/// login PATH counts only for the same one.
 fn login_source() -> String {
-    if cfg!(windows) {
-        "registry".into()
-    } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-    }
+    #[cfg(windows)]
+    return "registry".into();
+    #[cfg(not(windows))]
+    std::env::var("SHELL")
+        .ok()
+        .or_else(|| {
+            let shell = account_shell().filter(|shell| gives_login_path(shell))?;
+            shell.into_os_string().into_string().ok()
+        })
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Whether `shell` can be asked its login PATH as [`login_shell_path`] does:
+/// csh and tcsh take `-l` only alone, and Nushell doesn't expand `"$PATH"`.
+#[cfg(unix)]
+fn gives_login_path(shell: &Path) -> bool {
+    !shell
+        .file_name()
+        .is_some_and(|name| name == "csh" || name == "tcsh" || name == "nu")
+}
+
+/// The shell the password database gives this account, for a process started
+/// without `$SHELL` (a container, a service). `None` when it is no shell to
+/// log in with ([`is_login_shell`]).
+#[cfg(unix)]
+pub fn account_shell() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // SAFETY: the reentrant lookup writes into this buffer; pw_shell, on a
+    // successful lookup, is a NUL-terminated pointer valid within the buffer.
+    let shell = unsafe {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = [0u8; 16 * 1024];
+        let mut found = std::ptr::null_mut();
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_shell.is_null()
+        {
+            return None;
+        }
+        let shell = std::ffi::CStr::from_ptr((*found).pw_shell);
+        PathBuf::from(std::ffi::OsStr::from_bytes(shell.to_bytes()))
+    };
+    is_login_shell(&shell).then_some(shell)
+}
+
+/// Whether `shell` is an absolute path to a program that can run and isn't
+/// one that refuses logins, as service accounts have (`nologin`, `false`).
+#[cfg(unix)]
+fn is_login_shell(shell: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    shell.is_absolute()
+        && std::fs::metadata(shell)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        && !shell
+            .file_name()
+            .is_some_and(|name| name == "nologin" || name == "false")
 }
 
 /// Longest a login PATH read (the login shell, or each `reg query`) may run.
@@ -1855,6 +2425,22 @@ fn login_shell_path(shell: &str) -> Option<OsString> {
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // Its own session, so a run past the deadline is killed with what its rc
+    // files started (`output_within` kills the group the session leads).
+    // Not just its own process group: an interactive zsh in a background
+    // group of the terminal the app was started from waits to take that
+    // terminal and never answers; with no controlling terminal it can't.
+    #[cfg(unix)]
+    // SAFETY: `setsid` is async-signal-safe, the only kind of call allowed
+    // between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let (_, out) = output_within(&mut command, LOGIN_PATH_TIMEOUT)?;
     let start = out.find(START)? + START.len();
     let end = out[start..].find(END)? + start;
@@ -1943,6 +2529,66 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
+    fn an_account_shell_is_absolute_runs_and_accepts_logins() {
+        let dir = std::env::temp_dir().join(format!("pi-rpc-account-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["fish", "nologin", "false"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("text"), "").unwrap();
+        let accepted = |shell: PathBuf| is_login_shell(&shell);
+        let found = [
+            accepted(dir.join("fish")),
+            accepted("fish".into()),
+            accepted(dir.join("gone")),
+            accepted(dir.join("text")),
+            accepted(dir.clone()),
+            accepted(dir.join("nologin")),
+            accepted(dir.join("false")),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn csh_and_nushell_are_not_asked_their_login_path() {
+        let asked = ["/bin/bash", "/bin/csh", "/bin/tcsh", "/usr/bin/nu"]
+            .map(|shell| gives_login_path(shell.as_ref()));
+        assert_eq!(asked, [true, false, false, false]);
+    }
+
+    /// In a copy of this program: the environment is shared by every test.
+    #[test]
+    fn without_shell_the_login_path_is_read_from_the_accounts() {
+        const CHILD: &str = "PI_RPC_TEST_ACCOUNT_SHELL";
+        if std::env::var_os(CHILD).is_some() {
+            let account = account_shell()
+                .filter(|shell| gives_login_path(shell))
+                .unwrap_or_else(|| "/bin/sh".into());
+            assert_eq!(PathBuf::from(login_source()), account);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::without_shell_the_login_path_is_read_from_the_accounts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("SHELL")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
     fn launcher_args_keep_quoted_paths_with_spaces() {
         assert_eq!(split_args("--link"), ["--link"]);
         assert_eq!(split_args("  --home   /tmp/gs  "), ["--home", "/tmp/gs"]);
@@ -1963,6 +2609,7 @@ mod tests {
         let launch = ["wsl.exe", "-d", "Ubuntu", "--cd", "/w", "--exec"].map(str::to_string);
         let spec = remote_backend(
             &launch,
+            None,
             Some("/usr/bin"),
             &[("K".to_string(), "V".to_string())],
             |file| Some(file.display().to_string()),
@@ -1998,8 +2645,10 @@ mod tests {
     fn a_backend_rpc_launch_carries_the_tab_variables() {
         let launch = ["wsl.exe", "-d", "Ubuntu", "--exec"].map(str::to_string);
         let env = [("GENTLE_DESIGN_OPEN_BROWSER".to_string(), "0".to_string())];
-        let spec =
-            remote_backend(&launch, None, &env, |file| Some(file.display().to_string())).unwrap();
+        let spec = remote_backend(&launch, None, None, &env, |file| {
+            Some(file.display().to_string())
+        })
+        .unwrap();
         let at = |arg: &str| spec.args.iter().position(|a| a == arg);
         let variable = at("GENTLE_DESIGN_OPEN_BROWSER=0").unwrap();
         assert!(at("env").unwrap() < variable);
@@ -2008,6 +2657,10 @@ mod tests {
             spec.args[at("gentle-shell").unwrap()..][..3],
             ["gentle-shell", "--mode", "rpc"]
         );
+        // An npm launcher finds its own Node on the login PATH.
+        assert_eq!(spec.launcher, Path::new("gentle-shell"));
+        assert!(!spec.managed_by_gentle_ai());
+        assert!(spec.bundled.is_none());
     }
 
     /// A shell rc file that starts a daemon (ssh-agent, keychain) leaves it
@@ -2032,6 +2685,39 @@ mod tests {
         let out = output_within(&mut command, std::time::Duration::from_millis(300));
         assert_eq!(out, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A run killed at its deadline takes the processes it started with it
+    /// when it leads its own process group (a login shell whose rc file
+    /// started one that inherited stdout), so none is left holding the pipe.
+    #[cfg(unix)]
+    #[test]
+    fn output_within_kills_the_process_group_of_a_run_past_its_deadline() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = login_dir("killpg");
+        let pid_file = dir.join("pid");
+        let mut command = crate::command("/bin/sh");
+        command
+            .args(["-c", r#"sleep 30 & echo $! > "$1"; wait"#, "sh"])
+            .arg(&pid_file)
+            .process_group(0);
+        let out = output_within(&mut command, Duration::from_millis(500));
+        assert_eq!(out, None);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // SAFETY: signal 0 only checks that `pid` exists; nothing is sent.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background child outlived the run"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2118,33 +2804,34 @@ mod tests {
     fn bundled_install_lives_in_gentle_shells_own_folder() {
         let home = Path::new("/home/me");
         assert_eq!(
-            bundled_candidates(home, None, &[], false),
-            [
-                PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell"),
-                PathBuf::from("/home/me/.local/share/gentle-shell/install/bin/gentle-shell"),
-            ]
+            bundled_candidates(home, None, false),
+            [PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell")]
         );
-        // Registered Unix targets follow `~/.gentle-shell` in caller order,
-        // before the conventional default, without duplicates.
+        assert_eq!(
+            unix_managed_candidates(home, &[]),
+            [PathBuf::from(
+                "/home/me/.local/share/gentle-shell/install/bin/gentle-shell"
+            )]
+        );
+        // Registered Unix targets come in caller order, before the
+        // conventional default, without duplicates.
         let registered = [
             PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2"),
-            PathBuf::from("/home/me/.gentle-shell"),
             PathBuf::from("/home/me/.local/share/gentle-shell/install"),
             PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2"),
         ];
         assert_eq!(
-            bundled_candidates(home, None, &registered, false),
+            unix_managed_candidates(home, &registered),
             [
-                PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell"),
                 PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2/bin/gentle-shell"),
                 PathBuf::from("/home/me/.local/share/gentle-shell/install/bin/gentle-shell"),
             ]
         );
         // Windows: LOCALAPPDATA first, the fallback folder after it, then
-        // gentle-ai's managed install (Unix registry targets are ignored).
+        // gentle-ai's managed install.
         let local = Path::new("/home/me/AppData/Local");
         assert_eq!(
-            bundled_candidates(home, Some(local), &registered, true),
+            bundled_candidates(home, Some(local), true),
             [
                 local
                     .join("gentle-shell")
@@ -2160,7 +2847,7 @@ mod tests {
                     .join("gentle-shell.cmd"),
             ]
         );
-        assert_eq!(bundled_candidates(home, None, &[], true).len(), 1);
+        assert_eq!(bundled_candidates(home, None, true).len(), 1);
     }
 
     fn set_mtime(path: &Path, secs: u64) {
@@ -2266,7 +2953,15 @@ mod tests {
         let file = dir.join("login-path.json");
         save_login_path(&file, &shell, OsStr::new("/saved/bin"));
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         assert!(confirm(), "the saved PATH was read again");
@@ -2372,6 +3067,202 @@ mod tests {
         );
         assert_eq!(path, merge_login(None));
         assert!(!none.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A background read of the login shell that fails (or times out) on a
+    /// saved login PATH delays the next read like any failed one: a miss
+    /// right after it doesn't run the shell, one past [`FAILED_READ_RETRY`]
+    /// does.
+    #[test]
+    fn a_failed_background_read_delays_the_next_one() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("failed-background");
+        let shell = fake_shell(&dir, "exit 1");
+        let file = dir.join("login-path.json");
+        save_login_path(&file, &shell, OsStr::new("/saved/bin"));
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
+
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
+        wait_until("the background read", || runs(&shell) == 1);
+        // Past the run's drain grace: the read has come back empty.
+        std::thread::sleep(DRAIN_GRACE * 3);
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 1, "not again right after the failure");
+        {
+            let mut base = STATE.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        }
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 2, "read again after the delay");
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A login shell read that fails or times out with no saved login PATH
+    /// (a busy machine right after login, #1440) is not the answer for the
+    /// rest of the run: a miss (Try again) past [`FAILED_READ_RETRY`] reads
+    /// the shell again and keeps what it finds. A shell that keeps failing
+    /// is read again at most once per [`FAILED_READ_RETRY`], never on a hit.
+    #[test]
+    fn a_failed_login_shell_is_read_again_on_the_next_miss() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("retry");
+        // The first run fails, as one timing out does; later ones answer.
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let file = dir.join("login-path.json");
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
+
+        // Past the retry delay, without waiting for it.
+        let age = |state: &Mutex<BasePath>| {
+            let mut base = state.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        };
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&shell), 1);
+        assert!(!confirm(), "not again right away");
+        assert_eq!(runs(&shell), 1);
+        age(&STATE);
+        assert!(confirm(), "the failed read was tried again");
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
+        assert_eq!(
+            saved_login_path(&file, &shell),
+            Some(OsString::from("/fresh/bin"))
+        );
+        assert!(!confirm(), "a fresh PATH isn't read again");
+        assert_eq!(runs(&shell), 2);
+
+        static FAILING: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let broken_dir = login_dir("retry-broken");
+        let broken = fake_shell(&broken_dir, "exit 1");
+        let base = || resolve_base(&FAILING, None, broken.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &FAILING,
+                None,
+                broken.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
+        age(&FAILING);
+        assert!(!confirm());
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 2, "a burst of misses reads it once");
+        age(&FAILING);
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 3, "and again after the delay");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&broken_dir).unwrap();
+    }
+
+    /// `forget_cached` lifts the retry delay of a failed read: the next use
+    /// reads the login shell at once, not [`FAILED_READ_RETRY`] later.
+    #[test]
+    fn forgetting_lifts_the_failed_read_delay() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("forget-failed");
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let base = || resolve_base(&STATE, None, shell.clone(), login_shell_path);
+        assert_eq!(base(), merge_login(None));
+        STATE.lock().unwrap().forget();
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The fallback PATH (the one `gentle-shell-server install` kept, #1440)
+    /// stands in for a login shell that can't be read, and only then: once a
+    /// read answers, a folder the login shell no longer has is searched no
+    /// more. Never by an unaided lookup (the Tailscale CLI that names a
+    /// tailnet caller), which searches the inherited PATH alone meanwhile.
+    #[test]
+    fn the_fallback_path_stands_in_only_for_an_unread_login_shell() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("fallback");
+        let captured = dir.join("captured");
+        std::fs::create_dir_all(&captured).unwrap();
+        // Not `tailscale`, which may be on this machine's own PATH.
+        let tailscale = captured.join("gentle-fallback-tailscale");
+        std::fs::write(&tailscale, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+        STATE.lock().unwrap().fallback = Some(captured.clone().into_os_string());
+        // The first run fails, as one timing out after a reboot does.
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let base = || resolve_base(&STATE, None, shell.clone(), login_shell_path);
+        let find =
+            |path: &OsString| which::which_in("gentle-fallback-tailscale", Some(path), &dir).ok();
+
+        assert_eq!(
+            first_dir(&base()),
+            captured,
+            "the fallback finds the launcher"
+        );
+        assert_eq!(find(&base()), Some(tailscale.clone()));
+        assert_eq!(unaided_base(&STATE), merge_login(None));
+        assert_eq!(find(&unaided_base(&STATE)), None, "never the verifier");
+
+        {
+            let mut base = STATE.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        }
+        assert!(confirm_base(
+            &STATE,
+            None,
+            shell.clone(),
+            login_shell_path,
+            FAILED_READ_RETRY
+        ));
+        assert_eq!(base(), merge_login(Some(OsString::from("/fresh/bin"))));
+        assert_eq!(find(&base()), None, "withdrawn once the shell answers");
+        assert_eq!(unaided_base(&STATE), base());
+
+        // `forget_cached` keeps it for the next failed read.
+        STATE.lock().unwrap().forget();
+        assert_eq!(
+            STATE.lock().unwrap().fallback,
+            Some(captured.clone().into_os_string())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2565,7 +3456,9 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // Absolute on Windows too, where `/usr/bin` is not.
+        let system = std::env::temp_dir();
+        let inherited = std::env::join_paths([&system]).unwrap();
         // Found on the PATH (the WindowsApps shim) or in its own folder (the
         // command binding): the same launch.
         for launcher in [
@@ -2606,7 +3499,7 @@ mod managed_tests {
             let path: Vec<PathBuf> =
                 std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
             assert_eq!(path.first(), Some(&root.join("runtime").join("node")));
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&system));
             // Launcher subcommands reach the launcher, not Pi.
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
@@ -2664,6 +3557,23 @@ mod managed_tests {
         );
     }
 
+    /// A managed install with a file gone (#662: its supervisor refuses every
+    /// launch) is named as such, with what is gone, not as an unknown launcher.
+    #[test]
+    fn a_broken_managed_install_names_the_files_it_lacks() {
+        let layout = layout("missing");
+        let binding = layout.root.join("bin").join("gentle-shell.cmd");
+        assert_eq!(missing_managed_files(&layout.shim), None);
+        let node = layout.root.join("runtime/node/node.exe");
+        std::fs::remove_file(&node).unwrap();
+        for launcher in [&layout.shim, &binding] {
+            assert_eq!(missing_managed_files(launcher), Some(vec![node.clone()]));
+        }
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(missing_managed_files(&npm), None);
+    }
+
     fn unix_layout(name: &str) -> Layout {
         let base = dunce::canonicalize(std::env::temp_dir()).unwrap();
         let dir = base.join(format!("pi-rpc-managed-unix-{name}-{}", std::process::id()));
@@ -2711,6 +3621,58 @@ mod managed_tests {
         Layout { dir, root, shim }
     }
 
+    /// Installed while the app runs, with no launcher config file before or
+    /// after: the homes are the new install's at once (#1509).
+    #[test]
+    #[cfg(unix)]
+    fn an_install_that_appears_moves_the_homes_at_once() {
+        const CHILD: &str = "PI_RPC_TEST_HOMES_DIR";
+        let homes = crate::home::this_computer_homes;
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let own = dir.join(".gentle-shell");
+            assert_eq!(homes().config, own.join("gentle-ai"));
+
+            let root = dir.join(".local/share/gentle-shell/install");
+            std::fs::rename(dir.join("later"), &root).unwrap();
+            assert_eq!(homes().agent, root.join("agent"), "gentle-ai's");
+
+            std::fs::create_dir_all(own.join("bin")).unwrap();
+            std::fs::write(own.join("bin/gentle-shell"), "").unwrap();
+            assert_eq!(homes().agent, own.join("agent"), "self-contained");
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(homes().config, own.join("config/gentle-ai"));
+
+            std::fs::remove_dir_all(own.join("bin")).unwrap();
+            assert_eq!(homes().config, own.join("gentle-ai"), "removed");
+            return;
+        }
+        let layout = unix_layout("memo");
+        std::fs::rename(&layout.root, layout.dir.join("later")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::managed_tests::an_install_that_appears_moves_the_homes_at_once",
+                "--nocapture",
+            ])
+            .env(CHILD, &layout.dir)
+            .env("HOME", &layout.dir)
+            .env("SHELL", "/bin/false")
+            .env("PATH", layout.dir.join("nothing"))
+            .env_remove("GENTLE_SHELL_ARGS")
+            .env_remove("GENTLE_SHELL_BIN")
+            .env_remove("GENTLE_SHELL_CONFIG")
+            .env_remove("GENTLE_SHELL_HOME")
+            .env_remove("GENTLE_PI_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn the_unix_managed_install_runs_its_own_node_in_its_own_homes() {
         let layout = unix_layout("launch");
@@ -2725,7 +3687,9 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // Absolute on Windows too, where `/usr/bin` is not.
+        let system = std::env::temp_dir();
+        let inherited = std::env::join_paths([&system]).unwrap();
         for launcher in [layout.shim.clone(), root.join("bin").join("gentle-shell")] {
             let spec = launch_spec(launcher, root, inherited.clone(), None, &[]);
             assert_eq!(spec.program, root.join("runtime/node/bin/node"));
@@ -2775,7 +3739,7 @@ mod managed_tests {
                 path.first(),
                 Some(&root.join("runtime").join("node").join("bin"))
             );
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&system));
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
             let args: Vec<&OsStr> = version.get_args().collect();
@@ -2940,6 +3904,171 @@ mod managed_tests {
         }
     }
 
+    /// A distro's managed install as the app sees it from any computer
+    /// (Windows' included): only what the distro answers, nothing read here.
+    #[test]
+    fn a_backends_managed_install_starts_its_own_node_with_the_distros_paths() {
+        const ROOT: &str = "/home/ana/.local/share/gentle-shell/install";
+        let launcher = "/home/ana/.local/bin/gentle-shell";
+        let answer = |script: &str, args: &[&str]| {
+            assert!(!script.contains("/home/ana"), "{script}");
+            assert!(args.iter().all(|arg| !arg.contains('\\')), "{args:?}");
+            Some(match args {
+                [only] if *only == launcher => format!(
+                    "#!/bin/sh\nif test \"${{1-}}\" = install; then shift; exec '{ROOT}/supervisor' shell install \"$@\"; fi\nexec '{ROOT}/supervisor' shell launch '{ROOT}' \"$@\"\n"
+                ),
+                [only] if *only == ROOT => format!(
+                    r#"{ROOT}
+{{"Schema":"gentle-shell-user-install/v1","Destination":"{ROOT}","Mode":"shared","Agent":"/home/ana/.pi/agent"}}"#
+                ),
+                files => {
+                    assert_eq!(
+                        files,
+                        [
+                            format!("{ROOT}/supervisor"),
+                            format!("{ROOT}/installation.json"),
+                            format!("{ROOT}/runtime/node/bin/node"),
+                            format!(
+                                "{ROOT}/prefix/lib/node_modules/gentle-pi/bin/gentle-shell.mjs"
+                            ),
+                        ]
+                    );
+                    String::new()
+                }
+            })
+        };
+        let managed = ManagedInstall::in_backend(launcher, answer).expect("recognized");
+        assert_eq!(managed.agent_there(), "/home/ana/.pi/agent");
+        assert_eq!(managed.config_there(), format!("{ROOT}/config"));
+        assert_eq!(
+            managed.config_file_there(),
+            format!("{ROOT}/config/gentle-shell.json")
+        );
+
+        let path = managed.path_there("/usr/local/bin:/usr/bin");
+        assert_eq!(
+            path,
+            format!("{ROOT}/runtime/node/bin:{ROOT}/runtime/codegraph/bin:/usr/local/bin:/usr/bin")
+        );
+        let launch = ["wsl.exe", "-d", "Ubuntu", "--exec"].map(str::to_string);
+        let tab = [("GENTLE_DESIGN_OPEN_BROWSER".to_string(), "0".to_string())];
+        let spec = |path| remote_backend(&launch, Some(&managed), path, &tab, |_| None).unwrap();
+        let with_path = spec(Some(path.as_str()));
+        assert_eq!(with_path.program, Path::new("wsl.exe"));
+        assert!(with_path.env.is_empty());
+        let node = with_path
+            .args
+            .iter()
+            .position(|arg| *arg == format!("{ROOT}/runtime/node/bin/node"))
+            .expect("the install's own node");
+        assert_eq!(
+            with_path.args[node + 1..],
+            [
+                format!("{ROOT}/prefix/lib/node_modules/gentle-pi/bin/gentle-shell.mjs"),
+                "--mode".to_string(),
+                "rpc".to_string(),
+            ]
+        );
+        assert_eq!(with_path.args[..4], ["-d", "Ubuntu", "--exec", "env"]);
+        let variables = &with_path.args[4..node];
+        for expected in [
+            "GENTLE_SHELL_INTERACTIVE_HOST=1".to_string(),
+            "GENTLE_DESIGN_OPEN_BROWSER=0".to_string(),
+            format!("PATH={path}"),
+            format!("HOME={ROOT}/home"),
+            format!("TMPDIR={ROOT}/tmp"),
+            format!("XDG_STATE_HOME={ROOT}/state"),
+            format!("GENTLE_PI_CONFIG_HOME={ROOT}/config"),
+            format!("GENTLE_SHELL_CONFIG={ROOT}/config/gentle-shell.json"),
+            "GENTLE_SHELL_HOME=/home/ana/.pi/agent".to_string(),
+            "PI_CODING_AGENT_DIR=/home/ana/.pi/agent".to_string(),
+            format!("NPM_CONFIG_PREFIX={ROOT}/prefix"),
+        ] {
+            assert!(variables.contains(&expected), "{expected}: {variables:?}");
+        }
+        assert!(with_path.args.iter().all(|arg| !arg.contains('\\')));
+        // Without a known login PATH the system's stays.
+        assert!(!spec(None).args.iter().any(|arg| arg.starts_with("PATH=")));
+
+        assert_eq!(
+            with_path.launcher.to_string_lossy(),
+            format!("{ROOT}/bin/gentle-shell")
+        );
+        assert!(with_path.managed_by_gentle_ai());
+        assert!(with_path.requires_installer_repair());
+        // Its package is in the distro: nothing here reads it, not even where
+        // this computer has a folder by that name.
+        assert_eq!(crate::gentle_pi_root(&with_path), None);
+        assert!(crate::pi_package(&with_path).is_err());
+    }
+
+    /// The real probe, run by a real `sh`: what it recognizes starts, and the
+    /// launcher itself answers `--version`, again after an update there.
+    #[cfg(unix)]
+    #[test]
+    fn a_backends_launcher_is_probed_and_answers_its_version() {
+        let layout = unix_layout("backend");
+        let probes = std::cell::Cell::new(0);
+        let recognize = |launcher: &Path| {
+            probes.set(0);
+            ManagedInstall::in_backend(launcher.to_str().unwrap(), |script, args| {
+                probes.set(probes.get() + 1);
+                let mut sh = command("/bin/sh");
+                sh.args(["-c", script, "sh"])
+                    .args(args)
+                    .stderr(Stdio::null());
+                output_within(&mut sh, Duration::from_secs(10))
+                    .filter(|(ok, _)| *ok)
+                    .map(|(_, out)| out)
+            })
+        };
+        // The supervisor would pass `--version` on to Pi; its own Node, given
+        // the launcher's script, answers with that package's version.
+        // `sh` stands in for that Node, and a script it reads for the CLI.
+        let node = layout.root.join("runtime/node/bin/node");
+        std::fs::remove_file(&node).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &node).unwrap();
+        let cli = layout
+            .root
+            .join("prefix/lib/node_modules/gentle-pi/bin/gentle-shell.mjs");
+        let install = |version: &str| {
+            let script = format!("[ \"$1\" = --version ] && echo 'gentle-shell {version}'\n");
+            std::fs::write(&cli, script).unwrap();
+        };
+        install("5.0.0");
+
+        let managed = recognize(&layout.shim).expect("recognized");
+        assert_eq!(probes.get(), 3);
+        assert_eq!(managed, managed_install(&layout.shim).unwrap());
+        let launch = ["/bin/sh", "-c", r#"exec "$@""#, "sh"].map(str::to_string);
+        let path = managed.path_there("/usr/bin:/bin");
+        let spec = remote_backend(&launch, Some(&managed), Some(&path), &[], |_| None).unwrap();
+        assert_eq!(crate::backend_version(&spec).as_deref(), Some("5.0.0"));
+        install("5.1.0");
+        assert_eq!(crate::backend_version(&spec).as_deref(), Some("5.1.0"));
+
+        // An npm launcher costs one probe and is not one.
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(recognize(&npm), None);
+        assert_eq!(probes.get(), 1);
+        // The manifest is held to the same rules as here, and every file a
+        // launch needs must be there.
+        let manifest = layout.root.join("installation.json");
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        for bad in [
+            original.replace("/install\"", "/moved\""),
+            format!("{original}{}", " ".repeat(4096)),
+        ] {
+            std::fs::write(&manifest, bad).unwrap();
+            assert_eq!(recognize(&layout.shim), None);
+        }
+        std::fs::write(&manifest, &original).unwrap();
+        assert!(recognize(&layout.shim).is_some());
+        std::fs::remove_file(&cli).unwrap();
+        assert_eq!(recognize(&layout.shim), None);
+    }
+
     #[test]
     fn unix_managed_install_honors_manifest_prefix_and_agent_paths() {
         let layout = unix_layout("custom-paths");
@@ -3079,11 +4208,8 @@ mod managed_tests {
         let launcher = Path::new("bin").join("gentle-shell");
         assert!(unix_registered_managed_targets(&guard.dir).is_empty());
         assert_eq!(
-            bundled_candidates(&guard.dir, None, &[], false),
-            [
-                guard.dir.join(".gentle-shell").join(&launcher),
-                default_root.join(&launcher),
-            ]
+            unix_managed_candidates(&guard.dir, &[]),
+            [default_root.join(&launcher)]
         );
 
         // Valid registry orders newest `updated_at` first, deduplicates, and
@@ -3123,9 +4249,8 @@ mod managed_tests {
             [newer.clone(), older.clone(), default_root.clone()]
         );
         assert_eq!(
-            bundled_candidates(&guard.dir, None, &registered, false),
+            unix_managed_candidates(&guard.dir, &registered),
             [
-                guard.dir.join(".gentle-shell").join(&launcher),
                 newer.join(&launcher),
                 older.join(&launcher),
                 default_root.join(&launcher),
@@ -3164,7 +4289,7 @@ mod managed_tests {
         .unwrap();
 
         let chosen = first_usable_launcher(
-            bundled_candidates(&guard.dir, None, &registered, false),
+            unix_managed_candidates(&guard.dir, &registered),
             &guard.dir,
             false,
         )
@@ -3217,11 +4342,112 @@ mod managed_tests {
         std::fs::write(newer.join("installation.json"), moved.to_string()).unwrap();
         assert_eq!(
             first_usable_launcher(
-                bundled_candidates(&guard.dir, None, &registered, false),
+                unix_managed_candidates(&guard.dir, &registered),
                 &guard.dir,
                 false,
             ),
             Some(older_binding)
+        );
+    }
+
+    /// The `gentle-shell` the PATH finds (an npm/pnpm global `gentle-pi`)
+    /// wins over a gentle-ai Unix managed install left behind (#1089), whose
+    /// own homes then stay out; the managed install runs, with its homes,
+    /// when it is the one the PATH finds (its `~/.local/bin` symlink) or when
+    /// nothing is on the PATH. `$GENTLE_SHELL_BIN` and the self-contained
+    /// install still win over the PATH.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_wins_over_a_unix_managed_install_left_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let layout = unix_layout("precedence");
+        let home = layout.dir.clone();
+        let installs = Installs {
+            home: home.clone(),
+            local_app_data: None,
+            windows: false,
+        };
+        let binding = layout.root.join("bin").join("gentle-shell");
+        std::fs::set_permissions(&binding, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_bin = home.join("npm-global").join("bin");
+        std::fs::create_dir_all(&npm_bin).unwrap();
+        let npm = npm_bin.join("gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let find_in = |dir: &Path| {
+            let dir = dir.to_path_buf();
+            let home = home.clone();
+            move || which::which_in("gentle-shell", Some(&dir), &home).ok()
+        };
+        let nothing = || None::<PathBuf>;
+
+        // An npm global on the PATH runs, and the homes don't follow the
+        // managed install.
+        assert_eq!(
+            pick_launcher(&installs, None, find_in(&npm_bin)).as_deref(),
+            Some(npm.as_path())
+        );
+        assert!(pick_managed_install(&installs, None, find_in(&npm_bin)).is_none());
+
+        // The managed install published on the PATH runs as before, with
+        // its own homes.
+        let shim_dir = layout.shim.parent().unwrap();
+        let launcher = pick_launcher(&installs, None, find_in(shim_dir)).unwrap();
+        assert_eq!(launcher, layout.shim);
+        let spec = launch_spec(launcher, &home, OsString::new(), None, &[]);
+        assert!(spec.managed_by_gentle_ai());
+        assert_eq!(
+            pick_managed_install(&installs, None, find_in(shim_dir)).map(|install| install.root),
+            Some(layout.root.clone())
+        );
+
+        // Nothing on the PATH: the managed install is the fallback.
+        assert_eq!(
+            pick_launcher(&installs, None, nothing).as_deref(),
+            Some(binding.as_path())
+        );
+        assert_eq!(
+            pick_managed_install(&installs, None, nothing).map(|install| install.root),
+            Some(layout.root.clone())
+        );
+
+        // `$GENTLE_SHELL_BIN` wins over everything.
+        assert_eq!(
+            pick_launcher(&installs, Some(binding.clone()), find_in(&npm_bin)),
+            Some(binding.clone())
+        );
+        assert!(pick_managed_install(&installs, Some(binding.clone()), nothing).is_some());
+
+        // The self-contained install wins over the PATH, and no managed
+        // install moves the homes then.
+        let own = home.join(".gentle-shell").join("bin").join("gentle-shell");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, format!("#!/bin/sh\n# {BUNDLED_LAUNCHER_MARK}\n")).unwrap();
+        assert_eq!(
+            pick_launcher(&installs, None, find_in(&npm_bin)),
+            Some(own.clone())
+        );
+        assert!(pick_managed_install(&installs, None, find_in(shim_dir)).is_none());
+    }
+
+    /// On Windows gentle-ai's managed install keeps winning over the PATH.
+    #[test]
+    fn the_windows_managed_install_still_wins_over_the_path() {
+        let layout = layout("windows-precedence");
+        let installs = Installs {
+            home: layout.dir.join("home"),
+            local_app_data: Some(layout.dir.clone()),
+            windows: true,
+        };
+        let on_path = || Some(layout.dir.join("npm").join("gentle-shell.cmd"));
+        assert_eq!(
+            pick_launcher(&installs, None, on_path),
+            Some(layout.root.join("bin").join("gentle-shell.cmd"))
+        );
+        assert_eq!(
+            pick_managed_install(&installs, None, on_path).map(|install| install.root),
+            Some(layout.root.clone())
         );
     }
 
@@ -3251,6 +4477,105 @@ mod managed_tests {
         ] {
             assert_eq!(rfc3339_instant(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn shell_wrapper_naming_its_script_through_a_variable_resolves() {
+        let dir = Path::new("/home/me/.local/bin");
+        let wrapper = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        // A POSIX wrapper names `/abs` folders, which are not absolute on Windows:
+        // there it resolves nothing and setup falls back to its safe result.
+        if cfg!(windows) {
+            assert_eq!(shim_script(&wrapper, dir), None);
+            return;
+        }
+        assert_eq!(
+            shim_script(&wrapper, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // Only an absolute folder counts: a relative or computed one is not resolved.
+        let relative = [
+            r#"ROOT="src""#,
+            r#"REAL="$ROOT/bin/gentle-shell.mjs""#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&relative, dir), None);
+        // The shell runs the last assignment of a name, so that one counts.
+        let reassigned = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="/opt/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&reassigned, dir).as_deref(),
+            Some(Path::new("/opt/new/bin/gentle-shell.mjs"))
+        );
+        // A name assigned again inside a conditional depends on a condition, so
+        // it resolves nothing.
+        let conditional = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"if [ -d /opt/new ]; then"#,
+            r#"  ROOT="/opt/new""#,
+            r#"fi"#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&conditional, dir), None);
+        // Assignments before a loop stay top-level, like a real interceptor.
+        let looped = [
+            r#"#!/bin/sh"#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"REAL="$CHECKOUT/bin/gentle-shell.mjs""#,
+            r#"for a in "$@"; do"#,
+            r#"  case "$a" in --version) exit 0 ;; esac"#,
+            r#"done"#,
+            r#"exec "$REAL" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&looped, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A keyword is a whole word: `docs=` is an assignment, not `do`.
+        let similar = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"CHECKOUT="/opt/src/gentle-shell""#,
+            r#"exec "$CHECKOUT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&similar, dir).as_deref(),
+            Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A later assignment the app cannot resolve still replaces the earlier one.
+        let overwritten = [
+            r#"#!/bin/sh"#,
+            r#"docs="/opt/docs""#,
+            r#"ROOT="/opt/old""#,
+            r#"ROOT="$HOME/new""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&overwritten, dir), None);
+        let exported = [
+            r#"#!/bin/sh"#,
+            r#"ROOT="/opt/old""#,
+            r#"export ROOT="relative/dir""#,
+            r#"exec node "$ROOT/bin/gentle-shell.mjs" "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(shim_script(&exported, dir), None);
     }
 
     #[test]

@@ -38,8 +38,19 @@ impl Drop for TestDir {
 }
 
 fn main() {
-    // Before anything can panic: a crash leaves its trace in `crash.log`.
-    features::diagnostics::crash::install();
+    // SAFETY: the first statement of `main`: no other thread runs yet.
+    unsafe { pi_rpc::drop_relative_path_entries() };
+    // Still the only thread: it may set `XAUTHORITY`.
+    #[cfg(target_os = "linux")]
+    platform::display::ensure_x11_authority();
+    // Before anything can panic: a crash leaves its trace in `crash.log`,
+    // marked when it is one of the commands dispatched below, not the app.
+    let first = std::env::args().nth(1);
+    features::diagnostics::crash::install(matches!(
+        first.as_deref(),
+        Some("workspace" | "--tab" | "--device" | "--browser" | "--screen" | "agent-rpc")
+            | Some(features::diagnostics::REPORT_FLAG)
+    ));
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
     // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the
@@ -55,6 +66,9 @@ fn main() {
         Some("--device") => std::process::exit(features::devices::cli::run(args.collect())),
         Some("--browser") => std::process::exit(features::browser::cli::run(args.collect())),
         Some("--screen") => std::process::exit(features::screen::cli::run(args.collect())),
+        // A session of the user's own `claude`, as a process that speaks
+        // Pi's RPC. Started by the app, never by a person.
+        Some("agent-rpc") => std::process::exit(pi_rpc::agents::run(args.collect())),
         Some(features::diagnostics::REPORT_FLAG) => std::process::exit(
             features::diagnostics::print_report(args.next().map(Into::into)),
         ),
@@ -109,12 +123,23 @@ fn main() {
         eprintln!("gentle-shell-gpui: --open-url expects an http(s) URL");
         std::process::exit(2);
     }
+    // Started with Windows' RedirectionGuard (by the installer, or by a
+    // program that has it): neither its agents nor its tools could follow
+    // pnpm's or Scoop's junctions, so start again through the desktop shell.
+    if platform::redirection_guard::restart_unguarded() {
+        return;
+    }
+    // Still the only thread: may set the Vulkan loader's variables, which
+    // GPUI reads when it opens the window. Only the app itself needs them.
+    #[cfg(target_os = "linux")]
+    let vulkan_note = platform::display::hide_vulkan_drivers_that_leave_the_window_empty();
     // Only one app per user: a second launch hands its request over and exits.
     let request = instance::OpenRequest {
         folder: folder.clone(),
         prompt: prompt.clone(),
         url: url.clone(),
         device: None,
+        by_agent: instance::run_by_agent(),
     };
     // `gentle-open` run by an agent shows the page in the app that started
     // the agent, whatever data folder the agent's environment implies.
@@ -133,6 +158,10 @@ fn main() {
         }
         instance::Role::Primary(requests) => requests,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(note) = vulkan_note {
+        eprintln!("{note}");
+    }
     // The login PATH the last launch read: the first agent starts on it
     // while the login shell runs again in the background.
     pi_rpc::set_login_path_file(shared::data_dir::app().map(|dir| dir.join("login-path.json")));

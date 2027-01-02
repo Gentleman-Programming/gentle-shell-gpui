@@ -465,8 +465,11 @@ impl DevicePanel {
 
     // ── Rendering ───────────────────────────────────────────────────────────
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("device-tabs")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "devices.tabs"))
             .gap_1()
             .flex_1()
             .min_w_0()
@@ -477,6 +480,9 @@ impl DevicePanel {
                     self.hub.read(cx).is_booting(&tab.device) || tab.device.state == State::Booting;
                 h_flex()
                     .id(("device-tab", i))
+                    .role(Role::Tab)
+                    .aria_label(tab.device.name.clone())
+                    .aria_selected(active)
                     .group("device-tab")
                     .h(rems(26. / 16.))
                     .min_w_0()
@@ -500,7 +506,7 @@ impl DevicePanel {
                         if booting {
                             ui::champagne()
                         } else if active {
-                            ui::petal()
+                            ui::accent_icon()
                         } else {
                             ui::faint()
                         },
@@ -509,6 +515,8 @@ impl DevicePanel {
                     .child(
                         div()
                             .id(("device-tab-close", i))
+                            .role(Role::Button)
+                            .aria_label(language::text(cx, "devices.tab.close_tip"))
                             .size(rems(18. / 16.))
                             .flex()
                             .flex_none()
@@ -530,11 +538,14 @@ impl DevicePanel {
                                 cx.stop_propagation();
                                 this.close_tab(i, cx);
                             }))
-                            .child(Icon::new(IconName::X).xsmall()),
+                            .child(Icon::new(IconName::X).xsmall())
+                            .test_support(),
                     )
+                    .test_support()
             }))
             .child(
                 ActionButton::new("device-add")
+                    .aria_expanded(self.picking)
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Plus))
@@ -650,6 +661,8 @@ impl DevicePanel {
             list = list.child(
                 h_flex()
                     .id(("device-row", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(device.name.clone())
                     .gap_2p5()
                     .px_2()
                     .py_1p5()
@@ -657,7 +670,7 @@ impl DevicePanel {
                     .cursor_pointer()
                     .hover(|s| s.bg(ui::surface_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.open(open.clone(), cx)))
-                    .child(platform_icon(device.platform, ui::petal()))
+                    .child(platform_icon(device.platform, ui::accent_icon()))
                     .child(
                         v_flex()
                             .flex_1()
@@ -682,7 +695,8 @@ impl DevicePanel {
                         ui::chip(language::text(cx, "devices.state.running"), ui::success())
                     } else {
                         ui::chip(language::text(cx, "devices.state.off"), ui::faint())
-                    }),
+                    })
+                    .test_support(),
             );
         }
         for error in hub
@@ -698,6 +712,16 @@ impl DevicePanel {
                     .text_xs()
                     .text_color(ui::warning())
                     .child(error.to_string()),
+            );
+        }
+        if hub.camera_off() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(language::text(cx, "devices.hub.camera_off")),
             );
         }
         list
@@ -723,7 +747,7 @@ impl DevicePanel {
                 .gap_2()
                 .text_sm()
                 .text_color(ui::muted())
-                .child(Spinner::new().small().color(ui::accent()))
+                .child(Spinner::new().small().color(ui::accent_icon()))
                 .child(text)
                 .into_any_element()
         };
@@ -731,16 +755,23 @@ impl DevicePanel {
             return div().p_2().child(note.render(cx)).into_any_element();
         }
         match &tab.surface {
-            Some((_, surface)) => div()
-                .flex_1()
-                .min_h_0()
-                .mx(px(floating::GRIP))
-                .mb(px(floating::GRIP))
-                .rounded(px(floating::BODY_RADIUS))
-                .bg(ui::well())
-                .overflow_hidden()
-                .child(surface.clone())
-                .into_any_element(),
+            Some((_, surface)) => {
+                let card = match self.mode() {
+                    Mode::Docked => ui::panel(),
+                    Mode::Floating => ui::popover_bg(),
+                };
+                surface.update(cx, |surface, _| surface.set_card(vec![card]));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(px(floating::GRIP))
+                    .mb(px(floating::GRIP))
+                    .rounded(px(floating::BODY_RADIUS))
+                    .bg(ui::well())
+                    .overflow_hidden()
+                    .child(surface.clone())
+                    .into_any_element()
+            }
             None if tab.device.state == State::Shutdown && !hub.is_booting(&tab.device) => {
                 let device = tab.device.clone();
                 v_flex()
@@ -901,7 +932,7 @@ impl HubNote {
             Self::Starting => h_flex()
                 .p_3()
                 .gap_2()
-                .child(Spinner::new().xsmall().color(ui::accent()))
+                .child(Spinner::new().xsmall().color(ui::accent_icon()))
                 .child(text(language::text(cx, "devices.hub.starting")))
                 .into_any_element(),
             Self::Off => v_flex()

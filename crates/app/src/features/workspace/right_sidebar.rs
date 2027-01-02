@@ -131,6 +131,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Take the docked history down, remembering its scope and graph mode.
+    pub(super) fn drop_sidebar_history(&mut self, cx: &App) {
+        if let Some((_, history)) = self.sidebar_history.take() {
+            history.read(cx).remember(&mut self.history_choices);
+        }
+    }
+
     pub(super) fn ensure_sidebar_history(
         &mut self,
         cwd: crate::features::git::Folder,
@@ -144,9 +151,15 @@ impl Workspace {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
             return;
         }
+        self.drop_sidebar_history(cx);
+        let remembered = self.history_choices.clone();
         let view = cx.new(|cx| {
-            let mut view =
-                crate::features::history::HistoryView::new_docked(cwd.clone(), window, cx);
+            let mut view = crate::features::history::HistoryView::new_docked(
+                cwd.clone(),
+                remembered,
+                window,
+                cx,
+            );
             view.set_integrated_git(integrated, cx);
             view
         });
@@ -358,7 +371,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.sidebar_visible
+        let shown = self.right_tool_shown()
             && match self.active_right_tool(cx) {
                 LayoutTool::History => {
                     tool == LayoutTool::Git && self.layout_profiles.active == LayoutPreset::Expanded
@@ -435,7 +448,7 @@ impl Workspace {
 
     /// The shown tab's agent that `keep` accepts: the focused pane's, else
     /// the first pane's (a canvas pane's is the agent floating over it).
-    fn tab_session(
+    pub(super) fn tab_session(
         &self,
         cx: &App,
         keep: impl Fn(&Entity<SessionView>) -> bool,
@@ -468,7 +481,7 @@ impl Workspace {
             self.close_overlay(window, cx);
         }
         match action {
-            PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.toggle(cx)),
+            PaletteAction::Devices => self.toggle_devices(cx),
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
                     self.close_pane(id, window, cx);
@@ -480,35 +493,43 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether the right tool is on, and there was room for it.
+    pub(super) fn right_tool_shown(&self) -> bool {
+        self.right_tool_on() && !self.files_sidebar_motion.suspended
+    }
+
     fn rail_has_open_panel(&self, cx: &App) -> bool {
-        self.sidebar_visible
+        self.right_tool_shown()
             || self.overlay.is_some()
-            || self.devices.read(cx).visible()
+            || (self.devices.read(cx).visible() && !self.home_hides_devices(cx))
             || self.agents_window_open(cx)
     }
 
-    fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.rail_has_open_panel(cx) {
-            self.toggle_sidebar(window, cx);
+            self.request_sidebar(window, cx);
             return;
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
         }
-        if self.devices.read(cx).visible() {
+        if self.right_tool_shown() {
+            self.toggle_sidebar(window, cx);
+        }
+        if self.devices.read(cx).visible() && !self.home_hides_devices(cx) {
+            // The tool whose place they took would come back as they go.
+            let displaced = !self.devices.read(cx).responsive_floating()
+                && self.files_sidebar_motion.suspended
+                && self.right_tool_on();
+            if displaced {
+                self.switch_sidebar(window, cx);
+            }
             self.devices.update(cx, |panel, cx| panel.hide(cx));
         }
         if let Some(session) = self.agents_overlay_session(cx) {
             session.update(cx, |session, cx| session.close_agents_panel(cx));
         }
-        if self.sidebar_visible {
-            self.toggle_sidebar(window, cx);
-        }
         cx.notify();
-    }
-
-    pub(super) fn navigation_visible(&self) -> bool {
-        self.layout_profiles.current().navigation_visible()
     }
 
     /// Capture live resize/visibility changes in just the active preset.
@@ -584,7 +605,7 @@ impl Workspace {
             }
         }
         if self.sidebar_visible != p.sidebar_visible {
-            self.toggle_sidebar(window, cx);
+            self.switch_sidebar(window, cx);
         } else {
             cx.emit(WorkspaceEvent::FilesVisibilityChanged(
                 self.files_sidebar_visible(),
@@ -607,7 +628,7 @@ impl Workspace {
         match tool {
             LayoutTool::Devices => {
                 let devices = self.devices.read(cx);
-                devices.visible() && !devices.responsive_suspended()
+                devices.visible() && !devices.responsive_suspended() && !self.home_hides_devices(cx)
             }
             LayoutTool::Tower => self.shown_tower().is_some(),
             LayoutTool::Docs => matches!(self.overlay, Some((Overlay::Docs(_), _))),
@@ -724,6 +745,9 @@ impl Workspace {
         };
         h_flex()
             .id(("layout-shortcut", tool as usize))
+            .role(Role::Button)
+            .aria_label(language::text(cx, tool.label_key()))
+            .aria_toggled(selected.into())
             .size(rems(size / 16.))
             .flex_none()
             .items_center()
@@ -758,6 +782,7 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, Some(tool), cx);
             }))
             .child(Icon::new(tool.icon()))
+            .test_support()
             .into_any_element()
     }
 
@@ -809,9 +834,19 @@ impl Workspace {
                 this.move_shortcut(drag.0, placement, None, cx);
             }));
         if placement == ToolPlacement::Right {
+            let toggle_label = language::text(
+                cx,
+                if panel_open {
+                    "workspace.rail.hide_panels"
+                } else {
+                    "workspace.rail.show_panel"
+                },
+            );
             rail = rail.child(
                 h_flex()
                     .id("right-sidebar-toggle")
+                    .role(Role::Button)
+                    .aria_label(toggle_label)
                     .size(rems(34. / 16.))
                     .flex_none()
                     .items_center()
@@ -838,7 +873,8 @@ impl Workspace {
                         IconName::PanelRightClose
                     } else {
                         IconName::PanelRightOpen
-                    })),
+                    }))
+                    .test_support(),
             );
         }
         let scroll_id = if placement == ToolPlacement::Left {
@@ -890,8 +926,11 @@ mod history_refresh_tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::{Space, Workspace, render::tests::drawn_workspace};
-    use crate::features::git::{self, Folder};
+    use super::super::{
+        Space, Workspace,
+        render::tests::{drawn_workspace, drawn_workspaces},
+    };
+    use crate::features::git::{self, Folder, Scope};
     use crate::features::history::GitSection;
     use crate::features::workspaces::LayoutTool;
 
@@ -951,6 +990,264 @@ mod history_refresh_tests {
         });
         cx.run_until_parked();
         (workspace, cx)
+    }
+
+    #[gpui_kit::test]
+    fn changes_poll_updates_the_matching_review_count(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace(cx, &root, &root, GitSection::Changes);
+        let (changes, session) = cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(root.clone(), window, cx);
+                let session = ws.sessions().pop().unwrap();
+                session.update(cx, |s, cx| s.refresh_git(cx));
+                let tree = ws.sidebar.as_ref().unwrap();
+                (tree.read(cx).git_views().0, session)
+            })
+        });
+        cx.run_until_parked();
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        std::fs::write(root.join("external.txt"), "outside editor").unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        changes.read_with(&cx, |changes, _| assert_eq!(changes.change_count(), 1));
+        session.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    fn workspace_with_child(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let sub = root.join("package");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(sub, window, cx);
+                ws.sessions()[0].update(cx, |s, cx| s.refresh_git(cx));
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_after_missing_child_identity(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        // Git reports the physical spelling, not necessarily the opened path.
+        #[cfg(windows)]
+        let root = {
+            std::fs::create_dir(&root).unwrap();
+            scratch.0.join("APP")
+        };
+        // The child's first root lookup fails before the repository exists.
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), None));
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("external.txt"), "new").unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        assert_eq!(poll.snapshot.as_ref().unwrap().files.len(), 1);
+        assert!(poll.still_covers(&Folder::here(root.join("package"))));
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_when_parent_gains_an_index(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = Folder::here(&scratch.0);
+        git::run(&root, &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("external.txt"), "new").unwrap();
+        let (workspace, mut cx) = workspace_with_child(cx, &scratch.0);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+
+        git::run(&root, &["add", "external.txt"]).unwrap();
+        let poll = git::observe(&root, None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(1)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_rejects_dirty_child_after_equal_poll(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        let (workspace, mut cx) = workspace_with_child(cx, &root);
+        let (tree, child) = workspace.read_with(&cx, |ws, _| {
+            (ws.sidebar.clone().unwrap(), ws.sessions().pop().unwrap())
+        });
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+        let temporary = root.join("temporary.txt");
+        std::fs::write(&temporary, "new").unwrap();
+        let delayed = git::observe(&Folder::here(root.join("package")), None).unwrap();
+        assert_eq!(delayed.snapshot.as_ref().unwrap().files.len(), 1);
+        std::fs::remove_file(temporary).unwrap();
+        let poll = git::observe(&Folder::here(&root), None).unwrap();
+        tree.update(&mut cx, |_, cx| cx.emit(poll));
+        cx.run_until_parked();
+        child.update(&mut cx, |s, cx| s.observe_sidebar_git(&delayed, cx));
+        child.read_with(&cx, |s, _| assert_eq!(s.review_count(), Some(0)));
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_in_every_matching_tab(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        for n in 0..4 {
+            std::fs::write(root.join(format!("{n}.txt")), "new").unwrap();
+        }
+        check_review_counts(cx, &root, 4, Subfolder::Shared);
+    }
+
+    #[gpui_kit::test]
+    fn files_does_not_publish_parent_changes_to_a_new_nested_repo(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        std::fs::write(root.join("dirty.txt"), "new").unwrap();
+        check_review_counts(cx, &root, 1, Subfolder::BecomesRepository);
+    }
+
+    #[gpui_kit::test]
+    fn files_updates_review_counts_under_an_unindexed_parent(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("selected");
+        std::fs::create_dir_all(&root).unwrap();
+        git::run(&Folder::here(&scratch.0), &["init", "-q"]).unwrap();
+        std::fs::write(scratch.0.join("outside.txt"), "outside").unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        check_review_counts(cx, &root, 1, Subfolder::Scoped);
+    }
+
+    enum Subfolder {
+        Shared,
+        Scoped,
+        BecomesRepository,
+    }
+
+    fn check_review_counts(
+        cx: &mut TestAppContext,
+        root: &Path,
+        initial: usize,
+        subfolder: Subfolder,
+    ) {
+        let sub = root.join("package");
+        std::fs::create_dir(&sub).unwrap();
+        if !matches!(subfolder, Subfolder::Scoped) {
+            commit(root, "package/lib.txt", "package");
+        }
+        let second = root.join("second");
+        if matches!(subfolder, Subfolder::Shared) {
+            std::fs::create_dir(&second).unwrap();
+        }
+        let other = root.with_file_name("other");
+        assert!(repository(&other, "independent"));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.into()), 1280., 1.);
+        let (tree, sessions) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                for dir in [other.as_path(), &sub, &sub, root, root] {
+                    ws.open_agent_tab(dir.into(), window, cx);
+                }
+                let shared = matches!(subfolder, Subfolder::Shared);
+                if shared {
+                    ws.open_agent_tab(second.clone(), window, cx);
+                }
+                let sessions = ws.sessions();
+                assert_eq!(sessions.len(), 5 + usize::from(shared));
+                for tab in &sessions {
+                    tab.update(cx, |s, cx| s.refresh_git(cx));
+                }
+                (ws.sidebar.clone().unwrap(), sessions)
+            })
+        });
+        let check = |cx: &mut VisualTestContext, count| {
+            cx.run_until_parked();
+            for tab in &sessions {
+                tab.read_with(cx, |s, _| {
+                    let expected = if s.cwd() == &other {
+                        0
+                    } else if s.cwd() == &sub {
+                        match subfolder {
+                            Subfolder::Shared => count,
+                            Subfolder::Scoped => 0,
+                            Subfolder::BecomesRepository => initial,
+                        }
+                    } else {
+                        count
+                    };
+                    assert_eq!(s.review_count(), Some(expected), "{}", s.cwd().display());
+                });
+            }
+        };
+        check(&mut cx, initial);
+        if matches!(subfolder, Subfolder::BecomesRepository) {
+            // The tab's last successful inventory still belongs to the parent.
+            git::run(&Folder::here(&sub), &["init", "-q"]).unwrap();
+        }
+        let added = root.join("external.txt");
+        std::fs::write(&added, "outside editor").unwrap();
+        if matches!(subfolder, Subfolder::Shared) {
+            // A newer direct read leaves only package eligible for the first
+            // poll. Both need its successor before verification can run.
+            let first = git::observe(&Folder::here(root), None).unwrap();
+            let direct = git::observe(&Folder::here(&second), None).unwrap();
+            for tab in &sessions {
+                tab.update(&mut cx, |s, cx| s.observe_sidebar_git(&direct, cx));
+            }
+            let extra = root.join("another.txt");
+            std::fs::write(&extra, "second poll").unwrap();
+            let latest = git::observe(&Folder::here(root), None).unwrap();
+            tree.update(&mut cx, |_, cx| {
+                cx.emit(first);
+                cx.emit(latest);
+            });
+            check(&mut cx, initial + 2);
+            std::fs::remove_file(extra).unwrap();
+        }
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial + 1);
+        std::fs::remove_file(added).unwrap();
+        tree.update(&mut cx, |tree, cx| tree.refresh(cx));
+        check(&mut cx, initial);
     }
 
     /// The subjects the docked history lists, without pressing its refresh
@@ -1024,6 +1321,96 @@ mod history_refresh_tests {
         assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
     }
 
+    /// Workspaces at `root` and at another repository, the first one's
+    /// docked history opened on `opened` showing every branch.
+    fn all_branches(
+        cx: &mut TestAppContext,
+        root: &Path,
+        opened: &Path,
+        other: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let spaces = vec![
+            Space::new("a".into(), root.to_path_buf()),
+            Space::new("b".into(), other.to_path_buf()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(Folder::here(opened), window, cx);
+                if let Some((_, view)) = &ws.sidebar_history {
+                    view.update(cx, |view, cx| view.show(Scope::All, cx));
+                }
+            });
+        });
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+        (workspace, cx)
+    }
+
+    /// Repositories at `a`, which has a folder `sub`, and at `b`, both on
+    /// `main` with a commit more on `other`.
+    fn two_repositories(a: &Path, b: &Path) -> bool {
+        if !repository(a, "first") || !repository(b, "other first") {
+            return false;
+        }
+        for dir in [a, b] {
+            let here = Folder::here(dir);
+            git::run(&here, &["switch", "-q", "-c", "other"]).unwrap();
+            commit(dir, "b.txt", "on other");
+            git::run(&here, &["switch", "-q", "main"]).unwrap();
+        }
+        std::fs::create_dir(a.join("sub")).unwrap();
+        true
+    }
+
+    fn switch_to(workspace: &Entity<Workspace>, index: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(index, window, cx))
+        });
+    }
+
+    /// #1246: a workspace keeps the docked history's all-branches scope
+    /// after switching to another workspace and coming back, also one rooted
+    /// in a folder of the repository, whichever of the two it was opened on.
+    #[gpui_kit::test]
+    fn a_workspace_keeps_the_docked_historys_scope_across_a_switch(cx: &mut TestAppContext) {
+        for (root, opened) in [("", ""), ("sub", "sub"), ("sub", "")] {
+            let scratch = crate::TestDir::new();
+            let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+            if !two_repositories(&a, &b) {
+                return;
+            }
+            let (workspace, mut cx) = all_branches(cx, &a.join(root), &a.join(opened), &b);
+
+            switch_to(&workspace, 1, &mut cx);
+            assert_eq!(docked(&workspace, &mut cx), ["other first"]);
+            switch_to(&workspace, 0, &mut cx);
+            assert_eq!(
+                docked(&workspace, &mut cx),
+                ["on other", "first"],
+                "rooted at {root:?}, opened on {opened:?}"
+            );
+        }
+    }
+
+    /// Leaving a workspace again before its docked history was read keeps
+    /// the scope it had, not the one it starts with.
+    #[gpui_kit::test]
+    fn a_docked_history_left_unread_keeps_its_scope(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+        if !two_repositories(&a, &b) {
+            return;
+        }
+        let a = git::toplevel(&Folder::here(&a)).unwrap();
+        let (workspace, mut cx) = all_branches(cx, &a, &a, &b);
+        for index in [1, 0, 1, 0] {
+            switch_to(&workspace, index, &mut cx);
+        }
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+    }
+
     /// A docked history showing another repository is not read again for
     /// a commit from Changes in the sidebar's: it keeps what it listed.
     #[gpui_kit::test]
@@ -1043,6 +1430,161 @@ mod history_refresh_tests {
         assert_eq!(docked(&workspace, &mut cx), ["other first"]);
         let log = git::run(&Folder::here(&root), &["log", "--format=%s"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["second", "first"]);
+    }
+}
+
+/// S50: the right tool yields to the conversation in a narrow window.
+#[cfg(test)]
+mod narrow_window_tests {
+    use gpui_kit::{
+        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size,
+    };
+
+    use super::super::command_center::tests::{act, nodes, restored};
+    use super::super::{LayoutTool, Workspace};
+
+    /// A window with an agent's tab and Files on since the launch: the
+    /// default, with nobody asking for it.
+    fn with_files(
+        on: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext, crate::TestDir) {
+        let folder = crate::TestDir::new();
+        let root = folder.0.clone();
+        let (workspace, mut cx, _) = restored(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            crate::features::files::init(cx);
+            ws.sidebar =
+                Some(cx.new(|cx| crate::features::files::FileTreeView::new(root, window, cx)));
+            ws.activate(0, window, cx);
+            ws.sidebar_visible = on;
+        });
+        (workspace, cx, folder)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Shown {
+        Docked,
+        Over,
+        No,
+    }
+
+    fn at(width: f32, workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Shown {
+        cx.simulate_resize(size(px(width), px(800.)));
+        act(workspace, cx, |_, _, _| ());
+        let over = !nodes("close-responsive-tool", cx).is_empty();
+        match (cx.debug_bounds("files-sidebar-panel").is_some(), over) {
+            (true, false) => Shown::Docked,
+            (false, true) => Shown::Over,
+            (false, false) => Shown::No,
+            both => panic!("docked and over the panes at once: {both:?}"),
+        }
+    }
+
+    fn saved(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |ws, cx| ws.snapshot(cx).sidebar)
+    }
+
+    fn close(cx: &mut VisualTestContext) {
+        let button = cx.debug_bounds("close-responsive-tool").expect("a way out");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_tool_with_no_room_yields_and_comes_back(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        // Launched narrow, and narrowed from a window that had room.
+        for width in [540., 700., 1440., 700., 540., 1440.] {
+            let expected = if width == 1440. {
+                Shown::Docked
+            } else {
+                Shown::No
+            };
+            assert_eq!(at(width, &workspace, &mut cx), expected, "{width}");
+            assert!(saved(&workspace, &mut cx), "{width}: the preference stays");
+        }
+        // Also one turned on by hand while there was room.
+        for _ in 0..2 {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.toggle_sidebar(window, cx)
+            });
+        }
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        assert_eq!(at(700., &workspace, &mut cx), Shown::No);
+    }
+
+    /// The keyboard was in it: the pane has it, not what isn't drawn any more.
+    #[gpui_kit::test]
+    fn a_tool_that_yields_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let files = ws.sidebar.clone().unwrap();
+            files.update(cx, |files, cx| files.focus_files(window, cx));
+        });
+        let held = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            act(workspace, cx, |ws, window, cx| {
+                let agent = ws.active_session().unwrap();
+                let pane = agent.read(cx).keyboard_target(cx);
+                let files = ws.right_sidebar_focus.contains_focused(window, cx);
+                (files, pane.is_focused(window))
+            })
+        };
+        assert_eq!(held(&workspace, &mut cx), (true, false));
+        assert_eq!(at(700., &workspace, &mut cx), Shown::No);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+        assert!(saved(&workspace, &mut cx), "the preference stays");
+        // It takes nothing from the pane when it comes back.
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_tool_asked_for_with_no_room_shows_until_it_is_closed(cx: &mut TestAppContext) {
+        type Ask = fn(&mut Workspace, &mut super::Window, &mut super::Context<Workspace>);
+        let asks: [(&str, Ask); 4] = [
+            ("its shortcut", |ws, window, cx| {
+                ws.request_sidebar(window, cx)
+            }),
+            ("its rail button", |ws, window, cx| {
+                ws.select_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("Focus files", |ws, window, cx| {
+                ws.reveal_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("the rail's toggle", |ws, window, cx| {
+                ws.toggle_rail_panels(window, cx)
+            }),
+        ];
+        for on in [true, false] {
+            let (workspace, mut cx, _folder) = with_files(on, cx);
+            for (what, ask) in asks {
+                let what = format!("{what}, on before: {on}");
+                assert_eq!(at(700., &workspace, &mut cx), Shown::No, "{what}");
+                act(&workspace, &mut cx, ask);
+                assert_eq!(at(700., &workspace, &mut cx), Shown::Over, "{what}");
+                close(&mut cx);
+                assert_eq!(at(700., &workspace, &mut cx), Shown::No, "{what}");
+                assert_eq!(saved(&workspace, &mut cx), on, "{what}: as it was");
+                let wide = if on { Shown::Docked } else { Shown::No };
+                assert_eq!(at(1440., &workspace, &mut cx), wide, "{what}");
+            }
+        }
+    }
+
+    /// What closes it with the keyboard is what opened it.
+    #[gpui_kit::test]
+    fn the_shortcut_closes_the_tool_it_opened_over_the_panes(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        at(700., &workspace, &mut cx);
+        for expected in [Shown::Over, Shown::No, Shown::Over] {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.request_sidebar(window, cx)
+            });
+            assert_eq!(at(700., &workspace, &mut cx), expected);
+            assert!(saved(&workspace, &mut cx));
+        }
     }
 }
 
@@ -1096,5 +1638,41 @@ mod memory_follow_tests {
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
         cx.run_until_parked();
         assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
+    }
+
+    /// S14: the docked Memory reads again each time it comes back on screen,
+    /// from another tool or from a closed sidebar, and only then.
+    #[gpui_kit::test]
+    fn docked_memory_reads_again_when_it_is_shown_again(cx: &mut TestAppContext) {
+        use super::super::LayoutTool;
+        use gpui_kit::{Context, Window};
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        // Whether drawing after `act` made it read; that read never leaves.
+        let mut reads = |act: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| act(ws, window, cx));
+                let _ = window.draw(cx);
+                let memory = workspace.read(cx).sidebar_memory.as_ref().unwrap();
+                let memory = memory.0.clone();
+                memory.update(cx, |memory, _| {
+                    let loading = memory.loading();
+                    memory.without_engram();
+                    loading
+                })
+            })
+        };
+        let memory: fn(&mut Workspace, &mut Window, &mut Context<Workspace>) =
+            |ws, window, cx| ws.select_right_tool(LayoutTool::Engram, window, cx);
+        assert!(reads(memory), "opened");
+        assert!(!reads(|_, _, cx| cx.notify()), "drawn again");
+        assert!(!reads(|ws, window, cx| {
+            ws.select_right_tool(LayoutTool::Agents, window, cx)
+        }));
+        assert!(reads(memory), "back from another tool");
+        assert!(!reads(|ws, window, cx| ws.toggle_sidebar(window, cx)));
+        assert!(
+            reads(|ws, window, cx| ws.toggle_sidebar(window, cx)),
+            "open again"
+        );
     }
 }

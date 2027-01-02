@@ -17,7 +17,7 @@ impl SessionView {
     /// Open the same effort card as the composer's thinking button.
     pub(crate) fn open_effort_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.models.current.as_ref().is_some_and(|m| m.reasoning)
-            || self.models.thinking_levels.is_empty()
+            || self.models.efforts().is_empty()
         {
             self.note(language::text(cx, "session.picker.no_reasoning_levels"), cx);
             return;
@@ -41,7 +41,7 @@ impl SessionView {
         tiny: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let levels = self.models.thinking_levels.clone();
+        let levels = self.models.efforts();
         let current = self.models.thinking.clone();
         let name = effort_name(cx, &current);
         let index = effort_index(&levels, &current);
@@ -108,7 +108,7 @@ impl SessionView {
                             .child(
                                 Icon::new(effort_icon(&current))
                                     .small()
-                                    .text_color(ui::petal()),
+                                    .text_color(ui::accent_icon()),
                             )
                             .child(ui::section_label(language::text(
                                 cx,
@@ -160,8 +160,7 @@ impl SessionView {
         if self.models.thinking == level {
             return;
         }
-        self.live.effort_from =
-            effort_fraction(&self.models.thinking_levels, &self.models.thinking);
+        self.live.effort_from = effort_fraction(&self.models.efforts(), &self.models.thinking);
         self.live.effort_moved_at = Some(Instant::now());
         self.live.effort_moves += 1;
         let previous = std::mem::replace(&mut self.models.thinking, level.clone());
@@ -476,6 +475,9 @@ fn effort_labels(cx: &App, levels: &[String], index: usize, weak: &WeakEntity<Se
             let pick = level.clone();
             div()
                 .id(("effort-label", i))
+                .role(Role::ListBoxOption)
+                .aria_label(effort_name(cx, level))
+                .aria_selected(i == index)
                 .absolute()
                 .top_0()
                 .left(rems((effort_stop_x(i, count) - 22.) / 16.))
@@ -491,6 +493,7 @@ fn effort_labels(cx: &App, levels: &[String], index: usize, weak: &WeakEntity<Se
                     let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
                 })
                 .child(effort_short_name(cx, level))
+                .test_support()
         }))
 }
 
@@ -526,6 +529,7 @@ fn thinking_switch(cx: &App) -> Div {
         )
         .child(ui::segmented(
             "effort-thinking-shown",
+            language::text(cx, "session.picker.effort.thinking.label"),
             &choices,
             Some(usize::from(shown)),
             |choice, _, cx| crate::features::session::thinking_view::set_shown(*choice == 1, cx),

@@ -1,5 +1,6 @@
 //! The composer: attachments, text area and its bottom bar.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// The focus pulse's length.
@@ -10,19 +11,20 @@ const KISS_GAP: Duration = Duration::from_millis(90);
 const KISSES_MAX: usize = 10;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputToken, Textarea};
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::activity::{ChipPopoverOptions, chip_popover};
+use super::attach::{attach_strip, attach_token, token_chip};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
-use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
-use crate::features::session::attachments::{self, PastedText};
-use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
+use super::{COMPOSER_MAX, NARROW, TINY};
+use crate::features::session::submit::SKILL_TOKEN_ID;
 use crate::features::session::{CONTEXT, SessionView, Stop};
 use crate::shared::kisses::{HEART, LIPS, noise, paint_sprite};
 use crate::shared::language;
@@ -91,6 +93,8 @@ impl SessionView {
     fn render_context_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let compacting = self.usage.compacting;
         let auto = self.usage.auto_compaction;
+        // Another agent compacts by its own rules: there is no switch.
+        let switches_auto = self.agent.is_none();
         let ready = self.backend.is_ready();
         let prefix = if self.usage.context_estimated {
             "~"
@@ -163,6 +167,7 @@ impl SessionView {
                 token_breakdown: language::text(cx, "session.details.token_breakdown"),
                 message_breakdown: language::text(cx, "session.details.message_breakdown"),
                 names,
+                group_separator: language::text(cx, "session.details.digit_group_separator"),
             };
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),
@@ -271,7 +276,7 @@ impl SessionView {
                     )
                     .into_any_element(),
             );
-            rows.extend(vec![
+            rows.push(
                 h_flex()
                     .id("context-compact-control")
                     .debug_selector(|| "context-compact-control".into())
@@ -290,9 +295,18 @@ impl SessionView {
                             }),
                     )
                     .into_any_element(),
+            );
+            rows.extend(switches_auto.then(|| {
                 h_flex()
                     .id("context-auto-compaction")
                     .debug_selector(|| "context-auto-compaction".into())
+                    .role(Role::CheckBox)
+                    .aria_label(auto_compact.clone())
+                    .aria_toggled(if auto.unwrap_or(false) {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
                     .gap_2()
                     .pt_1()
                     .cursor(CursorStyle::Arrow)
@@ -307,8 +321,10 @@ impl SessionView {
                                 .update(cx, |this, cx| this.set_auto_compaction(!enabled, cx));
                         })
                     })
-                    .into_any_element(),
-            ]);
+                    .test_support()
+                    .a11y_disabled(auto.is_none() || !ready)
+                    .into_any_element()
+            }));
             let toggle_details = weak.clone();
             rows.push(
                 Button::new("context-session-details-toggle")
@@ -344,74 +360,6 @@ impl SessionView {
         })
     }
 
-    /// The strip's tiles: numbered image thumbnails, then the files in the
-    /// same tile, each with its ×.
-    fn render_attachments(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.attachments.is_empty() && self.files.is_empty() && self.pasted.is_empty() {
-            return None;
-        }
-        let images: Vec<_> = self
-            .attachments
-            .iter()
-            .enumerate()
-            .map(|(ix, attachment)| {
-                image_tile(
-                    Some(attachment.image.clone()),
-                    rems(64. / 16.),
-                    rems(64. / 16.),
-                )
-                .debug_selector(move || format!("composer-image-{ix}"))
-                .child(number_badge(ix + 1))
-                .child(
-                    remove_button(
-                        ("attachment-remove", ix),
-                        cx.listener(move |this, _, window, cx| {
-                            this.remove_attachment(ix, window, cx)
-                        }),
-                    )
-                    .debug_selector(move || format!("attachment-remove-{ix}")),
-                )
-            })
-            .collect();
-        let files = self.files.iter().enumerate().map(|(ix, file)| {
-            let tip: SharedString = format!(
-                "{} ({})",
-                file.path.display(),
-                attachments::human_size(file.bytes)
-            )
-            .into();
-            file_tile(("file-tile", ix), &file.name, tip, FileStrip::Composer)
-                .debug_selector(move || format!("composer-file-{ix}"))
-                .child(
-                    remove_button(
-                        ("file-remove", ix),
-                        cx.listener(move |this, _, _, cx| this.remove_file(ix, cx)),
-                    )
-                    .debug_selector(move || format!("file-remove-{ix}")),
-                )
-        });
-        let pastes = self.pasted.iter().enumerate().map(|(ix, paste)| {
-            let unit = if paste.lines == 1 {
-                language::text(cx, "session.composer.pasted_lines.one")
-            } else {
-                language::text(cx, "session.composer.pasted_lines.other")
-            };
-            pasted_card(ix + 1, paste, &unit).child(remove_button(
-                ("pasted-remove", ix),
-                cx.listener(move |this, _, window, cx| this.remove_pasted(ix, window, cx)),
-            ))
-        });
-        Some(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap_2()
-                .children(images)
-                .children(files)
-                .children(pastes),
-        )
-    }
-
     /// The text field; a click anywhere in it focuses the text area.
     fn render_text_field(&self, ready: bool, cx: &mut Context<Self>) -> Div {
         let weak = cx.entity().downgrade();
@@ -428,23 +376,15 @@ impl SessionView {
             )
             .child(
                 Textarea::new(&self.composer)
+                    .aria_label(language::text(cx, "session.tab.composer_label"))
                     .appearance(false)
                     .disabled(!ready)
                     // A pasted text's or an image's `#N` chip, or — in the
                     // theme's own accent — the `/skill:name` the prompt
                     // invokes.
-                    .token(|token, _, _| {
-                        let (tint, icon) = match token.token().id().as_ref() {
-                            SKILL_TOKEN_ID => (ui::accent(), IconName::Zap),
-                            IMAGE_TOKEN_ID => (ui::info(), IconName::Image),
-                            _ => (ui::info(), IconName::FileText),
-                        };
-                        let chip = InputToken::new(token).icon(icon).text_color(tint);
-                        if token.is_selected() {
-                            chip
-                        } else {
-                            chip.bg(tint.opacity(0.12)).border_color(tint.opacity(0.22))
-                        }
+                    .token(|token, _, _| match token.token().id().as_ref() {
+                        SKILL_TOKEN_ID => token_chip(token, ui::accent(), IconName::Zap),
+                        _ => attach_token(token),
                     })
                     .on_paste(move |item, window, cx| {
                         weak.update(cx, |this, cx| this.paste_clipboard(item, window, cx))
@@ -456,10 +396,15 @@ impl SessionView {
     /// The text grew (you typed): blow a small kiss from the caret. At most
     /// one every `KISS_GAP` and `KISSES_MAX` alive, so it stays a sprinkle.
     /// None when Configuration turned them off, or with reduced motion.
-    pub(in crate::features::session) fn blow_kiss(&mut self, cx: &mut Context<Self>) {
-        let len = self.composer.read(cx).value().len();
-        let typed = len > self.composer_len;
-        self.composer_len = len;
+    /// `edited_len` is the length the edit left, before the app rewrote its
+    /// tokens; the length recorded for next time is the one it has now.
+    pub(in crate::features::session) fn blow_kiss(
+        &mut self,
+        edited_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = edited_len > self.composer_len;
+        self.composer_len = self.composer.read(cx).value().len();
         if !typed || !crate::shared::kisses::typing(cx).plays(cx.reduce_motion()) {
             return;
         }
@@ -631,6 +576,7 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element(),
             _ => Button::new("send")
+                .debug_selector(|| "send".into())
                 .small()
                 .primary()
                 .rounded(px(999.))
@@ -662,19 +608,36 @@ impl SessionView {
             .tooltip(language::text(cx, "session.composer.attach_tooltip"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
-        // The mic toggle beside send, only on a Shell with the voice domain.
+        // The mic toggle beside send, when a microphone is available.
         let voice = self.render_voice_button(cx);
-        // The model, effort and plan chips every style keeps together.
+        let plan = self.render_plan_limits_chip(legacy_chips_shown, narrow, cx);
+        // Claude reports its windows with a response, not at process startup:
+        // a turn that ended without them leaves nothing to wait for.
+        let waiting = plan.is_none()
+            && !legacy_chips_shown
+            && !self.desktop.turn_ended()
+            && self.agent == Some(pi_rpc::remote::relay::Agent::Claude);
+        // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
             .gap_1p5()
             .items_center()
+            // The profile gives its room up before the others: its name
+            // first, then to its icon, and a tiny pane leaves it out (the
+            // Profiles screen still opens from the menus).
+            .when(!collapse, |this| {
+                this.children(
+                    self.render_profile_picker(narrow, cx)
+                        .map(|chip| div().min_w_0().flex_shrink(1000.).child(chip)),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
                     .overflow_hidden()
+                    .debug_selector(|| "model-chip".into())
                     .child(self.render_model_picker(narrow, cx)),
             )
             .when(
@@ -689,10 +652,23 @@ impl SessionView {
             // The plan-limits chip keeps its width; the model picker before
             // it is the one that shrinks in a narrow pane, where the chip
             // drops its "+N more providers".
-            .when_some(
-                self.render_plan_limits_chip(legacy_chips_shown, narrow, cx),
-                |this, chip| this.child(div().flex_shrink_0().child(chip)),
-            );
+            .when_some(plan, |this, chip| {
+                this.child(div().flex_shrink_0().child(chip))
+            })
+            .when(waiting, |this| {
+                let label = language::text(cx, "session.plan.waiting");
+                this.child(
+                    div()
+                        .id("plan-limits-waiting")
+                        .debug_selector(|| "plan-limits-waiting".into())
+                        .aria_label(label.clone())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .when(narrow, |el| el.child(Icon::new(IconName::Gauge).xsmall()))
+                        .when(!narrow, |el| el.min_w_0().truncate().child(label.clone()))
+                        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                )
+            });
 
         // What the session spent, quiet beside the send; a narrow pane
         // leaves it out.
@@ -744,7 +720,14 @@ impl SessionView {
                 rest
             }
         };
-        let attachments = self.render_attachments(cx);
+        let weak = cx.entity().downgrade();
+        let attachments = attach_strip(
+            (&self.attachments, &self.files, &self.pasted),
+            Some(Rc::new(move |tile, window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| this.remove_tile(tile, window, cx));
+            })),
+            cx,
+        );
         let text = self.render_text_field(ready, cx);
         let pad = |d: Div| if narrow { d.px_3() } else { d.px_4() };
 
@@ -979,6 +962,7 @@ impl SessionView {
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))
             .children(self.render_voice_confirm(cx))
+            .children(self.render_queue(rem_size, cx))
             .child(self.render_activity(rem_size, window, cx))
             // Drawer: the task list rises from behind the input box, so the
             // sheet goes first and the box paints over its tucked-in edge.
@@ -1012,6 +996,8 @@ impl SessionView {
             let stop_word = language::text(cx, "session.composer.stop");
             return h_flex()
                 .id("stop")
+                .role(Role::Button)
+                .aria_label(stop_word.clone())
                 .h(rems(28. / 16.))
                 .px_2p5()
                 .gap_1p5()
@@ -1043,10 +1029,13 @@ impl SessionView {
                         .text_color(ui::faint())
                         .child("esc"),
                 )
+                .test_support()
                 .into_any_element();
         }
         h_flex()
             .id("send")
+            .role(Role::Button)
+            .aria_label(language::text(cx, "session.composer.send"))
             .h(rems(26. / 16.))
             .min_w(rems(30. / 16.))
             .px_2()
@@ -1068,6 +1057,8 @@ impl SessionView {
                 }
             })
             .child("↵")
+            .test_support()
+            .a11y_disabled(blocked)
             .into_any_element()
     }
 
@@ -1088,6 +1079,8 @@ impl SessionView {
         let stop_agent = language::text(cx, "session.composer.stop_agent");
         h_flex()
             .id(if stop { "stop" } else { "send" })
+            .role(Role::Button)
+            .aria_label(word.clone())
             .gap_1()
             .child(div().text_color(ui::muted()).child(key))
             .child(word)
@@ -1108,6 +1101,8 @@ impl SessionView {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
                 }
             })
+            .test_support()
+            .a11y_disabled(!stop && blocked)
             .into_any_element()
     }
 
@@ -1123,6 +1118,12 @@ impl SessionView {
     ) -> AnyElement {
         let button = h_flex()
             .id(if stop { "stop" } else { "send" })
+            .role(Role::Button)
+            .aria_label(if stop {
+                language::text(cx, "session.composer.stop")
+            } else {
+                language::text(cx, "session.composer.send")
+            })
             .size(rems(28. / 16.))
             .flex_none()
             .justify_center()
@@ -1135,6 +1136,7 @@ impl SessionView {
                 .tooltip(move |window, cx| Tooltip::new(stop_tip(cx)).build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(div().size(rems(9. / 16.)).rounded_sm().bg(ui::screen_bg()))
+                .test_support()
                 .into_any_element();
         }
         button
@@ -1153,6 +1155,8 @@ impl SessionView {
                     .small()
                     .text_color(ui::screen_bg()),
             )
+            .test_support()
+            .a11y_disabled(blocked)
             .into_any_element()
     }
 }
@@ -1173,92 +1177,6 @@ fn on_text_line(element: impl IntoElement) -> Div {
             .items_center()
             .child(element),
     )
-}
-
-/// The × in an attachment's top-right corner.
-fn remove_button(
-    id: impl Into<ElementId>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .absolute()
-        .top(rems(3. / 16.))
-        .right(rems(3. / 16.))
-        .size(rems(18. / 16.))
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(ui::well())
-        .cursor_pointer()
-        .hover(|s| s.bg(ui::danger()))
-        .tooltip(|window, cx| {
-            Tooltip::new(language::text(cx, "session.composer.remove")).build(window, cx)
-        })
-        .on_click(on_click)
-        .child(Icon::new(IconName::X).xsmall().text_color(ui::fg()))
-}
-
-/// Pasted text `n` waiting to be sent: a page with its first lines in tiny
-/// type, then `#N` and how many lines it has, in the `unit` the interface
-/// language counts lines in.
-fn pasted_card(n: usize, paste: &PastedText, unit: &str) -> Div {
-    let lines = format!("+{} {unit}", paste.lines);
-    h_flex()
-        .relative()
-        .flex_shrink_0()
-        .h(rems(64. / 16.))
-        .pl(rems(7. / 16.))
-        .pr(rems(30. / 16.))
-        .gap_2p5()
-        .rounded_lg()
-        .border_1()
-        .border_color(ui::border_strong())
-        .bg(ui::surface())
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(rems(38. / 16.))
-                .h(rems(48. / 16.))
-                .p(rems(4. / 16.))
-                .rounded_md()
-                .overflow_hidden()
-                .border_1()
-                .border_color(ui::border())
-                .bg(ui::well())
-                .font_family(ui::mono())
-                .text_size(ui::code_rems(5.))
-                .line_height(ui::code_rems(6.))
-                .text_color(ui::faint())
-                .whitespace_nowrap()
-                .child(paste.preview.clone()),
-        )
-        .child(
-            v_flex()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::FileText)
-                                .xsmall()
-                                .text_color(ui::muted()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg())
-                                .child(format!("#{n}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(rems(11. / 16.))
-                        .text_color(ui::muted())
-                        .child(lines),
-                ),
-        )
 }
 
 /// The Stop button's tooltip, with the keys bound to Stop right now.

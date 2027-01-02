@@ -106,7 +106,7 @@ fn avatar(status: &str, model: Option<&str>, size: f32) -> Div {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(ui::ring_spinner(ui::petal(), px16(size))),
+                    .child(ui::ring_spinner(ui::accent_icon(), px16(size))),
             )
         })
         .child(match model.and_then(gentle_core::provider_brand::of) {
@@ -126,7 +126,7 @@ fn task_row(task: &TodoTask, index: usize) -> AnyElement {
             .xsmall()
             .text_color(ui::success())
             .into_any_element(),
-        "in_progress" => ui::ring_spinner(ui::petal(), px16(11.)).into_any_element(),
+        "in_progress" => ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element(),
         "pending" => div()
             .size(px16(9.))
             .rounded_full()
@@ -176,7 +176,7 @@ fn task_row(task: &TodoTask, index: usize) -> AnyElement {
 fn step_row(step: Step) -> AnyElement {
     let running = step.status == ToolStatus::Running;
     let marker = match step.status {
-        ToolStatus::Running => ui::ring_spinner(ui::petal(), px16(11.)).into_any_element(),
+        ToolStatus::Running => ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element(),
         ToolStatus::Failed => Icon::new(IconName::X)
             .xsmall()
             .text_color(ui::danger())
@@ -260,7 +260,7 @@ impl SessionView {
 
     /// The task at work (or what the run is doing), the turn's clock, the
     /// helpers' marks and the fold.
-    fn board_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn board_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tasks = &self.todo.tasks;
         let progress = Progress::of(tasks);
         let busy = self.busy();
@@ -272,7 +272,7 @@ impl SessionView {
             None => language::text(cx, "session.todo.board_title"),
         };
         let marker = if busy {
-            ui::ring_spinner(ui::petal(), px16(13.)).into_any_element()
+            ui::ring_spinner(ui::accent_icon(), px16(13.)).into_any_element()
         } else if progress.finished() {
             Icon::new(IconName::Check)
                 .small()
@@ -306,6 +306,9 @@ impl SessionView {
         h_flex()
             .id("todo-board-head")
             .debug_selector(|| "todo-board-head".into())
+            .role(Role::Button)
+            .aria_label(language::text(cx, fold_key))
+            .aria_expanded(!folded)
             .px_3()
             .py_2()
             .gap_2()
@@ -350,6 +353,7 @@ impl SessionView {
                         std::f32::consts::PI
                     })),
             )
+            .test_support()
     }
 
     /// To-dos and Agents stack independently of Activity, Background and Files
@@ -410,6 +414,9 @@ impl SessionView {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("todo-board-section-{bit}")))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(!shut)
                     .h(px16(20.))
                     .gap_1p5()
                     .items_center()
@@ -428,7 +435,8 @@ impl SessionView {
                                 .xsmall()
                                 .text_color(ui::faint()),
                         )
-                    }),
+                    })
+                    .test_support(),
             )
             .when(!shut, |d| d.children(rows))
             .into_any_element()
@@ -611,7 +619,7 @@ impl SessionView {
             .map(|row| {
                 let id = row.id().to_string();
                 let marker = if row.is_running() {
-                    ui::ring_spinner(ui::petal(), px16(11.)).into_any_element()
+                    ui::ring_spinner(ui::accent_icon(), px16(11.)).into_any_element()
                 } else if row.failed() {
                     Icon::new(IconName::X)
                         .xsmall()
@@ -689,7 +697,7 @@ impl SessionView {
     /// How many files the working tree changed and by how much, as one
     /// quiet line; a click opens the review.
     fn board_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let files = &self.git.snapshot.as_ref()?.files;
+        let files = &self.git.snapshot()?.files;
         if files.is_empty() {
             return None;
         }
@@ -713,6 +721,8 @@ impl SessionView {
             h_flex()
                 .id("todo-board-files")
                 .debug_selector(|| "todo-board-files".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .group("todo-board-files")
                 .h(px16(20.))
                 .gap_1p5()
@@ -738,6 +748,7 @@ impl SessionView {
                         .group_hover("todo-board-files", |s| s.text_color(ui::muted()))
                         .child(Icon::new(IconName::ChevronRight).xsmall()),
                 )
+                .test_support()
                 .into_any_element(),
         )
     }

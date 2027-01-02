@@ -13,7 +13,7 @@ use super::layout::{control, section_described, setting, stacked, switch};
 use super::previews::{Choice, Group, widen_note};
 use super::{SettingsEvent, SettingsView};
 use crate::features::workspaces::{
-    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, ToolPlacement,
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, TabsSidebar, ToolPlacement,
 };
 use crate::shared::{language, ui};
 
@@ -449,7 +449,7 @@ fn preset_card(
     profile: &LayoutProfile,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let description = language::text(
         cx,
         match preset {
@@ -460,6 +460,9 @@ fn preset_card(
     let default_chip = language::text(cx, "settings.appearance.layout.default");
     div()
         .id(("layout-preset-card", preset as usize))
+        .role(Role::ListBoxOption)
+        .aria_label(language::text(cx, preset.label_key()))
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .min_w_0()
@@ -493,7 +496,11 @@ fn preset_card(
                     d.child(ui::chip(default_chip, ui::muted()))
                 })
                 .when(selected, |d| {
-                    d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                    d.child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(ui::accent_icon_tinted()),
+                    )
                 }),
         )
         .child(
@@ -503,6 +510,7 @@ fn preset_card(
                 .text_color(ui::muted())
                 .child(description),
         )
+        .test_support()
 }
 
 /// Tabs: one presentation, horizontal or vertical. Switching orientation
@@ -514,6 +522,7 @@ fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
     }
     p.tabs_visible = true;
     p.tabs_sidebar_hidden = false;
+    p.tabs_sidebar = TabsSidebar::Automatic;
 }
 
 /// The tabs choices, in the order of their labels.
@@ -634,7 +643,7 @@ impl SettingsView {
         ))))
         .child(match columns {
             Some(columns) => stacked(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 self.choice_grid(
                     Group::Tabs,
@@ -664,10 +673,11 @@ impl SettingsView {
                 ),
             ),
             None => setting(
-                tabs_title,
+                tabs_title.clone(),
                 Some(tabs_hint),
                 ui::segmented(
                     "layout-tabs",
+                    tabs_title,
                     &tabs,
                     Some(tab_index),
                     cx.listener(|this, index: &usize, _, cx| {
@@ -684,7 +694,7 @@ impl SettingsView {
             let selected = usize::from(profile.navigation_compact());
             d.child(match columns {
                 Some(columns) => stacked(
-                    title,
+                    title.clone(),
                     None,
                     self.choice_grid(
                         Group::Navigator,
@@ -714,10 +724,11 @@ impl SettingsView {
                     ),
                 ),
                 None => control(
-                    title,
+                    title.clone(),
                     false,
                     ui::segmented(
                         "layout-navigator-style",
+                        title,
                         &navigator,
                         Some(selected),
                         cx.listener(|this, index: &usize, _, cx| {
@@ -805,7 +816,7 @@ impl SettingsView {
                         Some(_) => placement_preview(placement, &tools).into_any_element(),
                         None => Icon::new(placement_icon(placement))
                             .small()
-                            .text_color(ui::accent())
+                            .text_color(ui::accent_icon_tinted())
                             .into_any_element(),
                     })
                     .child(
