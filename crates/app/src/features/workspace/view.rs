@@ -3483,58 +3483,41 @@ exec /bin/cat >/dev/null
         });
     }
 
-    /// A shell that exits by itself closes its pane without taking the
-    /// keyboard from where the person types.
+    /// A shell that exits by itself, with another tab left open, closes its
+    /// pane without taking the keyboard from where the person types.
     #[cfg(unix)]
     #[gpui::test]
     fn a_shell_exiting_elsewhere_leaves_the_keyboard(cx: &mut TestAppContext) {
-        use crate::features::terminal::TerminalView;
         if isolated(
             "features::workspace::view::tests::a_shell_exiting_elsewhere_leaves_the_keyboard",
         ) {
             return;
         }
-        cx.executor().allow_parking();
-        let (ws, mut cx) = workspace_window(cx);
+        let (ws, mut cx, [_, exiting]) = two_terminals(cx);
         cx.update(|window, cx| {
-            let mut factories = PaneFactories::get(cx);
-            factories.terminal = Some(Rc::new(|cwd, window, cx| {
-                // A shell that exits by itself a moment later.
-                let shell = || {
-                    (
-                        "/bin/sh".to_string(),
-                        vec!["-c".to_string(), "/bin/sleep 0.5".into()],
-                    )
-                };
-                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
-                PaneItem {
-                    kind: PaneKind::Terminal,
-                    focus: view.focus_handle(cx),
-                    view: view.into(),
-                    title: Rc::new(|_| "Terminal".into()),
-                    unsaved: None,
-                }
-            }));
-            cx.set_global(factories);
             ws.update(cx, |ws, cx| {
-                let root = ws.root();
-                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
-                assert!(ws.focused_pane().is_some(), "the terminal tab opened");
-                ws.open_docs(window, cx);
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                ws.activate(0, window, cx);
+                assert_eq!(ws.focused_pane(), Some(exiting));
+                ws.tab_layout = TabLayout::Vertical;
+                ws.tab_search
+                    .update(cx, |search, cx| search.focus(window, cx));
+                cx.notify();
             });
             let _ = window.draw(cx);
         });
-        let origin = cx.update(|window, cx| window.focused(cx).unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !cx.update(|_, cx| ws.read(cx).spaces[0].tabs.is_empty()) {
+        exit_shell(&ws, exiting, &mut cx);
+        cx.simulate_input("a");
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.spaces[1].tabs.len(), 1, "the exited tab closed");
+            let search = ws.tab_search.read(cx);
             assert!(
-                std::time::Instant::now() < deadline,
-                "the shell did not exit"
+                search.focus_handle(cx).is_focused(window),
+                "the keyboard stays"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            cx.run_until_parked();
-        }
-        cx.update(|window, _| assert!(origin.is_focused(window), "the keyboard stays"));
+            assert_eq!(search.value(), "a");
+        });
     }
 
     /// A shell that exits by itself while its pane holds the keyboard hands
