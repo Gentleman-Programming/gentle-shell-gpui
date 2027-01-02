@@ -51,6 +51,7 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+pub(crate) mod agent_names;
 mod all_sessions;
 mod badge;
 mod browser_pane;
@@ -908,6 +909,12 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // The agent names chosen in Configuration rename every tab.
+            // (tabs not built yet read it as they are drawn).
+            cx.observe_global::<agent_names::Choice>(|this, cx| {
+                this.refresh_titles(cx);
+                cx.notify();
+            }),
             // A machine removed from the list takes its workspaces along, and
             // a listed failure clears the agent's "finished" mark.
             Self::follow_machines(cx),

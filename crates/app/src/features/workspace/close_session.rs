@@ -7,6 +7,7 @@ use std::cell::Cell;
 use gentle_core::command_center::SessionState;
 use gentle_core::remote_machines::THIS_MACHINE;
 use gentle_core::remote_tab_close::RemoteTabClose;
+use gentle_core::workspaces::ServerLabel;
 use pi_rpc::remote::relay::UNDO_CLOSE_SECS;
 
 use super::all_sessions::{lists, machine_key, session_ref};
@@ -204,6 +205,10 @@ impl Workspace {
                     path: None,
                     session: file.map(PathBuf::from),
                     title: Some(at.title.clone()),
+                    label: match remote::server_label(&at.machine, &at.session, cx) {
+                        ServerLabel::Listed(label) => label,
+                        _ => None,
+                    },
                     served: Some(at.session),
                     agent: None,
                 }),

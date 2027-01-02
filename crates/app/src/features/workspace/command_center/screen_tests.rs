@@ -1304,7 +1304,7 @@ esac; done"#;
     home.says("only for one");
     std::fs::write(home.dir.0.join("0.jsonl.go"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !agent.read_with(&home.cx, |agent, _| agent.title().contains("Something")) {
+    while !agent.read_with(&home.cx, |agent, cx| agent.title(cx).contains("Something")) {
         assert!(Instant::now() < deadline, "never switched");
         act(&home.workspace, &mut home.cx, |_, _, _| ());
         std::thread::sleep(Duration::from_millis(5));

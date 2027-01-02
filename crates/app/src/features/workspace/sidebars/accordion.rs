@@ -51,9 +51,7 @@ impl Workspace {
                     let sessions: Vec<&Detached> = detached
                         .iter()
                         .filter(|d| d.placement == Placement::Workspace(index))
-                        .filter(|d| {
-                            !searching || named || d.at.title.to_lowercase().contains(&query)
-                        })
+                        .filter(|d| !searching || named || d.matches(&query))
                         .collect();
                     let shells: Vec<_> = shells
                         .iter()

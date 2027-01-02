@@ -1285,6 +1285,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            label: None,
             agent: None,
         };
         let space = Space::new("A".into(), std::env::temp_dir());

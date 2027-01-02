@@ -986,6 +986,7 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,
@@ -1674,6 +1675,7 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Terminal,
                     cwd: folder,
                     path: None,

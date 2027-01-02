@@ -160,7 +160,7 @@ impl CommandCenter {
     ) -> (Party<SessionKey>, String) {
         let called = |key: &SessionKey, agent: &Entity<SessionView>| {
             let entry = self.entry(key).map(|entry| entry.title.clone());
-            entry.unwrap_or_else(|| agent.read(cx).title())
+            entry.unwrap_or_else(|| agent.read(cx).title(cx))
         };
         match end {
             End::Itself => (Party::Session(key.clone()), called(key, agent)),
@@ -345,7 +345,7 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) {
         let entry = self.entry(key).map(|entry| entry.title.clone());
-        let name = entry.or_else(|| Some(self.agent(key)?.read(cx).title()));
+        let name = entry.or_else(|| Some(self.agent(key)?.read(cx).title(cx)));
         let name = name.unwrap_or_else(|| language::text(cx, "command_center.new_session"));
         let message = Message {
             from: Party::You,

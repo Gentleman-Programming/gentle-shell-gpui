@@ -83,7 +83,7 @@ impl Home {
             let built = ws.panes.values().filter_map(|pane| pane.session.as_ref());
             let new: Vec<_> = built.filter(|agent| !self.agents.contains(agent)).collect();
             // Several may load at once.
-            let mut called = new.iter().filter(|agent| agent.read(cx).title() == name);
+            let mut called = new.iter().filter(|agent| agent.read(cx).title(cx) == name);
             (*called.next().unwrap_or(&new[0])).clone()
         });
         self.agents.push(loading);

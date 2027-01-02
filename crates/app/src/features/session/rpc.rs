@@ -1340,6 +1340,9 @@ impl SessionView {
         self.waking = None;
         // Image fetches sent before it may have been lost on the way.
         self.image_cache.retry_pending();
+        // Its server is reachable again: it learns the label a person gave
+        // the tab meanwhile, or the tab the one another client gave it.
+        self.reconcile_label(false, cx);
         let all = snapshot["messages"].as_array();
         let omitted = snapshot["omittedMessages"].as_u64().unwrap_or_default();
         let messages = all.filter(|messages| !messages.is_empty() || omitted > 0);
@@ -2149,10 +2152,11 @@ impl SessionView {
         answered
     }
 
-    /// The first prompt of a conversation without a name: ask the tab's
-    /// model, once, for a short title (as Tern names its tabs), and name the
-    /// session with it, unless a name arrived meanwhile or the conversation
-    /// changed. Commands and `!shell` lines are not prompts to title.
+    /// The first prompt of a conversation without a name, while agents are
+    /// named after their conversation: ask the tab's model, once, for a
+    /// short title (as Tern names its tabs), and name the session with it,
+    /// unless a name arrived meanwhile or the conversation changed.
+    /// Commands and `!shell` lines are not prompts to title.
     fn ask_title(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
         let first = !self
@@ -2166,6 +2170,8 @@ impl SessionView {
             || !first
             || self.session_name.is_some()
             || self.remote.is_some()
+            || crate::features::workspace::agent_names::choice(cx)
+                == gentle_core::workspaces::AgentNames::Folder
             // Gentle Shell writes the title, on its own account.
             || self.agent.is_some()
             || self.title_asked == Some(self.conversation())
@@ -2261,7 +2267,7 @@ impl SessionView {
         let directory = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| self.cwd.clone());
-        let name = format!("{}.html", export_file_stem(&self.title()));
+        let name = format!("{}.html", export_file_stem(&self.title(cx)));
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else {

@@ -112,6 +112,13 @@
 //!   `"undo":<seconds>` (1 to [`MAX_UNDO_SECS`]): its agent keeps running
 //!   that long, listed `closed` and no longer saved, and attaching to it
 //!   meanwhile undoes the close; otherwise it stops when the time ends.
+//! - `{"type":"label","session":"…","label":"…"}`, to a server whose
+//!   `hello` says `"labels": true` ([`super::plain::takes_labels`]): the
+//!   name a person gave the session's tab (renaming it, `/name`), up to
+//!   [`LABEL_LIMIT`] bytes; `null` or blank removes it. The server keeps it
+//!   with the session and lists it as `label`, apart from the `title` its
+//!   agent's own name gives it, so a client naming agents after their
+//!   folder shows it instead of the folder.
 //! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
 //!   (`~` or empty is the account's home); the host answers `folder` with
 //!   the device's `id`, so a device can pick where to `open`.
@@ -373,6 +380,8 @@ const ID_LIMIT: usize = 256;
 
 /// The longest folder a device may ask a session to start in.
 const PATH_LIMIT: usize = 4096;
+/// Longest `label`, in bytes.
+pub const LABEL_LIMIT: usize = 256;
 
 /// The most entries a `folder` or an `fs_list_result` lists.
 pub const FOLDER_LIMIT: usize = 5_000;
@@ -774,6 +783,11 @@ pub enum DeviceMessage {
     Close {
         session: String,
         undo: Option<u64>,
+    },
+    /// `label`: `None` removes the session's label.
+    Label {
+        session: String,
+        label: Option<String>,
     },
     /// Put a session that has nothing to do to sleep: its agent stops, its
     /// conversation stays, and it stays listed, hibernated, until a client
@@ -2383,6 +2397,20 @@ impl DeviceMessage {
                     ),
                 },
             },
+            "label" => Self::Label {
+                session: id(message, "session")?,
+                label: match message.get("label") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(label)) if label.len() <= LABEL_LIMIT => {
+                        Some(label.trim().to_string()).filter(|label| !label.is_empty())
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "label must be text of up to {LABEL_LIMIT} bytes, or null"
+                        ));
+                    }
+                },
+            },
             "hibernate" => Self::Hibernate {
                 session: id(message, "session")?,
             },
@@ -2885,7 +2913,7 @@ impl Activity {
 }
 
 /// One entry of `sessions`. `cwd`, `activity`, `since`, `error`,
-/// `sessionFile` and `agent` are optional on the wire.
+/// `sessionFile`, `label` and `agent` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2905,6 +2933,8 @@ pub struct SessionInfo {
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
+    /// The name a person gave its tab (`label`), apart from `title`.
+    pub label: Option<String>,
     /// It is asleep: it stays listed, its conversation with it, and no agent
     /// of its own runs until a client attaches to it or writes to it.
     pub hibernated: bool,
@@ -2931,6 +2961,7 @@ impl SessionInfo {
             restored: false,
             interrupted: false,
             closed: false,
+            label: None,
             hibernated: false,
             session_file: None,
             question: None,
@@ -2960,6 +2991,9 @@ impl SessionInfo {
         }
         if self.closed {
             entry["closed"] = json!(true);
+        }
+        if let Some(label) = &self.label {
+            entry["label"] = json!(label);
         }
         if self.hibernated {
             entry["hibernated"] = json!(true);
@@ -3002,6 +3036,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 restored: entry["restored"] == true,
                 interrupted: entry["interrupted"] == true,
                 closed: entry["closed"] == true,
+                label: text(entry, "label"),
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
                 question: Question::parse(&entry["question"]),
@@ -3057,6 +3092,12 @@ pub fn close(session: &str) -> Value {
 /// so attaching to it meanwhile undoes the close.
 pub fn close_undoable(session: &str, secs: u64) -> Value {
     json!({"type": "close", "session": session, "undo": secs})
+}
+
+/// `label`, to a server whose `hello` says `"labels": true`: the name a
+/// person gave session `session`'s tab, or with `None` none.
+pub fn label(session: &str, label: Option<&str>) -> Value {
+    json!({"type": "label", "session": session, "label": label})
 }
 
 /// `hibernate`, to a server: stop session `session`'s agent and keep the
@@ -5002,6 +5043,7 @@ mod tests {
                 restored: true,
                 interrupted: true,
                 closed: true,
+                label: Some("reviewer".into()),
                 hibernated: false,
                 session_file: None,
                 question: Question::parse(
@@ -5012,13 +5054,54 @@ mod tests {
             },
         ];
         assert!(list[1].question.is_some());
-        assert_eq!(parse_sessions(&sessions(&list)), list);
+        let wire = sessions(&list);
+        assert_eq!(wire["sessions"][1]["label"], "reviewer");
+        assert!(
+            wire["sessions"][0].get("label").is_none(),
+            "no label, no key"
+        );
+        assert_eq!(parse_sessions(&wire), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},
             {"id": 3, "title": "no text id"},
             {"title": "no id"},
         ]});
         assert_eq!(parse_sessions(&odd), [SessionInfo::named("c", "t")]);
+    }
+
+    #[test]
+    fn a_label_is_trimmed_and_blank_or_null_removes_it() {
+        let parsed = |message: Value| match DeviceMessage::parse(&message) {
+            Ok(DeviceMessage::Label { session, label }) => Ok((session, label)),
+            Ok(other) => panic!("not a label: {other:?}"),
+            Err(error) => Err(error),
+        };
+        let message = |label: Value| json!({"type": "label", "session": "s", "label": label});
+        assert_eq!(
+            parsed(message(json!("  x "))),
+            Ok(("s".into(), Some("x".into())))
+        );
+        assert_eq!(parsed(message(Value::Null)), Ok(("s".into(), None)));
+        assert_eq!(parsed(message(json!("  "))), Ok(("s".into(), None)));
+        assert_eq!(
+            parsed(json!({"type": "label", "session": "s"})),
+            Ok(("s".into(), None))
+        );
+        let longest = "x".repeat(LABEL_LIMIT);
+        assert_eq!(
+            parsed(message(json!(longest))),
+            Ok(("s".into(), Some(longest)))
+        );
+        assert!(parsed(message(json!("x".repeat(LABEL_LIMIT + 1)))).is_err());
+        assert!(parsed(message(json!(3))).is_err());
+        assert!(parsed(json!({"type": "label", "label": "x"})).is_err());
+
+        // What the builder sends parses back.
+        assert_eq!(
+            parsed(label("s", Some("reviewer"))),
+            Ok(("s".into(), Some("reviewer".into())))
+        );
+        assert_eq!(parsed(label("s", None)), Ok(("s".into(), None)));
     }
 
     /// An absolute folder on the system the tests run on.

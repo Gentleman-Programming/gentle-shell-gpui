@@ -203,7 +203,7 @@ impl Workspace {
         let focus = session.read(cx).composer().read(cx).focus_handle(cx);
         let title = {
             let session = session.clone();
-            Rc::new(move |cx: &App| SharedString::from(session.read(cx).title()))
+            Rc::new(move |cx: &App| SharedString::from(session.read(cx).title(cx)))
         };
         // A provider can finish probing or become busy while another
         // tab is on screen. Only invalidate native composers on a change
@@ -1004,7 +1004,9 @@ impl Workspace {
                 self.run_pane_by(id, saved.agent, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
                     let (title, served) = (saved.title.clone(), saved.served.clone());
+                    let label = saved.label.clone();
                     session.update(cx, |s, cx| {
+                        s.set_label(label, cx);
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
                     });
@@ -2760,6 +2762,7 @@ mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Terminal,
                     cwd: root.clone(),
                     path: None,
@@ -3024,6 +3027,7 @@ mod tests {
         ));
         assert!(!conversation.exists());
         let saved = SavedPane {
+            label: None,
             kind: PaneKind::Agent,
             cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
             path: None,
@@ -3052,6 +3056,7 @@ mod tests {
         let conversation = root.join("conversation.jsonl");
         std::fs::write(&conversation, "").unwrap();
         let saved = SavedPane {
+            label: None,
             kind: PaneKind::Agent,
             cwd: root.join("shop.worktrees").join("restore-me"),
             path: None,

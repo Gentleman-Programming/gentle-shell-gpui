@@ -1308,7 +1308,7 @@ fn an_awaited_rename_survives_what_happens_meanwhile(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(tab.names(cx), ["held", "refused", "Last"]);
     wait_until("the last answer", cx, |cx| {
-        tab.session.read_with(cx, |tab, _| tab.title()) == "last"
+        tab.session.read_with(cx, |tab, cx| tab.title(cx)) == "last"
     });
     assert_eq!(named_rows(&view, cx), (vec![some("Plain")], None));
 }

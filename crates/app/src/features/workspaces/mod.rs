@@ -45,6 +45,9 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The name a person gave an agent pane's tab (renaming it, `/name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// The agent the pane ran, by its name on the wire; absent is Gentle
     /// Shell. A pane with one this app doesn't know doesn't read, rather than
     /// come back as Gentle Shell on another agent's conversation.

@@ -1139,6 +1139,7 @@ pub(super) mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    label: None,
                     served: None,
                     agent: None,
                 }),

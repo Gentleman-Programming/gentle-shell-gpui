@@ -612,6 +612,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["server"] = json!(crate::VERSION);
     // `close` with `undo` keeps the agent that long (plain::closes_with_undo).
     hello["closeUndo"] = json!(true);
+    // It keeps the name a person gave a session's tab (plain::takes_labels).
+    hello["labels"] = json!(true);
     // A listed question is answered without attaching (plain::answers_listed).
     hello["answerListed"] = json!(true);
     // It runs `exec` for the machine's owner (plain::runs_exec), reads its
@@ -971,6 +973,9 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// The name a person gave its tab (`label`), apart from its title:
+    /// only a client sets it, never its agent's own name.
+    label: Option<String>,
     /// The large images of the history last sent to a client, which it
     /// fetches by reference ([`Images`]).
     images: Images,
@@ -1515,6 +1520,7 @@ struct Start {
     bot_id: Option<String>,
     resume: Option<String>,
     restored: bool,
+    label: Option<String>,
     permissions: Permissions,
     profile: Option<String>,
     interrupted: bool,
@@ -1829,6 +1835,7 @@ impl State {
                 restored: s.restored,
                 interrupted: s.interrupted,
                 closed: s.closed.is_some(),
+                label: s.label.clone(),
                 hibernated: s.asleep(),
                 session_file: s.session_file.clone(),
                 // Its extras say it.
@@ -1915,6 +1922,7 @@ impl State {
                 cwd: s.cwd.display().to_string(),
                 session_file: s.session_file.clone(),
                 launch: s.launch.clone(),
+                label: s.label.clone(),
                 // A change that hasn't worked yet isn't brought back.
                 agent: s.change.as_ref().and_then(Change::from).unwrap_or(s.agent),
                 bot_id: s.bot_id.clone(),
@@ -2033,6 +2041,7 @@ impl Server {
                     bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
+                    label: entry.label,
                     permissions: entry.permissions.clone(),
                     profile: entry.profile.clone(),
                     interrupted: entry.interrupted,
@@ -2136,6 +2145,7 @@ impl Server {
             restored: false,
             interrupted: entry.interrupted,
             named: false,
+            label: entry.label.clone(),
             images: Images::default(),
             image_file: Arc::default(),
         });
@@ -3446,6 +3456,16 @@ impl Server {
                     // nothing that would end it, so it is unlisted now.
                     drop(state);
                     self.unlist(&session);
+                }
+                Ok(None)
+            }
+            DeviceMessage::Label { session, label } => {
+                let mut state = self.state.lock().unwrap();
+                let found = state.session(&session).ok_or(NO_SESSION)?;
+                if found.label != label {
+                    found.label = label;
+                    state.persist(&self.saved_path());
+                    state.announce();
                 }
                 Ok(None)
             }
@@ -4897,6 +4917,7 @@ impl Server {
             bot_id: None,
             resume,
             restored: false,
+            label: None,
             permissions: Permissions::default(),
             profile: None,
             interrupted: false,
@@ -4927,6 +4948,7 @@ impl Server {
             cwd: cwd.display().to_string(),
             session_file: None,
             launch,
+            label: None,
             agent: None,
             bot_id: None,
             hibernated: true,
@@ -5030,6 +5052,7 @@ impl Server {
                 bot_id: Some(bot_id.to_owned()),
                 resume: Some(file),
                 restored: false,
+                label: None,
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
@@ -5110,6 +5133,7 @@ impl Server {
                 cwd: start.cwd.display().to_string(),
                 session_file: start.resume.clone(),
                 launch: None,
+                label: start.label.clone(),
                 agent: None,
                 bot_id: start.bot_id.clone(),
                 hibernated: false,
@@ -5356,6 +5380,7 @@ impl Server {
                 restored: start.restored,
                 interrupted: start.interrupted,
                 named: false,
+                label: start.label,
                 images: Images::default(),
                 image_file: Arc::default(),
             };
@@ -6791,6 +6816,7 @@ mod tests {
                 cwd: String::new(),
                 session_file: None,
                 launch: None,
+                label: None,
                 agent: None,
                 bot_id: None,
                 hibernated: true,
@@ -7354,6 +7380,7 @@ mod tests {
                 cwd: String::new(),
                 session_file: None,
                 launch: None,
+                label: None,
                 agent: None,
                 bot_id: None,
                 hibernated: true,
@@ -7496,6 +7523,7 @@ mod tests {
         let opened = std::fs::File::options().write(true).open(&file).unwrap();
         opened.set_modified(written).unwrap();
         let entry = Saved {
+            label: None,
             id: "work".into(),
             title: "work".into(),
             cwd: String::new(),
