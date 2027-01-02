@@ -313,6 +313,10 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).shown_label(cx)),
+            agent: pane
+                .session
+                .as_ref()
+                .and_then(|session| session.read(cx).agent()),
         })
     }
 
@@ -505,6 +509,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         }
     }
 

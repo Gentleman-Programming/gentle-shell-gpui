@@ -210,6 +210,7 @@ impl Workspace {
                         _ => None,
                     },
                     served: Some(at.session),
+                    agent: None,
                 }),
                 false => Slot::Remote(at),
             };
