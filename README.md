@@ -359,6 +359,8 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
+On Arch Linux you can also [install with pacman](docs/install-arch-pacman.md), from a community repository that isn't official.
+
 To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app. Windows files are not signed yet: see the [code signing policy](docs/code-signing-policy.md), [privacy](docs/privacy.md) and [how to uninstall](docs/install.md#uninstall).
 
 ---
@@ -399,6 +401,7 @@ cargo run --release -- .
 | [Features](docs/features.md) | Everything the app does, screen by screen, and its known gaps. |
 | [Remote and phone](docs/remote.md) | Agents on other machines, the host, the phone app and notifications, with a setup prompt for an agent. |
 | [Install](docs/install.md) | Requirements, first run, building from source, options, updating and packages. |
+| [Install on Arch Linux with pacman](docs/install-arch-pacman.md) | The community package: installing, updating and removing it. |
 | [Documentation index](docs/README.md) | What to read for what you're doing. |
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |
 | [Design system](docs/design-system.md) | Colors, typography, components, animations and screen patterns. |
