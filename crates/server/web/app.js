@@ -294,7 +294,12 @@ export function slashToken(value, caret = String(value || '').length) {
   const at = Math.max(0, Math.min(text.length, caret ?? text.length));
   const match = /(^|\s)\/([\w:.\-]*)$/.exec(text.slice(0, at));
   if (!match) return null;
-  return { q: match[2], start: at - match[2].length - 1, end: at };
+  const start = at - match[2].length - 1;
+  // The whole token under the caret, what follows it included: completing
+  // replaces all of it, never leaving its tail behind.
+  let end = at;
+  while (end < text.length && /[\w:.\-]/.test(text[end])) end += 1;
+  return { q: text.slice(start + 1, end), start, end };
 }
 
 // ---------------------------------------------------------------------------
@@ -5093,6 +5098,15 @@ export function conversation(machineId, sessionId) {
   const slashLive = h('p', { class: 'sr', id: 'spop-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
   form.append(slashPop, slashLive);
   slashPop.addEventListener('mousedown', (e) => e.preventDefault());
+  // Escape closes the panel from its own controls too, giving the keyboard
+  // back to the composer.
+  slashPop.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    closeSlash();
+    input.focus();
+  });
   // Focus may move between the composer and the panel's own controls (a filter
   // tab, a row): the panel stays open while it stays in there.
   slashPop.addEventListener('focusout', (e) => {

@@ -194,6 +194,8 @@ test('slashToken finds the slash query under the caret', () => {
   assert.deepEqual(slashToken('one /sk and /ge', 16), { q: 'ge', start: 12, end: 15 });
   assert.deepEqual(slashToken('email a/b', 9), null);
   assert.deepEqual(slashToken('/sk trailing', 3), { q: 'sk', start: 0, end: 3 });
+  assert.deepEqual(slashToken('/jo', 2), { q: 'jo', start: 0, end: 3 }, 'the token under the caret is whole');
+  assert.deepEqual(slashToken('one /jo and', 6), { q: 'jo', start: 4, end: 7 }, 'including what follows the caret');
   assert.equal(slashToken('plain text'), null);
   assert.equal(slashToken(''), null);
 });

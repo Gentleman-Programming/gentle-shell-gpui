@@ -12283,6 +12283,41 @@ test('the slash panel hangs below a composer that the page puts at the top', asy
   assert.equal(pop.style.bottom, '104px');
 });
 
+test('Escape closes the slash panel from its own controls and gives focus back to the composer', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  tab.focus();
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'focus on a tab keeps the panel open');
+  const seen = { prevented: 0, stopped: 0 };
+  await slashPopOf(root).fire('keydown', {
+    key: 'Escape',
+    preventDefault() { seen.prevented += 1; },
+    stopPropagation() { seen.stopped += 1; },
+  });
+  assert.equal(seen.prevented, 1);
+  assert.equal(seen.stopped, 1);
+  assert.equal(slashPopOf(root).hidden, true, 'Escape closes the panel from its tab');
+  assert.equal(document.activeElement, field, 'and the composer has the keyboard again');
+});
+
+test('Tab completes the whole slash token when the caret sits inside it', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  field.setSelectionRange(2, 2);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 1);
+  assert.equal(field.value, '/skill:jobs-helper ', 'the token after the caret is replaced too');
+  assert.equal(field.selectionStart, '/skill:jobs-helper '.length);
+});
+
 test('the picker follows the caret: Tab and Enter complete nothing the caret left behind', async (t) => {
   const env = slashPage(t);
   await settled();
