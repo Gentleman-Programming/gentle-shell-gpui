@@ -9559,6 +9559,9 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
         relay::revoke(&devices[0].key),
         relay::confirm(&devices[0].key),
         relay::deny(&devices[0].key),
+        json!({"type": "phone_terminals", "id": "pt1", "action": "list"}),
+        json!({"type": "phone_terminals", "id": "pt2", "action": "allow", "code": "AAAA-AAAA"}),
+        json!({"type": "phone_terminals", "id": "pt3", "action": "revoke", "grant": "g"}),
     ] {
         phone.send(&message).unwrap();
         let error = next(&phone, "error");
@@ -10011,6 +10014,74 @@ fn send_held(mut held: std::net::TcpStream, body: &Value) -> String {
     answer
 }
 
+fn cookie_http(
+    (port, prefix): (u16, &str),
+    method: &str,
+    target: &str,
+    cookie: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, String, Value) {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let cookie = cookie
+        .map(|cookie| format!("Cookie: {cookie}\r\n"))
+        .unwrap_or_default();
+    let answer = raw(
+        port,
+        &format!(
+            "{method} /{prefix}{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{cookie}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let answer = serde_json::from_str(body).unwrap_or(Value::Null);
+    (status, head.to_string(), answer)
+}
+
+fn allow_phone(scratch: &Scratch, phone: (u16, &str)) -> (String, String) {
+    let (_, _, asked) = cookie_http(
+        phone,
+        "POST",
+        "/api/terminal-access",
+        None,
+        Some(&json!({})),
+    );
+    let pending = asked["id"].as_str().unwrap().to_string();
+    let code = asked["code"].as_str().unwrap().to_string();
+    let allowed = scratch
+        .command("phone-terminals")
+        .args(["allow", &code])
+        .output()
+        .unwrap();
+    assert!(allowed.status.success(), "{allowed:?}");
+    let grant = String::from_utf8_lossy(&allowed.stdout)
+        .trim()
+        .strip_prefix("allowed ")
+        .unwrap()
+        .to_string();
+    let (_, head, granted) = cookie_http(
+        phone,
+        "GET",
+        &format!("/api/terminal-access?id={pending}"),
+        None,
+        None,
+    );
+    assert_eq!(granted, json!({"authorized": true, "id": grant}));
+    for flag in ["HttpOnly", "Secure", "SameSite=Strict"] {
+        assert!(head.contains(flag), "{head}");
+    }
+    let cookie = head
+        .split_once("Set-Cookie: ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (grant, cookie)
+}
+
 /// A Server-Sent Events stream of phone access.
 struct Events(std::io::BufReader<std::net::TcpStream>);
 
@@ -10020,17 +10091,25 @@ impl Events {
     }
 
     fn open_with_login((port, prefix): (u16, &str), target: &str, login: Option<&str>) -> Self {
-        use std::io::{BufRead as _, Write as _};
         let login = login
             .map(|login| format!("Tailscale-User-Login: {login}\r\n"))
             .unwrap_or_default();
+        Self::open_headers((port, prefix), target, &login)
+    }
+
+    fn open_cookie(phone: (u16, &str), target: &str, cookie: &str) -> Self {
+        Self::open_headers(phone, target, &format!("Cookie: {cookie}\r\n"))
+    }
+
+    fn open_headers((port, prefix): (u16, &str), target: &str, extra: &str) -> Self {
+        use std::io::{BufRead as _, Write as _};
         let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         write!(
             socket,
-            "GET /{prefix}{target} HTTP/1.1\r\nHost: localhost:{port}\r\n{login}\r\n"
+            "GET /{prefix}{target} HTTP/1.1\r\nHost: localhost:{port}\r\n{extra}\r\n"
         )
         .unwrap();
         let mut reader = std::io::BufReader::new(socket);
@@ -10046,6 +10125,19 @@ impl Events {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(head.contains("Content-Type: text/event-stream"), "{head}");
         Self(reader)
+    }
+
+    fn closes_within(&mut self, wait: Duration) -> bool {
+        use std::io::BufRead as _;
+        let _ = self.0.get_ref().set_read_timeout(Some(wait));
+        loop {
+            let mut line = String::new();
+            match self.0.read_line(&mut line) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
     }
 
     /// The next event's name and data.
@@ -10633,10 +10725,19 @@ fn phone_access_has_no_way_to_open_a_terminal() {
     let open = json!({"type": "terminal_open", "id": "p1", "cwd": project,
         "rows": 24, "cols": 80});
 
-    for path in ["/api/terminal", "/api/terminal_open", "/api/terminals"] {
-        let (status, _) = http(port, "POST", path, None, Some(&open));
-        assert_eq!(status, 404, "{path}");
+    for (method, path) in [
+        ("POST", "/api/terminal"),
+        ("GET", "/api/terminals?machine=this"),
+        ("GET", "/api/terminal?machine=this"),
+        ("POST", "/api/terminal/input"),
+        ("POST", "/api/terminal/close"),
+    ] {
+        let body = json!({"machine": "this", "terminal": "x", "data": "YQ=="});
+        let (status, _) = http(port, method, path, None, Some(&body));
+        assert!(matches!(status, 401 | 405), "{method} {path}: {status}");
     }
+    let (status, _) = http(port, "POST", "/api/terminal_open", None, Some(&open));
+    assert_eq!(status, 404);
     let body = json!({"machine": "this", "session": session, "command": open});
     let (status, _) = http(port, "POST", "/api/command", None, Some(&body));
     assert_eq!(status, 200, "goes to the agent, as any command");
@@ -10653,6 +10754,218 @@ fn phone_access_has_no_way_to_open_a_terminal() {
     assert_eq!(
         next(&client, "terminals"),
         json!({"type": "terminals", "id": "l1", "terminals": []})
+    );
+}
+
+#[test]
+fn phone_terminal_grants_are_local_and_revoking_closes_only_its_view() {
+    use base64::Engine as _;
+    let scratch = Scratch::new("webtermgrant");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let phone = (port, prefix.as_str());
+    let mut machines = Events::open(phone, "/api/events");
+    while machines.next_of("machines")[0]["status"] != "connected" {}
+    drop(machines);
+    let input = json!({"machine": "this", "terminal": "x", "data": "YQ=="});
+    for (method, target, body) in [
+        ("GET", "/api/terminals?machine=this", None),
+        ("GET", "/api/terminal?machine=this", None),
+        ("POST", "/api/terminal/input", Some(input)),
+        (
+            "POST",
+            "/api/terminal/close",
+            Some(json!({"machine": "this", "terminal": "x"})),
+        ),
+    ] {
+        let (status, _, answer) = cookie_http(phone, method, target, None, body.as_ref());
+        assert_eq!(status, 401, "{method} {target}: {answer}");
+        assert!(answer["error"].as_str().unwrap().contains("not granted"));
+    }
+    let (grant, cookie) = allow_phone(&scratch, phone);
+    let token = cookie.strip_prefix("gs_terminal=").unwrap().to_string();
+    let saved = std::fs::read_to_string(scratch.0.join("state/phone-terminals.json")).unwrap();
+    assert!(!saved.contains(&token), "{saved}");
+    let listed = scratch
+        .command("phone-terminals")
+        .arg("list")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains(&grant));
+    let (status, _, answer) = cookie_http(
+        phone,
+        "GET",
+        "/api/terminals?machine=this",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!((status, &answer["terminals"]), (200, &json!([])));
+
+    let stream = "/api/terminal?machine=this&rows=24&cols=80";
+    let mut events = Events::open_cookie(phone, stream, &cookie);
+    let terminal = events.next_of("opened")["terminal"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    let typed = encode("echo TERMINAL-1368-SECRET\n");
+    let (status, _, answer) = cookie_http(
+        phone,
+        "POST",
+        "/api/terminal/input",
+        Some(&cookie),
+        Some(&json!({"machine": "this", "terminal": terminal, "data": typed})),
+    );
+    assert_eq!((status, &answer["ok"]), (200, &json!(true)));
+    let mut seen = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !seen.contains("TERMINAL-1368-SECRET") && std::time::Instant::now() < deadline {
+        let (name, data) = events.next();
+        if name == "output" {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data["data"].as_str().unwrap())
+                .unwrap();
+            seen.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(seen.contains("TERMINAL-1368-SECRET"), "{seen}");
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap_or_default();
+    assert!(!log.contains("TERMINAL-1368-SECRET"), "{log}");
+
+    let (_, other) = allow_phone(&scratch, phone);
+    for (path, body) in [
+        (
+            "/api/terminal/input",
+            json!({"machine": "this", "terminal": terminal, "data": "eA=="}),
+        ),
+        (
+            "/api/terminal/close",
+            json!({"machine": "this", "terminal": terminal}),
+        ),
+    ] {
+        let (status, _, answer) = cookie_http(phone, "POST", path, Some(&other), Some(&body));
+        assert_eq!(status, 403, "{path}: {answer}");
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("not controlling"),
+            "{answer}"
+        );
+    }
+
+    drop(events);
+    std::thread::sleep(Duration::from_millis(250));
+    let runs = || {
+        client
+            .send(&json!({"type": "terminal_list", "id": "l"}))
+            .unwrap();
+        next(&client, "terminals")["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|shell| shell["terminal"] == terminal.as_str())
+    };
+    assert!(runs());
+    let attach = format!("/api/terminal?machine=this&terminal={terminal}");
+    let mut attached = Events::open_cookie(phone, &attach, &cookie);
+    assert_eq!(attached.next_of("opened")["terminal"], terminal.as_str());
+    let revoked = scratch
+        .command("phone-terminals")
+        .args(["revoke", &grant])
+        .output()
+        .unwrap();
+    assert!(revoked.status.success(), "{revoked:?}");
+    assert!(attached.closes_within(Duration::from_secs(3)));
+    let (status, _, _) = cookie_http(
+        phone,
+        "GET",
+        "/api/terminals?machine=this",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 401);
+    assert!(runs(), "revoking leaves the shell running");
+    client
+        .send(&json!({"type": "terminal_close", "id": "c1", "terminal": terminal}))
+        .unwrap();
+    next(&client, "terminal_closed");
+}
+
+#[test]
+fn phone_terminal_says_when_a_machine_is_unsupported_or_unreachable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("webtermno");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\ncase \"$*\" in\n  *old*) printf '%s\\n' '{\"type\":\"hello\",\"version\":1,\"os\":\"linux\"}'; cat >/dev/null ;;\n  *) exit 255 ;;\nesac\n",
+    )
+    .unwrap();
+    let shell = bin.join("login-shell");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{path}'\n"),
+    )
+    .unwrap();
+    for script in [&ssh, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let entry = |name: &str| {
+        json!({"name": name, "host": format!("me@{name}"), "port": 22,
+            "fingerprint": format!("ssh://me@{name}")})
+    };
+    let (_client, port, prefix) = phone_host(&scratch, &[entry("old"), entry("gone")], |start| {
+        start.env("PATH", &path).env("SHELL", &shell);
+    });
+    let phone = (port, prefix.as_str());
+    let mut machines = Events::open(phone, "/api/events");
+    loop {
+        let listed = machines.next_of("machines");
+        let status = |name: &str| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|machine| machine["name"] == name)
+                .and_then(|machine| machine["status"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        if status("old") == "connected" && status("gone") == "unreachable" {
+            break;
+        }
+    }
+    drop(machines);
+    let (_, cookie) = allow_phone(&scratch, phone);
+    for (machine, reason) in [
+        ("ssh%3A%2F%2Fme%40old", "terminal sessions are unavailable"),
+        ("ssh%3A%2F%2Fme%40gone", "not reachable"),
+        ("missing", "there is no machine"),
+    ] {
+        let target = format!("/api/terminal?machine={machine}");
+        let mut events = Events::open_cookie(phone, &target, &cookie);
+        let ended = events.next_of("ended");
+        let said = ended["reason"].as_str().unwrap();
+        assert!(said.contains(reason), "{machine}: {said}");
+    }
+}
+
+#[test]
+fn a_battery_request_answers_the_machines_shape() {
+    let scratch = Scratch::new("battery");
+    let client = scratch.client();
+    client.send(&json!({"type":"battery", "id":"b1"})).unwrap();
+    let answer = next(&client, "battery");
+    assert_eq!(answer["id"], "b1");
+    let battery = &answer["battery"];
+    assert!(
+        battery.is_null()
+            || (battery["level"].as_u64().is_some_and(|l| l <= 100)
+                && battery["charging"].is_boolean()),
+        "{answer}"
     );
 }
 

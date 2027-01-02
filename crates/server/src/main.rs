@@ -35,6 +35,7 @@
 
 mod activations;
 mod assignments;
+mod battery;
 mod bots;
 mod bridge;
 mod earlier;
@@ -51,6 +52,7 @@ mod login;
 mod notify;
 mod pairing;
 mod paths;
+mod phone_terminals;
 mod push;
 mod role;
 mod rpc;
@@ -89,6 +91,9 @@ Commands:
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
              From another machine: ssh HOST gentle-shell-server rpc <id>
+  phone-terminals allow <code> | list | revoke <id>
+             Allow, list or revoke phones that may open terminals through
+             phone access on this machine
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
@@ -191,6 +196,7 @@ fn run(command: &str) -> anyhow::Result<()> {
             [session] if !session.starts_with('-') => rpc::rpc(&paths, session),
             _ => anyhow::bail!("usage: gentle-shell-server rpc <session id>"),
         },
+        "phone-terminals" => service::phone_terminals(&paths, &arguments()),
         "install" => service::install(&paths, &options()?),
         "uninstall" => service::uninstall(&paths),
         other => anyhow::bail!("unknown command {other:?}; see gentle-shell-server help"),

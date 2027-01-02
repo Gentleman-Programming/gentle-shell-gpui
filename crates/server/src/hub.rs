@@ -68,6 +68,9 @@ const THEME_DEADLINE: Duration = Duration::from_secs(5);
 /// How long this machine's own server has to say `hello`.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 
+const BATTERY_REFRESH: Duration = Duration::from_secs(60);
+const TERMINAL_DEADLINE: Duration = Duration::from_secs(10);
+
 /// How many records may wait for a phone viewing a session.
 const VIEW_BACKLOG: usize = 256;
 
@@ -143,6 +146,7 @@ struct Seen {
     sessions: Vec<SessionInfo>,
     /// What its server says of each one for the Command center, by its id.
     center: HashMap<String, center::Listed>,
+    battery: Option<Value>,
 }
 
 impl Seen {
@@ -154,6 +158,7 @@ impl Seen {
             sessions_known: false,
             sessions: Vec::new(),
             center: HashMap::new(),
+            battery: None,
         }
     }
 
@@ -194,6 +199,7 @@ impl Seen {
         }
         self.status = Status::Unreachable;
         self.sessions_known = false;
+        self.battery = None;
     }
 
     /// Whether `command` chooses the model `session` goes on with once its
@@ -256,7 +262,7 @@ impl Seen {
                 entry
             })
             .collect();
-        json!({
+        let mut entry = json!({
             "id": id,
             "name": name,
             "os": self.os,
@@ -265,7 +271,11 @@ impl Seen {
             "lastSeen": self.last_seen,
             "sessionsKnown": self.sessions_known,
             "sessions": sessions,
-        })
+        });
+        if let Some(battery) = &self.battery {
+            entry["battery"] = battery.clone();
+        }
+        entry
     }
 }
 
@@ -301,7 +311,16 @@ struct Peer {
     bot_delete: bool,
     theme: bool,
     agents: bool,
+    terminals: bool,
     answers_listed: bool,
+}
+
+struct ActiveTerminal {
+    machine: String,
+    terminal: String,
+    grant: String,
+    connection: Weak<Connection>,
+    stop: Arc<AtomicBool>,
 }
 
 /// One machine the hub keeps connected.
@@ -442,12 +461,15 @@ pub struct Hub {
     viewers: Mutex<Vec<Weak<Viewer>>>,
     /// What the sessions, their subagents and the user told each other.
     post: Mutex<letters::Post>,
+    grants: crate::phone_terminals::Grants,
+    terminals: Mutex<Vec<ActiveTerminal>>,
     counter: AtomicU64,
 }
 
 impl Hub {
     /// Start keeping this machine and those of `machines` connected.
     pub fn start(paths: Paths, instance: String, machines: &[Value]) -> Arc<Self> {
+        let grants = crate::phone_terminals::Grants::load(&paths.dir);
         let hub = Arc::new(Self {
             paths,
             instance,
@@ -456,6 +478,8 @@ impl Hub {
             watchers: Mutex::default(),
             viewers: Mutex::default(),
             post: Mutex::default(),
+            grants,
+            terminals: Mutex::default(),
             counter: AtomicU64::new(0),
         });
         hub.spawn(THIS.into(), String::new(), Target::This);
@@ -895,6 +919,172 @@ impl Hub {
     /// The theme `machine`'s app wears now; `None` without the app.
     pub fn theme(&self, machine: &str) -> Result<Option<Value>, Failure> {
         self.link(machine)?.theme(&self.next("theme"))
+    }
+
+    pub fn grants(&self) -> &crate::phone_terminals::Grants {
+        &self.grants
+    }
+
+    pub fn phone_terminals(
+        &self,
+        id: &str,
+        action: &wire::PhoneTerminalAction,
+    ) -> Result<Value, String> {
+        let mut reply = json!({"type":"phone_terminals", "id":id});
+        match action {
+            wire::PhoneTerminalAction::Allow { code } => {
+                reply["grant"] = json!(self.grants.allow(code)?);
+            }
+            wire::PhoneTerminalAction::List => reply["grants"] = json!(self.grants.list()),
+            wire::PhoneTerminalAction::Revoke { grant } => {
+                self.grants.revoke(grant)?;
+                let mut active = self.terminals.lock().unwrap();
+                for entry in active.iter().filter(|entry| entry.grant == *grant) {
+                    entry.stop.store(true, Ordering::SeqCst);
+                }
+                active.retain(|entry| entry.grant != *grant);
+                reply["revoked"] = json!(grant);
+            }
+        }
+        Ok(reply)
+    }
+
+    fn terminal_connection(&self, machine: &str) -> Result<Arc<Link>, Failure> {
+        let link = self.link(machine)?;
+        let name = link.name.lock().unwrap().clone();
+        let connected = link.seen.lock().unwrap().status == Status::Connected;
+        let terminals = link
+            .connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|peer| peer.terminals);
+        match (connected, terminals) {
+            (true, Some(true)) => Ok(link),
+            (true, Some(false)) => Err(Failure::Unsupported(
+                "terminal sessions are unavailable".into(),
+            )),
+            _ => Err(Failure::Unreachable(format!("{name} is not reachable"))),
+        }
+    }
+
+    pub fn terminal_list(&self, machine: &str) -> Result<Value, Failure> {
+        let link = self.terminal_connection(machine)?;
+        let id = self.next("terminals");
+        let reply = link.ask(&id, &json!({"type":"terminal_list", "id":id}))?;
+        if reply["type"] == "error" {
+            return Err(refusal(&reply));
+        }
+        if reply["type"] != "terminals" {
+            return Err(Failure::Unreachable("the machine did not answer".into()));
+        }
+        Ok(json!({"machine": machine, "terminals": reply["terminals"]}))
+    }
+
+    pub fn terminal_open(
+        &self,
+        machine: &str,
+        grant: &str,
+        terminal: Option<&str>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(String, Arc<Connection>, Arc<AtomicBool>), Failure> {
+        let silent = || Failure::Unreachable("the machine did not answer".into());
+        let link = self.terminal_connection(machine)?;
+        let (connection, hello) = self
+            .reach(&link.target)
+            .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
+        if !plain::supports_terminal_sessions(&hello) {
+            return Err(Failure::Unsupported(
+                "terminal sessions are unavailable".into(),
+            ));
+        }
+        let id = self.next("terminal");
+        let message = match terminal {
+            Some(terminal) => json!({"type":"terminal_attach", "id":id, "terminal":terminal}),
+            None => {
+                json!({"type":"terminal_open", "id":id, "cwd":"~", "rows":rows, "cols":cols})
+            }
+        };
+        connection.send(&message).map_err(|_| silent())?;
+        let reply = plain::first_message(&connection, TERMINAL_DEADLINE).ok_or_else(silent)?;
+        if reply["type"] == "error" {
+            return Err(refusal(&reply));
+        }
+        let expected = if terminal.is_some() {
+            "terminal_attached"
+        } else {
+            "terminal_opened"
+        };
+        let opened = reply["terminal"]
+            .as_str()
+            .filter(|terminal| !terminal.is_empty() && reply["type"] == expected)
+            .map(str::to_string)
+            .ok_or_else(silent)?;
+        let connection = Arc::new(connection);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut active = self.terminals.lock().unwrap();
+        active.retain(|entry| {
+            entry.connection.upgrade().is_some() && !entry.stop.load(Ordering::SeqCst)
+        });
+        active.push(ActiveTerminal {
+            machine: machine.to_string(),
+            terminal: opened.clone(),
+            grant: grant.to_string(),
+            connection: Arc::downgrade(&connection),
+            stop: stop.clone(),
+        });
+        Ok((opened, connection, stop))
+    }
+
+    fn terminal_control(
+        &self,
+        machine: &str,
+        terminal: &str,
+        grant: &str,
+    ) -> Result<Arc<Connection>, Failure> {
+        let unknown = || Failure::Refused("that terminal is not open from this phone".into());
+        let active = self.terminals.lock().unwrap();
+        let entry = active
+            .iter()
+            .find(|entry| entry.machine == machine && entry.terminal == terminal)
+            .ok_or_else(unknown)?;
+        if entry.grant != grant {
+            return Err(Failure::Refused(
+                "this phone is not controlling that terminal".into(),
+            ));
+        }
+        entry.connection.upgrade().ok_or_else(unknown)
+    }
+
+    pub fn terminal_input(
+        &self,
+        machine: &str,
+        terminal: &str,
+        grant: &str,
+        data: &str,
+    ) -> Result<(), Failure> {
+        self.terminal_control(machine, terminal, grant)?
+            .send(&json!({"type":"terminal_input", "id":self.next("input"),
+                "terminal":terminal, "data":data}))
+            .map_err(|_| Failure::Unreachable("the machine did not answer".into()))
+    }
+
+    pub fn terminal_close(
+        &self,
+        machine: &str,
+        terminal: &str,
+        grant: &str,
+    ) -> Result<(), Failure> {
+        self.terminal_control(machine, terminal, grant)?
+            .send(&json!({"type":"terminal_close", "id":self.next("close"),
+                "terminal":terminal}))
+            .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
+        self.terminals
+            .lock()
+            .unwrap()
+            .retain(|entry| !(entry.machine == machine && entry.terminal == terminal));
+        Ok(())
     }
 
     /// The theme of each connected machine but this one that has the app,
@@ -1469,6 +1659,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_delete: wire::supports_bot_delete(&hello),
                     theme: wire::supports_theme(&hello),
                     agents: wire::supports_agents(&hello),
+                    terminals: plain::supports_terminal_sessions(&hello),
                     answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
@@ -1478,6 +1669,14 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                 link.seen.lock().unwrap().connected(now_ms(), os);
                 notify(hub);
                 let since = Instant::now();
+                if wire::supports_battery(&hello) {
+                    let ticker = link.clone();
+                    std::thread::spawn(move || {
+                        while ask_battery(&ticker) {
+                            std::thread::sleep(BATTERY_REFRESH);
+                        }
+                    });
+                }
                 while let Ok(message) = incoming.recv_blocking() {
                     heard(hub, link, &message);
                 }
@@ -1512,8 +1711,21 @@ fn notify(hub: &Weak<Hub>) {
     }
 }
 
+fn ask_battery(link: &Link) -> bool {
+    link.connection
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|peer| peer.relay.send(&wire::battery("battery")).is_ok())
+}
+
 /// Take `message` from `link`'s server: its sessions, or an answer.
 fn heard(hub: &Weak<Hub>, link: &Link, message: &Value) {
+    if message["type"] == "battery" {
+        link.seen.lock().unwrap().battery = crate::battery::parse(&message["battery"]);
+        notify(hub);
+        return;
+    }
     if message["type"] == "sessions" {
         let mut seen = link.seen.lock().unwrap();
         let mut now = seen.clone();

@@ -657,6 +657,46 @@ pub fn list(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn phone_terminals(paths: &Paths, args: &[String]) -> Result<()> {
+    let usage = "usage: gentle-shell-server phone-terminals allow <code> | list | revoke <id>";
+    let message = match args {
+        [verb, code] if verb == "allow" => {
+            json!({"type":"phone_terminals", "id":"cli", "action":"allow", "code":code})
+        }
+        [verb, grant] if verb == "revoke" => {
+            json!({"type":"phone_terminals", "id":"cli", "action":"revoke", "grant":grant})
+        }
+        [verb] if verb == "list" => json!({"type":"phone_terminals", "id":"cli", "action":"list"}),
+        _ => anyhow::bail!("{}", usage),
+    };
+    let connection = connect(paths).map_err(|error| anyhow!("no server runs here ({error:#})"))?;
+    connection.send(&message)?;
+    let reply = plain::first_message(&connection, ANSWER_DEADLINE)
+        .ok_or_else(|| anyhow!("the server did not answer"))?;
+    if reply["type"] == "error" {
+        bail!(
+            "{}",
+            reply["message"].as_str().unwrap_or("the server refused")
+        );
+    }
+    let field = |key: &str| reply[key].as_str().unwrap_or_default().to_string();
+    println!(
+        "{}",
+        match args[0].as_str() {
+            "allow" => format!("allowed {}", field("grant")),
+            "revoke" => format!("revoked {}", field("revoked")),
+            _ => reply["grants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|grant| grant["id"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    );
+    Ok(())
+}
+
 /// A client connection to the running server, past `hello`.
 fn connect(paths: &Paths) -> Result<Connection> {
     join(local::connect(paths)?)

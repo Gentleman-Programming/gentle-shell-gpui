@@ -11336,3 +11336,271 @@ test('Stats goes on to the next session when one fails, and tells why only when 
   // One that has it and can't say it isn't one without it.
   assert.match(await shown('e', 'broken', 'none'), /broken has none/);
 });
+
+test('Machines shows the selected computer battery only when the host reports one', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-battery', async (path) => {
+    if (path.startsWith('api/browse')) return answer({ path: '/work', entries: [] });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([], { battery: { level: 84, charging: false } })]);
+  go('#/machines');
+  await settled();
+  assert.match(textOf(root), /84% · On battery/);
+  sources[0].fire('machines', [studio([], { battery: { level: 85, charging: true } })]);
+  await settled();
+  assert.match(textOf(root), /85% · Charging/);
+  sources[0].fire('machines', [studio([])]);
+  await settled();
+  assert.doesNotMatch(textOf(root), /% · /);
+  assert.equal(app.batteryText(studio([], { battery: { level: 99, charging: true } })), '99% · Charging');
+  assert.equal(app.batteryText(studio([], { battery: null })), '');
+});
+
+test('the machine chip shows the selected machine battery and hides it when absent', async (t) => {
+  const session = { id: 'bat', title: 'Power', cwd: '/work/stat' };
+  const env = conversationOf(t, session, studio([session], { battery: { level: 67, charging: true } }));
+  await settled();
+  const chip = ofClass(env.root, 'mac')[0];
+  assert.equal(textOf(chip), 'studio · 67% · Charging');
+  app.state.machines = [studio([session])];
+  env.view.machines();
+  assert.equal(textOf(chip), 'studio');
+  app.state.machines = [studio([session], { name: 'vps', host: false, battery: { level: 22, charging: false } })];
+  env.view.machines();
+  assert.equal(textOf(chip), 'vps · 22% · On battery');
+});
+
+// The terminal screen of a phone that already has terminal access, its page and
+// requests recorded. `route` answers a request before these defaults do. Each
+// page imports the app anew, as its own language, to boot it again.
+let terminalPages = 0;
+async function terminalPage(t, { route } = {}) {
+  const calls = [];
+  const env = await phoneViews(t, `en-x-terminal-page-${++terminalPages}`, async (path, options) => {
+    const body = options?.body ? JSON.parse(options.body) : null;
+    calls.push([path, body]);
+    const answered = await route?.(path, body);
+    if (answered !== undefined) return answered;
+    if (path === 'api/terminal-access') return answer({ authorized: true, id: 'g1' });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    return answer({ ok: true });
+  });
+  env.sources[0].fire('machines', [studio([])]);
+  env.go('#/terminal/m');
+  await settled();
+  const streams = () => env.sources.filter((source) => source.url.startsWith('api/terminal?'));
+  const inputs = () => calls.filter(([path]) => path === 'api/terminal/input').map(([, body]) => atob(body.data));
+  return { ...env, calls, streams, inputs };
+}
+
+test('terminal screen opens on the selected machine, sends input, keys and closes the terminal', async (t) => {
+  const calls = [];
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-terminal', async (path, options) => {
+    calls.push([path, options?.body ? JSON.parse(options.body) : null]);
+    if (path === 'api/browse' || path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
+    if (path === 'api/terminal-access') return answer({ authorized: true, id: 'g1' });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    if (path === 'api/terminal/input' || path === 'api/terminal/close') return answer({ ok: true });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([])]);
+  go('#/machines');
+  await settled();
+  await buttonNamed(root, 'Open a terminal on studio').click();
+  assert.equal(location.hash, '#/terminal/m');
+  go(location.hash);
+  await settled();
+  assert.equal(location.hash, '#/terminal/m');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Terminal · studio');
+  const stream = sources.find((source) => source.url.startsWith('api/terminal?'));
+  assert.ok(stream, 'the terminal stream opened');
+  assert.match(stream.url, /machine=m&rows=24&cols=80/);
+  stream.fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const attached = sources.filter((source) => source.url.startsWith('api/terminal?')).at(-1);
+  assert.match(attached.url, /terminal=t1/, 'the stream reopens naming the shell');
+  attached.fire('output', { data: btoa('hello\n') });
+  const output = ofClass(root, 'term-out')[0];
+  assert.equal(output.hidden, false);
+  assert.match(output.textContent, /hello/);
+  const field = ofClass(root, 'term-in')[0];
+  assert.equal(field.disabled, false);
+  field.value = 'ls';
+  await field.fire('input');
+  field.value = 'ls';
+  assert.deepEqual(calls.find(([path]) => path === 'api/terminal/input')[1], { machine: 'm', terminal: 't1', data: btoa('ls') });
+  const keys = byTag(root, 'BUTTON').filter((b) => b.getAttribute('aria-label') === 'Tab key');
+  await keys[0].click();
+  await settled();
+  const inputs = calls.filter(([path]) => path === 'api/terminal/input').map(([, body]) => atob(body.data));
+  assert.deepEqual(inputs, ['ls', '\t']);
+  const ctrl = byTag(root, 'BUTTON').find((b) => b.getAttribute('aria-label') === 'Ctrl');
+  await ctrl.click();
+  assert.equal(ctrl.getAttribute('aria-pressed'), 'true');
+  field.value = 'lsc';
+  await field.fire('input');
+  await settled();
+  assert.equal(atob(calls.filter(([path]) => path === 'api/terminal/input').at(-1)[1].data), '\x03');
+  field.fire('keydown', { key: 'Enter', preventDefault() {} });
+  await settled();
+  assert.equal(atob(calls.filter(([path]) => path === 'api/terminal/input').at(-1)[1].data), '\r');
+  await buttonNamed(root, 'Close terminal…').click();
+  assert.match(textOf(appEl), /Close the terminal on studio\?/);
+  await buttonNamed(appEl, 'Close terminal').click();
+  await settled();
+  assert.deepEqual(calls.find(([path]) => path === 'api/terminal/close')[1], { machine: 'm', terminal: 't1' });
+  assert.equal(field.disabled, true);
+  assert.match(textOf(root), /No terminals on studio yet/);
+  assert.ok(buttonNamed(root, 'New terminal'), 'a new one can be opened after closing the last');
+});
+
+test('terminal screen asks for the code and says when a machine is unsupported or offline', async (t) => {
+  const calls = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-terminal-deny', async (path, options) => {
+    calls.push([path, options?.body ? JSON.parse(options.body) : null]);
+    if (path === 'api/terminal-access' && options?.method === 'POST') return answer({ id: 'p1', code: 'ABCD-EFGH' });
+    if (path === 'api/terminal-access') return answer({ authorized: false });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    return answer({ ok: true });
+  });
+  sources[0].fire('machines', [studio([])]);
+  go('#/terminal/m');
+  await settled();
+  assert.match(textOf(root), /Terminal access/);
+  await buttonNamed(root, 'Ask for access').click();
+  await settled();
+  assert.match(textOf(root), /ABCD-EFGH/);
+  const denied = calls.filter(([path, body]) => path === 'api/terminal-access' && body !== null);
+  assert.equal(denied.length, 1);
+
+  const env2 = await phoneViews(t, 'en-x-terminal-offline', async (path) => {
+    if (path === 'api/terminal-access') return answer({ authorized: true, id: 'g1' });
+    if (path.startsWith('api/terminals')) return answer({ terminals: [] });
+    return answer({ ok: true });
+  });
+  env2.sources[0].fire('machines', [{ ...studio([]), id: 'vps', name: 'vps', host: false, status: 'connected' }]);
+  env2.go('#/terminal/vps');
+  await settled();
+  const terminal = env2.sources.find((source) => source.url.startsWith('api/terminal?'));
+  terminal.fire('ended', { reason: 'terminal sessions are unavailable' });
+  await settled();
+  assert.match(textOf(env2.root), /terminal sessions are unavailable/);
+  assert.equal(ofClass(env2.root, 'term-in')[0].disabled, true);
+});
+
+test('terminal input sends only what changed, wherever the phone edits the line', async (t) => {
+  const env = await terminalPage(t);
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const field = ofClass(env.root, 'term-in')[0];
+  const type = async (value) => { field.value = value; await field.fire('input'); await settled(); };
+  await type('ls');
+  assert.deepEqual(env.inputs(), ['ls']);
+  // Selecting the 'l' and typing 'p': the old line is not just longer or shorter.
+  await type('ps');
+  assert.deepEqual(env.inputs().at(-1), '\x7fp');
+  // A letter inserted in the middle of the line.
+  await type('pXs');
+  assert.deepEqual(env.inputs().at(-1), 'X');
+  // Backspace in the middle of the line.
+  await type('ps');
+  assert.deepEqual(env.inputs().at(-1), '\x7f');
+  assert.deepEqual(env.inputs(), ['ls', '\x7fp', 'X', '\x7f']);
+});
+
+test('terminal stream reopens naming its shell, so a reconnect attaches to the same one', async (t) => {
+  const env = await terminalPage(t);
+  const first = env.streams()[0];
+  assert.doesNotMatch(first.url, /terminal=/, 'a new shell is asked for without an id');
+  first.fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  assert.equal(first.readyState, 2, 'the stream without the id is closed');
+  const attached = env.streams().at(-1);
+  assert.notEqual(attached, first);
+  assert.match(attached.url, /terminal=t1/, 'the browser reconnects with the URL it was given');
+  attached.fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  assert.equal(env.streams().length, 2, 'attaching opens no further stream');
+  assert.equal(ofClass(env.root, 'term-in')[0].disabled, false);
+  attached.fire('output', { data: btoa('hi') });
+  assert.match(ofClass(env.root, 'term-out')[0].textContent, /hi/);
+  first.fire('output', { data: btoa('stale') });
+  assert.doesNotMatch(ofClass(env.root, 'term-out')[0].textContent, /stale/, 'the closed stream is ignored');
+});
+
+test('terminal input requests follow the order the keys were typed', async (t) => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let hold = true;
+  const env = await terminalPage(t, { route: (path) => {
+    if (path !== 'api/terminal/input') return undefined;
+    if (!hold) return answer({ ok: true });
+    hold = false;
+    return held.then(() => answer({ ok: true }));
+  } });
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const field = ofClass(env.root, 'term-in')[0];
+  field.value = 'a';
+  await field.fire('input');
+  await settled();
+  field.value = 'ab';
+  await field.fire('input');
+  await settled();
+  assert.deepEqual(env.inputs(), ['a'], 'the next key waits for the request in flight');
+  release();
+  await settled();
+  assert.deepEqual(env.inputs(), ['a', 'b']);
+});
+
+test('terminal output decodes a character split across two records', async (t) => {
+  const env = await terminalPage(t);
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const stream = env.streams().at(-1);
+  stream.fire('output', { data: btoa(String.fromCharCode(0xc3)) });
+  stream.fire('output', { data: btoa(String.fromCharCode(0xb1)) });
+  const output = ofClass(env.root, 'term-out')[0];
+  assert.equal(output.textContent, '\u00f1');
+  assert.doesNotMatch(output.textContent, /\ufffd/);
+});
+
+test('terminal input ignores keys while an input method is composing', async (t) => {
+  const env = await terminalPage(t);
+  env.streams()[0].fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const field = ofClass(env.root, 'term-in')[0];
+  const prevented = [];
+  await field.fire('keydown', { key: 'Enter', isComposing: true, preventDefault: () => prevented.push('composing') });
+  await settled();
+  assert.deepEqual(env.inputs(), [], 'Enter that ends a composition sends nothing');
+  assert.deepEqual(prevented, []);
+  await field.fire('keydown', { key: 'Enter', preventDefault: () => prevented.push('enter') });
+  await settled();
+  assert.deepEqual(env.inputs(), ['\r']);
+  assert.deepEqual(prevented, ['enter']);
+});
+
+test('terminal list offers New terminal after the shell exits', async (t) => {
+  let list = [{ terminal: 't1', cwd: '/work' }];
+  const env = await terminalPage(t, { route: (path) => (path.startsWith('api/terminals') ? answer({ terminals: list }) : undefined) });
+  assert.ok(buttonNamed(env.root, 'New terminal'), 'offered beside a running shell');
+  await byTag(env.root, 'BUTTON').find((b) => b.getAttribute('data-key') === 'shell-t1').click();
+  await settled();
+  env.streams().at(-1).fire('opened', { machine: 'm', terminal: 't1' });
+  await settled();
+  const attached = env.streams().at(-1);
+  list = [];
+  attached.fire('exit', {});
+  await settled();
+  assert.equal(ofClass(env.root, 'term-in')[0].disabled, true);
+  assert.equal(ofClass(env.root, 'term-shells')[0].hidden, false, 'the list is back');
+  assert.match(textOf(env.root), /No terminals on studio yet/);
+  const again = buttonNamed(env.root, 'New terminal');
+  assert.ok(again, 'offered after the shell ended');
+  const before = env.streams().length;
+  await again.click();
+  await settled();
+  assert.equal(env.streams().length, before + 1, 'it opens a new shell');
+  assert.doesNotMatch(env.streams().at(-1).url, /terminal=/);
+});

@@ -1287,6 +1287,7 @@ const kept = new Map(); // what each entry's screen was left with, by its id
 // Command center and Spaces, which have no way back.
 function above(parts) {
   if (workspaceRoute(parts)) return '#/spaces';
+  if (parts[0] === 'terminal') return '#/machines';
   if (parts[0] === 'bots' && parts.length === 3) return '#/all-bots';
   return parts[0] === 's' || ['machines', 'bots', 'all-bots', 'settings', 'stats'].includes(parts[0]) ? '#/' : null;
 }
@@ -1348,6 +1349,7 @@ function route(acknowledgedWorkspace) {
   } else if (parts[0] === 's' && parts.length === 3) {
     view = conversation(parts[1], parts[2]);
   } else if (parts[0] === 'machines') view = machinesScreen();
+  else if (parts[0] === 'terminal' && parts.length === 2) view = terminalScreen(parts[1]);
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
     view.machines(state.machines);
@@ -1373,7 +1375,7 @@ function route(acknowledgedWorkspace) {
 function origin(at = routeParts(globalThis.location?.hash)) {
   const href = globalThis.history?.state?.from || above(at) || '#/';
   const parts = routeParts(href);
-  const name = { machines: ui('nav_machines'), stats: ui('nav_stats'), settings: ui('nav_settings') }[parts[0]];
+  const name = { machines: ui('nav_machines'), terminal: ui('nav_machines'), stats: ui('nav_stats'), settings: ui('nav_settings') }[parts[0]];
   const label = workspaceRoute(parts) ? ui('workspace_back') : parts[0] === 'spaces' ? ui('back_to_spaces')
     : parts[0] === 's' ? ui('center_back_to', { name: sessionName(parts[1], parts[2]) })
       : ['bots', 'all-bots'].includes(parts[0]) ? (words || botTexts)?.['phone.bots.back'] : name ? ui('profiles_back_to', { name }) : ui('back_to_center');
@@ -5137,7 +5139,7 @@ export function conversation(machineId, sessionId) {
     title.title = name;
     document.title = `${name} · Gentle Shell`;
     machineChip.hidden = !machine;
-    machineChip.replaceChildren(icon(osIcon(machine?.os), 'm'), machine?.name || '');
+    machineChip.replaceChildren(icon(osIcon(machine?.os), 'm'), [machine?.name, batteryText(machine)].filter(Boolean).join(' · '));
   }
 
   // The reader's way out of a session that is over: a new one in its folder.
@@ -6399,6 +6401,12 @@ function machineStatus(machine) {
   return { text: unreachableText(machine), tone: 'off', icon: 'off' };
 }
 
+export function batteryText(machine) {
+  const battery = machine?.battery;
+  if (!battery || !Number.isInteger(battery.level) || battery.level < 0 || battery.level > 100 || typeof battery.charging !== 'boolean') return '';
+  return ui(battery.charging ? 'battery_charging' : 'battery_on', { level: battery.level });
+}
+
 function sessionCounts(machine) {
   const sessions = machine.sessions || [];
   const working = sessions.filter((s) => s.state === 'working').length;
@@ -6502,7 +6510,7 @@ function machinesScreen() {
       const descId = `m-${machine.id}-d`;
       const checked = machine.id === pick.machine;
       const selectable = machine.status === 'connected';
-      return h('li', {}, h('button', {
+      return h('li', { class: 'machine-row' }, h('button', {
         class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled: !selectable,
         tabindex: checked || (!pick.machine && selectable) ? '0' : '-1', 'aria-describedby': descId, 'data-key': `m-${machine.id}`,
         onclick: () => choose(machine),
@@ -6510,8 +6518,12 @@ function machinesScreen() {
       h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
       h('span', { class: 'ol' },
         h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
-        h('span', { id: descId }, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
-      h('span', { class: 'radio' })));
+        h('span', { id: descId }, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null, batteryText(machine)].filter(Boolean).join(' · '))),
+      h('span', { class: 'radio' })), h('button', {
+        class: 'iconbtn', type: 'button', 'data-key': `t-${machine.id}`,
+        'aria-label': ui('terminal_open_on', { name: machine.name }),
+        onclick: (event) => { event?.preventDefault?.(); location.hash = `#/terminal/${encodeURIComponent(machine.id)}`; },
+      }, icon('square-terminal')));
     });
     refill(machineList, [
       h('h2', { class: 'label eyebrow', id: 'start-on' }, 'Start a session on'),
@@ -6584,6 +6596,254 @@ function machinesScreen() {
     leave() {
       left = true;
       pick.seq++;
+    },
+  };
+}
+
+export function terminalScreen(machineId) {
+  let left = false;
+  let stream = null;
+  let terminalId = null;
+  let poll = null;
+  let ctrl = false;
+  let last = '';
+  let initial = true;
+  let sending = Promise.resolve();
+  const current = () => (state.machines || []).find((m) => m.id === machineId) || null;
+  const name = () => current()?.name || machineId;
+  const heading = h('h1', { tabindex: '-1' }, ui('terminal_title', { name: name() }));
+  const status = h('p', { class: 'hint', role: 'status' });
+  const shells = h('div', { class: 'term-shells' });
+  const output = h('pre', { class: 'term-out', hidden: true });
+  const input = h('input', { class: 'term-in', type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': ui('terminal_input'), disabled: true });
+  const sendButton = h('button', { class: 'btn primary small', type: 'button', disabled: true, onclick: sendLine }, ui('terminal_send'));
+  const closeButton = h('button', { class: 'btn danger', type: 'button', hidden: true, onclick: confirmClose }, ui('terminal_close'));
+  const keys = h('div', { class: 'term-keys', role: 'group', 'aria-label': ui('terminal_keys'), hidden: true });
+  screen.replaceChildren(
+    h('header', { class: 'navbar' }, backLink(origin()), heading, h('span', { class: 'pad' })),
+    h('main', { class: 'term-screen' },
+      h('div', { class: 'scroll term-scroll' }, status, shells, output),
+      keys,
+      h('div', { class: 'term-foot' }, h('div', { class: 'term-compose' }, input, sendButton), closeButton)),
+  );
+
+  const bytes = (text) => btoa([...new TextEncoder().encode(text)].map((b) => String.fromCharCode(b)).join(''));
+  // One input request at a time: two in flight at once can be answered in the
+  // other order, which reaches the shell as something nobody typed.
+  function send(data) {
+    if (!terminalId || !data) return;
+    const body = { machine: machineId, terminal: terminalId, data: bytes(data) };
+    sending = sending
+      .then(() => request('api/terminal/input', body))
+      .catch((error) => { status.textContent = error.message; });
+  }
+  function sendLine() {
+    send('\r');
+    input.value = '';
+    last = '';
+  }
+  const ctrlButton = h('button', { class: 'keybar-key', type: 'button', 'aria-label': ui('terminal_key_ctrl'), 'aria-pressed': 'false',
+    onclick: () => { ctrl = !ctrl; ctrlButton.setAttribute('aria-pressed', String(ctrl)); } }, h('span', {}, ui('terminal_key_ctrl')));
+  const keyButton = (label, action) => h('button', { class: 'keybar-key', type: 'button', 'aria-label': ui('terminal_key_label', { key: label }), onclick: () => send(action) }, h('span', {}, label));
+  keys.append(
+    ctrlButton,
+    keyButton(ui('terminal_key_esc'), '\x1b'),
+    keyButton(ui('terminal_key_tab'), '\t'),
+    keyButton('↑', '\x1b[A'),
+    keyButton('↓', '\x1b[B'),
+    keyButton('→', '\x1b[C'),
+    keyButton('←', '\x1b[D'),
+  );
+  input.addEventListener('input', () => {
+    const value = input.value;
+    // What changed, measured from both ends of the line: the phone may select
+    // and edit in the middle, where comparing lengths sends nothing or the
+    // wrong text.
+    let prefix = 0;
+    const shorter = Math.min(value.length, last.length);
+    while (prefix < shorter && value[prefix] === last[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < shorter - prefix && value[value.length - 1 - suffix] === last[last.length - 1 - suffix]) suffix++;
+    const removed = last.length - prefix - suffix;
+    const added = value.slice(prefix, value.length - suffix);
+    if (ctrl && removed === 0 && added.length === 1) {
+      ctrl = false;
+      ctrlButton.setAttribute('aria-pressed', 'false');
+      send(String.fromCharCode(added.toUpperCase().charCodeAt(0) - 64));
+    } else send('\x7f'.repeat(removed) + added);
+    last = value;
+  });
+  input.addEventListener('keydown', (event) => {
+    // An input method owns the keys while it composes: this Enter ends the
+    // composition, not the line.
+    if (event.isComposing) return;
+    if (event.key === 'Enter') { event.preventDefault(); sendLine(); }
+    else if (event.key === 'Backspace' && !input.value) { event.preventDefault(); send('\x7f'); }
+    else if (event.key === 'Tab') { event.preventDefault(); send('\t'); }
+    else if (event.key === 'Escape') { event.preventDefault(); send('\x1b'); }
+  });
+  function stopStream() {
+    if (stream) { stream.close(); stream = null; }
+    terminalId = null;
+  }
+  function reset() {
+    stopStream();
+    input.disabled = true;
+    sendButton.disabled = true;
+    closeButton.hidden = true;
+  }
+  function ended(text) {
+    reset();
+    status.textContent = text;
+  }
+  function listen() {
+    const url = `api/terminal?machine=${encodeURIComponent(machineId)}&rows=24&cols=80${terminalId ? `&terminal=${encodeURIComponent(terminalId)}` : ''}`;
+    const source = new EventSource(url);
+    stream = source;
+    const mine = () => !left && stream === source;
+    // One decoder for the whole stream: its output comes in records of the
+    // shell's own size, and a character can straddle the end of one.
+    const decoder = new TextDecoder();
+    source.addEventListener('opened', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      input.disabled = false;
+      sendButton.disabled = false;
+      closeButton.hidden = false;
+      status.textContent = ui('terminal_connected', { name: name() });
+      input.focus?.();
+      if (!terminalId) {
+        terminalId = data.terminal;
+        // The browser reconnects a dropped EventSource with the URL it was
+        // given. Naming the shell now makes that reconnect attach to it,
+        // instead of opening a second shell and orphaning this one.
+        source.close();
+        listen();
+      }
+    });
+    source.addEventListener('output', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      const binary = atob(data.data);
+      output.append(decoder.decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)), { stream: true }));
+      if (output.textContent.length > 200000) output.textContent = output.textContent.slice(-200000);
+      const scroller = output.parentNode;
+      if (scroller) scroller.scrollTop = scroller.scrollHeight || 0;
+    });
+    source.addEventListener('exit', () => {
+      if (!mine()) return;
+      ended(ui('terminal_ended'));
+      initial = false;
+      loadShells();
+    });
+    source.addEventListener('ended', (event) => {
+      if (!mine()) return;
+      const data = JSON.parse(event.data);
+      ended(data.reason || ui('terminal_ended'));
+    });
+  }
+  function openTerminal(terminal) {
+    reset();
+    terminalId = terminal || null;
+    shells.hidden = true;
+    output.hidden = false;
+    output.textContent = '';
+    keys.hidden = false;
+    status.textContent = ui('terminal_connecting');
+    input.value = '';
+    last = '';
+    listen();
+  }
+  async function loadShells() {
+    if (left) return;
+    status.textContent = ui('terminal_loading');
+    try {
+      const data = await request(`api/terminals?machine=${encodeURIComponent(machineId)}`);
+      if (left) return;
+      const list = Array.isArray(data.terminals) ? data.terminals : [];
+      const row = (key, glyph, label, cwd, action) => h('li', {}, h('button', { class: 'opt compact', type: 'button', 'data-key': key, onclick: action },
+        h('span', { class: 'oi' }, icon(glyph)), h('span', { class: 'ol' }, h('b', {}, label), cwd ? h('span', {}, cwd) : null), icon('chev', 'go')));
+      const rows = list.map((entry) => row(`shell-${entry.terminal}`, 'square-terminal', ui('terminal_attach_shell'), entry.cwd || '~', () => openTerminal(entry.terminal)));
+      // New terminal is always on offer: after the last shell ends, it is still
+      // the way to open another.
+      rows.unshift(row('shell-new', 'plus', ui('terminal_new'), '', () => openTerminal(null)));
+      refill(shells, [list.length ? h('h2', { class: 'label eyebrow' }, ui('terminal_running')) : null, h('ul', { class: 'opts' }, rows)]);
+      shells.hidden = false;
+      status.textContent = list.length ? '' : ui('terminal_none', { name: name() });
+      if (!list.length && initial) {
+        initial = false;
+        openTerminal(null);
+      }
+    } catch (error) {
+      if (left) return;
+      status.textContent = error.message;
+      shells.hidden = true;
+    }
+  }
+  function confirmClose() {
+    if (!terminalId) return;
+    const close = async () => {
+      try {
+        await request('api/terminal/close', { machine: machineId, terminal: terminalId });
+        sheet.close();
+        ended(ui('terminal_ended'));
+        initial = false;
+        loadShells();
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    };
+    const sheet = openSheet(ui('terminal_close_confirm'), [
+      h('p', { class: 'msg' }, ui('terminal_close_body', { name: name() })),
+      h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')),
+        h('button', { class: 'btn danger', type: 'button', onclick: close }, ui('terminal_close_confirm'))),
+    ]);
+  }
+  function showPairing() {
+    const allow = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+      allow.disabled = true;
+      try {
+        const asked = await request('api/terminal-access', {});
+        if (left) return;
+        refill(shells, [h('p', { class: 'term-code' }, asked.code), h('p', { class: 'hint' }, ui('terminal_waiting'))]);
+        shells.hidden = false;
+        poll = setInterval(async () => {
+          try {
+            const state = await request(`api/terminal-access?id=${encodeURIComponent(asked.id)}`);
+            if (left || !state.authorized) return;
+            clearInterval(poll);
+            poll = null;
+            refill(shells, []);
+            shells.hidden = true;
+            await loadShells();
+          } catch {}
+        }, 2500);
+      } catch (error) {
+        if (!left) { status.textContent = error.message; allow.disabled = false; }
+      }
+    } }, ui('terminal_allow'));
+    status.textContent = ui('terminal_allow_title');
+    refill(shells, [h('p', {}, ui('terminal_allow_body')), allow]);
+    shells.hidden = false;
+  }
+  async function checkAccess() {
+    try {
+      const access = await request('api/terminal-access');
+      if (left) return;
+      if (access.authorized) return loadShells();
+      showPairing();
+    } catch (error) {
+      if (!left) status.textContent = error.message;
+    }
+  }
+  checkAccess();
+  return {
+    machines() { heading.textContent = ui('terminal_title', { name: name() }); },
+    leave() {
+      left = true;
+      if (poll) { clearInterval(poll); poll = null; }
+      stopStream();
+      sheetOpen?.();
     },
   };
 }
