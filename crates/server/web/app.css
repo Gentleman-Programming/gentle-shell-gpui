@@ -563,14 +563,14 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .daily .tw { flex: none; color: var(--muted) }
 .composer.bot .box { flex-direction: row; align-items: flex-end; padding: 4px 4px 4px var(--inset) }
 .composer.bot textarea { flex: 1; padding-top: 10px; padding-bottom: 10px }
-.bot-scroll { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--section); padding: 0 var(--inset) var(--section) }
+.bot-scroll { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--section); padding: 0 var(--page-gutter) var(--section) }
 .bot-scroll .gform, .bot-scroll select, .bot-scroll textarea { min-width: 0 }
 .bot-scroll .hint { margin: 0 }
 .bot-scroll .hint:empty { display: none }
 .bot-scroll .btn { white-space: normal; overflow-wrap: anywhere }
-.bot-scroll .label { padding: 0 }
+.bot-scroll .label { padding: 0 0 0 var(--gutter) }
 .bot-history { display: grid; gap: var(--gap) }
-.bot-history .label { padding: 0 }
+.bot-history .label { padding: 0 0 0 var(--gutter) }
 .bot-history .btn { justify-self: start }
 .bot-readonly { margin: 0; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); white-space: pre-wrap; overflow-wrap: anywhere }
 .bot-work { white-space: pre-wrap; overflow-wrap: anywhere }
