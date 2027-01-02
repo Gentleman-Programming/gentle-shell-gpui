@@ -118,6 +118,19 @@ pub fn fit_scale(image: (u32, u32), viewport: (f32, f32), padding: f32) -> f32 {
         .min(1.0)
 }
 
+const SMALL_IMAGE_BOX: (f32, f32) = (960.0, 720.0);
+
+pub fn enlarged_size(image: (u32, u32), available: (f32, f32)) -> (f32, f32) {
+    let usable = |side: f32| side.is_finite() && side > 0.0;
+    if image.0 == 0 || image.1 == 0 || !usable(available.0) || !usable(available.1) {
+        return (0.0, 0.0);
+    }
+    let (width, height) = (image.0 as f32, image.1 as f32);
+    let scale_into = |area: (f32, f32)| (area.0 / width).min(area.1 / height);
+    let scale = scale_into(available).min(scale_into(SMALL_IMAGE_BOX).max(1.0));
+    (width * scale, height * scale)
+}
+
 /// Format image dimensions and byte size for the viewer header.
 pub fn format_facts(dims: Option<(u32, u32)>, size_bytes: u64) -> String {
     let size = crate::attachments::human_size(size_bytes);
@@ -433,6 +446,30 @@ mod tests {
         assert_eq!(ImageZoom::Fit.scale_by(small_fit, 0.8), ImageZoom::Fit);
         assert_eq!(ImageZoom::Fit.display_percent(small_fit), 7);
         assert_eq!(ImageZoom::Fit.display_percent(0.002), 1);
+    }
+
+    #[test]
+    fn enlarges_within_the_window_and_the_small_image_box() {
+        let window = (1200.0, 800.0);
+        assert_eq!(enlarged_size((2400, 1200), window), (1200.0, 600.0));
+        assert_eq!(enlarged_size((1000, 750), window), (1000.0, 750.0));
+        assert_eq!(enlarged_size((96, 48), window), (960.0, 480.0));
+        assert_eq!(enlarged_size((96, 48), (300.0, 200.0)), (300.0, 150.0));
+        assert_eq!(enlarged_size((100, 8000), window), (10.0, 800.0));
+    }
+
+    #[test]
+    fn enlarging_without_a_usable_size_gives_nothing() {
+        for (image, available) in [
+            ((0, 10), (800.0, 600.0)),
+            ((10, 0), (800.0, 600.0)),
+            ((10, 10), (0.0, 600.0)),
+            ((10, 10), (800.0, -5.0)),
+            ((10, 10), (f32::NAN, 600.0)),
+            ((10, 10), (800.0, f32::INFINITY)),
+        ] {
+            assert_eq!(enlarged_size(image, available), (0.0, 0.0));
+        }
     }
 
     #[test]

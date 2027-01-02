@@ -12,6 +12,7 @@ use gpui_kit::*;
 use super::{FileStrip, file_tile, image_tile, number_badge};
 use crate::features::session::attach::{IMAGE_TOKEN_ID, Tile};
 use crate::features::session::attachments::{self, AttachedFile, Attachment, PastedText};
+use crate::shared::image_modal::Enlarge;
 use crate::shared::{language, ui};
 
 /// The veil a drop target wears while files are dragged over it.
@@ -38,12 +39,11 @@ pub(crate) fn attach_strip(
         }))
     };
     let images = images.iter().enumerate().map(|(ix, attachment)| {
-        image_tile(
+        let tile = image_tile(
             Some(attachment.image.clone()),
             rems(64. / 16.),
             rems(64. / 16.),
         )
-        .debug_selector(move || format!("composer-image-{ix}"))
         .child(number_badge(ix + 1))
         .children(
             cross(("attachment-remove", ix), Tile::Image(ix)).map(|cross| {
@@ -55,7 +55,12 @@ pub(crate) fn attach_strip(
                     )
                     .test_support()
             }),
-        )
+        );
+        Enlarge {
+            id: format!("composer-image-{ix}").into(),
+            tile,
+            image: Some(attachment.image.clone()),
+        }
     });
     let says = language::text(cx, "session.composer.remove");
     let files = files.iter().enumerate().map(|(ix, file)| {
@@ -185,7 +190,10 @@ fn remove_button(
         .tooltip(|window, cx| {
             Tooltip::new(language::text(cx, "session.composer.remove")).build(window, cx)
         })
-        .on_click(on_click)
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx);
+        })
         .child(Icon::new(IconName::X).xsmall().text_color(ui::fg()))
 }
 

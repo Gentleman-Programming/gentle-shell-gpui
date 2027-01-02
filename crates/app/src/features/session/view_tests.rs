@@ -4,6 +4,7 @@
 
 pub(in crate::features) mod command_center;
 mod conversation_only;
+mod image_modal;
 mod lost_message;
 mod models_reload;
 mod other_agents;

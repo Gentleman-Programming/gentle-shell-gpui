@@ -19,6 +19,7 @@ use gpui_kit::*;
 use super::attachments;
 use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
+use crate::shared::image_modal::Enlarge;
 use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
@@ -2154,9 +2155,10 @@ impl SessionView {
                 },
                 |this, images| {
                     // A page screenshot, whole: its width, at most 360 px high.
-                    this.child(v_flex().px_3().pb_2().gap_2().children(images.iter().map(
-                        |image| {
-                            match self.image_cache.get(image) {
+                    this.child(v_flex().px_3().pb_2().gap_2().children(
+                        images.iter().enumerate().map(|(n, image)| {
+                            let image = self.image_cache.get(image);
+                            let tile = match image.clone() {
                                 Some(image) => div()
                                     .w_full()
                                     .rounded_lg()
@@ -2170,9 +2172,14 @@ impl SessionView {
                                             .object_fit(ObjectFit::Contain),
                                     ),
                                 None => image_tile(None, rems(160. / 16.), rems(100. / 16.)),
+                            };
+                            Enlarge {
+                                id: format!("tool-image-{ix}-{n}").into(),
+                                tile,
+                                image,
                             }
-                        },
-                    )))
+                        }),
+                    ))
                 },
             )
             .child(status_footer(spec.status, duration, cx))
@@ -3967,9 +3974,12 @@ fn user_bubble(
                         .items_center()
                         .gap_2()
                         .children(images.into_iter().enumerate().map(|(n, image)| {
-                            image_tile(image, rems(160. / 16.), rems(120. / 16.))
-                                .debug_selector(move || format!("user-image-{ix}-{n}"))
-                                .child(number_badge(n + 1))
+                            Enlarge {
+                                id: format!("user-image-{ix}-{n}").into(),
+                                tile: image_tile(image.clone(), rems(160. / 16.), rems(120. / 16.))
+                                    .child(number_badge(n + 1)),
+                                image,
+                            }
                         }))
                         .children(files.iter().enumerate().map(|(n, path)| {
                             let (_, name) = ui::split_path(std::path::Path::new(&path[..]));

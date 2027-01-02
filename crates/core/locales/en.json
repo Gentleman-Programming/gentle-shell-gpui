@@ -4717,6 +4717,8 @@
   "ui.close": "Close",
   "ui.close_hint.mac": "Press ⌃C again to close",
   "ui.close_hint.other": "Press Ctrl+C again to close",
+  "ui.enlarge_image": "Enlarge image",
+  "ui.image": "Image",
   "updates.status.channel": "Channel",
   "updates.status.gentle_shell": "Gentle Shell",
   "updates.status.update_command": "Update command",
