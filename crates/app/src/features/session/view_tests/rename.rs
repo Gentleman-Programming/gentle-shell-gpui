@@ -1202,3 +1202,64 @@ fn an_awaited_rename_not_sent_yet_is_let_go_when_the_agent_exits(cx: &mut TestAp
     assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
     assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
 }
+
+/// A process of the tab's own that reads one command and exits without
+/// answering it, as a WSL or container agent that goes mid-request.
+fn exits_after_one_command() -> pi_rpc::LaunchSpec {
+    #[cfg(windows)]
+    let (program, args) = ("cmd.exe", vec!["/c".into(), "set /p command=".into()]);
+    #[cfg(not(windows))]
+    let (program, args) = ("/bin/sh", vec!["-c".into(), "read -r command".into()]);
+    pi_rpc::LaunchSpec {
+        program: program.into(),
+        args,
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        launcher: program.into(),
+        bundled: None,
+    }
+}
+
+/// This computer's agent exits after getting the name and before answering:
+/// the name waits for the next agent, as one the connection lost does, while
+/// whoever waited for the answer is let go once, as when it exits first.
+#[gpui_kit::test]
+fn a_rename_a_local_agent_exits_before_answering_goes_to_the_next_one(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    cx.executor().allow_parking();
+    let (process, incoming) =
+        pi_rpc::PiProcess::spawn(&exits_after_one_command()).expect("spawn the agent");
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(
+            &mut view.backend.status,
+            BackendStatus::Ready(Link::Local(process)),
+        )
+    });
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan".into(), cx));
+    // Its failure reaches the tab before the tab hears the agent exited.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while answered.try_recv() == Err(TryRecvError::Empty) {
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "let go");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    let exited = std::iter::from_fn(|| incoming.recv_blocking().ok())
+        .find(|incoming| matches!(incoming, Incoming::Exited(_)))
+        .expect("the agent exits");
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(vec![exited], window, cx);
+        cx.set_global(InertTestBackend(Default::default()));
+        view.restart_backend(window, cx);
+    });
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    // The next agent gets it, and its answer is nobody's.
+    linked_to_server(&view, up, cx);
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played), ["Plan"], "sent once");
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "once");
+}

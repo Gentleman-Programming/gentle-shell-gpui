@@ -2279,6 +2279,16 @@ impl SessionView {
                 }
                 return;
             }
+            // This computer's agent (a WSL or container one too) exited with
+            // it unanswered: it waits for the next agent, whose start sends
+            // it. Whoever waits for its answer is let go, as when the agent
+            // exits before it was sent: nothing answered it.
+            if let Err(error) = &result
+                && this.exited_unanswered(error)
+            {
+                this.pending_name.resend();
+                return;
+            }
             // Only the answer to the latest choice ends its wait; an earlier
             // one's still names the agent, hidden under the latest choice.
             this.pending_name.answered(conversation, generation);
@@ -2310,6 +2320,16 @@ impl SessionView {
     fn never_left(&self, error: &anyhow::Error) -> bool {
         matches!(self.link(), Some(Link::Remote(_)))
             && error.to_string() == pi_rpc::remote::NOT_CONNECTED
+    }
+
+    /// Whether `error` is a request this computer's own agent left
+    /// unanswered when it exited: it may not have taken it.
+    fn exited_unanswered(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Local(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "gentle-shell exited before answering"
+            })
     }
 
     /// Whether the snapshot the tab applied last is its server session's
