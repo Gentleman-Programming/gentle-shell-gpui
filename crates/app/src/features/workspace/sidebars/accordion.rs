@@ -18,6 +18,7 @@ use gentle_core::remote_machines::Placement;
 /// while other workspaces are listed: about a dozen rows.
 const GROUP_MAX_HEIGHT: f32 = 360.;
 use super::*;
+use crate::features::remote::TerminalInfo;
 use crate::features::workspace::workspace_group;
 use crate::shared::language;
 use gentle_core::workspace_groups::WorkspaceGroupBy;
@@ -43,13 +44,14 @@ impl Workspace {
             .child(self.workspace_section(cx));
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let detached = self.detached_sessions(cx);
+        let shells = self.detached_shells(cx);
         let mut matches = 0;
         if grouped {
             // Group by: Status replaces the project groups' layout: the
             // sections' rows are all the sidebar draws — no project
             // header, no project fold — with the workspace drag off
             // ([`WorkspaceGroupBy::workspaces_draggable`]).
-            let (sections, grouped_matches) = self.status_groups(&detached, cx);
+            let (sections, grouped_matches) = self.status_groups(&detached, &shells, cx);
             matches += grouped_matches;
             for section in sections {
                 list = list.child(section);
@@ -78,8 +80,15 @@ impl Workspace {
                                 !searching || named || d.at.title.to_lowercase().contains(&query)
                             })
                             .collect();
-                        (!searching || !tabs.is_empty() || !sessions.is_empty() || named)
-                            .then_some((space, tabs, sessions))
+                        let shells: Vec<_> = shells
+                            .iter()
+                            .filter(|(_, _, placement)| *placement == Placement::Workspace(index))
+                            .filter(|(_, info, _)| {
+                                !searching || named || info.cwd.to_lowercase().contains(&query)
+                            })
+                            .collect();
+                        let empty = tabs.is_empty() && sessions.is_empty() && shells.is_empty();
+                        (!searching || !empty || named).then_some((space, tabs, sessions, shells))
                     })
                     .collect::<Vec<_>>();
                 let in_group = if let ProjectSection::Group { name, members: all } = section {
@@ -99,7 +108,7 @@ impl Workspace {
                 };
                 let mut rows_container =
                     v_flex().gap_px().when(in_group, |d| d.pl(rems(10. / 16.)));
-                for (space, tabs, sessions) in rows {
+                for (space, tabs, sessions, shells) in rows {
                     matches += 1;
                     let open = searching || self.sidebar_space_listed(space.index);
                     rows_container = rows_container.child(self.space_row(
@@ -109,48 +118,21 @@ impl Workspace {
                         workspace_group::choice(cx).workspaces_draggable(),
                         cx,
                     ));
-                    if !open {
-                        continue;
-                    }
-                    // The indent guide: a tree's, under the workspace's chevron.
-                    // With other workspaces listed, a long one scrolls on its own
-                    // so the headings after it stay in reach.
-                    let bounded = !searching && self.spaces.len() > 1;
-                    let mut guide = v_flex()
-                        .id(("accordion-tabs", space.index))
-                        .track_scroll(&self.tab_list.group_scroll(space.index))
-                        .when(bounded, |guide| {
-                            guide
-                                .max_h(rems(GROUP_MAX_HEIGHT / 16.))
-                                .overflow_y_scroll()
-                        })
-                        .flex_none()
-                        .ml(rems(10. / 16.))
-                        .pl(rems(4. / 16.))
-                        .border_l_1()
-                        .border_color(ui::border().opacity(0.6))
-                        .gap_px();
-                    if tabs.is_empty() && sessions.is_empty() {
-                        guide = guide.child(Self::quiet_row(
-                            language::text(cx, "workspace.sidebar.no_sessions"),
-                            INDENT - 14.,
+                    if open {
+                        rows_container = rows_container.child(self.accordion_guide(
+                            space.index,
+                            &tabs,
+                            &sessions,
+                            &shells,
+                            searching,
+                            cx,
                         ));
                     }
-                    for tab in &tabs {
-                        guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
-                        if tab.panes > 1 {
-                            guide = guide.children(self.split_sidebar_rows(tab, cx));
-                        }
-                    }
-                    for session in sessions {
-                        guide = guide.child(self.detached_row(session, cx));
-                    }
-                    rows_container = rows_container.child(guide);
                 }
                 list = list.child(rows_container);
             }
         }
-        let elsewhere = self.other_folders_group(&detached, cx);
+        let elsewhere = self.other_folders_group(&detached, &shells, cx);
         let machines = self.machines_section(cx);
         let bots = self.bots_sidebar(gentle_core::remote_machines::THIS_MACHINE, &query, cx);
         if searching && matches == 0 && elsewhere.is_none() && machines.is_none() && bots.is_none()
@@ -195,8 +177,8 @@ impl Workspace {
     }
 
     /// The indent guide under a workspace's row: its tabs (with a split
-    /// tab's panes under it) and this machine's detached sessions placed
-    /// in it. While other groups are listed and the search isn't
+    /// tab's panes under it) and this machine's detached sessions and
+    /// shells placed in it. While other groups are listed and the search isn't
     /// filtering, a long one scrolls on its own so the headings after it
     /// stay in reach.
     pub(super) fn accordion_guide(
@@ -204,13 +186,14 @@ impl Workspace {
         index: usize,
         tabs: &[TabEntry],
         sessions: &[&Detached],
+        shells: &[&(String, TerminalInfo, Placement)],
         searching: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let bounded = !searching && self.spaces.len() > 1;
         let mut guide = v_flex()
             .id(("accordion-tabs", index))
-            .track_scroll(&self.tab_list.group_scroll(index))
+            .track_scroll(&self.tab_list.group_scroll(self.spaces[index].id))
             .when(bounded, |guide| {
                 guide
                     .max_h(rems(GROUP_MAX_HEIGHT / 16.))
@@ -222,7 +205,7 @@ impl Workspace {
             .border_l_1()
             .border_color(ui::border().opacity(0.6))
             .gap_px();
-        if tabs.is_empty() && sessions.is_empty() {
+        if tabs.is_empty() && sessions.is_empty() && shells.is_empty() {
             guide = guide.child(Self::quiet_row(
                 language::text(cx, "workspace.sidebar.no_sessions"),
                 INDENT - 14.,
@@ -236,6 +219,9 @@ impl Workspace {
         }
         for session in sessions {
             guide = guide.child(self.detached_row(session, cx));
+        }
+        for (machine, info, _) in shells {
+            guide = guide.child(self.detached_terminal_row(machine, info.clone(), cx));
         }
         guide
     }

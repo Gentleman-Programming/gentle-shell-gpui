@@ -15,6 +15,7 @@
 
 use super::machines::Detached;
 use super::*;
+use crate::features::remote::TerminalInfo;
 use crate::features::workspace::workspace_group;
 use crate::shared::language;
 use gentle_core::remote_machines::Placement;
@@ -41,6 +42,7 @@ impl Workspace {
     pub(super) fn status_groups(
         &mut self,
         detached: &[Detached],
+        shells: &[(String, TerminalInfo, Placement)],
         cx: &mut Context<Self>,
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
@@ -55,7 +57,7 @@ impl Workspace {
         // loop, on a render path a background agent redraws often.
         let draws: Vec<bool> = if searching {
             (0..self.spaces.len())
-                .map(|index| self.search_draws_space(index, detached, cx))
+                .map(|index| self.search_draws_space(index, detached, shells, cx))
                 .collect()
         } else {
             Vec::new()
@@ -117,6 +119,13 @@ impl Workspace {
                     .filter(|d| d.placement == Placement::Workspace(index))
                     .filter(|d| !searching || named || d.at.title.to_lowercase().contains(&query))
                     .collect();
+                let shells: Vec<_> = shells
+                    .iter()
+                    .filter(|(_, _, placement)| *placement == Placement::Workspace(index))
+                    .filter(|(_, info, _)| {
+                        !searching || named || info.cwd.to_lowercase().contains(&query)
+                    })
+                    .collect();
                 rows += 1;
                 matches += 1;
                 let open = searching || self.sidebar_space_listed(index);
@@ -132,7 +141,7 @@ impl Workspace {
                 );
                 if open {
                     items.push(
-                        self.accordion_guide(index, &tabs, &sessions, searching, cx)
+                        self.accordion_guide(index, &tabs, &sessions, &shells, searching, cx)
                             .into_any_element(),
                     );
                 }
@@ -157,7 +166,7 @@ impl Workspace {
 
     /// Whether a sidebar search leaves workspace `index` a row: its
     /// name matches the query, or one of its tabs does, or a detached
-    /// session sitting in it does. The grouped sections draw by this
+    /// session or shell sitting in it does. The grouped sections draw by this
     /// predicate ([`Workspace::status_groups`]), and the keyboard walk
     /// and the numbered shortcuts follow it
     /// ([`Workspace::grouped_keyboard_spaces`]), so neither can hold a
@@ -166,6 +175,7 @@ impl Workspace {
         &self,
         index: usize,
         detached: &[Detached],
+        shells: &[(String, TerminalInfo, Placement)],
         cx: &App,
     ) -> bool {
         let query = self.sidebar_query(cx);
@@ -174,6 +184,10 @@ impl Workspace {
             || detached.iter().any(|d| {
                 d.placement == Placement::Workspace(index)
                     && d.at.title.to_lowercase().contains(&query)
+            })
+            || shells.iter().any(|(_, info, placement)| {
+                *placement == Placement::Workspace(index)
+                    && info.cwd.to_lowercase().contains(&query)
             })
     }
 
@@ -2140,6 +2154,7 @@ mod tests {
             pinned: false,
             state: super::super::super::TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    agent: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -2197,6 +2212,7 @@ mod tests {
             pinned: false,
             state: super::super::super::TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    agent: None,
                     kind: PaneKind::Agent,
                     cwd: scratch.0.clone(),
                     path: None,
@@ -2287,6 +2303,7 @@ mod tests {
             pinned: false,
             state: super::super::super::TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    agent: None,
                     kind: PaneKind::Agent,
                     cwd: root,
                     path: None,

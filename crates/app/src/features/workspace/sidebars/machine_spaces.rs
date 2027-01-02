@@ -543,14 +543,22 @@ impl Workspace {
     }
 
     /// Follow Remote access: machines removed from the list, to forget their
-    /// workspaces, the agents the servers list as failed, and what an open
-    /// switcher counts: sessions no pane here holds change only in their
-    /// server's list. Drawing writes to Remote access too, so the switcher
-    /// follows the lists themselves ([`session_lists`]), not each write.
+    /// workspaces, one found to be this computer, the agents the servers
+    /// list as failed, and what an open switcher counts: sessions no pane
+    /// here holds change only in their server's list. Drawing writes to
+    /// Remote access too, so the switcher follows the lists themselves
+    /// ([`session_lists`]), not each write.
     pub(in super::super) fn follow_machines(cx: &mut Context<Self>) -> Subscription {
         let mut seen = session_lists(cx);
         cx.observe_global::<remote::Remote>(move |this, cx| {
             this.forget_removed_machine_spaces(cx);
+            // Found to be this computer, it isn't there to be selected.
+            if (this.selected_machine.as_deref())
+                .is_some_and(|machine| remote::is_this_computer(machine, cx))
+            {
+                this.selected_machine = None;
+                cx.notify();
+            }
             this.sync_marks(cx);
             let now = session_lists(cx);
             if std::mem::replace(&mut seen, now) != now {
@@ -2269,6 +2277,28 @@ mod tests {
         draw(cx);
         cx.simulate_keystrokes(keys);
         draw(cx);
+    }
+
+    /// Issue #1235: a right click on a machine opens it in Remote access
+    /// alone, without the sidebar's empty-area menu over it.
+    #[gpui_kit::test]
+    fn a_right_click_on_a_machine_opens_no_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = served(cx, "machine-right", vec![]);
+        draw(&mut cx);
+        let row = cx.debug_bounds("sidebar-machine-0").unwrap().center();
+        cx.simulate_mouse_down(
+            row,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::none(),
+        );
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(matches!(
+                ws.overlay,
+                Some((super::super::super::Overlay::Settings(_), _))
+            ));
+            assert!(!ws.popups_open(), "a menu opened over Remote access");
+        });
     }
 
     /// A machine workspace's right-click menu is a local workspace's, with

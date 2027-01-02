@@ -185,6 +185,11 @@ impl Workspace {
         let folded = folded(cx);
         let searching = self.searching(cx);
         let detached = self.detached_sessions(cx);
+        // Only what a search leaves depends on them.
+        let shells = match searching {
+            true => self.detached_shells(cx),
+            false => Vec::new(),
+        };
         let products = self.fresh_workspace_products(cx);
         let rows: Vec<(usize, GroupStatus)> = self
             .drawn_group_sections_in(&products, &detached, cx)
@@ -197,7 +202,9 @@ impl Workspace {
                     .copied()
                     .map(move |index| (index, section.status))
             })
-            .filter(|&(index, _)| !searching || self.search_draws_space(index, &detached, cx))
+            .filter(|&(index, _)| {
+                !searching || self.search_draws_space(index, &detached, &shells, cx)
+            })
             .collect();
         let walked = rows.iter().map(|&(index, _)| index).collect();
         Some((walked, rows))
@@ -509,6 +516,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    agent: None,
                     kind: PaneKind::Agent,
                     cwd: root,
                     path: None,

@@ -153,7 +153,7 @@ impl PaletteView {
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::SwitchWorkspace(w.index),
                     pending: false,
-                    workspace: Some(w.index),
+                    workspace: Some(w.id),
                     current: w.current,
                 }
             })
@@ -243,11 +243,7 @@ impl PaletteView {
         };
         let found = |text: &str| fuzzy_score(&self.needle.lower, text).is_some();
         let mut rows = Vec::new();
-        for machine in state
-            .machines()
-            .iter()
-            .filter(|machine| gentle_core::remote_machines::in_machines(&machine.saved))
-        {
+        for machine in state.other_machines() {
             let name = &machine.saved.name;
             let named = found(name);
             let sessions: Vec<_> = machine
@@ -536,6 +532,65 @@ mod tests {
         );
     }
 
+    /// Issue #1235: a refreshed list without the workspace being renamed ends
+    /// the rename and gives the keyboard to the search field; one that still
+    /// has it leaves the field typing.
+    #[gpui::test]
+    fn a_rename_ends_with_its_workspace(cx: &mut TestAppContext) {
+        let row = |index: usize, id: u64| WorkspaceRow {
+            id,
+            index,
+            name: format!("w{id}"),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let rows = vec![row(0, 10), row(1, 11), row(2, 12)];
+        let (view, cx) = open(cx, Category::Workspaces, rows, Vec::new());
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The field open on 12, then a refresh with `rows`.
+        let refresh_renaming = |rows: Vec<WorkspaceRow>, cx: &mut VisualTestContext| {
+            view.update_in(cx, |this, window, cx| this.start_rename(12, window, cx));
+            draw(cx);
+            view.update(cx, |this, cx| this.set_workspaces(rows, cx));
+            draw(cx);
+        };
+
+        refresh_renaming(vec![row(0, 10), row(1, 12)], cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(query(&view, cx), "", "the field kept the keyboard");
+        assert_eq!(
+            ran.borrow_mut().drain(..).collect::<Vec<_>>(),
+            [PaletteAction::RenameWorkspace {
+                id: 12,
+                name: "New".into()
+            }]
+        );
+
+        refresh_renaming(vec![row(0, 10), row(1, 11)], cx);
+        cx.simulate_input("w1");
+        assert_eq!(query(&view, cx), "w1", "the search field has the keyboard");
+        // From Create workspace “w1” to w10.
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*ran.borrow(), [PaletteAction::SwitchWorkspace(0)]);
+    }
+
     /// Recent folders follow the workspaces in their own group, most recent
     /// first, and open (or create) the workspace there; a query filters them
     /// by folder name. The open workspaces keep their rows as they were.
@@ -647,7 +702,7 @@ mod tests {
             cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
                 seen.borrow_mut().push(match event {
                     PaletteEvent::Run(action) => Some(action.clone()),
-                    PaletteEvent::Close => None,
+                    PaletteEvent::RenameClosed | PaletteEvent::Close => None,
                 });
             })
             .detach();
@@ -769,7 +824,7 @@ mod tests {
             .detach();
         });
         // The pencil on gamma (saved index 2) starts the inline edit.
-        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        view.update_in(cx, |view, window, cx| view.start_rename(3, window, cx));
         // Alpha is deleted behind the switcher: the survivors compact
         // to beta 0, gamma 1, delta 2 — delta now holds the stale index.
         view.update(cx, |view, cx| {
@@ -779,7 +834,7 @@ mod tests {
             );
         });
         view.update_in(cx, |view, window, cx| {
-            let (_, state) = view.renaming.as_ref().unwrap().clone();
+            let state = view.renaming.as_ref().unwrap().input.clone();
             state.update(cx, |state, cx| state.set_value("gamma 2", window, cx));
             view.press_enter(window, cx);
         });
@@ -787,10 +842,10 @@ mod tests {
         assert_eq!(
             emitted.borrow().as_slice(),
             &[PaletteAction::RenameWorkspace {
-                index: 1,
+                id: 3,
                 name: "gamma 2".into(),
             }],
-            "the edit names gamma, at its live index — not delta, which took the stale one"
+            "the edit names gamma, by its id — not delta, which took its stale index"
         );
     }
 
@@ -824,7 +879,7 @@ mod tests {
             })
             .detach();
         });
-        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        view.update_in(cx, |view, window, cx| view.start_rename(3, window, cx));
         // Gamma is deleted behind the switcher: no row has its id.
         view.update(cx, |view, cx| {
             view.set_workspaces(vec![row(1, 0, "alpha"), row(2, 1, "beta")], cx);
@@ -893,7 +948,7 @@ mod tests {
         // The search leaves beta alone among the rows; its pencil starts
         // the inline edit.
         search(&view, "beta", cx);
-        view.update_in(cx, |view, window, cx| view.start_rename(1, window, cx));
+        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
         // The CLI renames beta to delta behind the switcher: the row
         // disappears from the filtered rows.
         view.update(cx, |view, cx| {
@@ -1064,7 +1119,10 @@ mod tests {
             let workspaces: Vec<(usize, String)> = this
                 .rows
                 .iter()
-                .filter_map(|row| row.workspace.map(|index| (index, row.meta.clone())))
+                .filter_map(|row| match row.action {
+                    PaletteAction::SwitchWorkspace(index) => Some((index, row.meta.clone())),
+                    _ => None,
+                })
                 .collect();
             assert_eq!(
                 workspaces,
@@ -1077,7 +1135,7 @@ mod tests {
             );
             // The highlight stayed on gamma; Enter opens the workspace the
             // arrows picked, wherever the fresh order would put it.
-            assert_eq!(this.rows[this.selected].workspace, Some(2));
+            assert_eq!(this.rows[this.selected].workspace, Some(3));
             assert_eq!(
                 this.rows[this.selected].action,
                 PaletteAction::SwitchWorkspace(2)
@@ -1088,7 +1146,14 @@ mod tests {
                 vec![row(1, "beta", 1), row(0, "alpha", 1), row(3, "delta", 1)],
                 cx,
             );
-            let switched: Vec<usize> = this.rows.iter().filter_map(|row| row.workspace).collect();
+            let switched: Vec<usize> = this
+                .rows
+                .iter()
+                .filter_map(|row| match row.action {
+                    PaletteAction::SwitchWorkspace(index) => Some(index),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(switched, [0, 1, 3]);
         });
     }
@@ -1126,14 +1191,17 @@ mod tests {
             let switched: Vec<(usize, &str)> = this
                 .rows
                 .iter()
-                .filter_map(|row| row.workspace.map(|index| (index, row.title.as_str())))
+                .filter_map(|row| match row.action {
+                    PaletteAction::SwitchWorkspace(index) => Some((index, row.title.as_str())),
+                    _ => None,
+                })
                 .collect();
             assert_eq!(
                 switched,
                 [(1, "gamma"), (0, "beta")],
                 "the survivors keep their places, their indices refreshing"
             );
-            assert_eq!(this.rows[this.selected].workspace, Some(1));
+            assert_eq!(this.rows[this.selected].workspace, Some(3));
             assert_eq!(
                 this.rows[this.selected].action,
                 PaletteAction::SwitchWorkspace(1),
@@ -1167,8 +1235,8 @@ mod tests {
         view.update_in(cx, |this, window, cx| {
             // Rename beta to "alpha": another workspace already has the
             // name, so the workspace commits "alpha 2".
-            this.start_rename(1, window, cx);
-            let (_, state) = this.renaming.as_ref().unwrap().clone();
+            this.start_rename(2, window, cx);
+            let state = this.renaming.as_ref().unwrap().input.clone();
             state.update(cx, |state, cx| state.set_value("alpha", window, cx));
             this.press_enter(window, cx);
             // What the workspace does with the committed name, before the
@@ -1181,7 +1249,10 @@ mod tests {
             let rows: Vec<(usize, String)> = this
                 .rows
                 .iter()
-                .filter_map(|row| row.workspace.map(|index| (index, row.title.clone())))
+                .filter_map(|row| match row.action {
+                    PaletteAction::SwitchWorkspace(index) => Some((index, row.title.clone())),
+                    _ => None,
+                })
                 .collect();
             assert_eq!(
                 rows,
@@ -1200,7 +1271,10 @@ mod tests {
             let rows: Vec<(usize, String)> = this
                 .rows
                 .iter()
-                .filter_map(|row| row.workspace.map(|index| (index, row.title.clone())))
+                .filter_map(|row| match row.action {
+                    PaletteAction::SwitchWorkspace(index) => Some((index, row.title.clone())),
+                    _ => None,
+                })
                 .collect();
             assert_eq!(
                 rows,

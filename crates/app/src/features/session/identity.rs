@@ -16,6 +16,8 @@ pub(super) struct Identity {
     last_id: u64,
     /// The backend's id of `shown`; `None` until it names it.
     session_id: Option<String>,
+    /// What its agent calls it, when that is another program's own.
+    native: Option<String>,
     /// The last run that finished: its number, counting from 1, and the
     /// conversation shown then.
     finished: (u64, u64),
@@ -45,6 +47,11 @@ impl Identity {
         asked
     }
 
+    /// Whether the switch `asked` still waits for its answer.
+    pub fn awaits(&self, asked: u64) -> bool {
+        self.pending.iter().any(|(id, _)| *id == asked)
+    }
+
     /// The answer to the switch `asked`: whether it happened. One that is no
     /// longer pending ([`Self::identified`] came first) changes nothing.
     pub fn answered(&mut self, asked: u64, happened: bool) {
@@ -55,6 +62,7 @@ impl Identity {
         if happened {
             self.shown = self.counts_as(&switch);
             self.session_id = None;
+            self.native = None;
         }
     }
 
@@ -82,6 +90,18 @@ impl Identity {
     /// The Pi id of the session the backend shows, as it last named it.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// The session shown goes by `native` among its agent's own.
+    pub fn native_is(&mut self, native: Option<&str>) {
+        self.native = native.map(str::to_owned);
+    }
+
+    /// Whether another session that writes to `id` writes to this one.
+    pub fn answers_to(&self, id: &str) -> bool {
+        [&self.session_id, &self.native]
+            .iter()
+            .any(|own| own.as_deref() == Some(id))
     }
 
     /// The backend is gone: it answers nothing asked before.
