@@ -543,6 +543,8 @@ pub struct Seen {
     pub task: Option<String>,
     pub reference: Option<String>,
     pub named: bool,
+    /// Whether its last turn failed, while the session it leaves is `idle`.
+    pub failed: bool,
 }
 
 pub fn states(machines: &Value) -> States {
@@ -561,6 +563,9 @@ pub fn states(machines: &Value) -> States {
         for session in machine["sessions"].as_array().into_iter().flatten() {
             let cwd = session["cwd"].as_str().unwrap_or_default().to_string();
             let state = session["state"].as_str().unwrap_or_default();
+            // Why its last turn failed, while it is idle: a failed turn
+            // leaves the session idle, as ever.
+            let failed = session["failed"].is_string();
             let title = session["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
@@ -584,6 +589,7 @@ pub fn states(machines: &Value) -> States {
                     reference: text(&session["reference"]),
                     named: session["named"] == true,
                     cwd,
+                    failed,
                 },
             );
         }
@@ -593,7 +599,8 @@ pub fn states(machines: &Value) -> States {
 
 /// What changed between `before` and `after` that is worth a notification:
 /// a session now waiting for its owner, stopped with an error, or done
-/// working. A session first seen says nothing.
+/// working. A turn that ended in a failure is one of the last, though the
+/// session it leaves is `idle`. A session first seen says nothing.
 pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change)> {
     let mut out = Vec::new();
     for (key, now) in after {
@@ -603,6 +610,7 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
         let change = match (was.state.as_str(), now.state.as_str()) {
             (was, "waiting") if was != "waiting" => Change::NeedsYou,
             (was, "error") if was != "error" => Change::Failed,
+            ("working", "idle") if now.failed => Change::Failed,
             ("working", "idle") => Change::Finished,
             _ => continue,
         };
@@ -905,16 +913,21 @@ pub fn start(
 mod tests {
     use super::*;
 
-    fn machines(state: &str) -> Value {
-        json!([{"id": "mac", "name": "mac", "status": "connected", "sessions": [
-            {"id": "s1", "title": "", "cwd": "/Users/me/work/gentle-pi", "state": state},
-        ]}])
+    /// A machine's list with one session of it, `state`, and why its last
+    /// turn failed when one did.
+    fn machines(state: &str, failed: Option<&str>) -> Value {
+        let mut session =
+            json!({"id": "s1", "title": "", "cwd": "/Users/me/work/gentle-pi", "state": state});
+        if let Some(why) = failed {
+            session["failed"] = json!(why);
+        }
+        json!([{"id": "mac", "name": "mac", "status": "connected", "sessions": [session]}])
     }
 
     #[test]
     fn a_session_that_needs_you_fails_or_finishes_is_worth_a_notification() {
         let key = ("mac".to_string(), "s1".to_string());
-        let at = |state| states(&machines(state));
+        let at = |state| states(&machines(state, None));
         assert_eq!(
             changes(&at("working"), &at("waiting")),
             vec![(key.clone(), Change::NeedsYou)]
@@ -950,7 +963,7 @@ mod tests {
             (&json!(true), &json!("q1"))
         );
         // An unreachable machine says nothing of its sessions.
-        let mut gone = machines("waiting");
+        let mut gone = machines("waiting", None);
         gone[0]["status"] = json!("unreachable");
         assert_eq!(changes(&at("working"), &states(&gone)), vec![]);
     }
@@ -1201,6 +1214,47 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_failed_reaches_the_device_that_chose_failures_not_the_one_that_chose_finished() {
+        let dir = choices_dir("events-failed");
+        let failed_only = "https://push.invalid/send/failed";
+        let finished_only = "https://push.invalid/send/finished";
+        let store = Store::load(&dir);
+        for endpoint in [failed_only, finished_only] {
+            store.add(phone_at(endpoint)).unwrap();
+        }
+        let choose = |endpoint: &str, needs_you: bool, is_failed: bool, is_finished: bool| {
+            store
+                .set_events(
+                    endpoint,
+                    Events {
+                        needs_you,
+                        failed: is_failed,
+                        finished: is_finished,
+                    },
+                )
+                .unwrap();
+        };
+        choose(failed_only, false, true, false);
+        choose(finished_only, false, false, true);
+        let key = ("mac".to_string(), "s1".to_string());
+        // A turn that ended well finishes; one whose last turn failed did
+        // not, and only the device that chose failures hears of it.
+        for (failed, change, hears) in [
+            (None, Change::Finished, finished_only),
+            (Some("529 overloaded"), Change::Failed, failed_only),
+        ] {
+            let after = states(&machines("idle", failed));
+            assert_eq!(
+                changes(&states(&machines("working", None)), &after),
+                vec![(key.clone(), change.clone())],
+                "{failed:?}"
+            );
+            assert_eq!(heard(&store, &change), [hears], "{change:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn each_device_hears_only_of_the_events_it_chose_and_needs_you_keeps_its_actions() {
         let dir = choices_dir("events-filter");
         let all = "https://push.invalid/send/all";
@@ -1292,6 +1346,7 @@ mod tests {
             task: task.map(str::to_string),
             reference: reference.map(str::to_string),
             named,
+            failed: false,
         }
     }
 
@@ -1372,6 +1427,7 @@ mod tests {
             task: Some(long),
             reference: None,
             named: false,
+            failed: false,
         };
         let out = detailed(base(), &seen, &[], &Change::Failed);
         let title = out["title"].as_str().unwrap();
