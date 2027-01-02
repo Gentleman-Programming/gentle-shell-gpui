@@ -5519,6 +5519,18 @@ test('without an idle callback the older messages come in later timers', async (
   assert.equal(ofClass(tx, 'prompt').length, 100);
 });
 
+test('a reader at the top still gets the rest of the snapshot when idle callbacks never run', async (t) => {
+  const idle = fakeIdle(t); // stored, never called: an idle callback starved by the browser
+  const { tx, asked, scrollTo, rest } = await compacted(t, { rows: 100, pages: [pageOf([{ role: 'user', content: 'old' }], null)] });
+  assert.equal(ofClass(tx, 'prompt').length, 40, 'first paint holds its last 40 rows');
+  assert.ok(idle.size() > 0);
+  await scrollTo(0);
+  assert.equal(ofClass(tx, 'prompt').length, 100, 'the rest of the snapshot does not wait for an idle callback');
+  await scrollTo(0);
+  await rest();
+  assert.deepEqual(asked, ['e90'], 'and earlier history can still be read');
+});
+
 test('leaving cancels the older messages still to come', async (t) => {
   const idle = fakeIdle(t);
   const { root, view, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
@@ -5713,6 +5725,26 @@ test('a reconnection keeps the thought opened and focused, unless the session ho
   await says('other', '/b.jsonl');
   assert.deepEqual(thoughtsOf(root), [['other', 'false']]);
   assert.notEqual(document.activeElement, thoughtRows(root)[0]);
+});
+
+test('a focused thought in an older message keeps the focus when a same-file snapshot fills it in later', async (t) => {
+  const idle = fakeIdle(t);
+  const { root, stream } = conversationOf(t, { id: 's8', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const state = { sessionFile: '/a.jsonl' };
+  stream.fire('snapshot', { messages: [thinking('old')], state, questions: [] });
+  await settle();
+  const [opened] = thoughtRows(root);
+  opened.focus();
+  await opened.click();
+  assert.equal(document.activeElement, opened);
+  stream.fire('snapshot', { messages: [thinking('old'), ...talk(99, 'm')], state, questions: [] });
+  await settle();
+  assert.equal(thoughtRows(root).length, 0, 'the thought is older than the first paint');
+  let ticks = 0;
+  while (ticks < 10 && await idle.tick()) ticks++;
+  assert.equal(thoughtRows(root).length, 1);
+  assert.equal(thoughtRows(root)[0].getAttribute('aria-expanded'), 'true', 'still open');
+  assert.equal(document.activeElement, thoughtRows(root)[0], 'and still focused');
 });
 
 test('a thought written whole folds at once, and keeps the focus while its message goes on', async (t) => {

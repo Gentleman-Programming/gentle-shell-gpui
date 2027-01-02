@@ -3949,7 +3949,10 @@ function focusedThought(region) {
 }
 
 function focusThought(region, key) {
-  if (key) [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key)?.focus({ preventScroll: true });
+  if (!key) return false;
+  const thought = [...region.querySelectorAll('.thought')].find((el) => el.getAttribute('data-key') === key);
+  thought?.focus({ preventScroll: true });
+  return Boolean(thought);
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
@@ -4974,7 +4977,12 @@ export function conversation(machineId, sessionId) {
   // Within a screen of the first item, read the page before it. Nothing is
   // read before that, nor again by itself once it failed.
   function nearTop() {
-    if (!fill && c.before && !c.page && c.loaded && tx.scrollTop <= tx.clientHeight) loadEarlier();
+    if (!c.before || c.page || !c.loaded || !(tx.scrollTop <= tx.clientHeight)) return;
+    if (fill) {
+      fill.finish();
+      if (!c.before || c.page || !c.loaded || !(tx.scrollTop <= tx.clientHeight)) return;
+    }
+    loadEarlier();
   }
 
   async function loadEarlier() {
@@ -5036,19 +5044,43 @@ export function conversation(machineId, sessionId) {
     fill?.cancel();
     fill = null;
   }
+  const FILL_TIMEOUT = 200;
+  // One batch when the browser is idle, but never later than its timeout: a
+  // starved idle callback still gets the timer, and whatever runs first
+  // cancels the other.
   function idleAfter(fn) {
+    let done = false;
+    let idle = null;
+    let timer = null;
+    const run = () => {
+      if (done) return;
+      done = true;
+      if (idle != null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idle);
+      clearTimeout(timer);
+      timer = null;
+      fn();
+    };
+    const cancel = () => {
+      done = true;
+      if (idle != null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idle);
+      if (timer != null) clearTimeout(timer);
+      timer = null;
+    };
     if (typeof requestIdleCallback === 'function') {
-      const id = requestIdleCallback(fn);
-      return () => { if (typeof cancelIdleCallback === 'function') cancelIdleCallback(id); };
+      idle = requestIdleCallback(run, { timeout: FILL_TIMEOUT });
+      timer = setTimeout(run, FILL_TIMEOUT);
+    } else {
+      timer = setTimeout(run, 0);
     }
-    const id = setTimeout(fn, 0);
-    return () => clearTimeout(id);
+    return cancel;
   }
-  function startFill(items, end) {
+  function startFill(items, end, focus = null) {
     stopFill();
-    const state = { items, end, at: tx.scrollTop, height: tx.scrollHeight, waiting: new Set(items), cancel: null };
+    const state = { items, end, at: tx.scrollTop, height: tx.scrollHeight, waiting: new Set(items), cancel: null, draining: false };
     fill = state;
+    let wanted = focus;
     const next = () => {
+      state.cancel = null;
       if (fill !== state || left || c.gone || c.reset) return;
       const below = tx.scrollHeight - state.height;
       if (state.end != null) {
@@ -5060,6 +5092,7 @@ export function conversation(machineId, sessionId) {
         const first = tx.children[0] === earlier ? tx.children[1] : tx.children[0];
         for (const item of batch) tx.insertBefore((item.el = renderItem(item, expanded, rctx)), first ?? null);
         groupTools();
+        if (wanted && focusThought(tx, wanted)) wanted = null;
       };
       if (state.end == null) keepPlace(change);
       else {
@@ -5079,7 +5112,19 @@ export function conversation(machineId, sessionId) {
         nearTop();
         return;
       }
-      state.cancel = idleAfter(next);
+      if (!state.draining) state.cancel = idleAfter(next);
+    };
+    state.finish = () => {
+      if (fill !== state) return;
+      state.draining = true;
+      state.cancel?.();
+      state.cancel = null;
+      while (fill === state) {
+        const before = state.items.length;
+        next();
+        if (fill === state && state.items.length === before) break;
+      }
+      state.draining = false;
     };
     state.cancel = idleAfter(next);
   }
@@ -5140,7 +5185,7 @@ export function conversation(machineId, sessionId) {
       tx.replaceChildren();
       const cut = Math.max(0, c.items.length - FIRST_PAINT);
       for (const item of c.items.slice(cut)) tx.append((item.el = renderItem(item, expanded, rctx)));
-      focusThought(tx, focused);
+      const keptFocus = focusThought(tx, focused);
       drawFirst();
       c.reset = false;
       drawEarlier();
@@ -5148,7 +5193,7 @@ export function conversation(machineId, sessionId) {
         tx.scrollTop = tx.scrollHeight - end;
         seen = tx.scrollHeight;
       }
-      if (cut) startFill(c.items.slice(0, cut), c.stick ? null : end);
+      if (cut) startFill(c.items.slice(0, cut), c.stick ? null : end, keptFocus ? null : focused);
     } else {
       if (c.older.length || earlier.dataset.mark !== earlierMark()) {
         keepPlace(() => {
