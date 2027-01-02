@@ -66,7 +66,6 @@
 
 use std::collections::HashSet;
 
-use gentle_core::remote_machines;
 use gentle_core::workspaces::{
     FrozenOrder, TabOrder, WorkspaceOrder, WorkspaceStamps, remote_session_display_order,
     remote_session_since, workspace_display_order,
@@ -829,7 +828,7 @@ impl Workspace {
                 state
                     .machines()
                     .iter()
-                    .filter(|machine| remote_machines::in_machines(&machine.saved))
+                    .filter(|machine| !machine.is_this_computer())
                     .map(|machine| {
                         let (keys, fresh, _places) = machine_order(machine, order);
                         (machine.saved.fingerprint.clone(), keys, fresh)

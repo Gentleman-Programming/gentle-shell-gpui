@@ -10672,7 +10672,7 @@ mod tests {
             "sidebar-remote-session-0-w1-1",
         );
         let start = |cx: &mut gpui_kit::VisualTestContext| {
-            let answer = cx.update(|_, cx| remote::start_there(&fingerprint, "/c", cx));
+            let answer = cx.update(|_, cx| remote::start_there(&fingerprint, "/c", None, cx));
             (answer.unwrap(), next_open(cx, &server, "/c"))
         };
 
