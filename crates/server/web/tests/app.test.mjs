@@ -2648,8 +2648,23 @@ class Dom extends FakeElement {
     };
   }
   append(...nodes) { super.append(...nodes); for (const n of nodes) if (n instanceof Dom) n.parent = this; }
-  replaceChildren(...nodes) { for (const n of this.childNodes) if (n instanceof Dom) n.parent = null; super.replaceChildren(...nodes); for (const n of nodes) if (n instanceof Dom) n.parent = this; }
-  remove() { if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this); this.parent = null; }
+  loseFocus(removed) {
+    const active = globalThis.document?.activeElement;
+    if (active && removed.some((n) => all(n).includes(active))) globalThis.document.activeElement = globalThis.document.body ?? null;
+  }
+  replaceChildren(...nodes) {
+    const removed = [...this.childNodes];
+    for (const n of this.childNodes) if (n instanceof Dom) n.parent = null;
+    super.replaceChildren(...nodes);
+    for (const n of nodes) if (n instanceof Dom) n.parent = this;
+    this.loseFocus(removed);
+  }
+  remove() {
+    const removed = [this];
+    if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this);
+    this.parent = null;
+    this.loseFocus(removed);
+  }
   before(...nodes) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes.splice(at, 0, ...nodes); for (const n of nodes) n.parent = this.parent; }
   insertBefore(node, reference) {
     if (node !== reference) {
@@ -2659,7 +2674,14 @@ class Dom extends FakeElement {
     }
     return node;
   }
-  replaceWith(node) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes[at] = node; node.parent = this.parent; this.parent = null; }
+  replaceWith(node) {
+    const removed = [this];
+    const at = this.parent.childNodes.indexOf(this);
+    this.parent.childNodes[at] = node;
+    node.parent = this.parent;
+    this.parent = null;
+    this.loseFocus(removed);
+  }
   getBoundingClientRect() { return this.bounds ?? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   closest() { return null; }
   contains(node) { return all(this).includes(node); }
@@ -2700,6 +2722,7 @@ function page(t, machines = [], route) {
     removeEventListener(name, fn) { documentEvents.listeners[name] = documentEvents.listeners[name]?.filter((f) => f !== fn); },
     fire: documentEvents.fire.bind(documentEvents),
     activeElement: null,
+    body: appEl,
     visibilityState: 'visible',
   };
   globalThis.location = { hash: '' };
@@ -7212,6 +7235,19 @@ test('desktop options: reopening during the exit refreshes the rows and model ma
   assert.deepEqual(marks, [['GPT-5.2', 'true'], ['Opus 5.5', 'false'], ['Sonnet 5.5', 'false'], ['Gemini 3 Flash', 'false'], ['Gemini 3 Pro', 'false']]);
 });
 
+test('the test DOM drops focus to the body when the focused element is removed', (t) => {
+  const { appEl } = page(t);
+  const parent = new Dom('div');
+  const child = new Dom('button');
+  parent.append(child);
+  appEl.append(parent);
+  child.focus();
+  assert.equal(document.activeElement, child);
+  parent.replaceChildren();
+  assert.equal(child.isConnected, false);
+  assert.equal(document.activeElement, document.body, 'focus goes back to the body');
+});
+
 test('desktop options: the effort levels arriving keep the focus on their level', async (t) => {
   globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
   t.after(() => { delete globalThis.matchMedia; });
@@ -7296,6 +7332,43 @@ test('desktop options: a model list that can’t be read is tried again when the
   await settled();
   assert.equal(reads, 2, 'opening the pane again reads them again');
   assert.deepEqual(all(list).filter((n) => hasClass(n, 'opts-model')).map((n) => textOf(ofClass(n, 'ol')[0])), ['GPT-9']);
+});
+
+test('desktop options: a model discovery refresh keeps the rows, scroll and focus on the same model', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const next = held(() => answer({ success: true, data: { models: [...nativeModels, { provider: 'openai', id: 'gpt-10', name: 'GPT-10' }] } }));
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_available_models: () => {
+    reads += 1;
+    return reads === 1 ? answer({ success: true, data: { models: nativeModels } }) : next.answer();
+  } } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const list = all(pop).find((n) => n.getAttribute?.('id') === 'opts-models');
+  const names = () => all(list).filter((n) => hasClass(n, 'opts-model')).map((n) => textOf(ofClass(n, 'ol')[0]));
+  const rowFor = (name) => all(list).find((n) => hasClass(n, 'opts-model') && textOf(ofClass(n, 'ol')[0]) === name);
+  const before = rowFor('Opus of mine');
+  assert.ok(before);
+  before.focus();
+  list.scrollTop = 37;
+  env.stream.fire('record', { type: 'available_models_changed' });
+  await settle();
+  assert.deepEqual(names(), ['GPT-9', 'Opus', 'Opus', 'Opus of mine', 'Gemini', 'Gemini of mine'], 'the rows stay while the answer is out');
+  assert.equal(rowFor('Opus of mine'), before, 'the same row is still there');
+  assert.equal(document.activeElement, before, 'focus stays on it while loading');
+  assert.equal(list.scrollTop, 37, 'and the scroll stays too');
+  next.finish();
+  await settled();
+  assert.equal(names().length, 7);
+  assert.equal(names().at(-1), 'GPT-10');
+  const after = rowFor('Opus of mine');
+  assert.ok(after && after !== before, 'the new rows are installed');
+  assert.equal(document.activeElement, after, 'focus returns to the same provider and model');
+  assert.equal(list.scrollTop, 37, 'and the scroll is kept');
 });
 
 test('the in-place Model row exposes its submenu with aria-expanded and aria-controls, not aria-haspopup', async (t) => {
@@ -7446,6 +7519,38 @@ test('options left open say the session’s values as they arrive', async (t) =>
       assert.equal(textOf(ofClass(optionRowOf(open, 'mode'), 'ov')[0]), 'Super YOLO', 'the mode row is there');
       assert.equal(optionRowOf(open, 'agents'), document.activeElement, 'the focused row keeps the focus');
       assert.equal(ofClass(open, 'opts-seg').length, desktop ? 1 : 0, 'the rows are not stacked twice');
+    });
+  }
+});
+
+test('options left open keep their rows while the transcript streams and redraw when a value changes', async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? 'desktop popover' : 'touch sheet', async (t) => {
+      globalThis.matchMedia = (query) => ({ matches: desktop && query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+      t.after(() => { delete globalThis.matchMedia; });
+      const env = optionsEnv(t, { percent: 17 });
+      await settled();
+      await tuneOf(env.root).click();
+      await settle();
+      await settle();
+      const open = desktop ? ofClass(env.appEl, 'opts-pop')[0] : optionsSheetOf(env);
+      assert.ok(open);
+      const rows = () => all(open).filter((n) => n.getAttribute?.('data-opt') && hasClass(n, desktop ? 'opts-row2' : 'opts-row'));
+      const before = rows();
+      assert.ok(before.length > 0);
+      for (let i = 0; i < 2; i += 1) {
+        env.stream.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: `stream ${i}` } });
+        await settled();
+        assert.equal(rows().length, before.length, `no row is dropped on redraw ${i}`);
+        rows().forEach((row, at) => assert.equal(row, before[at], `row ${at} keeps its node on redraw ${i}`));
+      }
+      env.o.percent = 42;
+      env.stream.fire('record', { type: 'response', success: true });
+      await settled();
+      const context = optionRowOf(open, 'context');
+      assert.notEqual(context, before.find((row) => row.getAttribute('data-opt') === 'context'), 'a changed value rebuilds the rows');
+      assert.match(textOf(context), /42%/);
+      assert.equal(rows().length, before.length);
     });
   }
 });

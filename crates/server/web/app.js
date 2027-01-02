@@ -6807,6 +6807,29 @@ export function conversation(machineId, sessionId) {
       h('div', { class: 'opts-group' }, rows));
   }
 
+  // What the touch options sheet displays: its rows are rebuilt only when this
+  // changes, so a transcript redraw never takes a pressed row away.
+  function optionsSheetSignature() {
+    const model = modelNow();
+    const thinking = thinkingNow();
+    const pctText = percentText(bar.percent);
+    const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+    const unsaved = unsavedProfiles(machineId).length > 0;
+    const profile = bar.profile || ui('profiles_chip');
+    return JSON.stringify([
+      !unknown.has('get_available_models') && !unknown.has('set_model'), ui('profiles_model'), model ? modelName(model) : '…',
+      !unknown.has('set_thinking_level'), ui('profiles_effort'), thinking || '…',
+      Boolean(bar.mode) && offers('set_permission_mode'), ui('details_permissions'), bar.mode ? modeText(bar.mode) : '', bar.mode === 'super-yolo',
+      !unknown.has('get_session_stats'), ui('details_context'), pctText, pct,
+      !finePointer(), ui('options_keybar'), keybarShown(),
+      offers('get_config'), ui('profiles_title'), profile, unsaved,
+      offers('list_subagents'), ui('options_subagents'), agentValue(), bar.agents ? String(agentsOf().length) : ui('options_loading'),
+      offers('list_jobs'), ui('options_processes'), jobsValue(), bar.jobs ? String(bar.jobs.length) : ui('options_loading'),
+      offers('get_changes'), ui('options_changes'), changesValue(), bar.changes ? String(changesOf().files.length) : ui('options_loading'),
+      ui('options_agent'), ui('options_session'),
+    ]);
+  }
+
   function optionsRowsTouch(sheet) {
     const model = modelNow();
     const thinking = thinkingNow();
@@ -6884,8 +6907,12 @@ export function conversation(machineId, sessionId) {
     tuneButton.setAttribute('aria-expanded', 'true');
     tuneButton.setAttribute('aria-controls', 'opts-sheet');
     // The rows are built from the state as it is now, keeping the row that had
-    // the focus and where the sheet was scrolled to.
+    // the focus and where the sheet was scrolled to. Unchanged rows stay put.
+    let drawnSignature = null;
     const draw = () => {
+      const signature = optionsSheetSignature();
+      if (signature === drawnSignature) return;
+      drawnSignature = signature;
       const focused = document.activeElement;
       const at = focused?.getAttribute?.('data-opt') || null;
       const keep = at && content.contains?.(focused) ? at : null;
@@ -7189,7 +7216,26 @@ export function conversation(machineId, sessionId) {
       if (agentRows.length) pane1.append(cap(ui('options_agent')), ...agentRows);
       if (sessionRows.length) pane1.append(sep(), cap(ui('options_session')), ...sessionRows);
     };
+    const paneRowsSignature = () => {
+      const model = modelNow();
+      const pctText = percentText(bar.percent);
+      const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+      const unsaved = unsavedProfiles(machineId).length > 0;
+      const profile = bar.profile || ui('profiles_chip');
+      return JSON.stringify([
+        !unknown.has('get_available_models') && !unknown.has('set_model'), ui('profiles_model'), model ? modelName(model) : '…',
+        !unknown.has('set_thinking_level'), ui('profiles_effort'),
+        Boolean(bar.mode) && offers('set_permission_mode'), ui('details_permissions'), bar.mode ? modeText(bar.mode) : '', bar.mode === 'super-yolo',
+        !unknown.has('get_session_stats'), ui('details_context'), pctText, pct,
+        offers('get_config'), ui('profiles_title'), profile, unsaved,
+        offers('list_subagents'), ui('options_subagents'), agentValue(), bar.agents ? String(agentsOf().length) : ui('options_loading'),
+        offers('list_jobs'), ui('options_processes'), jobsValue(), bar.jobs ? String(bar.jobs.length) : ui('options_loading'),
+        offers('get_changes'), ui('options_changes'), changesValue(), bar.changes ? String(changesOf().files.length) : ui('options_loading'),
+        ui('options_agent'), ui('options_session'),
+      ]);
+    };
     drawRows();
+    let drawnRows = paneRowsSignature();
     const modelBack = h('button', { type: 'button', class: 'opts-row2 opts-back', 'aria-label': ui('options_model_back'),
       onclick: (event) => {
         event?.preventDefault?.();
@@ -7202,11 +7248,26 @@ export function conversation(machineId, sessionId) {
     pop.append(view, optErr);
     let modelsAsked = false; // the list was read: opening the pane again doesn't ask again
     let modelsRead = 0; // each read starts a new one: an older answer is dropped
+    const replaceList = (nodes, entries = []) => {
+      const focused = document.activeElement;
+      const inList = Boolean(focused) && pane2List.contains?.(focused) === true;
+      const provider = inList ? focused.getAttribute?.('data-provider') : null;
+      const id = inList ? focused.getAttribute?.('data-model') : null;
+      const scroll = pane2List.scrollTop ?? 0;
+      pane2List.replaceChildren(...nodes);
+      pane2List.scrollTop = scroll;
+      if (!inList) return;
+      const same = entries.find(({ model }) => model.provider === provider && model.id === id)?.el;
+      (same || modelBack)?.focus?.();
+    };
     async function readModels(again = false) {
       if (modelsAsked && !again) return;
       modelsAsked = true;
       const read = ++modelsRead;
-      pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui('options_models_loading')));
+      // A refresh keeps the rows that are there until the answer comes.
+      if (!(again && (pane2List.childNodes?.length || 0) > 0)) {
+        pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui('options_models_loading')));
+      }
       try {
         const data = (await command({ type: 'get_available_models' }))?.data;
         if (read !== modelsRead) return;
@@ -7215,15 +7276,16 @@ export function conversation(machineId, sessionId) {
         // has so far, and a note says more are on their way.
         const loading = data?.loading === true;
         if (!list.length) {
-          pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui(loading ? 'options_models_loading' : 'options_models_empty')));
+          replaceList([h('p', { class: 'opts-loading' }, ui(loading ? 'options_models_loading' : 'options_models_empty'))]);
           return;
         }
         const current = modelNow();
         const isCurrent = (m) => current?.id === m.id && current?.provider === m.provider;
         const ordered = [...list.filter(isCurrent), ...list.filter((m) => !isCurrent(m))];
-        const rows = ordered.map((m) => {
+        const entries = ordered.map((m) => {
           const on = isCurrent(m);
-          return h('button', { type: 'button', class: `opts-row2 opts-model${on ? ' on' : ''}`, 'aria-pressed': String(on),
+          const el = h('button', { type: 'button', class: `opts-row2 opts-model${on ? ' on' : ''}`, 'aria-pressed': String(on),
+            'data-provider': m.provider || '', 'data-model': m.id || '',
             onclick: async (event) => {
               event?.preventDefault?.();
               try {
@@ -7237,13 +7299,15 @@ export function conversation(machineId, sessionId) {
               }
             } }, h('span', { class: 'oi' }, on ? icon('check') : null),
           h('span', { class: 'ol' }, m.name || m.id), h('span', { class: 'ov' }, m.provider || ''));
+          return { model: m, el };
         });
+        const rows = entries.map((entry) => entry.el);
         if (loading) rows.push(h('p', { class: 'opts-loading' }, ui('models_loading')));
-        pane2List.replaceChildren(...rows);
+        replaceList(rows, entries);
       } catch (error) {
         if (read !== modelsRead) return;
         modelsAsked = false; // the pane asks again when it is opened again
-        pane2List.replaceChildren(h('p', { class: 'opts-err' }, ui('options_models_failed', { error: error.message })));
+        replaceList([h('p', { class: 'opts-err' }, ui('options_models_failed', { error: error.message }))]);
       }
     }
     optModelsChanged = () => readModels(true);
@@ -7270,6 +7334,10 @@ export function conversation(machineId, sessionId) {
     // now, keeping the row that had the focus, where the pane was scrolled to
     // and the level the popover is on.
     function refresh() {
+      setPressed(thinkingNow());
+      const signature = paneRowsSignature();
+      if (signature === drawnRows) return;
+      drawnRows = signature;
       const focused = document.activeElement;
       const inPane = Boolean(focused) && pane1.contains?.(focused) === true;
       const at = inPane ? focused.getAttribute('data-opt') : null;
