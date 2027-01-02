@@ -13,11 +13,12 @@ pub const INTERVALS: [u32; 6] = [20, 30, 45, 60, 90, 120];
 pub const DEFAULT_MINUTES: u32 = 60;
 
 /// The `hydration` key of the app's `settings.json`:
-/// `{ "enabled": true, "everyMinutes": 60 }`.
+/// `{ "enabled": true, "everyMinutes": 60, "useThemeDropColor": false }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reminder {
     pub enabled: bool,
     pub every_minutes: u32,
+    pub use_theme_drop_color: bool,
 }
 
 impl Default for Reminder {
@@ -25,6 +26,7 @@ impl Default for Reminder {
         Self {
             enabled: true,
             every_minutes: DEFAULT_MINUTES,
+            use_theme_drop_color: false,
         }
     }
 }
@@ -41,11 +43,18 @@ impl Reminder {
                 .and_then(|m| u32::try_from(m).ok())
                 .filter(|m| INTERVALS.contains(m))
                 .unwrap_or(default.every_minutes),
+            use_theme_drop_color: value["useThemeDropColor"]
+                .as_bool()
+                .unwrap_or(default.use_theme_drop_color),
         }
     }
 
     pub fn to_json(self) -> Value {
-        json!({ "enabled": self.enabled, "everyMinutes": self.every_minutes })
+        json!({
+            "enabled": self.enabled,
+            "everyMinutes": self.every_minutes,
+            "useThemeDropColor": self.use_theme_drop_color,
+        })
     }
 
     pub fn every(self) -> Duration {
@@ -72,10 +81,40 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
 
     #[test]
+    fn drop_color_defaults_to_light_blue_without_changing_legacy_settings() {
+        assert!(!Reminder::default().use_theme_drop_color);
+        for value in [
+            json!({ "enabled": false, "everyMinutes": 90 }),
+            json!({ "enabled": false, "everyMinutes": 90, "useThemeDropColor": "true" }),
+        ] {
+            assert_eq!(
+                Reminder::from_json(&value).to_json(),
+                json!({ "enabled": false, "everyMinutes": 90, "useThemeDropColor": false }),
+            );
+        }
+    }
+
+    #[test]
+    fn drop_color_round_trips_without_changing_reminder_timing() {
+        let fixed = Reminder::from_json(&json!({ "enabled": true, "everyMinutes": 30 }));
+        for use_theme_drop_color in [true, false] {
+            let value = json!({
+                "enabled": true,
+                "everyMinutes": 30,
+                "useThemeDropColor": use_theme_drop_color,
+            });
+            let reminder = Reminder::from_json(&value);
+            assert_eq!(reminder.to_json(), value);
+            assert_eq!(reminder.until_next(10 * MIN), fixed.until_next(10 * MIN));
+        }
+    }
+
+    #[test]
     fn reminders_fall_on_multiples_of_the_interval_since_launch() {
         let r = Reminder {
             enabled: true,
             every_minutes: 30,
+            ..Reminder::default()
         };
         assert_eq!(r.until_next(Duration::ZERO), Some(30 * MIN));
         assert_eq!(r.until_next(10 * MIN), Some(20 * MIN));
@@ -102,6 +141,7 @@ mod tests {
         let r = Reminder {
             enabled: false,
             every_minutes: 90,
+            ..Reminder::default()
         };
         assert_eq!(Reminder::from_json(&r.to_json()), r);
         assert_eq!(Reminder::from_json(&Value::Null), Reminder::default());
@@ -111,7 +151,7 @@ mod tests {
             odd,
             Reminder {
                 enabled: false,
-                every_minutes: DEFAULT_MINUTES
+                ..Reminder::default()
             }
         );
     }

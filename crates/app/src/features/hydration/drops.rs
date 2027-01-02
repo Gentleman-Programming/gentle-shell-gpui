@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use gentle_core::hydration::Reminder;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -69,22 +70,26 @@ fn level(t: f32) -> f32 {
     landed as f32 / DROPS as f32
 }
 
-/// Water and its glint, from the theme's informational blue.
-fn water() -> (Hsla, Hsla) {
-    let info = ui::info();
-    let glint = hsla(info.h, info.s * 0.5, (info.l + 0.3).min(0.95), 1.);
-    (info, glint)
+/// Water and its glint, independent of the theme unless opted in.
+fn water(use_theme_drop_color: bool, info: Hsla) -> (Hsla, Hsla) {
+    let body = if use_theme_drop_color {
+        info
+    } else {
+        rgb(0x70c5f5).into()
+    };
+    let glint = hsla(body.h, body.s * 0.5, (body.l + 0.3).min(0.95), 1.);
+    (body, glint)
 }
 
-/// Every reminder's paint; `run` restarts it, `every` (minutes) is shown
-/// on the card.
-pub(super) fn overlay(run: u64, every: u32, still: bool, cx: &App) -> impl IntoElement {
+/// Every reminder's paint; `run` restarts it.
+pub(super) fn overlay(run: u64, reminder: Reminder, still: bool, cx: &App) -> impl IntoElement {
     // Read once: the animator below has to be `'static`.
+    let palette = water(reminder.use_theme_drop_color, ui::info());
     let title = SharedString::from(language::text(cx, "hydration.card.title"));
     let body = SharedString::from(format!(
         "{} {}.",
         language::text(cx, "hydration.card.body.prefix"),
-        super::label(cx, every),
+        super::label(cx, reminder.every_minutes),
     ));
     div().absolute().inset_0().with_animation(
         ElementId::NamedInteger("water-reminder".into(), run),
@@ -95,7 +100,7 @@ pub(super) fn overlay(run: u64, every: u32, still: bool, cx: &App) -> impl IntoE
                 el.child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, window, _| rain(bounds, t, fade, window),
+                        move |bounds, _, window, _| rain(bounds, t, fade, palette, window),
                     )
                     .absolute()
                     .size_full(),
@@ -107,13 +112,19 @@ pub(super) fn overlay(run: u64, every: u32, still: bool, cx: &App) -> impl IntoE
                 title.clone(),
                 body.clone(),
                 if still { 1. } else { level(t) },
+                palette,
             ))
         },
     )
 }
 
-fn rain(bounds: Bounds<Pixels>, t: f32, fade: f32, window: &mut Window) {
-    let (body, glint) = water();
+fn rain(
+    bounds: Bounds<Pixels>,
+    t: f32,
+    fade: f32,
+    (body, glint): (Hsla, Hsla),
+    window: &mut Window,
+) {
     let (left, top) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
     let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
     for i in 0..DROPS {
@@ -172,11 +183,10 @@ fn rain(bounds: Bounds<Pixels>, t: f32, fade: f32, window: &mut Window) {
 }
 
 /// A pixel glass, `level` (0..1) full.
-fn glass(level: f32) -> impl IntoElement {
+fn glass(level: f32, (body, glint): (Hsla, Hsla)) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let (body, glint) = water();
             let wall = ui::fg().opacity(0.55);
             let (left, top) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
             let cell = |window: &mut Window, col: usize, row: usize, color: Hsla| {
@@ -223,6 +233,7 @@ fn card(
     title: SharedString,
     body: SharedString,
     level: f32,
+    palette: (Hsla, Hsla),
 ) -> impl IntoElement {
     let shown = between(t, CARD_IN) * fade;
     let rise = (1. - ui::spring(((t - CARD_IN.0) / (CARD_IN.1 - CARD_IN.0)).clamp(0., 1.))) * 14.;
@@ -243,7 +254,7 @@ fn card(
                     .border_1()
                     .border_color(ui::border_strong())
                     .shadow_2xl()
-                    .child(glass(level))
+                    .child(glass(level, palette))
                     .child(
                         v_flex()
                             .gap_1()
@@ -262,7 +273,15 @@ fn card(
 
 #[cfg(test)]
 mod tests {
-    use super::{FADE, level};
+    use super::{FADE, Hsla, hsla, level, rgb, water};
+
+    #[test]
+    fn water_stays_light_blue_unless_the_theme_color_is_selected() {
+        let red = hsla(0., 1., 0.5, 1.);
+        let blue: Hsla = rgb(0x70c5f5).into();
+        assert_eq!(water(false, red).0, blue);
+        assert_eq!(water(true, red), (red, hsla(0., 0.5, 0.8, 1.)));
+    }
 
     #[test]
     fn the_glass_is_full_before_the_card_fades() {
