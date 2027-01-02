@@ -7,6 +7,7 @@ pub mod agent_help;
 pub mod agent_settings;
 pub mod alert_timing;
 pub mod appearance_preview;
+pub mod archive_links;
 pub mod attachments;
 pub mod backdrop_layers;
 pub mod backdrop_layout;
