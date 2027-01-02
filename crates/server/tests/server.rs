@@ -17560,7 +17560,12 @@ fn a_wake_with_an_attached_client_asks_get_state_once_and_learns_its_file() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    let get_state = commands
+    // Count only what was asked before the first `get_session_stats`: a later
+    // `get_state` (such as the post-run read) is not this wake's state read.
+    let before_context = commands
+        .split_once("\"type\":\"get_session_stats\"")
+        .map_or(commands.as_str(), |(before, _)| before);
+    let get_state = before_context
         .lines()
         .filter(|line| line.contains("\"type\":\"get_state\""))
         .count();

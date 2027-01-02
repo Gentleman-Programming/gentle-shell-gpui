@@ -1495,9 +1495,11 @@ impl AgentState {
 
 /// The agent state in the `get_state` response with id `asked` among
 /// `records`, waited for until it comes or the tap closes (its agent ended).
+/// `records` is dropped as this returns, so the next record the agent writes
+/// finds its sink closed and prunes the tap (`Taps::publish`).
 fn read_agent_state_answer(
     id: &str,
-    records: &async_channel::Receiver<Value>,
+    records: async_channel::Receiver<Value>,
     asked: &str,
 ) -> Option<AgentState> {
     loop {
@@ -1520,6 +1522,13 @@ fn read_agent_state_answer(
         }
         return Some(AgentState::of(&record["data"]));
     }
+}
+
+/// The `get_state` a follower snapshot already asked: the tap that hears its
+/// answer and the agent's request id.
+struct SnapshotStateRead {
+    records: async_channel::Receiver<Value>,
+    asked: String,
 }
 
 /// What starting a session's agent takes.
@@ -2201,7 +2210,9 @@ impl Server {
     /// Remember session `id`'s conversation file from the answer to the
     /// `get_state` that its followers' snapshot already asked, on a thread of
     /// its own; then ask context, as [`Self::remember_file_later`]. `records`
-    /// is the dedicated tap that hears the answer.
+    /// is the dedicated tap that hears the answer; it is dropped as soon as
+    /// the answer comes (or the read fails), so the next record prunes the
+    /// tap. Should its thread not start, the separate read is asked instead.
     fn remember_file_from_snapshot(
         self: &Arc<Self>,
         id: &str,
@@ -2209,18 +2220,23 @@ impl Server {
         asked: String,
     ) {
         let server = Arc::downgrade(self);
-        let id = id.to_string();
-        let _ = std::thread::Builder::new()
+        let session = id.to_string();
+        let spawned = std::thread::Builder::new()
             .name("session-file".into())
             .spawn(move || {
                 let Some(server) = server.upgrade() else {
                     return;
                 };
-                if let Some(remembered) = read_agent_state_answer(&id, &records, &asked) {
-                    server.remember_state(&id, remembered);
-                }
-                server.ask_context(&id);
+                let Some(remembered) = read_agent_state_answer(&session, records, &asked) else {
+                    return;
+                };
+                server.remember_state(&session, remembered);
+                server.ask_context(&session);
             });
+        if let Err(error) = spawned {
+            eprintln!("session {id}: could not watch its snapshot's state: {error}");
+            self.remember_file_later(id, true);
+        }
     }
 
     /// Apply `remembered`, its agent's answer to `get_state`, to session
@@ -4525,22 +4541,28 @@ impl Server {
         // Each of them is told another agent answers now: a snapshot of it,
         // as an attach gets, asked once every tap is in place (#1173). The
         // same `get_state` answer remembers its conversation file (#2110).
-        let mut observing: Option<(async_channel::Receiver<Value>, String)> = None;
+        let mut snapshot_state: Option<SnapshotStateRead> = None;
         let snapshot = if following.is_empty() {
             None
         } else {
             let (sink, records) = async_channel::unbounded();
+            // Installed before the relays so the tap hears the `get_state` answer.
             process.tap(sink);
             let asked = (|| {
                 let messages = process.relay(json!({"type": "get_messages"}))?;
                 anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
             })();
             match asked {
-                Ok((messages, state)) => {
-                    observing = Some((records, state.clone()));
-                    Some((messages, state))
+                Ok((messages, state_request)) => {
+                    snapshot_state = Some(SnapshotStateRead {
+                        records,
+                        asked: state_request.clone(),
+                    });
+                    Some((messages, state_request))
                 }
                 Err(error) => {
+                    // Dropped so the next record prunes the tap.
+                    drop(records);
                     eprintln!("session {id}: could not ask for a snapshot: {error:#}");
                     None
                 }
@@ -4566,8 +4588,8 @@ impl Server {
             engines::stop_and_wait(Some(process.clone()));
             return Err(why);
         }
-        match observing {
-            Some((records, asked)) => {
+        match snapshot_state {
+            Some(SnapshotStateRead { records, asked }) => {
                 self.remember_file_from_snapshot(id, records, asked);
             }
             None => self.remember_file_later(id, true),
