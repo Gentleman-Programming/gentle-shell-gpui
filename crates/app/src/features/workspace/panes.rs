@@ -572,7 +572,11 @@ impl Workspace {
                     move |this, _, event: &crate::features::terminal::TerminalEvent, window, cx| {
                         use crate::features::terminal::TerminalEvent;
                         match event {
-                            TerminalEvent::Exited => this.close_pane_now(id, window, cx),
+                            TerminalEvent::Exited => {
+                                this.close_exited(id, window, cx, |this, window, cx| {
+                                    this.close_pane_now(id, window, cx)
+                                })
+                            }
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
                             // A clicked file link opens like an agent's file.
@@ -762,17 +766,19 @@ impl Workspace {
                 window,
                 move |this, _, event, window, cx| match event {
                     TerminalEvent::Exited => {
-                        if let Some((space, index)) =
-                            this.spaces.iter().enumerate().find_map(|(space, entry)| {
-                                entry
-                                    .tabs
-                                    .iter()
-                                    .position(|tab| tab.state.contains(&id))
-                                    .map(|index| (space, index))
-                            })
-                        {
-                            this.close_panes_now_in_tab(space, index, &[id], window, cx);
-                        }
+                        this.close_exited(id, window, cx, |this, window, cx| {
+                            if let Some((space, index)) =
+                                this.spaces.iter().enumerate().find_map(|(space, entry)| {
+                                    entry
+                                        .tabs
+                                        .iter()
+                                        .position(|tab| tab.state.contains(&id))
+                                        .map(|index| (space, index))
+                                })
+                            {
+                                this.close_panes_now_in_tab(space, index, &[id], window, cx);
+                            }
+                        })
                     }
                     TerminalEvent::TitleChanged => {
                         if let Some(pane) = this.panes.get_mut(&id)
@@ -1998,6 +2004,39 @@ impl Workspace {
                     true
                 })
         });
+    }
+
+    /// Run `close` for a pane whose shell exited by itself. Closing moves the
+    /// keyboard to the active pane; when the exited pane didn't hold it, the
+    /// keyboard goes back to where the person was typing. It stays where the
+    /// close left it when that opened a dialog, or took away the workspace's
+    /// name field.
+    fn close_exited(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        let held = self
+            .panes
+            .get(&pane)
+            .is_some_and(|p| p.item.focus.contains_focused(window, cx));
+        let typing = window.focused(cx);
+        let (dialog, renaming) = (
+            window.has_active_dialog(cx),
+            self.workspace_rename.is_some(),
+        );
+        close(self, window, cx);
+        let asks = !dialog && window.has_active_dialog(cx);
+        let field_gone = renaming && self.workspace_rename.is_none();
+        if !held
+            && !asks
+            && !field_gone
+            && let Some(typing) = typing
+        {
+            window.focus(&typing, cx);
+        }
     }
 
     pub(super) fn close_pane_now(
