@@ -4361,6 +4361,7 @@ impl Server {
         if bot.is_some() && resume.is_none() {
             return Err("the bot conversation file is unavailable".into());
         }
+        let started = Instant::now();
         eprintln!("session {id}: waking");
         let spawned = match bot {
             Some(bot_id) => {
@@ -4391,7 +4392,7 @@ impl Server {
             return Err(why.into());
         }
         self.watch(id, trial);
-        eprintln!("session {id}: woken");
+        say_when_woken(id, &process, started);
         Ok(())
     }
 
@@ -4529,6 +4530,7 @@ impl Server {
                 process: Arc::downgrade(process),
                 agent,
                 quiet: Cell::new(quiet),
+                waited: None,
                 server: Arc::downgrade(self),
             };
             let server = self.clone();
@@ -5945,8 +5947,11 @@ impl Server {
         session: String,
         history_paging: bool,
     ) -> Result<(), Refusal> {
+        // From here to the snapshot is what a client waited for an agent that
+        // was not there yet.
+        let asked = Instant::now();
         // One that was only being tried ended: another one is about to start.
-        while !self.attach_now(number, &session, history_paging)? {
+        while !self.attach_now(number, &session, history_paging, asked)? {
             std::thread::sleep(WAIT_STEP);
         }
         Ok(())
@@ -5958,10 +5963,28 @@ impl Server {
         number: u64,
         session: &str,
         history_paging: bool,
+        asked: Instant,
     ) -> Result<bool, Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(session)?;
+        // Its agent was not answering when the client came — asleep, or
+        // started and silent so far: the client waits for it, and the
+        // snapshot says how long that was. One an awake agent answers at once
+        // says nothing.
+        let waited = self
+            .state
+            .lock()
+            .unwrap()
+            .session(session)
+            .is_some_and(|session| {
+                session.waking.is_some()
+                    || session
+                        .process
+                        .as_ref()
+                        .is_none_or(|process| process.first_record().is_none())
+            })
+            .then_some(asked);
         let _attaching = gate.lock().unwrap();
         // Attached, it is no longer only held.
         if let Some(client) = self.state.lock().unwrap().client(number) {
@@ -6016,6 +6039,7 @@ impl Server {
             process: Arc::downgrade(&process),
             agent,
             quiet: Cell::new(false),
+            waited,
             server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
@@ -6115,6 +6139,37 @@ impl Server {
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
         }
+    }
+}
+
+/// How long the wake of session `id` took, once its agent is up: from
+/// `started`, before it was spawned, to the first record it writes, which is
+/// when it answers. One that ends before writing one says nothing more: its
+/// exit is said already.
+fn say_when_woken(id: &str, process: &Arc<PiProcess>, started: Instant) {
+    let (id, process) = (id.to_string(), process.clone());
+    let said = id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("woken".into())
+        .spawn(move || {
+            // Its own clock, not this thread's: the time is when the record
+            // came, whenever this notices it.
+            let first = loop {
+                if let Some(first) = process.first_record() {
+                    break first;
+                }
+                if process.ended() {
+                    return;
+                }
+                std::thread::sleep(WAIT_STEP);
+            };
+            eprintln!(
+                "session {id}: woken in {} ms",
+                first.saturating_duration_since(started).as_millis()
+            );
+        });
+    if let Err(error) = spawned {
+        eprintln!("session {said}: could not time its wake: {error}");
     }
 }
 
@@ -6233,6 +6288,10 @@ struct Forwarder {
     /// It takes the place of another one and hasn't answered anything yet:
     /// its client isn't told that it starts.
     quiet: Cell<bool>,
+    /// The attach request, when the agent it reached was not answering yet:
+    /// its snapshot says how long the client waited for it. None for one an
+    /// awake agent answers, and for the fresh snapshot of a wake.
+    waited: Option<Instant>,
     server: Weak<Server>,
 }
 
@@ -6359,6 +6418,13 @@ impl Forwarder {
                         self.send(snapshot, true)?;
                     } else {
                         self.deliver(&self.with_earlier(snapshot))?;
+                    }
+                    if let Some(asked) = self.waited {
+                        eprintln!(
+                            "session {}: snapshot in {} ms",
+                            self.session,
+                            asked.elapsed().as_millis()
+                        );
                     }
                     if let Some(notice) = self.notice() {
                         self.forward(notice)?;
