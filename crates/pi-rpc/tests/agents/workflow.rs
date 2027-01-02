@@ -12,6 +12,7 @@ use crate::stand_in::*;
 const CONTROLLED: &str = "## Controlled Engineering";
 const BEFORE_WRITING: &str = "Before writing:";
 const DELEGATION: &str = "## Full delegation";
+const SCOPED: &str = "Do x.\n\n## Allowed edit surfaces\n- `src/a b.rs`\n";
 
 fn has_workflows(folder: &Folder) {
     let on = |mode: &str| json!({"orchestratorMode": mode, "controlledEngineering": true});
@@ -127,7 +128,7 @@ fn a_role_has_the_rules_of_its_work() {
     ] {
         uses(&mut pi, profile);
         let before = child.starts();
-        let (said, failed) = mcp.run("run_agent", task(name, "x"));
+        let (said, failed) = mcp.run("run_agent", task(name, SCOPED));
         assert!(!failed, "{said}");
         assert!(soon(|| child.starts() == before + 1));
         let got = args(&child, before + 1);
@@ -139,4 +140,37 @@ fn a_role_has_the_rules_of_its_work() {
         assert!(!read.contains(DELEGATION), "{profile}: {name}");
         mcp.run("cancel_agent", json!({"id": id_in(&said)}));
     }
+}
+
+/// As Gentle Shell: every change is a worker's there, with the files it may
+/// change, and needs no document of tasks.
+#[test]
+fn in_full_delegation_a_worker_needs_the_files_it_may_change() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(&folder, "gentle-ai-worker", "");
+    has_workflows(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let mut runs = |pi: &mut Translator, profile: &str, name: &str, what: &str| {
+        uses(pi, profile);
+        let before = child.starts();
+        let (said, failed) = mcp.run("run_agent", task(name, what));
+        assert_eq!(failed, child.starts() == before, "{said}");
+        assert_eq!(failed, said.contains("## Allowed edit surfaces"), "{said}");
+        !failed
+    };
+    let listing =
+        |entry: &str| format!("Do x.\n## Allowed edit surfaces\n\n{entry}\n## More\na.rs");
+    for entry in ["", "- .", "- /etc/a", "- a.rs\n- **"] {
+        assert!(
+            !runs(&mut pi, "boss", "gentle-ai-worker", &listing(entry)),
+            "{entry:?}"
+        );
+    }
+    assert!(!runs(&mut pi, "boss", "gentle-ai-worker", "Do x."));
+    assert!(runs(&mut pi, "boss", "gentle-ai-worker", SCOPED));
+    assert!(runs(&mut pi, "boss", "explorer", "Look at x."));
+    assert!(runs(&mut pi, "careful", "gentle-ai-worker", "Do x."));
 }

@@ -408,7 +408,11 @@ impl Children {
             Ok(role) => role,
             Err(error) => return server.answer(&call, text(&error), true),
         };
-        if let Some(rules) = self.workflow().role(&role.name) {
+        let workflow = self.workflow();
+        if let Some(why) = workflow.refuses(&role.name, &task) {
+            return server.answer(&call, text(why), true);
+        }
+        if let Some(rules) = workflow.role(&role.name) {
             role.prompt += &format!("\n\n{rules}");
         }
         let id = format!("agent-{}", &uuid()[..8]);
