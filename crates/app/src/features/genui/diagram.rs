@@ -48,6 +48,9 @@ pub enum DiagramEvent {
     OpenRef(gentle_core::genui::refs::CodeRef),
     /// Tell the user how an export went (`Err`: it failed).
     Notice(Result<String, String>),
+    /// The unsent edits changed (made, undone, discarded or taken by the
+    /// agent): what is kept of them is out of date ([`super::GenUi::edited`]).
+    Edited,
     /// Stop this subagent (`cancel_subagent`): a kanban card's Stop.
     CancelSubagent(String),
 }

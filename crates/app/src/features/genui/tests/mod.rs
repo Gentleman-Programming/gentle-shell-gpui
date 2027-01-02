@@ -12,6 +12,7 @@ mod diagram;
 mod links;
 mod mode;
 mod panels;
+mod unsent;
 
 /// What a surface asked the conversation for.
 #[derive(Debug, PartialEq)]
@@ -26,6 +27,7 @@ enum Seen {
     /// The ref as `path:line`.
     OpenRef(String),
     Notice(Result<String, String>),
+    Edited,
     CancelSubagent(String),
 }
 
@@ -41,6 +43,7 @@ impl From<&DiagramEvent> for Seen {
             DiagramEvent::Request(command) => Seen::Request(command.clone()),
             DiagramEvent::OpenRef(code_ref) => Seen::OpenRef(code_ref.text()),
             DiagramEvent::Notice(result) => Seen::Notice(result.clone()),
+            DiagramEvent::Edited => Seen::Edited,
             DiagramEvent::CancelSubagent(id) => Seen::CancelSubagent(id.clone()),
         }
     }

@@ -13,6 +13,7 @@ pub(in crate::features) mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod todo_panel_layout;
+mod unsent_edits;
 pub(in crate::features) mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.

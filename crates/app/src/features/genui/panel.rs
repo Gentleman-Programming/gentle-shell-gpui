@@ -8,7 +8,7 @@
 use crate::shared::button::ActionButton;
 use gentle_core::genui::chart::Chart;
 use gentle_core::genui::checklist::Checklist;
-use gentle_core::genui::edits::{Editable as _, Words, counted};
+use gentle_core::genui::edits::{Editable, Edits, Kept, Words, counted};
 use gentle_core::genui::form::Form;
 use gentle_core::genui::kanban::{self, Board, card_count};
 use gentle_core::genui::live::Live;
@@ -16,6 +16,7 @@ use gentle_core::genui::review::{Decision, Review};
 use gentle_core::genui::table::Table;
 use gentle_core::genui::{self, Outcome, Snapshot};
 use gentle_core::genui::{erd, sequence, states, timeline};
+use gentle_core::transcript::Item;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -252,6 +253,51 @@ impl Body {
         Ok(())
     }
 
+    /// Whether its unsent edits outlive the app. A form's don't: its answers
+    /// may be private, and its fields hold their own text.
+    fn keeps_edits(&self) -> bool {
+        self.live().is_none() && !matches!(self, Body::Form(_) | Body::Chart(_))
+    }
+
+    /// See [`PanelView::restore`].
+    fn restore(&mut self, kept: &Value, versions: &[(u64, &Value)], under: bool) -> Value {
+        fn put<S: Editable>(
+            edits: &mut Edits<S>,
+            parse: fn(&Value) -> Result<S, Vec<String>>,
+            (kept, versions, under): (&Value, &[(u64, &Value)], bool),
+        ) -> Value {
+            let Some(mut entry) = Kept::read(kept, |spec| parse(spec).ok()) else {
+                return kept.clone();
+            };
+            let read = entry.version;
+            for (version, spec) in versions {
+                if *version > entry.version
+                    && let Ok(spec) = parse(spec)
+                {
+                    entry.follow(*version, &spec);
+                }
+            }
+            edits.restore(&entry, under);
+            match entry.version {
+                version if version == read => kept.clone(),
+                _ if entry.is_over() => Value::Null,
+                _ => entry.to_value(kept["kind"].as_str().unwrap_or_default()),
+            }
+        }
+        let entry = (kept, versions, under);
+        match self {
+            Body::Table(s) => put(&mut s.edits, Table::parse, entry),
+            Body::Checklist(s) => put(&mut s.edits, Checklist::parse, entry),
+            Body::Kanban(s) => put(&mut s.edits, Board::parse, entry),
+            Body::Review(s) => put(&mut s.edits, Review::parse, entry),
+            Body::Sequence(s) => put(&mut s.edits, sequence::Sequence::parse, entry),
+            Body::Erd(s) => put(&mut s.edits, erd::Erd::parse, entry),
+            Body::State(s) => put(&mut s.edits, states::Machine::parse, entry),
+            Body::Timeline(s) => put(&mut s.edits, timeline::Timeline::parse, entry),
+            Body::Form(_) | Body::Chart(_) => kept.clone(),
+        }
+    }
+
     /// Whether `spec` parses to what this already holds.
     pub(super) fn holds(&self, spec: &Value) -> bool {
         match self {
@@ -443,6 +489,26 @@ impl Body {
     }
 }
 
+/// The versions of the surface `id` that `items` show, since it was last
+/// shown anew: a closed one's numbers start over.
+fn versions<'a>(items: &'a [Item], id: &str) -> Vec<(u64, &'a Value)> {
+    let mut versions = Vec::new();
+    for item in items {
+        let (Item::Tool { details, .. } | Item::Custom { details, .. }) = item else {
+            continue;
+        };
+        if details["id"] != id {
+            continue;
+        }
+        if details["closed"] == true {
+            versions.clear();
+        } else if let Some(version) = details["version"].as_u64() {
+            versions.push((version, &details["spec"]));
+        }
+    }
+    versions
+}
+
 pub struct PanelView {
     pub(super) id: String,
     pub(super) kind: String,
@@ -535,14 +601,20 @@ impl PanelView {
         &self.kind
     }
 
-    /// A newer version from the transcript (see `DiagramView::set_snapshot`).
-    pub fn set_snapshot(&mut self, snapshot: &Snapshot, replaced: bool, cx: &mut Context<Self>) {
+    /// A newer version from the transcript (see `DiagramView::set_snapshot`);
+    /// whether it is another than the one shown.
+    pub fn set_snapshot(
+        &mut self,
+        snapshot: &Snapshot,
+        replaced: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let same = snapshot.version == self.version && snapshot.title == self.title;
         if !replaced && (same || snapshot.version < self.version) {
-            return;
+            return false;
         }
         if same && self.body.as_ref().is_some_and(|b| b.holds(&snapshot.spec)) {
-            return;
+            return false;
         }
         self.version = snapshot.version;
         self.title = snapshot.title.clone();
@@ -553,6 +625,7 @@ impl PanelView {
         self.error = result.err().map(|errors| errors.join("\n"));
         self.sync_live(cx);
         cx.notify();
+        true
     }
 
     pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
@@ -601,6 +674,7 @@ impl PanelView {
             }
             Err(error) => self.send = SendState::Failed(error.clone()),
         }
+        cx.emit(DiagramEvent::Edited);
         self.apply_live(cx);
         cx.notify();
     }
@@ -632,6 +706,7 @@ impl PanelView {
                 if matches!(self.send, SendState::Failed(_) | SendState::Sent) {
                     self.send = SendState::Idle;
                 }
+                cx.emit(DiagramEvent::Edited);
                 true
             }
             Err(error) => {
@@ -643,14 +718,15 @@ impl PanelView {
         applied
     }
 
-    pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
         if self.body.as_mut().is_some_and(Body::undo) {
             self.refused = None;
+            cx.emit(DiagramEvent::Edited);
             cx.notify();
         }
     }
 
-    pub(super) fn discard(&mut self, cx: &mut Context<Self>) {
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
         if matches!(self.send, SendState::Sending { .. }) {
             return;
         }
@@ -658,6 +734,7 @@ impl PanelView {
             body.discard();
             self.refused = None;
             self.send = SendState::Idle;
+            cx.emit(DiagramEvent::Edited);
             cx.notify();
         }
     }
@@ -669,13 +746,61 @@ impl PanelView {
             || matches!(&self.body, Some(Body::Checklist(s)) if s.edits.base().live.is_some())
     }
 
-    fn pending(&self) -> usize {
+    pub fn pending(&self) -> usize {
         self.body.as_ref().map_or(0, Body::pending)
+    }
+
+    /// The unsent edits as the app's data folder keeps them (`store.rs`,
+    /// [`Kept`]). Edits undone while they are on their way are kept too:
+    /// they may be taken.
+    pub fn kept(&self) -> Option<Value> {
+        let body = self.body.as_ref()?;
+        let sending = matches!(self.send, SendState::Sending { .. });
+        if self.read_only || !body.keeps_edits() || (body.pending() == 0 && !sending) {
+            return None;
+        }
+        edits!(body, e => Some(e.keep(self.version).to_value(&self.kind)), None)
+    }
+
+    /// Put back what [`Self::kept`] gave, as edits still to be sent: in
+    /// place of the ones here or, with `under`, under them. It first follows
+    /// what the agent did since, in `items` ([`Kept::follow`]). What is left
+    /// of it, null when nothing is; an entry that is damaged or of another
+    /// kind, or a surface that can't be drawn, changes nothing.
+    pub(super) fn restore(
+        &mut self,
+        kept: &Value,
+        items: &[Item],
+        under: bool,
+        cx: &mut Context<Self>,
+    ) -> Value {
+        if self.read_only || kept["kind"] != self.kind {
+            return kept.clone();
+        }
+        let Some(body) = self.body.as_mut().filter(|body| body.keeps_edits()) else {
+            return kept.clone();
+        };
+        cx.notify();
+        body.restore(kept, &versions(items, &self.id), under)
+    }
+
+    /// Another conversation takes this one's place: the edits kept for this
+    /// one don't go with it, not even through undo.
+    pub(super) fn drop_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(body) = self.body.as_ref().filter(|body| body.keeps_edits()) else {
+            return;
+        };
+        if body.pending() > 0 || body.can_undo() {
+            self.body = Body::parse(&self.kind, &body.base_value(), cx).ok();
+            self.refused = None;
+            self.send = SendState::Idle;
+            cx.notify();
+        }
     }
 
     /// Send the unsent edits (and the note, if any) to the agent, or again
     /// after a failure.
-    pub(super) fn send(&mut self, cx: &mut Context<Self>) {
+    pub fn send(&mut self, cx: &mut Context<Self>) {
         if self.locked() || self.pending() == 0 || matches!(self.send, SendState::Sending { .. }) {
             return;
         }

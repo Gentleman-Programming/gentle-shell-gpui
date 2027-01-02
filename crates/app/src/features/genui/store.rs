@@ -1,8 +1,10 @@
 //! What generative UI keeps in the app's data folder
 //! (`<data>/gentle-shell-gpui/`): saved templates, one JSON file each in
-//! `genui-templates/` (format in `gentle_core::genui::template`), and the
+//! `genui-templates/` (format in `gentle_core::genui::template`), the
 //! surfaces pinned per conversation in `genui-pins.json`
-//! (`{"sessions": {"<session file>": ["id", …]}}`).
+//! (`{"sessions": {"<session file>": ["id", …]}}`) and the edits not sent
+//! yet in `genui-edits.json` (`{"sessions": {"<session file>": {"id":
+//! {"kind", "version", "base", "working", "sent"?}}}}`, `gentle_core::genui::edits::Kept`).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,17 +108,31 @@ fn pins_file(dir: &Path) -> PathBuf {
     dir.join("genui-pins.json")
 }
 
-fn read_pins(dir: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(pins_file(dir))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("sessions").and_then(Value::as_object).cloned())
-        .unwrap_or_default()
+fn edits_file(dir: &Path) -> PathBuf {
+    dir.join("genui-edits.json")
+}
+
+/// What `file` keeps by session file; nothing when it can't be read.
+fn read_sessions(file: &Path) -> Map<String, Value> {
+    stored_sessions(file).unwrap_or_default()
+}
+
+/// The same for who writes it back: a file that isn't there or is damaged
+/// has nothing to keep, but one that can't be read now must not be replaced.
+fn stored_sessions(file: &Path) -> io::Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(Map::new()),
+        read => read?,
+    };
+    let value = serde_json::from_str::<Value>(&text).ok();
+    let sessions = value.and_then(|v| v.get("sessions").and_then(Value::as_object).cloned());
+    Ok(sessions.unwrap_or_default())
 }
 
 /// The ids pinned in the conversation saved at `session`, in pin order.
 pub fn pins(dir: &Path, session: &Path) -> Vec<String> {
-    read_pins(dir)
+    read_sessions(&pins_file(dir))
         .get(&session.to_string_lossy().into_owned())
         .and_then(Value::as_array)
         .map(|ids| {
@@ -128,19 +144,41 @@ pub fn pins(dir: &Path, session: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Remember `ids` as `session`'s pins (none: forget it). Conversations whose
-/// file is gone are dropped on the way.
+/// Remember `ids` as `session`'s pins (none: forget it).
 pub fn set_pins(dir: &Path, session: &Path, ids: &[String]) -> io::Result<()> {
-    let mut sessions = read_pins(dir);
+    let ids = (!ids.is_empty()).then(|| json!(ids));
+    write_session(&pins_file(dir), session, ids)
+}
+
+/// Keep `value` for `session` in `path` (none: forget it). Conversations
+/// whose file was deleted are dropped on the way; one whose folder isn't
+/// there either is out of this computer's sight (WSL, a container).
+fn write_session(path: &Path, session: &Path, value: Option<Value>) -> io::Result<()> {
+    let mut sessions = stored_sessions(path)?;
     let key = session.to_string_lossy().into_owned();
-    if ids.is_empty() {
-        sessions.remove(&key);
-    } else {
-        sessions.insert(key.clone(), json!(ids));
-    }
-    sessions.retain(|file, _| *file == key || Path::new(file).exists());
+    match value {
+        Some(value) => sessions.insert(key.clone(), value),
+        None => sessions.remove(&key),
+    };
+    let deleted = |file: &Path| !file.exists() && file.parent().is_some_and(Path::is_dir);
+    sessions.retain(|file, _| *file == key || !deleted(Path::new(file)));
     let text = serde_json::to_string_pretty(&json!({ "sessions": sessions })).unwrap_or_default();
-    write_atomic(&pins_file(dir), &text)
+    write_atomic(path, &text)
+}
+
+/// The unsent edits of the conversation saved at `session`, by surface.
+pub fn edits(dir: &Path, session: &Path) -> Map<String, Value> {
+    read_sessions(&edits_file(dir))
+        .get(&session.to_string_lossy().into_owned())
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Keep `edits` as `session`'s, as [`set_pins`] keeps its pins.
+pub fn set_edits(dir: &Path, session: &Path, edits: &Map<String, Value>) -> io::Result<()> {
+    let edits = (!edits.is_empty()).then(|| json!(edits));
+    write_session(&edits_file(dir), session, edits)
 }
 
 #[cfg(test)]
@@ -204,6 +242,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Pins and edits alike: an entry goes with its session file, but a path
+    /// this computer can't see (WSL, a container) is not a deleted file.
+    #[test]
+    fn only_a_deleted_session_file_drops_its_entry() {
+        let dir = temp("sight");
+        let (deleted, other) = (dir.join("deleted.jsonl"), dir.join("other.jsonl"));
+        let unseen = Path::new("/genui-store-unseen/a.jsonl");
+        let entry: Map<String, Value> = [("plan".to_string(), json!({}))].into_iter().collect();
+        for session in [&deleted, unseen, &other] {
+            set_pins(&dir, session, &["plan".into()]).unwrap();
+            set_edits(&dir, session, &entry).unwrap();
+        }
+        assert_eq!(pins(&dir, unseen), ["plan"], "pins");
+        assert_eq!(edits(&dir, unseen), entry, "edits");
+        assert!(pins(&dir, &deleted).is_empty(), "pins of a deleted file");
+        assert!(edits(&dir, &deleted).is_empty(), "edits of a deleted file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn pins_are_kept_per_session() {
         let dir = temp("pins");
@@ -219,6 +276,36 @@ mod tests {
         assert_eq!(pins(&dir, &b), Vec::<String>::new());
         set_pins(&dir, &a, &[]).unwrap();
         assert!(pins(&dir, &a).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file that is there and can't be read now isn't an empty one: writing
+    /// one conversation would drop the others'.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp("unreadable");
+        let (a, b) = (dir.join("a.jsonl"), dir.join("b.jsonl"));
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        let entry: Map<String, Value> = [("plan".to_string(), json!({}))].into_iter().collect();
+        set_pins(&dir, &a, &["plan".into()]).unwrap();
+        set_edits(&dir, &a, &entry).unwrap();
+        let allow = |mode| {
+            for file in [pins_file(&dir), edits_file(&dir)] {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        allow(0o000);
+        // Whoever may read everything (root) has nothing to show here.
+        if std::fs::read(edits_file(&dir)).is_err() {
+            assert!(set_edits(&dir, &b, &entry).is_err(), "edits");
+            assert!(set_pins(&dir, &b, &["plan".into()]).is_err(), "pins");
+        }
+        allow(0o600);
+        assert_eq!(edits(&dir, &a), entry, "the other conversation's edits");
+        assert_eq!(pins(&dir, &a), ["plan"], "the other conversation's pins");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
