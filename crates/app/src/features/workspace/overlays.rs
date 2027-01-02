@@ -50,6 +50,7 @@ impl Workspace {
             _ => self.focus.focus(window, cx),
         }
         self.overlay = Some((overlay, subscription));
+        self.resume_welcome = None;
         cx.notify();
     }
 
@@ -1857,9 +1858,10 @@ impl Workspace {
             window,
             |this, providers, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
+                    let welcome = this.resume_welcome.take();
                     this.close_overlay(window, cx);
                     // Signed in from the welcome screen: back to its sequence.
-                    if let Some(view) = this.resume_welcome.take() {
+                    if let Some(view) = welcome {
                         this.attach_welcome(view, window, cx);
                     }
                 }
@@ -1952,7 +1954,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.resume_welcome = None;
         let view = cx.new(|cx| WelcomeView::new(probe, cx));
         self.attach_welcome(view, window, cx);
     }
@@ -1971,9 +1972,9 @@ impl Workspace {
                 WelcomeEvent::Close => this.close_overlay(window, cx),
                 // Providers takes the window; closing it returns to the welcome.
                 WelcomeEvent::Setup(OnboardingEvent::SignIn) => {
-                    this.resume_welcome = Some(view.clone());
                     this.close_overlay(window, cx);
                     this.open_providers_here(window, cx);
+                    this.resume_welcome = Some(view.clone());
                 }
                 WelcomeEvent::Setup(event) => {
                     let usable = view.read(cx).usable(cx);
@@ -2074,6 +2075,10 @@ mod tests {
     };
 
     use gentle_core::commands::Screen;
+
+    use crate::features::onboarding::{OnboardingEvent, Probe};
+    use crate::features::providers::{ProvidersEvent, ProvidersView, TestStep};
+    use crate::features::welcome::{WelcomeEvent, WelcomeView};
 
     use super::super::tab_panel::tests::with_workspace;
     use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
@@ -2346,6 +2351,173 @@ mod tests {
             );
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A drawn workspace with Providers shown, opened by the welcome screen's
+    /// "Sign in" (`Some`, that welcome screen) or on its own. Its folder is in
+    /// WSL, so Providers starts no sign-in helper.
+    fn providers_shown(
+        cx: &mut TestAppContext,
+        from_welcome: bool,
+    ) -> (
+        Entity<Workspace>,
+        Option<Entity<WelcomeView>>,
+        VisualTestContext,
+    ) {
+        let folder = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+        let space = Space::new("A".into(), folder);
+        let (workspace, mut cx) =
+            super::super::render::tests::drawn_workspaces(cx, vec![space], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+            workspace.update(cx, |ws, cx| {
+                if from_welcome {
+                    let probe = Probe {
+                        platform: "test".into(),
+                        first_run: true,
+                        checks: Vec::new(),
+                    };
+                    ws.open_welcome(Some(probe), window, cx);
+                } else {
+                    ws.open_providers(window, cx);
+                }
+            });
+        });
+        let welcome = from_welcome.then(|| {
+            let welcome = welcome_shown(&workspace, &cx).expect("the welcome screen is shown");
+            welcome.update(&mut cx, |_, cx| {
+                cx.emit(WelcomeEvent::Setup(OnboardingEvent::SignIn))
+            });
+            welcome
+        });
+        draw(&mut cx);
+        assert!(providers(&workspace, &cx).is_some(), "Providers is shown");
+        (workspace, welcome, cx)
+    }
+
+    fn welcome_shown(
+        workspace: &Entity<Workspace>,
+        cx: &VisualTestContext,
+    ) -> Option<Entity<WelcomeView>> {
+        workspace.read_with(cx, |ws, _| match &ws.overlay {
+            Some((Overlay::Welcome(view), _)) => Some(view.clone()),
+            _ => None,
+        })
+    }
+
+    fn providers(
+        workspace: &Entity<Workspace>,
+        cx: &VisualTestContext,
+    ) -> Option<Entity<ProvidersView>> {
+        workspace.read_with(cx, |ws, _| match &ws.overlay {
+            Some((Overlay::Providers(view), _)) => Some(view.clone()),
+            _ => None,
+        })
+    }
+
+    /// Providers closed: `welcome` is back if it opened it, else nothing is
+    /// shown; either way no welcome screen is kept aside.
+    fn assert_left_providers(
+        workspace: &Entity<Workspace>,
+        welcome: &Option<Entity<WelcomeView>>,
+        how: &str,
+        cx: &VisualTestContext,
+    ) {
+        assert!(providers(workspace, cx).is_none(), "{how} closes Providers");
+        assert!(
+            welcome_shown(workspace, cx) == *welcome,
+            "{how} shows the welcome screen only if it opened Providers"
+        );
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.overlay.is_some(), welcome.is_some(), "{how}");
+            assert!(ws.resume_welcome.is_none(), "{how} keeps none aside");
+        });
+    }
+
+    /// #1745: Esc and the X leave Providers the same way, back to the welcome
+    /// screen when its "Sign in" opened it.
+    #[gpui::test]
+    fn esc_leaves_providers_as_its_x_does(cx: &mut TestAppContext) {
+        for from_welcome in [false, true] {
+            for how in ["the X", "Esc"] {
+                let (workspace, welcome, mut cx) = providers_shown(cx, from_welcome);
+                if how == "Esc" {
+                    cx.simulate_keystrokes("escape");
+                } else {
+                    let view = providers(&workspace, &cx).unwrap();
+                    view.update(&mut cx, |_, cx| cx.emit(ProvidersEvent::Close));
+                }
+                draw(&mut cx);
+                assert_left_providers(&workspace, &welcome, how, &cx);
+            }
+        }
+    }
+
+    /// Esc at an inner step of Providers: a sign-in choice goes back to the
+    /// providers and only the next Esc leaves; the others leave at once.
+    #[gpui::test]
+    fn esc_at_a_step_of_providers_does_what_it_did(cx: &mut TestAppContext) {
+        for from_welcome in [false, true] {
+            for step in [
+                TestStep::Search,
+                TestStep::Logout,
+                TestStep::Choice,
+                TestStep::Answer,
+            ] {
+                let (workspace, welcome, mut cx) = providers_shown(cx, from_welcome);
+                let view = providers(&workspace, &cx).unwrap();
+                cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.show_step(step, window, cx))
+                });
+                draw(&mut cx);
+                cx.simulate_keystrokes("escape");
+                draw(&mut cx);
+                if step == TestStep::Choice {
+                    assert!(providers(&workspace, &cx).as_ref() == Some(&view));
+                    assert!(!view.read_with(&cx, |view, _| view.signing_in()));
+                    cx.simulate_keystrokes("escape");
+                    draw(&mut cx);
+                }
+                assert_left_providers(&workspace, &welcome, &format!("Esc at {step:?}"), &cx);
+            }
+        }
+    }
+
+    /// The welcome screen that opened Providers is let go when Providers
+    /// closes some other way or another screen takes its place, so it can't
+    /// come back from a later, unrelated Providers.
+    #[gpui::test]
+    fn a_welcome_screen_left_behind_never_comes_back(cx: &mut TestAppContext) {
+        type Leave = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+        let ways: [(&str, Leave); 3] = [
+            ("closed", |ws, window, cx| ws.close_overlay(window, cx)),
+            ("another screen", |ws, window, cx| {
+                ws.open_profiles(window, cx)
+            }),
+            ("another Providers", |ws, window, cx| {
+                ws.open_providers(window, cx)
+            }),
+        ];
+        for (how, leave) in ways {
+            let (workspace, _, mut cx) = providers_shown(cx, true);
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    assert!(ws.resume_welcome.is_some());
+                    leave(ws, window, cx);
+                    assert!(ws.resume_welcome.is_none(), "{how}");
+                    ws.open_providers(window, cx);
+                })
+            });
+            let view = providers(&workspace, &cx).unwrap();
+            view.update(&mut cx, |_, cx| cx.emit(ProvidersEvent::Close));
+            draw(&mut cx);
+            assert_left_providers(&workspace, &None, how, &cx);
+        }
     }
 
     /// Configuration takes the keyboard as it opens: its search field holds

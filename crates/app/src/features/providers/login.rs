@@ -133,7 +133,12 @@ impl ProvidersView {
         self.machine.as_ref().map(|(m, _)| m.fingerprint.clone())
     }
 
-    fn handle(&mut self, message: LoginMessage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle(
+        &mut self,
+        message: LoginMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match message {
             LoginMessage::Ready => {}
             LoginMessage::Notice(why) => self.notice = Some(why),

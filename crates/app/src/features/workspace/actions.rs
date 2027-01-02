@@ -881,6 +881,12 @@ impl Workspace {
             None => return,
             Some((Overlay::Onboarding(view), _)) => view.read(cx).busy(),
             Some((Overlay::Welcome(view), _)) => view.read(cx).busy(cx),
+            // As its X does: it may go back to the welcome screen.
+            Some((Overlay::Providers(view), _)) => {
+                let view = view.clone();
+                view.update(cx, |_, cx| cx.emit(ProvidersEvent::Close));
+                return;
+            }
             Some(_) => false,
         };
         if !busy {
@@ -933,6 +939,7 @@ impl Workspace {
         };
         self.recheck_welcome(cx);
         self.overlay = None;
+        self.resume_welcome = None;
         self.no_folder_chosen(cx);
         if retry {
             self.retry_failed_sessions(window, cx);
@@ -1319,17 +1326,26 @@ mod tests {
         cx.update(|_, cx| workspace.read(cx).overlay.is_some())
     }
 
-    /// #1179: the Esc that closes the palette or the explorer, through their
-    /// own keys, settles the agent behind them: its repeats and a quick
+    /// #1179: the Esc that closes the palette, the explorer or Providers,
+    /// through their own events, settles the agent behind them: its repeats and a quick
     /// second press don't cancel the agent's question.
     #[gpui_kit::test]
     fn an_esc_that_closes_a_screen_settles_the_agent(cx: &mut TestAppContext) {
         type Open = fn(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>);
-        let screens: [(&str, Open); 2] = [
+        let screens: [(&str, Open); 3] = [
             ("palette", |ws, window, cx| {
                 ws.open_palette(Category::All, window, cx)
             }),
             ("explorer", |ws, window, cx| ws.open_explorer(window, cx)),
+            // On another backend, so it starts no sign-in helper.
+            ("providers", |ws, window, cx| {
+                let backend = gentle_core::backend::Backend::Wsl {
+                    distro: "Ubuntu".into(),
+                };
+                let agent = ws.active_session().unwrap();
+                agent.update(cx, |agent, _| agent.set_fork_backend(backend));
+                ws.open_providers(window, cx);
+            }),
         ];
         for (name, open) in screens {
             let (workspace, mut cx) = agent_workspace(cx);

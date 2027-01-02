@@ -64,6 +64,20 @@ enum Mode {
     Logout,
 }
 
+/// An inner step for [`ProvidersView::show_step`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestStep {
+    /// The search field has the keyboard.
+    Search,
+    /// The sign-out confirmation.
+    Logout,
+    /// A sign-in asks to choose an option.
+    Choice,
+    /// A sign-in asks for a text.
+    Answer,
+}
+
 pub struct ProvidersView {
     mode: Mode,
     pending_logout: Option<ProviderInfo>,
@@ -168,6 +182,72 @@ impl ProvidersView {
     #[cfg(test)]
     pub(crate) fn remote_backend(&self) -> Option<&Backend> {
         self.remote.as_ref().map(|(_, backend)| backend)
+    }
+
+    /// Show one of the screen's inner steps, with no helper behind it.
+    #[cfg(test)]
+    pub(crate) fn show_step(
+        &mut self,
+        step: TestStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = ProviderInfo {
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+            base_url: None,
+            configured: true,
+            source: Some("stored".into()),
+            oauth: None,
+            api_key: None,
+        };
+        self.remote = None;
+        self.providers = vec![provider.clone()];
+        let prompt = match step {
+            TestStep::Search => {
+                self.filter
+                    .update(cx, |filter, cx| filter.focus(window, cx));
+                None
+            }
+            TestStep::Logout => {
+                self.pending_logout = Some(provider.clone());
+                None
+            }
+            TestStep::Choice => Some(AuthPrompt::Select {
+                message: "How?".into(),
+                options: vec![pi_rpc::PromptOption {
+                    id: "browser".into(),
+                    label: "Browser".into(),
+                    description: None,
+                }],
+            }),
+            TestStep::Answer => {
+                self.answer
+                    .update(cx, |answer, cx| answer.focus(window, cx));
+                Some(AuthPrompt::Text {
+                    message: "Code".into(),
+                    placeholder: None,
+                })
+            }
+        };
+        if let Some(prompt) = prompt {
+            self.flow = Some(Flow {
+                provider: provider.name,
+                log: Vec::new(),
+                auth_url: None,
+                device: None,
+                prompt: None,
+                finished: None,
+            });
+            self.handle(pi_rpc::LoginMessage::Prompt { id: 1, prompt }, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A sign-in is under way (or its result is shown).
+    #[cfg(test)]
+    pub(crate) fn signing_in(&self) -> bool {
+        self.flow.is_some()
     }
 
     /// Whether a new terminal opens where the agent runs: it uses the
