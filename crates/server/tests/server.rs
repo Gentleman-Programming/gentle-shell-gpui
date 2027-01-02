@@ -48,7 +48,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// that read in `slow-state-read`, both to test a conversation file that
 /// can't be read in time. A `slow-first-state` file in its folder makes its
 /// first `get_state` answer six seconds later from a subshell that takes the
-/// file as it goes, for an agent that starts slowly. `log-commands`, in its
+/// file as it goes, for an agent that starts slowly; it names the conversation
+/// `file-name` gives, or `conversation.jsonl`. `log-commands`, in its
 /// folder, makes it append every command line it reads to `commands.log`
 /// there. `get_messages` gets no answer while its folder holds
 /// `stall-messages`. A `startup` file in its folder is sourced before it reads
@@ -133,7 +134,9 @@ while IFS= read -r line; do
         continue
       fi
       if [ -f slow-first-state ]; then
-        ( rm -f slow-first-state; sleep 6; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s/conversation.jsonl"}}\n' "$id" "$PWD" ) &
+        name=conversation
+        if [ -f file-name ]; then name=$(cat file-name); fi
+        ( rm -f slow-first-state; sleep 6; printf '{"type":"response","id":"%s","command":"x","success":true,"data":{"isStreaming":false,"sessionFile":"%s/%s.jsonl"}}\n' "$id" "$PWD" "$name" ) &
         continue
       fi
       if [ -f emit-activity ]; then
