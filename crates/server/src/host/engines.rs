@@ -704,7 +704,7 @@ impl Server {
             return Ok(Some(engine));
         };
         let now = self
-            .read_agent_state(id)
+            .read_agent_state(id, false)
             .ok_or("could not read the session's conversation; its model was not changed")?;
         if now.refusal().is_some() {
             return Ok(None);

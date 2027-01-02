@@ -331,6 +331,15 @@ impl PiProcess {
             .map_err(|_| anyhow!("gentle-shell did not answer within {deadline:?}"))?
     }
 
+    /// [`Self::request_blocking`] without a deadline: its response, or why the
+    /// backend ended without one. Its pending requests are cleared when it
+    /// exits, so a thread waiting here is let go then.
+    pub fn request_blocking_until_ended(&self, command: Value) -> Result<Response> {
+        self.ask(command)?
+            .recv()
+            .map_err(|_| anyhow!("gentle-shell exited before answering"))?
+    }
+
     /// [`Self::request`] for a thread that does something else meanwhile:
     /// the command is written now, and what `request` resolves to comes in
     /// the receiver.
@@ -1130,6 +1139,34 @@ done"#;
                 if event["type"] == "tick"),
             "{told:?}"
         );
+    }
+
+    /// Waiting with no deadline still ends with the backend: an answer it
+    /// gives comes through, and one it never gives fails once it exits.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_without_a_deadline_ends_with_the_backend() {
+        let (process, _incoming) = sh(
+            r#"read -r line; id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+echo "{\"type\":\"response\",\"id\":\"$id\",\"command\":\"x\",\"success\":true,\"data\":{}}"
+read -r line; exit 3"#,
+        );
+        let answered = process
+            .request_blocking_until_ended(json!({"type": "get_state"}))
+            .unwrap();
+        assert!(answered.success);
+        let asked = std::thread::spawn(move || {
+            process.request_blocking_until_ended(json!({"type": "get_state"}))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !asked.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the request outlived its backend"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(asked.join().unwrap().is_err(), "nobody answered it");
     }
 
     /// Nobody answers it any more, though what it left running takes it.
