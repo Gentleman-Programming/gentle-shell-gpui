@@ -4709,13 +4709,15 @@ export function conversation(machineId, sessionId) {
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
   const cut = h('p', { class: 'cut line warn', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
-  // The working strip: only its words are a live region; the clock ticks outside it.
+  // The working strip: only its words and phase are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
-  const stripLabel = h('span', { role: 'status' });
+  const stripLabel = h('span');
   const stripPhase = h('span', { class: 'ph', hidden: true });
+  const stripSays = h('span', { role: 'status', style: 'display: flex; align-items: center; gap: var(--gap); min-width: 0' },
+    stripLabel, ' ', stripPhase);
   const elapsedText = h('span', { class: 'el' });
   const stripNow = h('span', { class: 'now' });
-  const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, stripPhase, elapsedText, stripNow);
+  const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripSays, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
   const queued = h('section', { class: 'queued', 'aria-label': ui('queue_label') });
   const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
@@ -5188,13 +5190,13 @@ export function conversation(machineId, sessionId) {
     }
   }
 
-  function drawChrome() {
+  function drawChrome(refreshed = false) {
     if (left) return;
     const says = c.interrupted && !c.gone ? ui('turn_interrupted') : '';
     cut.hidden = !says;
     if (cut.textContent !== says) cut.textContent = says;
     drawHeader();
-    readFeedPlan();
+    readFeedPlan(refreshed);
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
     const over = Boolean(c.ended) || c.gone;
@@ -5707,21 +5709,44 @@ export function conversation(machineId, sessionId) {
   // -- plan
 
   let feedPlan = null;
-  function readFeedPlan() {
+  // A read that failed, and when it may be tried again: once on the next draw
+  // or visible refresh, then backing off so records streaming in can't hammer it.
+  let feedPlanFailed = null;
+  const FEED_PLAN_BACKOFF = 1000;
+  function readFeedPlan(refreshed = false) {
     const summary = meta().session?.todo;
     if (!summary || typeof summary !== 'object') {
       feedPlan = null;
+      feedPlanFailed = null;
       return;
     }
     const want = JSON.stringify([machineId, sessionId, summary.rev, summary]);
     if (feedPlan?.want === want) return;
+    if (!refreshed && feedPlanFailed?.want === want && Date.now() < feedPlanFailed.until) return;
     feedPlan = { want, data: null };
     request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`)
       .then((data) => {
         if (left || feedPlan?.want !== want) return;
         feedPlan.data = data;
+        feedPlanFailed = null;
         drawChrome();
-      }, () => {});
+      }, () => {
+        if (left || feedPlan?.want !== want) return;
+        const tries = feedPlanFailed?.want === want ? feedPlanFailed.tries + 1 : 1;
+        feedPlan = null;
+        feedPlanFailed = { want, tries, until: tries === 1 ? 0 : Date.now() + FEED_PLAN_BACKOFF * 2 ** (tries - 2) };
+      });
+  }
+  let planSheet = null; // the open Plan sheet, and the tasks it shows
+  function drawPlanSheet(tasks) {
+    if (!planSheet?.sheet.body.isConnected) {
+      planSheet = null;
+      return;
+    }
+    const drawn = JSON.stringify(tasks || []);
+    if (drawn === planSheet.drawn) return;
+    planSheet.drawn = drawn;
+    refill(planSheet.sheet.body, planList(tasks || []));
   }
   const planTasks = () => {
     const data = meta().session?.todo ? feedPlan?.data : null;
@@ -5736,6 +5761,7 @@ export function conversation(machineId, sessionId) {
   function drawTodo() {
     const tasks = planTasks();
     const phase = phaseNow();
+    drawPlanSheet(tasks);
     if (!tasks?.length) {
       todoBar.hidden = true;
       return;
@@ -5744,11 +5770,17 @@ export function conversation(machineId, sessionId) {
     todoBar.hidden = false;
     todoBar.replaceChildren(icon('list'), ...(phase ? [h('span', { class: 'ph' }, phase)] : []),
       h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : 'All done'), icon('chev', 'go'));
-    todoBar.setAttribute('aria-label', `Plan: ${done} of ${total} done${current ? `, now: ${current.title}` : ''}. Show the plan`);
+    todoBar.setAttribute('aria-label', ui('plan_pill_label', {
+      done, total,
+      phase: phase ? ui('plan_pill_phase', { phase }) : '',
+      now: current ? ui('plan_pill_now', { title: current.title }) : '',
+    }));
   }
 
   function showTodo() {
-    openSheet('Plan', planList(planTasks() || []));
+    const tasks = planTasks() || [];
+    const sheet = openSheet('Plan', planList(tasks), { onClose: () => { if (planSheet?.sheet === sheet) planSheet = null; } });
+    planSheet = { sheet, drawn: JSON.stringify(tasks) };
   }
 
   // -- the composer bar
@@ -6384,7 +6416,7 @@ export function conversation(machineId, sessionId) {
         choosing = null;
       }
       seek();
-      drawChrome();
+      drawChrome(true);
       checkGone();
     },
     revive: () => live.revive(),

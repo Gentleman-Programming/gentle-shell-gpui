@@ -289,12 +289,18 @@ impl Told {
             return false;
         };
         let mut changed = false;
-        if let Some(activity) = sections.activity
-            && (self.feed_phase != activity.phase || self.feed_phase_label != activity.phase_label)
-        {
-            self.feed_phase = activity.phase;
-            self.feed_phase_label = activity.phase_label;
-            changed = true;
+        if let Some(activity) = sections.activity {
+            // The feed wins over a phase inferred from tools, also when it says
+            // there is none: what a tool implied is stale once the feed speaks.
+            let dropped = self.inferred_phase.take().is_some();
+            if self.feed_phase != activity.phase || self.feed_phase_label != activity.phase_label {
+                self.feed_phase = activity.phase;
+                self.feed_phase_label = activity.phase_label;
+                changed = true;
+            }
+            if dropped && self.feed_phase.is_none() {
+                changed = true;
+            }
         }
         if let Some(todo) = sections.todo {
             let tasks: Vec<TodoTask> = todo
@@ -819,6 +825,22 @@ mod tests {
             "args": {"path": "src/a.rs"}}),
         );
         assert_eq!(told.details(false, None)["phase"], json!("checking"));
+    }
+
+    #[test]
+    fn a_feed_that_says_no_phase_drops_the_phase_a_tool_implied() {
+        let mut told = Told::default();
+        told.note(&json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "read",
+            "args": {"path": "a"}}));
+        assert_eq!(told.details(false, None)["phase"], json!("exploring"));
+        told.note(&feed_snapshot(
+            1,
+            json!({"activity": {"state": "working", "streaming": true, "phase": null,
+                "phaseLabel": null, "blockedLabel": null, "agents": 0, "jobs": 0,
+                "label": "Working"}}),
+        ));
+        assert!(told.listed(true, false, true).get("phase").is_none());
+        assert!(told.details(false, None).get("phase").is_none());
     }
 
     #[test]
