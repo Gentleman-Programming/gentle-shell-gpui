@@ -6123,20 +6123,29 @@ impl Server {
 /// exit is said already.
 fn say_when_woken(id: &str, process: &Arc<PiProcess>, started: Instant) {
     let (id, process) = (id.to_string(), process.clone());
-    let _ = std::thread::Builder::new()
+    let said = id.clone();
+    let spawned = std::thread::Builder::new()
         .name("woken".into())
         .spawn(move || {
-            while process.first_record().is_none() {
+            // Its own clock, not this thread's: the time is when the record
+            // came, whenever this notices it.
+            let first = loop {
+                if let Some(first) = process.first_record() {
+                    break first;
+                }
                 if process.ended() {
                     return;
                 }
                 std::thread::sleep(WAIT_STEP);
-            }
+            };
             eprintln!(
                 "session {id}: woken in {} ms",
-                started.elapsed().as_millis()
+                first.saturating_duration_since(started).as_millis()
             );
         });
+    if let Err(error) = spawned {
+        eprintln!("session {said}: could not time its wake: {error}");
+    }
 }
 
 /// `cwd` as typed, `~` expanded, if it is a folder.
