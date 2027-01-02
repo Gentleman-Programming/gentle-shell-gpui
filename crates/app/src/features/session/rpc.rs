@@ -1611,6 +1611,10 @@ impl SessionView {
         self.request(json!({"type": "get_state"}), cx, |this, result, _| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
+                // An agent that waited for the user's trust has it only now.
+                if state["sessionId"].as_str() == this.identity.session_id() {
+                    this.identity.native_is(state["nativeSessionId"].as_str());
+                }
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
             }

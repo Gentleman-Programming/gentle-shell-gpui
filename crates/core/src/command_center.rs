@@ -1775,6 +1775,14 @@ impl<K: PartialEq> Message<K> {
         )
     }
 
+    /// Whether both are sessions of the map.
+    fn between_two(&self) -> bool {
+        matches!(
+            (&self.from, &self.to),
+            (Party::Session(_), Party::Session(_))
+        )
+    }
+
     /// Whether a machine's box stands for one of them.
     fn with_a_machine(&self) -> bool {
         matches!(self.from, Party::Machine(_)) || matches!(self.to, Party::Machine(_))
@@ -2463,9 +2471,25 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// the whole message. Else that end is away, or only its machine is known:
     /// until it tells it too, the message goes to the machine's box, or is
     /// only written without one. It is lit once.
-    pub fn tell_end(&mut self, mut end: Message<K>, id: Option<String>, seen: bool, now: u64) {
-        let exact = matches!((&end.from, &end.to), (Party::Session(_), Party::Session(_)));
-        let lit = seen && (exact || end.with_a_machine());
+    pub fn tell_end(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        let lit = seen && (end.between_two() || end.with_a_machine());
+        self.tell_half(end, id, (seen, lit), now);
+    }
+
+    /// The same of two sessions of this machine, when this end can't tell which
+    /// one the other is: the light goes at once, as the other may never tell.
+    pub fn tell_unsure(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        self.tell_half(end, id, (seen, seen), now);
+    }
+
+    fn tell_half(
+        &mut self,
+        mut end: Message<K>,
+        id: Option<String>,
+        (seen, lit): (bool, bool),
+        now: u64,
+    ) {
+        let exact = end.between_two();
         let Some(id) = id else {
             return self.tell(end, None, lit, now);
         };

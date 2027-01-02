@@ -1835,3 +1835,39 @@ fn claudes_sessions_are_known_by_claudes_own_id(cx: &mut TestAppContext) {
     assert!(known.contains("Two") && !known.contains("Far"), "{known}");
     assert!(gone.contains("Far"), "{gone}");
 }
+
+/// Two of Claude's sessions have the same name, so who wrote can't tell which
+/// one got it: that one does, whichever tells it first.
+#[gpui::test]
+fn who_got_it_says_what_who_wrote_could_not(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    // The line is drawn for the one chosen.
+    home.target("command-center-target-0");
+    for (n, (id, writes_first)) in [("m1", true), ("m2", false)].into_iter().enumerate() {
+        let text = format!("Go on {n}");
+        let wrote = |home: &mut Home| {
+            home.calls(ONE, "SendMessage", json!({"to": "Twins", "message": text}));
+            let about = json!({"messageId": id, "recipientSessionId": "Twins",
+                "recipientLabel": "Twins"});
+            home.gets(ONE, "SendMessage", about);
+        };
+        let got = |home: &mut Home| {
+            let about = json!({"correlationId": id, "senderSessionId": "s1", "message": text});
+            home.hears(TWO, "gentle-agents.orchestrator-message", &text, about);
+        };
+        if writes_first {
+            wrote(&mut home);
+            let last = home.latest();
+            assert!(last.contains("Twins"), "{last}");
+            got(&mut home);
+        } else {
+            got(&mut home);
+            wrote(&mut home);
+        }
+        let last = home.latest();
+        assert!(last.contains("Two") && last.contains(&text), "{last}");
+        assert!(!last.contains("Twins"), "{last}");
+        assert!(home.shows("command-center-arrow-0"));
+        assert!(!home.shows("command-center-arrow-1"));
+    }
+}

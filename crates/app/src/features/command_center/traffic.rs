@@ -250,11 +250,16 @@ impl CommandCenter {
             said: letter.said,
             text: letter.text.clone(),
         };
-        if !linked {
+        let unsure = matches!(message.from, Party::Away) || matches!(message.to, Party::Away);
+        if !linked && !unsure {
             return self.tell(message, letter.id.clone(), cx);
         }
-        let (seen, now) = (self.shows, self.now(cx));
-        self.traffic.tell_end(message, letter.id.clone(), seen, now);
+        let (seen, now, id) = (self.shows, self.now(cx), letter.id.clone());
+        if linked {
+            self.traffic.tell_end(message, id, seen, now);
+        } else {
+            self.traffic.tell_unsure(message, id, seen, now);
+        }
         cx.notify();
     }
 
