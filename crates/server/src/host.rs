@@ -945,6 +945,8 @@ struct Session {
     /// work was started or continued, or the agent was started (Unix ms).
     activity: Activity,
     since: u64,
+    /// The list's number for `activity`, new each time it changes.
+    listed_generation: u64,
     /// Idle age starts here until the agent first does work. Starting an
     /// agent alone does not impose the explicit hibernate quiet window.
     awake_since: Instant,
@@ -1436,6 +1438,15 @@ fn run_summary(state: &State, run: Option<&Run>) -> (Value, Option<Activity>) {
     (summary, live.map(|session| session.activity))
 }
 
+/// A number no session was listed with before, by this server or one that ran
+/// before it (it counts on from the clock), so a client can tell a session
+/// that worked while it wasn't looking.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| now_ms().into())
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1831,6 +1842,7 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: s.asleep(),
                 session_file: s.session_file.clone(),
+                generation: Some(s.listed_generation),
                 // Its extras say it.
                 question: None,
                 agent: s.agent,
@@ -1859,6 +1871,7 @@ impl State {
             return !same;
         }
         session.activity = now;
+        session.listed_generation = next_generation();
         session.note_activity();
         true
     }
@@ -2126,6 +2139,7 @@ impl Server {
             closed: None,
             activity: Activity::Idle,
             since: now_ms(),
+            listed_generation: next_generation(),
             awake_since: Instant::now(),
             last_activity: None,
             asleep_since: Some(asleep_since),
@@ -5347,6 +5361,7 @@ impl Server {
                 closed: None,
                 activity: Activity::Idle,
                 since: now_ms(),
+                listed_generation: next_generation(),
                 awake_since: Instant::now(),
                 last_activity: None,
                 asleep_since: None,
