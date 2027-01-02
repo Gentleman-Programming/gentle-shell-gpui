@@ -3090,7 +3090,7 @@ test('phone views: every workspace row opens its canonical conversation and Back
   await follow(open);
   assert.equal(location.hash, '#/s/m/b');
   const stream = sources.at(-1);
-  assert.equal(stream.url, 'api/session?machine=m&session=b');
+  assert.equal(stream.url, 'api/session?machine=m&session=b&provisional=1');
   assert.ok(byTag(root, 'TEXTAREA')[0], 'only the conversation has a composer');
   sources[0].fire('machines', [{ ...machines[0], sessions: [a, { ...b, state: 'waiting' }] }, machines[1]]);
   const feedWithoutB = (sessionsKnown) => sources[0].fire('machines', [{ ...machines[0], sessions: [a], sessionsKnown }, machines[1]]);
@@ -3203,7 +3203,7 @@ test('Command center: searches folders and titles of every session, the quiet on
   await ofClass(root, 'center-row')[0].click();
   await follow(byTag(ofClass(root, 'center-panel')[0], 'A')[0]);
   assert.equal(location.hash, '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F');
-  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F&provisional=1');
 });
 
 test('phone views: old addresses of the Command center and the Command center open the Command center', async (t) => {
@@ -3906,7 +3906,7 @@ test('two agents opened before the next machine list both remain openable until 
   assert.deepEqual(hrefs(), expected, 'both successful opens are visible before either is listed');
   assert.equal(currentAgent(root)?.getAttribute('href'), secondHref);
   await follow(linkByHref(root, firstHref));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent');
+  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=first%20%2F%20agent&provisional=1');
   await follow(ofClass(root, 'back')[0]);
   await nextTurn();
   assert.deepEqual(hrefs(), expected, 'both provisional rows survive an Open and Back');
@@ -4403,6 +4403,74 @@ function conversationOf(t, session, machine = studio([session])) {
   return { ...env, view, stream: env.sources.find((s) => s.url.startsWith('api/session')) };
 }
 const classed = (root, cls) => all(root).filter((n) => hasClass(n, cls));
+
+test('a provisional snapshot shows the conversation file and the real snapshot replaces it', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Cold', cwd: '/work/x' });
+  assert.match(stream.url, /provisional=1/);
+  stream.fire('snapshot', {
+    messages: [{ role: 'user', content: 'from the file' }],
+    state: { sessionFile: '/s.jsonl', isStreaming: false },
+    questions: [],
+    provisional: true,
+  });
+  await settle();
+  const tx = classed(root, 'tx')[0];
+  assert.match(textOf(tx), /from the file/);
+  assert.doesNotMatch(textOf(tx), /Loading the conversation…/);
+  stream.fire('snapshot', {
+    messages: [{ role: 'user', content: 'the agent says so' }],
+    state: { sessionFile: '/s.jsonl', isStreaming: false },
+    questions: [],
+  });
+  await settle();
+  assert.match(textOf(tx), /the agent says so/);
+  assert.doesNotMatch(textOf(tx), /from the file/);
+});
+
+test('a provisional snapshot keeps queued messages and leaves model controls to the real one', async (t) => {
+  const asked = [];
+  const env = page(t, [studio([{ id: 's1', state: 'working', title: 'Cold', cwd: '/work/x' }])], async (path, options) => {
+    if (path === 'api/command') asked.push(JSON.parse(options.body).command.type);
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settle();
+  stream.fire('record', { type: 'queue_update', steering: ['waiting behind the turn'], followUp: [] });
+  await settle();
+  const before = asked.length;
+  stream.fire('snapshot', {
+    messages: [{ role: 'user', content: 'from the file' }],
+    state: { sessionFile: '/s.jsonl', isStreaming: false, pendingMessageCount: 0 },
+    questions: [],
+    provisional: true,
+  });
+  await settle();
+  assert.deepEqual(asked.slice(before), [], 'the provisional snapshot asks the agent nothing');
+  assert.match(textOf(classed(env.root, 'tx')[0]), /from the file/);
+  stream.fire('snapshot', {
+    messages: [{ role: 'user', content: 'the agent says so' }],
+    state: { sessionFile: '/s.jsonl', isStreaming: false, pendingMessageCount: 1 },
+    questions: [],
+  });
+  await settle();
+  assert.ok(asked.slice(before).includes('get_state'), 'the real snapshot loads the model controls');
+});
+
+test('a provisional snapshot keeps queued messages in its model', () => {
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  loadSnapshot({ messages: [], state: { isStreaming: true }, questions: [] });
+  applyRecord({ type: 'queue_update', steering: ['waiting behind the turn'], followUp: [] });
+  loadSnapshot({
+    messages: [{ role: 'user', content: 'from the file' }],
+    state: { sessionFile: '/s.jsonl', isStreaming: false, pendingMessageCount: 0 },
+    questions: [],
+    provisional: true,
+  });
+  assert.deepEqual(c.queue.map((q) => q.text), ['waiting behind the turn']);
+});
 
 test('standalone conversation Details still confirms a close and returns to the Command center', async (t) => {
   const writes = [];

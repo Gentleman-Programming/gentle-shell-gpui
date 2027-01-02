@@ -4399,7 +4399,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.interrupted = Boolean(snap?.interrupted);
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
-    if (snap?.state?.pendingMessageCount === 0) {
+    // A provisional snapshot knows nothing of the queue: it never clears it.
+    if (!snap?.provisional && snap?.state?.pendingMessageCount === 0) {
       c.queue = [];
       c.queuedPhotos = false;
     }
@@ -6179,9 +6180,18 @@ export function conversation(machineId, sessionId) {
   // -- live stream
 
   const live = stream(
-    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
+    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&provisional=1`,
     {
       snapshot(snap) {
+        // The conversation file while the agent starts: show it, and keep
+        // the model controls waiting for the agent's own snapshot.
+        if (snap?.provisional) {
+          found();
+          c.tries = 0;
+          loadSnapshot(snap);
+          schedule();
+          return;
+        }
         if (c.replaced) c.replaced = 'loaded';
         found();
         c.tries = 0;

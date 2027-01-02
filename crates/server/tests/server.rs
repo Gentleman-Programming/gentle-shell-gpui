@@ -15456,6 +15456,153 @@ fn a_wake_whose_agent_is_slow_to_start_still_sends_its_snapshot() {
     assert_eq!(seen, ["snapshot", "response"]);
 }
 
+/// A client that asks for it gets the conversation file while the session's
+/// agent starts, marked `provisional`, before the agent's own snapshot
+/// replaces it (#2109).
+#[test]
+fn a_client_that_asks_for_it_sees_the_conversation_file_while_the_agent_starts() {
+    let scratch = Scratch::new("provisional");
+    let client = scratch.client();
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    let file = cwd.join("conversation.jsonl");
+    let lines: String = [
+        json!({"type": "session", "version": 3, "id": "s1"}),
+        json!({"type": "message", "id": "m1", "parentId": null,
+            "message": {"role": "user", "content": "from the file", "timestamp": 1}}),
+    ]
+    .into_iter()
+    .map(|line| format!("{line}\n"))
+    .collect();
+    std::fs::write(&file, lines).unwrap();
+    std::fs::write(cwd.join("startup"), "sleep 6\n").unwrap();
+
+    let phone = scratch.client();
+    let started = std::time::Instant::now();
+    let mut attach = relay::attach(&session);
+    attach["provisional"] = json!(true);
+    phone.send(&attach).unwrap();
+    let first = next(&phone, "snapshot");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the provisional snapshot took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(first["provisional"], true, "{first}");
+    assert_eq!(first["messages"][0]["content"], "from the file", "{first}");
+    assert_eq!(
+        first["state"]["sessionFile"],
+        file.to_str().unwrap(),
+        "{first}"
+    );
+    assert_eq!(first["state"]["isStreaming"], false, "{first}");
+    assert!(
+        first["state"].get("pendingMessageCount").is_none(),
+        "{first}"
+    );
+    assert!(first["state"].get("model").is_none(), "{first}");
+    assert_eq!(first["questions"], json!([]), "{first}");
+
+    let real = next(&phone, "snapshot");
+    assert_ne!(real["provisional"], true, "{real}");
+    let resumed = format!("resumed {}", file.display());
+    assert_eq!(real["messages"][0]["content"], resumed, "{real}");
+}
+
+/// A provisional snapshot keeps the questions the session already waits on.
+#[test]
+fn a_provisional_snapshot_keeps_the_open_questions() {
+    let scratch = Scratch::new("provisional-question");
+    let client = scratch.client();
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    let file = cwd.join("conversation.jsonl");
+    let lines: String = [
+        json!({"type": "session", "version": 3, "id": "s1"}),
+        json!({"type": "message", "id": "m1", "parentId": null,
+            "message": {"role": "user", "content": "from the file", "timestamp": 1}}),
+    ]
+    .into_iter()
+    .map(|line| format!("{line}\n"))
+    .collect();
+    std::fs::write(&file, lines).unwrap();
+    let ask = json!({"type": "extension_ui_request", "id": "q1", "method": "confirm",
+        "title": "Go?", "message": "Sure?"});
+    std::fs::write(
+        cwd.join("startup"),
+        format!("printf '%s\\n' '{ask}'\nsleep 4\n"),
+    )
+    .unwrap();
+
+    let prompt = relay::request(&session, "p2", json!({"type": "prompt", "message": "wake"}));
+    client.send(&prompt).unwrap();
+    entry_where(&client, &session, |entry| entry["question"]["id"] == "q1");
+
+    let phone = scratch.client();
+    let mut attach = relay::attach(&session);
+    attach["provisional"] = json!(true);
+    phone.send(&attach).unwrap();
+    let first = next(&phone, "snapshot");
+    assert_eq!(first["provisional"], true, "{first}");
+    assert_eq!(first["messages"][0]["content"], "from the file", "{first}");
+    assert_eq!(first["questions"][0]["id"], "q1", "{first}");
+    assert_eq!(first["questions"][0]["method"], "confirm", "{first}");
+    let real = next(&phone, "snapshot");
+    assert_ne!(real["provisional"], true, "{real}");
+    assert_eq!(real["questions"][0]["id"], "q1", "{real}");
+}
+
+/// Asking for a provisional snapshot without a conversation file changes
+/// nothing: the client waits for the agent's own snapshot.
+#[test]
+fn a_client_that_asks_without_a_conversation_file_gets_no_provisional_snapshot() {
+    let scratch = Scratch::new("provisional-none");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(cwd.join("no-file"), "").unwrap();
+    std::fs::write(cwd.join("startup"), "sleep 2\n").unwrap();
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &cwd);
+
+    let started = std::time::Instant::now();
+    let mut attach = relay::attach(&session);
+    attach["provisional"] = json!(true);
+    client.send(&attach).unwrap();
+    let first = next(&client, "snapshot");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "a snapshot came before the agent answered: {:?}",
+        started.elapsed()
+    );
+    assert_ne!(first["provisional"], true, "{first}");
+    assert_eq!(first["messages"][0]["content"], "hello", "{first}");
+}
+
 /// An attach whose `get_state` fails still shows the conversation its
 /// `get_messages` read: only a wake goes without a snapshot (#1173).
 #[test]

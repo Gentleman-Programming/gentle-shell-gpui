@@ -18,8 +18,10 @@
 //!   owner, a running Desktop or this server.
 //! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
 //!   selection `{name,root}`; this server saves only a `{root}`.
-//! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
-//!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
+//! - `GET /api/session?machine=<id>&session=<id>[&provisional=1]`: Server-Sent
+//!   Events, `snapshot` `{messages,state,questions}` (with `provisional=1`,
+//!   while the agent starts, a `provisional` one read from its conversation
+//!   file before the agent's own replaces it), then `record` per Pi record,
 //!   `resolved` `{id}`, another `snapshot` when the session hibernated and
 //!   woke, and `ended` `{reason}` last. With messages before those, a
 //!   snapshot has `historyBefore`, where to read them from.
@@ -1639,7 +1641,8 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     let lost = |stream: &mut TcpStream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason, "lost": true}));
     };
-    let watching = match hub.view(machine, session) {
+    let provisional = request.query("provisional") == Some("1");
+    let watching = match hub.view_with(machine, session, provisional) {
         Ok(watching) => watching,
         Err(Failure::Unreachable(why)) => {
             lost(&mut stream, &why);
@@ -1708,6 +1711,9 @@ fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
     }
     if snapshot["interrupted"] == true {
         data["interrupted"] = json!(true);
+    }
+    if snapshot["provisional"] == true {
+        data["provisional"] = json!(true);
     }
     event(stream, "snapshot", &data)
 }
