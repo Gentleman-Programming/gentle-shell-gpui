@@ -1871,3 +1871,18 @@ fn who_got_it_says_what_who_wrote_could_not(cx: &mut TestAppContext) {
         assert!(!home.shows("command-center-arrow-1"));
     }
 }
+
+/// An app opened on a folder shows a tab first: what its sessions told each
+/// other before the Command center was ever opened is there when it is.
+#[gpui::test]
+fn what_was_told_before_it_was_ever_opened_has_its_arrow(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.at_tab(ONE);
+    home.workspace
+        .update(&mut home.cx, |ws, _| ws.command_center = None);
+    home.writes("The memory code is yours", "s2", "m");
+    home.back_home();
+    home.target("command-center-target-0");
+    assert_eq!(home.latest(), "One to Two: The memory code is yours");
+    assert!(home.shows("command-center-arrow-0"));
+}

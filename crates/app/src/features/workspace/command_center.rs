@@ -89,6 +89,21 @@ impl Workspace {
         view
     }
 
+    /// Its screen, for what the sessions tell each other: they may do it before
+    /// it was ever shown, as in an app opened on a folder.
+    pub(super) fn listening_command_center(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommandCenter> {
+        let new = self.command_center.is_none();
+        let view = self.make_command_center(window, cx);
+        if new {
+            self.sync_command_center(cx);
+        }
+        view
+    }
+
     /// What is written there and wasn't sent, to save with `spaces`, the
     /// workspaces as they are saved.
     pub(super) fn unsent(&self, spaces: &[SavedWorkspace], cx: &App) -> Vec<SavedMessage> {
