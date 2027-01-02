@@ -398,7 +398,18 @@ impl SessionView {
                 let level = notice_level(notify_type.as_deref());
                 match notify_target(&message, self.desktop.design_events_ready()) {
                     Some(NotifyTarget::Canvas(canvas)) => {
-                        cx.emit(SessionEvent::DesignCanvas(canvas))
+                        // Only the user's own command notifies the canvas: a
+                        // text that opens it says that they asked for it too.
+                        let asked = match &canvas {
+                            CanvasNotice::Open { url, .. } => {
+                                Some(CanvasNotice::Asked { url: url.clone() })
+                            }
+                            _ => None,
+                        };
+                        cx.emit(SessionEvent::DesignCanvas(canvas));
+                        if let Some(asked) = asked {
+                            cx.emit(SessionEvent::DesignCanvas(asked));
+                        }
                     }
                     Some(NotifyTarget::Web(url)) => cx.emit(SessionEvent::AgentWeb(url)),
                     None => {}
