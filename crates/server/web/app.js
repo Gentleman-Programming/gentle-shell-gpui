@@ -4761,7 +4761,13 @@ export function conversation(machineId, sessionId) {
   // Until it says so its controls stay, as they were.
   const offers = (method) => !methods || methods.has(method);
   const ask = async (method, params) => {
-    if (!(await announced()).has(method)) throw new Error(`${method} is not offered by this session`);
+    if (!(await announced()).has(method)) {
+      // What it doesn't announce is refused as an older Gentle Shell's answer is:
+      // said as unsupported, never as an answer that may have been lost.
+      const refusal = new Error(`${method} is not offered by this session`);
+      refusal.code = 'unsupported_method';
+      throw refusal;
+    }
     return desktop(machineId, sessionId, method, params);
   };
 

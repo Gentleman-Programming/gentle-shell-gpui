@@ -6834,7 +6834,7 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
     }
     if (path !== 'api/desktop') return answer({ ok: true, data: {} });
     const { method, params } = JSON.parse(request.body);
-    if (method === 'capabilities') return gentleShellSays();
+    if (method === 'capabilities') return on.capabilities ? on.capabilities(params, shell) : gentleShellSays();
     asked.push([method, params]);
     const other = await on[method]?.(params, shell);
     if (other) return other;
@@ -7447,6 +7447,23 @@ test('creating a profile shows the error when the name appears elsewhere or Gent
     assert.equal(saves(phone.asked).length, 1);
     assert.equal(phone.shell.profiles.travel, undefined);
   });
+});
+
+test('a Gentle Shell that doesn’t announce save_profile says to update it, not that the save was lost', async (t) => {
+  const older = async () => {
+    const said = await gentleShellSays().json();
+    return answer({ ok: true, data: { ...said.data, methods: said.data.methods.filter((method) => method !== 'save_profile') } });
+  };
+  const phone = await profilesPage(t, { on: { capabilities: older } });
+  await phone.open('workdefault');
+  assert.match(textOf(phone.body()), /Update Gentle Shell on studio to edit its profiles from the phone\./);
+  for (const edits of ['All agents', 'Full delegation', 'Controlled Engineering']) assert.equal(phone.button(edits), undefined, edits);
+  await phone.tap('Back to profiles');
+  await openNewProfile(phone, 'travel', 'work');
+  await phone.tap('Save profile');
+  assert.match(phone.status(), /^Gentle Shell on studio can’t create profiles from the phone\. Update it there\.$/);
+  assert.equal(asksOf(phone.asked, 'save_profile').length, 0, 'a method it doesn’t announce is never sent');
+  assert.equal(phone.shell.profiles.travel, undefined);
 });
 
 test('models or agents that can’t be read leave the ones the profile has', async (t) => {

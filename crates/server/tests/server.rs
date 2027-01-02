@@ -10268,8 +10268,21 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     assert_eq!(desktop("save_profile", extra).0, 403);
     let saves = std::fs::read_to_string(Path::new(project).join("desktop-saves")).unwrap();
     assert_eq!(saves.lines().count(), 2, "{saves}");
-    assert!(saves.contains("thinking"), "{saves}");
-    assert!(saves.contains("\"base\":null"), "{saves}");
+    // Each line is the prompt the agent was sent: the Desktop payload is its
+    // `message`, its quotes escaped once more inside the JSON.
+    let sent: Vec<Value> = saves
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a prompt, one JSON line"))
+        .collect();
+    let says = |text: &str| {
+        sent.iter().any(|prompt| {
+            prompt["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(text))
+        })
+    };
+    assert!(says("thinking"), "{saves}");
+    assert!(says("\"base\":null"), "{saves}");
 
     // Notifications: the key to subscribe with, a subscription kept and
     // dropped, and a yes/no question approved from a notification.
