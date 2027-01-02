@@ -1088,7 +1088,7 @@ fn a_tab_shown_after_another_client_woke_its_session_shows_the_answer_once(
                 matches!(&items[..], [
                     Item::User { text: first, .. },
                     Item::User { text: prompt, .. },
-                    Item::Assistant { blocks, streaming: false, error: None },
+                    Item::Assistant { blocks, streaming: false, error: None, .. },
                 ] if first == "hello" && prompt == "connected?"
                     && blocks[1..] == [Block::Text("Yes".into())]),
                 "{items:?}"

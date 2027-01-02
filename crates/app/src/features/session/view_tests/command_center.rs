@@ -804,6 +804,7 @@ fn reading_the_last_thing_said_searches_nothing(cx: &mut TestAppContext) {
             blocks: vec![gentle_core::transcript::Block::Text("Unseen".into())],
             streaming: false,
             error: None,
+            time: None,
         });
         assert_eq!(view.last_said(), None);
     });

@@ -69,7 +69,7 @@ pub fn item_weight_confirmed(item: &Item, skill: Option<&str>, thinking: bool) -
         // prompt carries weighs nothing: the bubble shows cards, not the
         // block. A message with no block weighs what it always did, blank
         // text included; one that is only a block has no text to weigh.
-        Item::User { text, images } => {
+        Item::User { text, images, .. } => {
             let visible = crate::attachments::mixed_attachment_text(text, images.len());
             let block = skill.and_then(|c| crate::attachments::parse_skill_block(visible, c));
             let visible = block
@@ -103,6 +103,7 @@ pub fn item_weight_confirmed(item: &Item, skill: Option<&str>, thinking: bool) -
             blocks,
             streaming,
             error,
+            ..
         } => {
             let text: f32 = blocks
                 .iter()
@@ -398,6 +399,7 @@ mod tests {
     #[test]
     fn confirmed_skill_weight_ignores_body_but_unconfirmed_does_not() {
         let wrap = |body: &str| Item::User {
+            time: None,
             text: format!("<skill name=\"docs\" location=\"/x\">\n{body}\n</skill>\n\ntest"),
             images: vec![],
         };
@@ -421,6 +423,7 @@ mod tests {
         for separator in ["\n", "\n\n"] {
             for body in ["short".to_string(), "long body\n".repeat(80)] {
                 let item = Item::User {
+                    time: None,
                     text: format!(
                         "<skill name=\"impeccable\" location=\"/x\">\n{body}\n</skill>{separator}test"
                     ),
@@ -437,10 +440,12 @@ mod tests {
     #[test]
     fn weights_follow_content() {
         let user = |text: &str| Item::User {
+            time: None,
             text: text.into(),
             images: Vec::new(),
         };
         let answer = |text: &str| Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(text.into())],
             streaming: false,
             error: None,
@@ -453,6 +458,7 @@ mod tests {
     #[test]
     fn long_messages_weigh_what_they_show_folded() {
         let user = |lines: usize| Item::User {
+            time: None,
             text: (0..lines).map(|i| format!("line {i}\n")).collect(),
             images: Vec::new(),
         };
@@ -472,6 +478,7 @@ mod tests {
     #[test]
     fn a_prompt_with_files_weighs_its_tiles_not_the_block() {
         let user = |text: &str| Item::User {
+            time: None,
             text: text.into(),
             images: Vec::new(),
         };
@@ -484,6 +491,7 @@ mod tests {
         );
         let with_image = |text: &str| match user(text) {
             Item::User { text, .. } => Item::User {
+                time: None,
                 text,
                 images: vec![crate::transcript::UserImage::new(
                     "image/png",
@@ -516,6 +524,7 @@ mod tests {
     #[test]
     fn a_message_without_a_block_weighs_what_it_always_did() {
         let user = |text: &str| Item::User {
+            time: None,
             text: text.into(),
             images: Vec::new(),
         };
@@ -533,6 +542,7 @@ mod tests {
         weigh(item_weight(&user("trailing\n\n\n"), true), 6.8);
         // An image-only message adds its strip above the same blank line.
         let image_only = Item::User {
+            time: None,
             text: String::new(),
             images: vec![crate::transcript::UserImage::new(
                 "image/png",
@@ -545,6 +555,7 @@ mod tests {
     #[test]
     fn live_thinking_counts_its_text() {
         let thinking = |text: &str, streaming| Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking(text.into())],
             streaming,
             error: None,
@@ -559,6 +570,7 @@ mod tests {
         );
         // Followed by the answer, it isn't the one being streamed anymore.
         let answered = Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking(long), Block::Text("ok".into())],
             streaming: true,
             error: None,
@@ -569,6 +581,7 @@ mod tests {
     #[test]
     fn hidden_thinking_weighs_nothing() {
         let live = Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking("un paso\n".repeat(40))],
             streaming: true,
             error: None,
@@ -577,6 +590,7 @@ mod tests {
         assert!(item_weight(&live, false) < item_weight(&live, true) - 40.);
         // Done with no answer, it has no row at all.
         let thought = Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking("hmm".into()), Block::ToolCall],
             streaming: false,
             error: None,
@@ -590,6 +604,7 @@ mod tests {
         // A finished message that only announced tool calls renders no row;
         // its estimate is zero.
         let tool_calls = Item::Assistant {
+            time: None,
             blocks: vec![Block::ToolCall, Block::ToolCall],
             streaming: false,
             error: None,
@@ -597,12 +612,14 @@ mod tests {
         assert_eq!(item_weight(&tool_calls, true), 0.);
         // With text (or live) the message keeps its usual weight.
         let text = Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("hi".into())],
             streaming: false,
             error: None,
         };
         assert!(item_weight(&text, true) > 0.);
         let live = Item::Assistant {
+            time: None,
             blocks: vec![],
             streaming: true,
             error: None,

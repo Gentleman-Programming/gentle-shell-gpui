@@ -209,7 +209,9 @@ impl Pending {
     pub(in crate::features::session) fn said_last(&self, items: &[Item]) -> (usize, Option<usize>) {
         let said = items.iter().enumerate().rev();
         let said = said.filter_map(|(ix, item)| match item {
-            Item::User { text, images } => Some((ix, mixed_attachment_text(text, images.len()))),
+            Item::User { text, images, .. } => {
+                Some((ix, mixed_attachment_text(text, images.len())))
+            }
             _ => None,
         });
         let same = |(_, text): &(usize, &str)| {

@@ -15311,6 +15311,7 @@ impl Following {
                 blocks,
                 streaming: false,
                 error: None,
+                ..
             } => {
                 let text = blocks.iter().filter_map(|block| match block {
                     Block::Text(text) => Some(text.as_str()),

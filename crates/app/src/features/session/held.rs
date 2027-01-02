@@ -292,7 +292,7 @@ impl SessionView {
     /// queued one is known by its text only.
     pub(super) fn times_shown(&self, text: &str) -> usize {
         let equal = |item: &&Item| {
-            matches!(item, Item::User { text: shown, images }
+            matches!(item, Item::User { text: shown, images, .. }
                 if is_sent(shown, images.len(), text, images.len()))
         };
         self.transcript.items.iter().filter(equal).count()
@@ -333,7 +333,7 @@ impl SessionView {
     /// The user messages shown that say `message` with its images, `count`.
     fn equal_shown(&self, message: &str, count: usize) -> usize {
         let equal = |item: &&Item| {
-            matches!(item, Item::User { text, images }
+            matches!(item, Item::User { text, images, .. }
                 if is_sent(text, images.len(), message, count))
         };
         self.transcript.items.iter().filter(equal).count()

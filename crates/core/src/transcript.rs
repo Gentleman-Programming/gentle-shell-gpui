@@ -86,11 +86,16 @@ pub enum Item {
     User {
         text: String,
         images: Vec<UserImage>,
+        /// When it was sent (Unix milliseconds, Pi's `message.timestamp`);
+        /// `None` when the message carries no time.
+        time: Option<i64>,
     },
     Assistant {
         blocks: Vec<Block>,
         streaming: bool,
         error: Option<String>,
+        /// When the answer started (Unix milliseconds), as for `User`.
+        time: Option<i64>,
     },
     Tool {
         call_id: String,
@@ -129,6 +134,36 @@ pub enum Item {
     },
 }
 
+/// When a message you or the model wrote was sent (Unix milliseconds);
+/// `None` for other items and for messages that carry no time.
+pub fn message_time(item: &Item) -> Option<i64> {
+    match item {
+        Item::User { time, .. } | Item::Assistant { time, .. } => *time,
+        _ => None,
+    }
+}
+
+/// The local day (days since the epoch) that message `ix` opens: it has a
+/// time, and the closest message before it that has one and shows
+/// (`visible`, by index) is from another day, or there is none. `day_of` maps a
+/// message's time to its local day, so each message can use the offset of
+/// its own instant (a conversation can span a daylight-saving change).
+/// Items without a time are passed over, so they never open a day.
+pub fn opens_day(
+    items: &[Item],
+    ix: usize,
+    day_of: impl Fn(i64) -> i64,
+    visible: impl Fn(usize) -> bool,
+) -> Option<i64> {
+    let day = day_of(message_time(items.get(ix)?)?);
+    let previous = (0..ix)
+        .rev()
+        .filter(|&before| visible(before))
+        .find_map(|before| message_time(&items[before]))
+        .map(&day_of);
+    (previous != Some(day)).then_some(day)
+}
+
 /// Whether a step starts open, from its kind and status: a failed tool
 /// step does (its error is why you'd look at it), every other collapsible
 /// step starts folded to its quiet one-line row. `None` for items that
@@ -159,6 +194,7 @@ pub fn assistant_visible(item: &Item, thinking: bool) -> bool {
             blocks,
             streaming,
             error,
+            ..
         } => {
             *streaming
                 || error.is_some()
@@ -726,24 +762,32 @@ impl Transcript {
                 if images.is_empty() && is_agent_wake(&text) {
                     return;
                 }
-                self.push(Item::User { text, images });
+                self.push(Item::User {
+                    text,
+                    images,
+                    time: message["timestamp"].as_i64(),
+                });
             }
             Some("assistant") => {
                 self.close_stream();
-                self.start_answer(parse_blocks(&message["content"]));
+                self.start_answer(
+                    parse_blocks(&message["content"]),
+                    message["timestamp"].as_i64(),
+                );
             }
             _ => {}
         }
     }
 
     /// Show an answer being written, `blocks` so far; the events that follow
-    /// go to it.
-    fn start_answer(&mut self, blocks: Vec<Block>) -> usize {
+    /// go to it. `time` is when it started, `None` when its start was missed.
+    fn start_answer(&mut self, blocks: Vec<Block>, time: Option<i64>) -> usize {
         self.loaded_answer = None;
         self.push(Item::Assistant {
             blocks,
             streaming: true,
             error: None,
+            time,
         });
         let index = self.items.len() - 1;
         self.streaming = Some(index);
@@ -755,7 +799,7 @@ impl Transcript {
         // being written, and its `message_start` came before the load.
         let stream_ix = match self.streaming {
             Some(index) => index,
-            None => self.start_answer(Vec::new()),
+            None => self.start_answer(Vec::new(), None),
         };
         let Some(Item::Assistant { blocks, .. }) = self.items.get_mut(stream_ix) else {
             return;
@@ -805,16 +849,19 @@ impl Transcript {
         // Loaded without it, after its last update: it is shown here.
         let index = match self.streaming {
             Some(index) => index,
-            None => self.start_answer(Vec::new()),
+            None => self.start_answer(Vec::new(), None),
         };
         self.streaming = None;
         if let Some(Item::Assistant {
             blocks,
             streaming,
             error,
+            time,
         }) = self.items.get_mut(index)
         {
             *blocks = parse_blocks(&message["content"]);
+            // Its start was missed: the finished answer says when it was.
+            *time = time.or(message["timestamp"].as_i64());
             *streaming = false;
             *error = match message["stopReason"].as_str() {
                 Some("error") => Some(
@@ -998,6 +1045,79 @@ mod tests {
     }
 
     #[test]
+    fn a_message_keeps_the_time_it_was_sent() {
+        let mut t = Transcript::default();
+        // Live, as Pi sends it.
+        t.apply(&json!({"type":"message_start","message":{"role":"user","content":"hi","timestamp":1_000}}));
+        t.apply(&json!({"type":"message_start","message":{"role":"assistant","content":[],"timestamp":2_000}}));
+        t.apply(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"timestamp":2_000}}));
+        let times: Vec<_> = t.items.iter().map(message_time).collect();
+        assert_eq!(times, [Some(1_000), Some(2_000)]);
+        // Reloaded from the session, and an old session without times.
+        t.load_messages(&[
+            json!({"role":"user","content":"hi","timestamp":3_000}),
+            json!({"role":"assistant","content":[{"type":"text","text":"hello"}],"timestamp":4_000}),
+            json!({"role":"user","content":"old"}),
+            json!({"role":"bashExecution","command":"ls","output":"","timestamp":5_000}),
+        ]);
+        let times: Vec<_> = t.items.iter().map(message_time).collect();
+        assert_eq!(times, [Some(3_000), Some(4_000), None, None]);
+    }
+
+    /// A user message at `ms`.
+    fn said_at(ms: Option<i64>) -> Item {
+        Item::User {
+            text: "hi".into(),
+            images: Vec::new(),
+            time: ms,
+        }
+    }
+
+    #[test]
+    fn the_first_message_of_each_local_day_opens_it() {
+        const H: i64 = 3_600_000;
+        let day = |ms: i64| crate::usage::time::local_day(ms, 0);
+        let notice = Item::Notice {
+            level: NoticeLevel::Info,
+            text: "note".into(),
+        };
+        let items = [
+            said_at(Some(10 * H)), // 0: first timed message, opens its day
+            said_at(Some(11 * H)), // 1: same day
+            said_at(None),         // 2: no time, opens nothing
+            notice,                // 3: not a message
+            said_at(Some(25 * H)), // 4: the next day, across 2 and 3
+            said_at(Some(26 * H)), // 5: hidden below
+            said_at(Some(49 * H)), // 6: the day after
+        ];
+        let all = |_: usize| true;
+        let opened: Vec<_> = (0..items.len())
+            .map(|ix| opens_day(&items, ix, day, all))
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                Some(day(10 * H)),
+                None,
+                None,
+                None,
+                Some(day(25 * H)),
+                None,
+                Some(day(49 * H))
+            ]
+        );
+        // A message that renders nothing does not count as the one before.
+        let but_4 = |ix: usize| ix != 4;
+        assert_eq!(opens_day(&items, 5, day, but_4), Some(day(26 * H)));
+        // Local days: two hours west of UTC, 01:00 is still the day before…
+        let west2 = |ms: i64| crate::usage::time::local_day(ms, -2 * 3_600);
+        assert_eq!(opens_day(&items, 4, west2, all), None);
+        // …and eleven hours west, 10:00 UTC is the last day of 1969.
+        let west11 = |ms: i64| crate::usage::time::local_day(ms, -11 * 3_600);
+        assert_eq!(opens_day(&items, 0, west11, all), Some(-1));
+    }
+
+    #[test]
     fn the_agent_wake_is_not_a_user_message() {
         let wake =
             format!("{AGENT_WAKE} [gentle-agents wake: 44edcc0e-0c33-4c24-92ee-0bd7363ce726]");
@@ -1028,6 +1148,7 @@ mod tests {
     fn a_textless_assistant_message_shows_nothing() {
         let assistant =
             |blocks: Vec<Block>, streaming: bool, error: Option<&str>| Item::Assistant {
+                time: None,
                 blocks,
                 streaming,
                 error: error.map(String::from),
@@ -1069,6 +1190,7 @@ mod tests {
         // Anything else always shows.
         assert!(assistant_visible(
             &Item::User {
+                time: None,
                 text: "hi".into(),
                 images: vec![],
             },
@@ -1181,6 +1303,7 @@ mod tests {
         );
         assert_eq!(
             step_open_by_default(&Item::User {
+                time: None,
                 text: "hi".into(),
                 images: vec![],
             }),
@@ -1231,6 +1354,7 @@ mod tests {
             blocks,
             streaming,
             error,
+            ..
         } = &t.items[1]
         else {
             panic!()
@@ -1327,6 +1451,8 @@ mod tests {
                     blocks,
                     streaming: false,
                     error: None,
+                    // It missed the start: the time comes with the end.
+                    time: Some(7),
                 },
             ] = &items[..]
             else {
@@ -1408,7 +1534,7 @@ mod tests {
         ] {
             let items = joined(&[], &events);
             assert!(
-                matches!(&items[..], [Item::Assistant { blocks, streaming: false, error: Some(error) }]
+                matches!(&items[..], [Item::Assistant { blocks, streaming: false, error: Some(error), .. }]
                     if blocks == &[Block::Text("Half".into())] && error == "Aborted"),
                 "{items:?}"
             );
@@ -1453,7 +1579,7 @@ mod tests {
         ]);
         assert!(matches!(
             &t.items[0],
-            Item::User { text, images } if text == "go"
+            Item::User { text, images, .. } if text == "go"
                 && images.len() == 1
                 && images[0].mime_type == "image/png"
                 && &*images[0].data == "AAAA"
