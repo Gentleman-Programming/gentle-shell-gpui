@@ -237,6 +237,17 @@ pub(crate) fn write_key(path: &Path, key: &str, new: Value) -> std::io::Result<(
     write_keys(path, [(key, new)])
 }
 
+/// Remove `key` from the app's settings file, keeping every other key; no
+/// write when it isn't there.
+pub(crate) fn remove_key(path: &Path, key: &str) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut object = settings_to_update(path)?;
+    match object.remove(key) {
+        Some(_) => write_settings(path, object),
+        None => Ok(()),
+    }
+}
+
 /// Set several keys in the app's settings file in one write, keeping every
 /// other key.
 fn write_keys<'a>(
@@ -1073,6 +1084,29 @@ mod tests {
             .collect();
         assert_eq!(names, ["settings.json"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Removing a key takes the same lock: what another writer saves at that
+    /// moment stays.
+    #[test]
+    fn removing_a_key_keeps_what_is_saved_at_the_same_moment() {
+        const ROUNDS: u64 = 300;
+        let dir = scratch("concurrent-remove");
+        let path = dir.join("settings.json");
+        let removing = path.clone();
+        let remover = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                write_key(&removing, "gone", Value::from(1)).unwrap();
+                remove_key(&removing, "gone").unwrap();
+            }
+        });
+        for round in 0..ROUNDS {
+            write_key(&path, "kept", Value::from(round)).unwrap();
+            assert_eq!(read_key(&path, "kept"), Some(Value::from(round)));
+        }
+        remover.join().unwrap();
+        assert_eq!(read_key(&path, "gone"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The first theme is a choice like any other: it wins over Pi's own, also
