@@ -92,6 +92,8 @@ pub enum PaletteAction {
     ToggleSidebar,
     /// Compact the vertical tab sidebar to its icon rail, or expand it.
     ToggleCompactSidebar,
+    /// Show or hide the vertical tab sidebar.
+    ToggleTabsSidebar,
     /// Move through the tab sidebar from the keyboard.
     BrowseTabs,
     /// Go back to the Command center.
@@ -127,8 +129,10 @@ pub enum PaletteAction {
     SwitchWorkspace(usize),
     /// Show the tab with this id, in whichever workspace it is.
     GoToTab(usize),
+    /// Rename the workspace with this id: its index may change while the
+    /// palette is open.
     RenameWorkspace {
-        index: usize,
+        id: WorkspaceId,
         name: String,
     },
     DeleteWorkspace(usize),
@@ -188,6 +192,9 @@ pub struct BrowserCard {
 
 pub enum PaletteEvent {
     Run(PaletteAction),
+    /// The inline rename closed, committed or not: the workspaces may have
+    /// changed behind it, so the list wants them as they are now.
+    RenameClosed,
     Close,
 }
 
@@ -316,9 +323,19 @@ struct Row {
     action: PaletteAction,
     /// A command the backend lists but can't run yet: shown, never run.
     pending: bool,
-    /// Workspace rows get rename/delete buttons.
-    workspace: Option<usize>,
+    /// The workspace's id: its row gets rename/delete buttons.
+    workspace: Option<WorkspaceId>,
     current: bool,
+}
+
+/// The inline rename of a workspace.
+struct Renaming {
+    /// The workspace's id: a deletion behind the switcher may compact the
+    /// indices before the edit commits.
+    id: WorkspaceId,
+    /// The name the field opened with.
+    from: String,
+    input: Entity<InputState>,
 }
 
 enum Line {
@@ -355,16 +372,11 @@ pub struct PaletteView {
     create_root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
-    /// The workspace being renamed inline, keyed by its id — a deletion
-    /// behind the switcher may compact the indices before the edit
-    /// commits, and Enter names the workspace the pencil clicked,
-    /// wherever its live index now sits — and the field's state.
-    renaming: Option<(WorkspaceId, Entity<InputState>)>,
-    /// The search field needs the keyboard back but no Window is at hand
-    /// where the change that owes it arrived (a cancelled inline rename
-    /// dropped the field that held it): taken by the next render
-    /// ([`Self::refocus`]).
-    refocus_pending: bool,
+    renaming: Option<Renaming>,
+    /// The field of an inline rename cancelled where no Window was at hand:
+    /// if it still has the keyboard at the next render, the search field
+    /// takes it ([`Self::refocus`]).
+    refocus_pending: Option<FocusHandle>,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -457,7 +469,7 @@ impl PaletteView {
             files: None,
             branches: None,
             renaming: None,
-            refocus_pending: false,
+            refocus_pending: None,
             needle: Needle::default(),
             rows: Vec::new(),
             lines: Vec::new(),
@@ -496,6 +508,16 @@ impl PaletteView {
             .collect()
     }
 
+    /// The names of the workspaces listed now, in order.
+    #[cfg(test)]
+    pub(crate) fn listed_workspaces(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.workspace.is_some())
+            .map(|row| row.title.clone())
+            .collect()
+    }
+
     pub fn category(&self) -> Category {
         self.category
     }
@@ -508,7 +530,9 @@ impl PaletteView {
     ) {
         self.category = category;
         self.selected = 0;
-        self.renaming = None;
+        if self.renaming.take().is_some() {
+            cx.emit(PaletteEvent::RenameClosed);
+        }
         self.scroll.scroll_to_item(0);
         let placeholder = category.placeholder(cx);
         self.query.update(cx, |state, cx| {
@@ -552,7 +576,7 @@ impl PaletteView {
         // behind the switcher, or its edit still held while the rows the
         // new state draws don't include it — cancels through the same
         // focus-aware path.
-        self.cancel_unshown_rename();
+        self.cancel_unshown_rename(cx);
         self.restore_picked(picked);
         cx.notify();
     }
@@ -579,7 +603,7 @@ impl PaletteView {
         // the rows the search draws (the new name no longer matches): an
         // edit that draws nowhere cancels, or its commit would overwrite
         // the rename with the value the invisible field still holds.
-        self.cancel_unshown_rename();
+        self.cancel_unshown_rename(cx);
         self.restore_picked(picked);
         cx.notify();
     }
@@ -587,24 +611,16 @@ impl PaletteView {
     /// Cancel an inline rename whose workspace draws no row among the
     /// rows just rebuilt: deleted behind the switcher, or its name no
     /// longer matched by the search. Its field may well hold the
-    /// keyboard — dropping it blurs the window — so the search field asks
-    /// for it back on the next render ([`Self::refocus_pending`]); with
-    /// a Window at hand ([`Self::refocus`]) it takes it at once.
-    fn cancel_unshown_rename(&mut self) {
-        let Some((id, _)) = &self.renaming else {
-            return;
-        };
-        let id = *id;
-        let shown = self.rows.iter().any(|row| {
-            row.workspace.is_some_and(|index| {
-                self.workspaces
-                    .iter()
-                    .any(|w| w.index == index && w.id == id)
-            })
-        });
-        if !shown {
-            self.renaming = None;
-            self.refocus_pending = true;
+    /// keyboard, so the search field takes it on the next render
+    /// ([`Self::refocus_pending`]); with a Window at hand
+    /// ([`Self::refocus`]) it takes it at once.
+    fn cancel_unshown_rename(&mut self, cx: &App) {
+        let rows = &self.rows;
+        let gone = self
+            .renaming
+            .take_if(|renaming| !rows.iter().any(|row| row.workspace == Some(renaming.id)));
+        if let Some(gone) = gone {
+            self.refocus_pending = Some(gone.input.focus_handle(cx));
         }
     }
 
@@ -619,11 +635,11 @@ impl PaletteView {
     /// turn, so it is safe from a render that consumes
     /// [`Self::refocus_pending`] too.
     pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refocus_pending = false;
+        self.refocus_pending = None;
         let input = self
             .renaming
             .as_ref()
-            .map(|(_, state)| state.clone())
+            .map(|renaming| renaming.input.clone())
             .unwrap_or_else(|| self.query.clone());
         window.defer(cx, move |window, cx| {
             input.update(cx, |state, cx| state.focus(window, cx));
@@ -646,14 +662,7 @@ impl PaletteView {
     fn picked_identity(&self) -> Option<(Picked, usize)> {
         let row = self.rows.get(self.selected)?;
         let picked = match row.workspace {
-            Some(index) => {
-                let id = self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.index == index)
-                    .map(|w| w.id)?;
-                Picked::Workspace(id)
-            }
+            Some(id) => Picked::Workspace(id),
             None => {
                 let action = row.action.clone();
                 // The n-th row sharing the action: which twin the
@@ -691,13 +700,7 @@ impl PaletteView {
             return;
         };
         let at = match picked {
-            Picked::Workspace(id) => self.rows.iter().position(|row| {
-                row.workspace.is_some_and(|index| {
-                    self.workspaces
-                        .iter()
-                        .any(|w| w.index == index && w.id == id)
-                })
-            }),
+            Picked::Workspace(id) => self.rows.iter().position(|row| row.workspace == Some(id)),
             // The n-th row sharing the action; when the rebuild dropped
             // some of its twins, the last one left keeps the highlight.
             Picked::Action(action, ordinal) => {
@@ -737,7 +740,9 @@ impl PaletteView {
     #[cfg(test)]
     pub(crate) fn picked(&self) -> Option<(usize, String)> {
         let row = self.rows.get(self.selected)?;
-        row.workspace.map(|index| (index, row.title.clone()))
+        let id = row.workspace?;
+        let workspace = self.workspaces.iter().find(|w| w.id == id)?;
+        Some((workspace.index, row.title.clone()))
     }
 
     /// The create row the search draws, as its detail text and the folder
