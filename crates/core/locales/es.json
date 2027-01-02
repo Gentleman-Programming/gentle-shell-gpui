@@ -3166,7 +3166,7 @@
   "phone.ui.resume_list_failed": "No se pudieron listar las conversaciones: {error}",
   "phone.ui.theme": "Tema",
   "phone.ui.theme_note": "Se guarda solo en este teléfono: el tema de la computadora no cambia.",
-  "phone.ui.theme_host": "Seguir al host",
+  "phone.ui.theme_host": "Seguir al anfitrión",
   "phone.ui.theme_host_hint": "El tema que Gentle Shell usa allí",
   "phone.ui.theme_host_named": "Ahora allí: {theme}",
   "phone.ui.theme_host_no_app": "Allí no hay app de escritorio: {theme}",
