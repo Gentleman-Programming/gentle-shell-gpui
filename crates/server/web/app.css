@@ -244,6 +244,24 @@ h1:focus { outline: none }
   .session-menu a { flex-direction: row; gap: 4px; font-size: var(--tab-size) }
   .session-menu .tab-icon .ct { position: static }
 }
+/* In the installed iOS app the page runs behind the home indicator, which left
+   an empty band under the menu. There the menu floats clear of it and the list
+   runs under both to the bottom edge. --bar-room is the menu's height and the
+   gap under it: the list reaches that far down and ends that much before, so
+   its last row still scrolls clear. --last-room is the same for the last
+   message, while there is one. */
+@media not all and (min-width: 42rem) {
+  html.ios-home .app:has(.session-menu) { padding-bottom: 0 }
+  html.ios-home :is(.session-page, .workspace-detail) { --bar-gap: max(var(--gap), calc(env(safe-area-inset-bottom, 0px) - .75rem)); --bar-room: calc(3.125rem + 10px + var(--bar-gap)); --last-room: 0px }
+  html.ios-home .session-page:has(> .center-last:not([hidden])) { --last-room: calc(44px + var(--gap)) }
+  html.ios-home.keyboard :is(.session-page, .workspace-detail) { --bar-gap: var(--gap) }
+  html.ios-home :is(.session-scroll, .workspace-body) { margin-bottom: calc(-1 * (var(--bar-room) + var(--last-room))); padding-bottom: calc(var(--section) + var(--bar-room) + var(--last-room)); scroll-padding-bottom: calc(var(--bar-room) + var(--last-room)) }
+  html.ios-home .session-menu { position: relative; z-index: 1; margin: 0 var(--inset) var(--bar-gap); padding: 4px 10px; border: 1px solid var(--edge); border-radius: 999px; background: color-mix(in srgb, var(--raised) 94%, transparent); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px) }
+  html.ios-home .session-menu a { position: relative; min-height: 3.125rem; border-radius: 999px }
+  html.ios-home .session-menu a[aria-current=page] { isolation: isolate; background: none; color: color-mix(in srgb, var(--petal) 70%, var(--fg)) }
+  html.ios-home .session-menu a[aria-current=page]::before { content: ""; position: absolute; inset: 0 -6px; z-index: -1; border-radius: 999px; background: color-mix(in srgb, var(--petal) 16%, transparent) }
+  html.ios-home .center-last:not([hidden]) { position: relative; z-index: 1; width: auto; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: 999px; background: var(--raised) }
+}
 .session-hero { margin: var(--section) 0 var(--inset); overflow-wrap: anywhere }
 .session-hero .eyebrow { font-family: var(--mono) }
 .session-hero h1 { margin: var(--gutter) 0; font-size: 2rem; letter-spacing: -.045em; line-height: 1.12 }

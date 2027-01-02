@@ -2943,6 +2943,33 @@ test('phone views: one Sections landmark in Spanish routes to every page', async
   }
 });
 
+test('in the installed iOS app the compact menu floats, and every list with it ends above it', () => {
+  // Only there, and only while the menu is at the bottom: nothing else changes.
+  const block = css.match(/@media not all and \(min-width: 42rem\) \{\n([^]*?)\n\}/)?.[1] ?? '';
+  const rules = [...block.matchAll(/^ {2}([^{}]+) \{([^{}]*)\}$/gm)];
+  assert.ok(rules.length > 0);
+  for (const [, selector] of rules) assert.match(selector, /^html\.ios-home/);
+  const of = (selector) => rules.find(([, found]) => found === selector)?.[2] ?? '';
+  // The page reaches the bottom edge: no empty band under the menu.
+  assert.match(of('html.ios-home .app:has(.session-menu)'), /padding-bottom: 0/);
+  // The Command center, Spaces and a Space place it from the same measures.
+  const page = of('html.ios-home :is(.session-page, .workspace-detail)');
+  assert.match(page, /--bar-gap: max\(var\(--gap\), calc\(env\(safe-area-inset-bottom, 0px\) - \.75rem\)\)/);
+  assert.match(page, /--bar-room: calc\(3\.125rem \+ 10px \+ var\(--bar-gap\)\)/);
+  assert.match(of('html.ios-home .session-menu'), /margin: 0 var\(--inset\) var\(--bar-gap\); [^]*border-radius: 999px/);
+  // The current section's mark is wider than its column, and as far from the
+  // menu's edge at the sides as above and below.
+  assert.match(of('html.ios-home .session-menu'), /padding: 4px 10px/);
+  assert.match(of('html.ios-home .session-menu a[aria-current=page]::before'), /inset: 0 -6px; z-index: -1; border-radius: 999px/);
+  // On its own tint the accent alone is too faint in a light theme.
+  assert.match(of('html.ios-home .session-menu a[aria-current=page]'), /color: color-mix\(in srgb, var\(--petal\) 70%, var\(--fg\)\)/);
+  const list = of('html.ios-home :is(.session-scroll, .workspace-body)');
+  assert.match(list, /margin-bottom: calc\(-1 \* \(var\(--bar-room\) \+ var\(--last-room\)\)\)/);
+  assert.match(list, /padding-bottom: calc\(var\(--section\) \+ var\(--bar-room\) \+ var\(--last-room\)\)/);
+  // The keyboard covers the home indicator.
+  assert.match(of('html.ios-home.keyboard :is(.session-page, .workspace-detail)'), /--bar-gap: var\(--gap\)/);
+});
+
 test('phone views: the compact menu gives its six columns 44 px each, below the scroll area, inside the shell safe area', () => {
   assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(44px, auto\)\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
