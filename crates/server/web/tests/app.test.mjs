@@ -2663,6 +2663,9 @@ class Dom extends FakeElement {
   getBoundingClientRect() { return this.bounds ?? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   closest() { return null; }
   contains(node) { return all(this).includes(node); }
+  dispatchEvent(event) { return this.fire(event.type, event); }
+  setSelectionRange(start, end = start) { this.selectionStart = start; this.selectionEnd = end; }
+  scrollIntoView() {}
   querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
   querySelectorAll(sel) {
     if (sel.startsWith('button')) { // the sheet's focusable elements
@@ -7811,12 +7814,13 @@ test('while searching or with a maker chosen the groups can’t be folded, and o
 // `/resume` and `/reload` from the composer: `desktop` answers the session's
 // Desktop requests, `restart` the restart; every POST is kept in `sent`.
 const past = (id, extra = {}) => ({ id, firstMessage: `Talk ${id}`, modified: Date.now(), messageCount: 3, project: 'x', current: false, ...extra });
-async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {} } = {}) {
+async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {}, commands = null } = {}) {
   const sent = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
     if (body.method === 'capabilities') return gentleShellSays();
     if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
+    if (path === 'api/command' && body.command.type === 'get_commands' && commands) return commands();
     if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
     sent.push([path, body]);
     if (path === 'api/restart') return restart();
@@ -11336,3 +11340,519 @@ test('Stats goes on to the next session when one fails, and tells why only when 
   // One that has it and can't say it isn't one without it.
   assert.match(await shown('e', 'broken', 'none'), /broken has none/);
 });
+
+const SLASH_GENTLE = [
+  ['gentle:agents', 'Show this session’s active subagents'],
+  ['gentle:apply', 'Apply a profile to this session'],
+  ['gentle:jobs', 'Show background jobs'],
+  ['gentle:log', 'Append a note to the feature log'],
+  ['gentle:memory', 'Search the project memory'],
+  ['gentle:mode', 'Switch the working mode'],
+  ['gentle:plan', 'Write the task plan'],
+  ['gentle:profiles', 'List profiles'],
+];
+const SLASH_COMMANDS = [
+  ...SLASH_GENTLE.map(([name, description]) => ({ name, description, source: 'extension' })),
+  { name: 'other:tool', description: 'Other extension tool', source: 'extension' },
+  { name: 'skill:agents-sdk', description: 'Build agent SDK apps', source: 'skill' },
+  { name: 'skill:jobs-helper', description: 'Helper for jobs', source: 'skill' },
+  { name: 'skill-creation', description: 'Create a skill', source: 'prompt' },
+];
+const opusState = { model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' };
+
+function slashPage(t) {
+  const calls = [];
+  let listed = SLASH_COMMANDS;
+  const env = page(t, [studio([{ id: 'sp', state: 'idle', title: 'Slash', cwd: '/work/x' }])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      calls.push(command);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: listed } });
+      if (command.type === 'get_state') return answer({ success: true, data: opusState });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 'sp');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  stream.fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  return { ...env, view, calls, setListed: (next) => { listed = next; } };
+}
+const slashField = (root) => byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+const slashPopOf = (root) => ofClass(root, 'spop')[0];
+const slashRows = (root) => ofClass(root, 'spop-row');
+const slashRowName = (row) => textOf(ofClass(row, 'spop-name')[0]);
+const slashTabs = (root) => ofClass(root, 'spop-tab');
+const slashTabLabel = (tab) => textOf(tab.childNodes[0].childNodes[0]);
+const slashTabCount = (tab) => textOf(ofClass(tab, 'n')[0]);
+const slashLiveOf = (root) => all(root).find((n) => n.getAttribute?.('id') === 'spop-live');
+const inRole = (node, role) => {
+  for (let n = node.parent; n; n = n.parent) if (n.getAttribute?.('role') === role) return true;
+  return false;
+};
+async function typeInto(field, text) {
+  field.focus();
+  field.value = text;
+  field.selectionStart = field.selectionEnd = text.length;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+}
+async function keyOn(field, key, extra = {}) {
+  const seen = { prevented: 0, stopped: 0 };
+  await field.fire('keydown', {
+    key,
+    preventDefault() { seen.prevented += 1; },
+    stopPropagation() { seen.stopped += 1; },
+    ...extra,
+  });
+  return seen;
+}
+
+test('the built-ins send() runs are listed in the Gentle group instead of «Nothing matches»', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  await typeInto(field, '/reload');
+  assert.equal(slashPopOf(env.root).hidden, false, 'the list opens');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['reload']);
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0, 'not the empty state');
+  assert.deepEqual(ofClass(env.root, 'spop-group').map(textOf), ['Gentle']);
+  assert.equal(textOf(ofClass(env.root, 'spop-desc')[0]), 'Restart the agent, keeping the conversation');
+  await typeInto(field, '/resume');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['resume']);
+  assert.equal(textOf(ofClass(env.root, 'spop-desc')[0]), 'Switch to another past conversation in this folder');
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0);
+  await typeInto(field, '/re');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['reload', 'resume']);
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0);
+});
+
+test('with no matches Enter, Tab and ↑↓ pass through, Ctrl+Enter and Send send as on main', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  const sent = () => env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message);
+  await typeInto(field, '/zzz');
+  assert.equal(slashPopOf(env.root).hidden, false);
+  assert.deepEqual(slashRows(env.root).length, 0);
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 0, 'Enter is not swallowed');
+  assert.equal(enter.stopped, 0);
+  assert.equal(field.value, '/zzz', 'and completes nothing');
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 0, 'Tab is not swallowed');
+  const down = await keyOn(field, 'ArrowDown');
+  assert.equal(down.prevented, 0, 'nor are ↑↓');
+  assert.equal(slashRows(env.root).length, 0, 'nothing was selected or completed');
+  const ctrl = await keyOn(field, 'Enter', { ctrlKey: true });
+  assert.equal(ctrl.prevented, 1);
+  await settled();
+  assert.deepEqual(sent(), ['/zzz']);
+  await typeInto(field, '/zzz');
+  assert.deepEqual(slashRows(env.root).length, 0);
+  await classed(env.root, 'composer')[0].fire('submit', { preventDefault() {} });
+  await settled();
+  assert.deepEqual(sent(), ['/zzz', '/zzz']);
+});
+
+test('plain text in the composer keeps its keys: Enter and Tab are not swallowed, Ctrl+Enter sends', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  await typeInto(field, 'hello');
+  assert.equal(slashPopOf(env.root).hidden, true);
+  assert.equal((await keyOn(field, 'Enter')).prevented, 0);
+  assert.equal((await keyOn(field, 'Tab')).prevented, 0);
+  assert.equal(field.value, 'hello');
+  assert.equal((await keyOn(field, 'Enter', { ctrlKey: true })).prevented, 1);
+  await settled();
+  assert.deepEqual(env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message), ['hello']);
+});
+
+test('slash ARIA: headers and Show all sit outside the listboxes, tabs rove with aria-controls', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  assert.equal(slashPopOf(root).hidden, false);
+  const list = all(root).find((n) => n.getAttribute?.('id') === 'spop-list');
+  assert.ok(list);
+  assert.equal(list.getAttribute('role'), null, 'the scroll box is no longer the listbox');
+  assert.equal(field.getAttribute('aria-controls'), 'spop-list');
+  const heads = ofClass(root, 'spop-group');
+  assert.deepEqual(heads.map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  const boxes = all(root).filter((n) => n.getAttribute?.('role') === 'listbox');
+  assert.equal(boxes.length, 4, 'one listbox per group');
+  for (const head of heads) {
+    assert.ok(head.getAttribute('id'), 'a header has an id to be named by');
+    assert.equal(inRole(head, 'listbox'), false, 'a header is not owned by a listbox');
+    const box = boxes.find((b) => b.getAttribute('aria-labelledby') === head.getAttribute('id'));
+    assert.ok(box, 'its listbox is labelled by it');
+    assert.ok(box.childNodes.length > 0);
+    assert.ok(box.childNodes.every((n) => n.getAttribute?.('role') === 'option'), 'only options live in a listbox');
+    assert.ok(list.contains(box), 'the listboxes sit in the scrollable list');
+  }
+  const showAll = ofClass(root, 'spop-showall');
+  assert.equal(showAll.length, 1);
+  assert.equal(inRole(showAll[0], 'listbox'), false, 'Show all is not owned by a listbox');
+  assert.equal(list.contains(showAll[0]), true, 'yet it stays in the list');
+  const tabs = slashTabs(root);
+  assert.deepEqual(tabs.map(slashTabLabel), ['All', 'Gentle', 'Ext', 'Skills', 'Prompts']);
+  assert.deepEqual(tabs.map((tab) => [tab.getAttribute('aria-controls'), tab.getAttribute('tabindex'), tab.getAttribute('aria-selected')]),
+    [['spop-list', '0', 'true'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false']]);
+  await tabs[3].click();
+  const after = slashTabs(root);
+  assert.deepEqual(after.map((tab) => [tab.getAttribute('tabindex'), tab.getAttribute('aria-selected')]),
+    [['-1', 'false'], ['-1', 'false'], ['-1', 'false'], ['0', 'true'], ['-1', 'false']]);
+  assert.deepEqual(after.map((tab) => tab.getAttribute('aria-controls')), ['spop-list', 'spop-list', 'spop-list', 'spop-list', 'spop-list']);
+  const seg = ofClass(root, 'spop-seg')[0];
+  after[3].focus();
+  // Moving focus to a tab blurs the composer, as a browser does: the panel stays.
+  await field.fire('blur', { relatedTarget: after[3] });
+  assert.equal(slashPopOf(root).hidden, false, 'the panel is still in sight with focus on its tab');
+  await seg.fire('keydown', { key: 'ArrowLeft', preventDefault() {} });
+  assert.equal(slashPopOf(root).hidden, false, 'and after moving between its tabs');
+  const moved = slashTabs(root);
+  const chosen = moved.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+  assert.equal(chosen.length, 1);
+  assert.equal(slashTabLabel(chosen[0]), 'Ext');
+  assert.equal(chosen[0].getAttribute('tabindex'), '0');
+  assert.equal(document.activeElement, chosen[0]);
+});
+
+test('the slash panel filters as the reader types, highlighting the match and counting results', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jobs');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['jobs-helper', 'gentle:jobs']);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills', 'Gentle'], 'the best group leads');
+  assert.deepEqual(ofClass(root, 'spop-name').map((n) => byTag(n, 'B').map(textOf)), [['jobs'], ['jobs']]);
+  assert.deepEqual(slashTabs(root).map(slashTabLabel), ['All', 'Gentle', 'Skills']);
+  assert.deepEqual(slashTabs(root).map(slashTabCount), ['2', '1', '1']);
+  const live = slashLiveOf(root);
+  assert.equal(live.getAttribute('role'), 'status');
+  assert.equal(live.getAttribute('aria-live'), 'polite');
+  assert.equal(live.getAttribute('aria-atomic'), 'true');
+  assert.equal(textOf(live), '2 results');
+  await slashRows(root)[0].click();
+  assert.equal(field.value, '/skill:jobs-helper ');
+  assert.equal(slashPopOf(root).hidden, true);
+  assert.equal(field.getAttribute('aria-activedescendant'), null);
+});
+
+test('slash tabs switch the list between groups, keeping every count', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  assert.deepEqual(slashTabs(root).map((tab) => [slashTabLabel(tab), slashTabCount(tab)]),
+    [['All', '14'], ['Gentle', '10'], ['Ext', '1'], ['Skills', '2'], ['Prompts', '1']]);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  await slashTabs(root).find((tab) => slashTabLabel(tab) === 'Skills').click();
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
+  assert.equal(textOf(slashLiveOf(root)), '2 of 14 results');
+  assert.equal(slashTabs(root).find((tab) => tab.getAttribute('aria-selected') === 'true').childNodes[0].childNodes[0].textContent, 'Skills');
+  await slashTabs(root).find((tab) => slashTabLabel(tab) === 'All').click();
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  assert.equal(textOf(slashLiveOf(root)), '12 of 14 results', 'the capped rows are counted as shown');
+});
+
+test('the slash panel says nothing matches in its empty state and live region', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/zzz');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).length, 0);
+  assert.deepEqual(ofClass(root, 'spop-group').length, 0);
+  assert.equal(all(root).filter((n) => n.getAttribute?.('role') === 'listbox').length, 0, 'no empty listbox');
+  const empty = ofClass(root, 'spop-empty')[0];
+  assert.match(textOf(empty), /^Nothing matches \/zzz/);
+  assert.match(textOf(empty), /Try fewer letters\.$/);
+  assert.equal(textOf(slashLiveOf(root)), 'Nothing matches /zzz');
+  assert.equal(field.getAttribute('aria-activedescendant'), null, 'nothing active to point at');
+  await typeInto(field, '/gentle:jobs');
+  assert.equal(textOf(slashLiveOf(root)), '1 result');
+});
+
+test('Show all N expands a capped group and leaves once it is open', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const gentleRows = () => ofClass(ofClass(root, 'spop-sec')[0], 'spop-row');
+  assert.equal(gentleRows().length, 8, 'capped at eight rows');
+  assert.equal(ofClass(root, 'spop-row').length, 12);
+  assert.equal(textOf(slashLiveOf(root)), '12 of 14 results');
+  const showAll = ofClass(root, 'spop-showall')[0];
+  assert.equal(textOf(showAll), 'Show all 10');
+  await showAll.click();
+  assert.equal(gentleRows().length, 10);
+  assert.deepEqual(gentleRows().map(slashRowName).slice(-2), ['reload', 'resume']);
+  assert.deepEqual(ofClass(root, 'spop-showall').length, 0, 'the button leaves once the group is whole');
+  assert.equal(ofClass(root, 'spop-row').length, 14);
+  assert.equal(textOf(slashLiveOf(root)), '14 results');
+});
+
+test('get_commands is read once per screen and read again after /reload', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const reads = () => env.calls.filter((c) => c.type === 'get_commands').length;
+  await typeInto(field, '/');
+  assert.equal(reads(), 1);
+  assert.equal(ofClass(root, 'spop-row').length, 12);
+  await typeInto(field, '/jo');
+  assert.equal(reads(), 1, 'a new query reuses the session’s list');
+  await typeInto(field, '/zzz');
+  assert.equal(reads(), 1);
+  env.setListed([...SLASH_COMMANDS, { name: 'gentle:review', description: 'Review the diff', source: 'extension' }, { name: 'reload', description: 'from the session', source: 'builtin' }]);
+  await typeInto(field, '/reload');
+  await classed(root, 'composer')[0].fire('submit', { preventDefault() {} });
+  await settled();
+  assert.equal(reads(), 2, 'reload refreshes the session’s commands once');
+  assert.equal(slashPopOf(root).hidden, true, 'the reload clears the composer and closes the list');
+  await typeInto(field, '/review');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:review'], 'the refreshed list is what the panel shows');
+  assert.equal(reads(), 2, 'and it is not asked again');
+  await typeInto(field, '/reload');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['reload'], 'a built-in the session also lists appears once');
+});
+
+test('the slash panel finds a skill by the command name it inserts, keeping its short label', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/skill:agents');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk'], 'listed as the skill reads in the panel');
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
+  await slashRows(root)[0].click();
+  assert.equal(field.value, '/skill:agents-sdk ', 'and it inserts the whole command');
+  await typeInto(field, '/skill:');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
+  await typeInto(field, '/agents');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'gentle:agents'], 'the short name still matches');
+});
+
+test('a refreshed command list starts a fresh read and ignores the one it replaced', async (t) => {
+  const pending = [];
+  const env = await slashOf(t, {
+    desktop: (method) => (method === 'switch_session' ? { ok: true, data: { id: 'b', changed: true } } : listing(past('a'), past('b'))),
+    commands: () => new Promise((resolve) => pending.push(resolve)).then((list) => answer({ success: true, data: { commands: list } })),
+  });
+  const root = env.root;
+  const field = env.field;
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/');
+  assert.equal(pending.length, 1, 'the first read is on its way');
+  await env.submit('/reload');
+  await settled();
+  assert.equal(pending.length, 2, '/reload asks again, instead of reusing the read already out');
+  pending[0]([{ name: 'old-command', description: 'Before the reload', source: 'extension' }]);
+  await settled();
+  pending[1]([{ name: 'gentle:review', description: 'Review the diff', source: 'extension' }]);
+  await settled();
+  await type('/old');
+  assert.deepEqual(slashRows(root).map(slashRowName), [], 'the answer from before the reload never fills the cache');
+  assert.equal(textOf(slashLiveOf(root)), 'Nothing matches /old');
+  await type('/review');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:review'], 'the fresh read does');
+  assert.equal(pending.length, 2, 'and the cache is filled without asking again');
+  await env.submit('/resume');
+  await settled();
+  await byTag(sheetBodyOf(env), 'BUTTON').filter((b) => hasClass(b, 'opt'))[1].click();
+  await settled();
+  assert.equal(pending.length, 3, '/resume refreshes the commands the same way');
+});
+
+test('the slash panel stays open while focus moves to its own controls, and closes when it leaves them', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const elsewhere = classed(root, 'convhead')[0];
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'a filter tab of the panel takes focus without closing it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: field });
+  assert.equal(slashPopOf(root).hidden, false, 'coming back to the composer keeps it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'focus going anywhere else closes it');
+  await typeInto(field, '/');
+  await field.fire('blur', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'and so does leaving the composer for the page');
+  await typeInto(field, '/');
+  let prevented = 0;
+  await slashPopOf(root).fire('mousedown', { preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1, 'a tap on the panel still keeps focus in the composer');
+});
+
+test('Show all keeps the list where the reader scrolled to, and ↑↓ brings the selected row into view', async (t) => {
+  const revealed = [];
+  const scrollIntoView = Dom.prototype.scrollIntoView;
+  Dom.prototype.scrollIntoView = function reveal() { revealed.push(textOf(ofClass(this, 'spop-name')[0])); };
+  t.after(() => { Dom.prototype.scrollIntoView = scrollIntoView; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const list = all(root).find((n) => n.getAttribute?.('id') === 'spop-list');
+  revealed.length = 0;
+  list.scrollTop = 140;
+  await ofClass(root, 'spop-showall')[0].click();
+  assert.equal(ofClass(root, 'spop-row').length, 14);
+  assert.equal(list.scrollTop, 140, 'the list stays where the reader scrolled to');
+  assert.deepEqual(revealed, [], 'Show all drags nothing back into view');
+  await keyOn(field, 'ArrowDown');
+  assert.deepEqual(revealed, ['gentle:apply'], 'a move from the keyboard shows the row it moved to');
+});
+
+test('the slash panel hangs below a composer that the page puts at the top', async (t) => {
+  globalThis.window = { innerHeight: 372 };
+  t.after(() => { delete globalThis.window; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const form = classed(root, 'composer')[0];
+  const box = classed(root, 'box')[0];
+  const place = (top) => {
+    form.bounds = { top, bottom: top + 96, left: 0, right: 390, width: 390, height: 96 };
+    box.bounds = { top: top + 4, bottom: top + 56, left: 8, right: 382, width: 374, height: 52 };
+  };
+  place(0);
+  await typeInto(field, '/');
+  const pop = slashPopOf(root);
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.bottom, 'auto', 'nothing above the composer to hang from');
+  assert.equal(pop.style.top, '104px', 'it opens under the composer, where it is seen');
+  assert.equal(pop.style.maxHeight, '167.4px', 'no taller than the short screen allows');
+  assert.equal(pop.style.left, '8px');
+  assert.equal(pop.style.width, '374px');
+  place(276);
+  await typeInto(field, '/');
+  assert.equal(pop.style.top, 'auto', 'with the composer at the bottom it still opens above');
+  assert.equal(pop.style.bottom, '104px');
+});
+
+test('Escape closes the slash panel from its own controls and gives focus back to the composer', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  tab.focus();
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'focus on a tab keeps the panel open');
+  const seen = { prevented: 0, stopped: 0 };
+  await slashPopOf(root).fire('keydown', {
+    key: 'Escape',
+    preventDefault() { seen.prevented += 1; },
+    stopPropagation() { seen.stopped += 1; },
+  });
+  assert.equal(seen.prevented, 1);
+  assert.equal(seen.stopped, 1);
+  assert.equal(slashPopOf(root).hidden, true, 'Escape closes the panel from its tab');
+  assert.equal(document.activeElement, field, 'and the composer has the keyboard again');
+});
+
+test('Tab completes the whole slash token when the caret sits inside it', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  field.setSelectionRange(2, 2);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 1);
+  assert.equal(field.value, '/skill:jobs-helper ', 'the token after the caret is replaced too');
+  assert.equal(field.selectionStart, '/skill:jobs-helper '.length);
+});
+
+test('the picker follows the caret: Tab and Enter complete nothing the caret left behind', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, 'hello /jo');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['jobs-helper', 'gentle:jobs']);
+  field.setSelectionRange(0, 0);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 0, 'Tab keeps its own meaning at position 0');
+  assert.equal(field.value, 'hello /jo', 'and nothing at the end is replaced');
+  assert.equal(slashPopOf(root).hidden, true, 'the list of the token the caret left closes');
+  await typeInto(field, '/jo');
+  field.setSelectionRange(0, 0);
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 0, 'Enter is not swallowed either');
+  assert.equal(field.value, '/jo');
+  await typeInto(field, 'hello /jo');
+  const completed = await keyOn(field, 'Tab');
+  assert.equal(completed.prevented, 1, 'with the caret on the token Tab still completes it');
+  assert.equal(field.value, 'hello /skill:jobs-helper ');
+});
+
+test('an input method confirming a composition keeps its Enter, arrows and Escape', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  assert.equal(slashRows(root).length, 2);
+  for (const key of ['Enter', 'Tab', 'ArrowDown', 'ArrowUp', 'Escape']) {
+    const seen = await keyOn(field, key, { isComposing: true });
+    assert.equal(seen.prevented, 0, `the composition keeps ${key}`);
+    assert.equal(seen.stopped, 0);
+  }
+  assert.equal(field.value, '/jo', 'no command was written in while composing');
+  assert.equal(slashPopOf(root).hidden, false, 'and the list is still there');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0', 'the selection did not move');
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 1, 'once the composition is confirmed Enter completes as before');
+  assert.equal(field.value, '/skill:jobs-helper ');
+});
+
+test('aria-activedescendant follows the highlighted row with ↑↓ and leaves with the list', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jobs');
+  const selectedName = () => slashRowName(slashRows(root).find((row) => hasClass(row, 'sel')));
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0');
+  assert.equal(selectedName(), 'jobs-helper');
+  await keyOn(field, 'ArrowDown');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-1');
+  assert.equal(selectedName(), 'gentle:jobs');
+  assert.equal(slashRows(root).find((row) => hasClass(row, 'sel')).getAttribute('aria-selected'), 'true');
+  await keyOn(field, 'ArrowDown');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0', 'it wraps back to the top');
+  await keyOn(field, 'ArrowUp');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-1', 'and up to the last');
+  await keyOn(field, 'Escape');
+  assert.equal(slashPopOf(root).hidden, true);
+  assert.equal(field.getAttribute('aria-activedescendant'), null);
+});
+

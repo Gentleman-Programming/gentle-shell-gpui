@@ -947,6 +947,43 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .bot-days .chip-btn { padding: 0 }
 .bot-days .chip-btn[aria-pressed=true] > span.pill { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 45%, transparent); color: var(--petal) }
 
+.spop { position: fixed; z-index: 15; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border: 1px solid color-mix(in srgb, var(--fg) 18%, transparent); border-radius: var(--panel-radius); overflow: hidden; box-shadow: 0 1px 2px rgb(0 0 0 / 55%), 0 14px 36px rgb(0 0 0 / 62%) }
+.spop[hidden] { display: none }
+.spop-segwrap { position: relative; flex: none; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding: 8px 10px 4px 6px }
+.spop-segwrap::-webkit-scrollbar { display: none }
+.spop-seg { position: relative; margin: 0; padding: 0; border: 0; background: none; gap: 0; flex: none; width: max-content; min-width: 100%; display: flex; align-items: center }
+.spop-tab { position: relative; z-index: 1; flex: none; height: 44px; min-height: 44px; padding: 0; display: grid; place-items: center; border-radius: 999px; color: var(--muted); font-size: var(--tab-size); font-weight: 550; background: none }
+.spop-tab[aria-selected=true] { color: var(--petal); font-weight: 650 }
+.spop-tab .n { color: inherit; font-weight: inherit; font-variant-numeric: tabular-nums; opacity: .75 }
+.spop-tab > span { display: inline-flex; align-items: center; gap: 3px; height: 32px; padding: 0 6px; border-radius: 999px }
+.spop-tab:not([aria-selected=true]) .n { display: none }
+@media (min-width: 22rem) {
+  .spop-tab > span { gap: 4px; padding: 0 8px }
+  .spop-tab:not([aria-selected=true]) .n { display: inline }
+}
+.spop-segind { position: absolute; top: 6px; left: 0; height: 32px; border-radius: 999px; background: var(--raised); pointer-events: none; will-change: transform }
+.spop-segind.anim { transition: transform 180ms cubic-bezier(.2, .8, .2, 1) }
+.spop-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 4px }
+.spop-group { position: sticky; top: 0; z-index: 1; padding: 10px 16px 4px; background: var(--panel); font-size: var(--group-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--muted) }
+.spop-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px var(--gap); align-items: center; width: 100%; min-height: 46px; padding: 6px 16px 7px; text-align: left; transition: transform 100ms cubic-bezier(.2, .8, .2, 1) }
+.spop-row.sel { background: var(--hover); box-shadow: inset 2px 0 0 var(--petal) }
+.spop-row:active { transform: scale(.985) }
+.spop-name { grid-column: 1; font: 500 var(--body-size)/1.35 var(--ui); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.spop-name b { font-weight: 650; color: var(--petal) }
+.spop-desc { grid-column: 1 / -1; font-size: 0.75rem; line-height: 1.4; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.spop-row.sel .spop-desc { color: var(--fg) }
+.spop-showall { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0 16px; color: var(--petal); font-size: var(--tab-size); font-weight: 550; transition: transform 100ms cubic-bezier(.2, .8, .2, 1) }
+.spop-showall:active { background: var(--hover); transform: scale(.99) }
+.spop-empty { padding: 12px 16px 14px; font-size: var(--tab-size); color: var(--fg) }
+.spop-empty span { display: block; margin-top: 2px; font-size: var(--meta-size); color: var(--muted) }
+.spop-foot { display: none; flex: none; align-items: center; gap: var(--gap); min-height: 30px; padding: 0 16px; border-top: 1px solid var(--edge); font: var(--meta-size) var(--mono); color: var(--muted) }
+.spop-foot b { color: var(--fg); font-weight: 650 }
+@media (hover: hover) and (pointer: fine) {
+  .spop-row:hover:not(.sel) { background: var(--hover) }
+  .spop-showall:hover { background: var(--hover) }
+  .spop-foot { display: flex }
+}
+
 /* Sheets: a grabber, an opaque surface, a short entrance. */
 .sheet-back { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain; animation: fade .18s ease-out }
 .sheet { width: 100%; max-width: 40rem; max-height: 85dvh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--edge); border-bottom: 0; border-radius: calc(var(--panel-radius) * 1.5) calc(var(--panel-radius) * 1.5) 0 0; padding-bottom: env(safe-area-inset-bottom); animation: rise .26s cubic-bezier(.2, .8, .2, 1) }
