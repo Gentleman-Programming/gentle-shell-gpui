@@ -133,6 +133,8 @@ impl SessionView {
             .gap_2p5()
             .child(
                 div()
+                    .debug_selector(|| "dialog-icon".into())
+                    .self_start()
                     .size(rems(28. / 16.))
                     .flex_shrink_0()
                     .flex()
@@ -144,6 +146,7 @@ impl SessionView {
             )
             .child(
                 div()
+                    .debug_selector(|| "dialog-title".into())
                     .flex_1()
                     .min_w_0()
                     .text_size(rems(14. / 16.))
