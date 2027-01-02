@@ -15437,10 +15437,15 @@ fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
     let session = open_for_sweep(&client, &cwd);
     let log =
         || std::fs::read_to_string(state_dir(&scratch).join("server.log")).unwrap_or_default();
-    // Awake: its snapshot is served at once, and neither wait is told.
+    // Just started, its agent has written nothing yet: this first attach
+    // waits for it, and may say so.
     attach_for_sweep(&client, &session);
+    let started = log().matches("snapshot in ").count();
+    // Awake and answering: another client's snapshot is served at once, and
+    // neither wait is told.
+    attach_for_sweep(&scratch.client(), &session);
     let said = log();
-    assert!(!said.contains("snapshot in "), "{said}");
+    assert_eq!(said.matches("snapshot in ").count(), started, "{said}");
     assert!(!said.contains("woken in "), "{said}");
 
     // Asleep: another client's attach wakes it, and waits for it.
@@ -15452,16 +15457,25 @@ fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
     // The time each took, once the lines reach the log.
     let took = |what: &str| -> Option<u128> {
         let head = format!("session {session}: {what} in ");
-        log().lines().find_map(|line| {
-            line.strip_prefix(&head)?
-                .strip_suffix(" ms")?
-                .parse::<u128>()
-                .ok()
-        })
+        // The latest: the first attach may have said one already.
+        log()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(&head)?
+                    .strip_suffix(" ms")?
+                    .parse::<u128>()
+                    .ok()
+            })
+            .last()
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let (woken, snapshot) = loop {
-        if let (Some(woken), Some(snapshot)) = (took("woken"), took("snapshot")) {
+        let snapshots = log()
+            .matches(&format!("session {session}: snapshot in "))
+            .count();
+        if let (Some(woken), Some(snapshot), true) =
+            (took("woken"), took("snapshot"), snapshots > started)
+        {
             break (woken, snapshot);
         }
         assert!(
@@ -15482,7 +15496,7 @@ fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
         log()
             .matches(&format!("session {session}: snapshot in "))
             .count(),
-        1,
+        started + 1,
         "{said}"
     );
 }
