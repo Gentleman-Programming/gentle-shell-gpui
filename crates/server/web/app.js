@@ -148,6 +148,160 @@ function osIcon(os) {
   return 'server';
 }
 
+function tuneIcon() {
+  return s('svg', { class: 'i', 'aria-hidden': 'true', viewBox: '0 0 24 24' },
+    s('path', { d: 'M4 8h8M17.5 8H20M4 16h2.5M11.5 16H20' }),
+    s('circle', { cx: '15', cy: '8', r: '2.2' }),
+    s('circle', { cx: '9', cy: '16', r: '2.2' }));
+}
+
+export const COMMAND_GROUPS = ['Gentle', 'Extensions', 'Skills', 'Prompts'];
+export const COMMAND_CAP = 8;
+
+export function commandGroup(command) {
+  if (command?.source === 'skill') return 'Skills';
+  if (command?.source === 'prompt') return 'Prompts';
+  if (command?.source === 'builtin') return 'Gentle';
+  if (command?.source === 'extension') return /^gentle[:_]/.test(command.name || '') ? 'Gentle' : 'Extensions';
+  return 'Extensions';
+}
+
+export function commandItems(commands) {
+  return (Array.isArray(commands) ? commands : [])
+    .filter((command) => command && typeof command.name === 'string')
+    .map((command) => {
+      const group = commandGroup(command);
+      const label = group === 'Skills' ? command.name.replace(/^skill:/, '') : command.name;
+      return {
+        group,
+        label,
+        lower: label.toLowerCase(),
+        insert: `/${command.name} `,
+        desc: typeof command.description === 'string' ? command.description : '',
+      };
+    });
+}
+
+function scoreOf(lower, q) {
+  if (lower.startsWith(q)) return 0;
+  const at = lower.indexOf(q);
+  if (at >= 0) {
+    const before = lower[at - 1];
+    return before === ':' || before === '_' || before === '.' || before === '-' ? 1 : 2;
+  }
+  let pos = 0;
+  for (const ch of q) {
+    pos = lower.indexOf(ch, pos);
+    if (pos < 0) return -1;
+    pos += 1;
+  }
+  return 3;
+}
+
+export function commandScore(item, query) {
+  const q = String(query || '').toLowerCase();
+  if (!q) return 0;
+  const lower = item.lower ?? String(item.label || '').toLowerCase();
+  const score = scoreOf(lower, q);
+  if (score >= 0) return score;
+  // A skill's label drops `skill:`, which is what the composer inserts and what
+  // someone writing the whole command types: `/skill:agents` finds it too.
+  const full = String(item.insert || '').slice(1).trim().toLowerCase();
+  const prefix = full.endsWith(lower) ? full.slice(0, full.length - lower.length) : '';
+  return prefix && q.startsWith(prefix) ? scoreOf(full, q) : -1;
+}
+
+export function commandHighlight(label, query) {
+  const text = String(label ?? '');
+  const q = String(query || '').toLowerCase();
+  if (!q) return text ? [{ text, match: false }] : [];
+  const parts = [];
+  const push = (value, match) => {
+    if (!value) return;
+    const last = parts[parts.length - 1];
+    if (last && last.match === match) last.text += value;
+    else parts.push({ text: value, match });
+  };
+  const at = text.toLowerCase().indexOf(q);
+  if (at >= 0) {
+    push(text.slice(0, at), false);
+    push(text.slice(at, at + q.length), true);
+    push(text.slice(at + q.length), false);
+    return parts;
+  }
+  let pos = 0;
+  for (const ch of text) {
+    if (pos < q.length && ch.toLowerCase() === q[pos]) {
+      push(ch, true);
+      pos += 1;
+    } else push(ch, false);
+  }
+  return parts;
+}
+
+export function commandSearch(items, query = '', { filter = 'all', expanded = new Set(), cap = COMMAND_CAP } = {}) {
+  const q = String(query || '').toLowerCase();
+  const scored = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const score = commandScore(item, q);
+    if (score >= 0) scored.push({ item, score });
+  }
+  const best = scored.reduce((low, row) => Math.min(low, row.score), 9);
+  const limit = best <= 1 ? 1 : best;
+  const kept = scored.filter((row) => row.score <= limit);
+  const counts = { all: kept.length };
+  for (const group of COMMAND_GROUPS) counts[group] = kept.filter((row) => row.item.group === group).length;
+  const tabs = [
+    { id: 'all', count: counts.all },
+    ...COMMAND_GROUPS.filter((group) => counts[group] > 0).map((group) => ({ id: group, count: counts[group] })),
+  ];
+  const active = filter !== 'all' && counts[filter] > 0 ? filter : 'all';
+  const inFilter = kept
+    .filter((row) => active === 'all' || row.item.group === active)
+    .sort((a, b) => a.score - b.score || a.item.label.localeCompare(b.item.label));
+  const present = COMMAND_GROUPS.filter((group) => inFilter.some((row) => row.item.group === group));
+  const order = q
+    ? [...present].sort((a, b) => {
+      const rowsOf = (group) => inFilter.filter((row) => row.item.group === group);
+      const bestOf = (rows) => Math.min(...rows.map((row) => row.score));
+      return bestOf(rowsOf(a)) - bestOf(rowsOf(b)) || rowsOf(b).length - rowsOf(a).length || COMMAND_GROUPS.indexOf(a) - COMMAND_GROUPS.indexOf(b);
+    })
+    : present;
+  const sections = [];
+  const rows = [];
+  for (const group of order) {
+    const all = inFilter.filter((row) => row.item.group === group).map((row) => row.item);
+    if (!all.length) continue;
+    const shown = expanded.has(group) ? all : all.slice(0, cap);
+    rows.push(...shown);
+    sections.push({ group, items: all, shown, more: all.length - shown.length });
+  }
+  return {
+    query: q,
+    counts,
+    tabs,
+    filter: active,
+    order,
+    sections,
+    rows,
+    matches: rows.length,
+    empty: rows.length === 0,
+  };
+}
+
+export function slashToken(value, caret = String(value || '').length) {
+  const text = String(value ?? '');
+  const at = Math.max(0, Math.min(text.length, caret ?? text.length));
+  const match = /(^|\s)\/([\w:.\-]*)$/.exec(text.slice(0, at));
+  if (!match) return null;
+  const start = at - match[2].length - 1;
+  // The whole token under the caret, what follows it included: completing
+  // replaces all of it, never leaving its tail behind.
+  let end = at;
+  while (end < text.length && /[\w:.\-]/.test(text[end])) end += 1;
+  return { q: text.slice(start + 1, end), start, end };
+}
+
 // ---------------------------------------------------------------------------
 // Host connection: the machines and their sessions
 
@@ -411,23 +565,77 @@ const wasAnswered = (error) => (error.code
 // however it was closed. `turn` shows another page in the same sheet, with a
 // way `back` ({label, go}) and its own footer; `hold` puts the focus on the
 // title when what had it was redrawn away.
+const motionReduced = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+function exitSpring(el, done, ms = 300) {
+  let ended = false;
+  let timer = 0;
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    el.removeEventListener?.('transitionend', onEnd);
+    done();
+  };
+  const onEnd = (event) => { if (event.target === el) finish(); };
+  el.addEventListener?.('transitionend', onEnd);
+  timer = setTimeout(finish, ms);
+  return { finish, cancel() { ended = true; clearTimeout(timer); el.removeEventListener?.('transitionend', onEnd); } };
+}
 let sheetOpen = null;
+let sheetClosing = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', lang = null, onClose = null } = {}) {
-  sheetOpen?.();
+export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', lang = null, onClose = null, returnFocus = null, spring = false, reuse = null } = {}) {
+  if (reuse && sheetClosing?.reuse === reuse) return sheetClosing.reopen();
+  sheetOpen?.(true);
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
   append(body, content);
   const app = document.querySelector('.app');
   const behind = [...(app.children || [])].filter((el) => !el.inert);
-  const close = () => {
-    if (sheetOpen !== close) return;
+  let closing = false;
+  let timer = 0;
+  let handle = null;
+  const finish = () => {
+    if (!closing && sheetOpen !== close) return;
+    closing = false;
+    clearTimeout(timer);
+    back.removeEventListener?.('transitionend', onEnd);
+    if (sheetClosing?.finish === finish) sheetClosing = null;
+    if (sheetOpen === close) sheetOpen = null;
     back.remove();
+  };
+  const onEnd = (event) => { if (event.target === back || event.target === shell) finish(); };
+  const close = (instant = false) => {
+    if (sheetOpen !== close) return;
+    if (closing) { if (instant === true) finish(); return; }
     document.removeEventListener('keydown', onKey);
     for (const el of behind) el.inert = false;
-    if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
     onClose?.();
+    if (!spring || instant === true) {
+      if (sheetOpen === close) sheetOpen = null;
+      back.remove();
+      return;
+    }
+    closing = true;
+    back.setAttribute('data-closing', '');
+    sheetClosing = {
+      reuse,
+      finish,
+      reopen() {
+        closing = false;
+        clearTimeout(timer);
+        back.removeEventListener?.('transitionend', onEnd);
+        sheetClosing = null;
+        for (const el of behind) el.inert = true;
+        document.addEventListener?.('keydown', onKey);
+        back.removeAttribute?.('data-closing');
+        heading.focus();
+        return { ...handle, reused: true };
+      },
+    };
+    back.addEventListener?.('transitionend', onEnd);
+    timer = setTimeout(finish, motionReduced() ? 180 : 300);
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -445,7 +653,7 @@ export function openSheet(title, content, { full = false, footer = null, closeLa
       }
     }
   };
-  const opener = document.activeElement;
+  const opener = returnFocus ?? document.activeElement;
   const heading = h('h2', { tabindex: '-1' }, title);
   const closer = h('button', { class: 'iconbtn', type: 'button', 'aria-label': closeLabel, onclick: close }, icon('x'));
   const header = h('header', {}, heading, closer);
@@ -480,7 +688,8 @@ export function openSheet(title, content, { full = false, footer = null, closeLa
   const hold = () => {
     if (!back.contains(document.activeElement)) heading.focus();
   };
-  return { close, body, turn, hold };
+  handle = { close, body, turn, hold, back, shell, header };
+  return handle;
 }
 
 function confirmSessionClose(machine, name, confirm, closeLabel) {
@@ -603,29 +812,27 @@ async function readImage(file) {
   return { type: 'image', mimeType: type, data: url.slice(url.indexOf(',') + 1), url };
 }
 
-// A button that takes the images copied on this device: a phone's keyboard
-// doesn't paste one in a field of text. `take` gets them, and `whom` they were
-// for as it was pressed; `say` why not.
-// None where the browser can't read what was copied.
+const canPasteImage = () => Boolean(globalThis.navigator?.clipboard?.read);
+async function pasteFromClipboard(take, say, whom) {
+  const to = whom?.();
+  say('');
+  let copied;
+  try {
+    copied = await globalThis.navigator.clipboard.read();
+  } catch {
+    return say(ui('paste_refused'));
+  }
+  const typed = copied.map((item) => [item, item.types.find((type) => IMAGE_TYPES.has(type))]).filter(([, type]) => type);
+  if (!typed.length) return say(ui('paste_none'));
+  try {
+    await take(await Promise.all(typed.map(([item, type]) => item.getType(type))), to);
+  } catch (error) {
+    say(error.message);
+  }
+}
 function pasteButton(take, say, whom) {
-  if (!globalThis.navigator?.clipboard?.read) return null;
-  return h('button', { class: 'attach', type: 'button', 'aria-label': ui('paste_image'), onclick: async () => {
-    const to = whom?.();
-    say('');
-    let copied;
-    try {
-      copied = await navigator.clipboard.read();
-    } catch {
-      return say(ui('paste_refused'));
-    }
-    const typed = copied.map((item) => [item, item.types.find((type) => IMAGE_TYPES.has(type))]).filter(([, type]) => type);
-    if (!typed.length) return say(ui('paste_none'));
-    try {
-      await take(await Promise.all(typed.map(([item, type]) => item.getType(type))), to);
-    } catch (error) {
-      say(error.message);
-    }
-  } }, icon('paste'));
+  if (!canPasteImage()) return null;
+  return h('button', { class: 'attach', type: 'button', 'aria-label': ui('paste_image'), onclick: () => pasteFromClipboard(take, say, whom) }, icon('paste'));
 }
 const pastedFiles = (event) => [...(event.clipboardData?.items || [])].filter((x) => x.kind === 'file').map((x) => x.getAsFile()).filter(Boolean);
 
@@ -1410,6 +1617,18 @@ function refill(region, children) {
   region.replaceChildren();
   append(region, children);
   if (keep) [...region.querySelectorAll('[data-key]')].find((el) => el.dataset.key === keep)?.focus();
+}
+
+function buttonsIn(root) {
+  const found = [];
+  const walk = (node) => {
+    for (const child of node?.childNodes || []) {
+      if (child?.tagName === 'BUTTON') found.push(child);
+      if (child?.childNodes) walk(child);
+    }
+  };
+  walk(root);
+  return found.filter((el) => !el.disabled);
 }
 
 // The arrows in a radiogroup of `.opt` buttons: move to the next one and choose it.
@@ -4613,6 +4832,27 @@ function findQueued(returned, shown, at) {
   return now[was.indexOf(at) - gone] ?? -1;
 }
 
+const KEYBAR_KEY = 'gentle-shell.keybar';
+let keybarFallback = true;
+function keybarShown() {
+  try {
+    const saved = globalThis.localStorage?.getItem(KEYBAR_KEY);
+    if (saved === 'off') return false;
+    if (saved === 'on') return true;
+    if (globalThis.localStorage) return true;
+  } catch {}
+  return keybarFallback;
+}
+function setKeybarShown(on) {
+  try {
+    if (globalThis.localStorage) {
+      globalThis.localStorage.setItem(KEYBAR_KEY, on ? 'on' : 'off');
+      return;
+    }
+  } catch {}
+  keybarFallback = on;
+}
+
 export function conversation(machineId, sessionId) {
   const mount = screen;
   let left = false;
@@ -4696,8 +4936,77 @@ export function conversation(machineId, sessionId) {
     return desktop(machineId, sessionId, method, params);
   };
 
+  const builtins = [
+    { name: 'keybar', source: 'builtin', description: ui('commands_builtin_keybar') },
+    { name: 'reload', source: 'builtin', description: ui('commands_builtin_reload') },
+    { name: 'resume', source: 'builtin', description: ui('commands_builtin_resume') },
+  ];
+  function slashItemsFrom(list) {
+    const items = commandItems([...builtins, ...list]);
+    return items.filter((item, at) => items.findIndex((other) => other.insert === item.insert) === at);
+  }
+  let slashCommands = null;
+  let slashItems = [];
+  let commandsAsked = null; // the read on its way, if one is
+  let commandsGeneration = 0; // each refresh starts a new one: an older answer is dropped
+  async function readCommands() {
+    if (commandsAsked) return commandsAsked.promise;
+    const generation = commandsGeneration;
+    const read = { generation };
+    commandsAsked = read;
+    read.promise = (async () => {
+      try {
+        const list = (await command({ type: 'get_commands' }))?.data?.commands;
+        if (generation === commandsGeneration && Array.isArray(list)) {
+          slashCommands = list;
+          slashItems = slashItemsFrom(list);
+        }
+      } catch { /* keep the last list */ }
+      if (commandsAsked === read) commandsAsked = null;
+      if (generation === commandsGeneration && !left && slashCommands !== null && (!slashPop.hidden || document.activeElement === input)) updateSlash();
+      return slashCommands;
+    })();
+    return read.promise;
+  }
+  // A refresh never reuses a read that was already out: its answer is from
+  // before the reload or the switch, and the list it carries is the old one.
+  // The last list stays until the new one arrives, and on failure.
+  function refreshCommands() {
+    commandsGeneration += 1;
+    commandsAsked = null;
+    return readCommands();
+  }
+
   const title = h('h1', { tabindex: '-1' });
-  const machineChip = h('span', { class: 'chip mac' });
+  const machineFace = h('span', { class: 'mach-face', 'aria-hidden': 'true' });
+  const machineButton = h('button', { class: 'mach-btn', type: 'button', 'aria-label': ui('machine_label', { name: '' }),
+    'aria-expanded': 'false', 'aria-controls': 'machine-bubble',
+    onclick: (event) => {
+      event?.preventDefault?.();
+      if (machineOpen()) closeMachineBubble();
+      else openMachineBubble();
+    },
+    onpointerenter: (event) => { if (event?.pointerType === 'mouse' && finePointer()) openMachineBubble(); },
+    onpointerleave: (event) => { if (event?.pointerType === 'mouse' && finePointer()) closeMachineBubble(); },
+  }, machineFace);
+  const machineBubble = h('div', { class: 'mach-bubble', id: 'machine-bubble' });
+  const machineOutside = (event) => {
+    if (!machineOpen()) return;
+    if (machineButton.contains?.(event.target) || machineBubble.contains?.(event.target)) return;
+    closeMachineBubble();
+  };
+  const machineKeys = (event) => {
+    if (event?.key !== 'Escape' || !machineOpen()) return;
+    event.preventDefault?.();
+    closeMachineBubble();
+    machineButton.focus?.();
+  };
+  const machineResize = () => closeMachineBubble();
+  const bubbleHost = document.body || document.querySelector?.('.app') || mount;
+  bubbleHost.append(machineBubble);
+  document.addEventListener('pointerdown', machineOutside);
+  document.addEventListener('keydown', machineKeys);
+  globalThis.window?.addEventListener?.('resize', machineResize);
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   // Above the first item while the host has earlier ones: that they load, or
   // why they didn't.
@@ -4714,23 +5023,33 @@ export function conversation(machineId, sessionId) {
   const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
   const queued = h('section', { class: 'queued', 'aria-label': ui('queue_label') });
-  const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
-    grow();
-    drawAct();
-  }, onpaste: paste, onkeydown: (e) => {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      send();
-    }
-  } });
+  const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off',
+    role: 'combobox', 'aria-autocomplete': 'list', 'aria-haspopup': 'listbox',
+    'aria-expanded': 'false', 'aria-controls': 'spop-list', oninput: () => {
+      grow();
+      drawAct();
+      slashDismissed = false;
+      updateSlash();
+    }, onpaste: paste, onkeydown: slashKeys,
+    onfocus: () => {
+      keyInput = true;
+      syncKeybar();
+    },
+    onblur: (e) => {
+      keyInput = false;
+      if (!focusInSlash(e.relatedTarget)) closeSlash();
+      syncKeybar();
+    } });
   const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
     attach([...e.target.files]);
     e.target.value = '';
   } });
-  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'), onclick: () => picker.click() }, icon('clip'));
+  let attachPopup = null;
+  let attachExit = null;
+  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'),
+    'aria-haspopup': 'menu', 'aria-expanded': 'false',
+    onclick: (event) => { event?.preventDefault?.(); openAttachMenu(); } }, icon('clip'));
   const thumbs = h('ul', { class: 'thumbs', 'aria-label': ui('attachments') });
-  const chips = h('div', { class: 'cbar', role: 'toolbar', 'aria-label': ui('bar_label'), onscroll: edge });
-  const more = h('span', { class: 'more', 'aria-hidden': 'true' });
   const todoBar = h('button', { class: 'todo-pill', type: 'button', hidden: true, onclick: showTodo });
   // One action: Send, or Stop while the agent works and nothing is typed.
   const act = h('button', { class: 'act', type: 'submit', 'aria-label': 'Send', onclick: (e) => {
@@ -4739,19 +5058,639 @@ export function conversation(machineId, sessionId) {
       return stop();
     }
   } }, icon('up'));
+  const modelNameEl = h('span', { class: 'model-name' });
+  const modelEffEl = h('span', { class: 'model-eff' });
+  const modelPill = h('button', { class: 'chip-btn model-pill', type: 'button', onclick: () => showModels() },
+    h('span', { class: 'pill' }, h('span', { class: 'model-text' }, modelNameEl, modelEffEl)));
+  const ringR = 9;
+  const ringC = 2 * Math.PI * ringR;
+  const ringArc = s('circle', { class: 'bar', cx: '12', cy: '12', r: String(ringR), 'stroke-dasharray': `0 ${ringC.toFixed(2)}` });
+  const ringNum = h('span', { class: 'num', 'aria-hidden': 'true' }, '—');
+  const gauge = h('button', { class: 'gauge-btn', type: 'button', onclick: () => showStats() },
+    s('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+      s('circle', { class: 'tr', cx: '12', cy: '12', r: String(ringR) }), ringArc), ringNum);
+  const barRow = h('div', { class: 'bar-row' }, modelPill, gauge);
+  const tuneDot = h('span', { class: 'dot', 'aria-hidden': 'true' });
+  const tuneButton = h('button', { class: 'iconbtn tune-btn', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
+    onclick: (event) => {
+      event?.preventDefault?.();
+      if (optPopOpen) return closeOptionsPopover();
+      const viaKeyboard = event?.detail === 0;
+      if (desktopOptions()) openOptionsPopover(viaKeyboard);
+      else openOptionsSheet();
+    } }, tuneIcon(), tuneDot);
   const sendError = h('p', { class: 'err', role: 'alert' });
+  const box = h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
+    h('div', { class: 'ft' }, attachButton, barRow, tuneButton, act));
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
-  } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
-    h('div', { class: 'ft' }, attachButton, pasteButton(attach, (why) => { sendError.textContent = why; }), chips, more, act)), sendError, picker);
+  } }, thumbs, box, sendError, picker);
+
+  let slashQuery = null;
+  let slashDismissed = false; // Escape closed the panel: only typing opens it again
+  let slashSelected = 0;
+  let slashFilter = 'all';
+  const slashExpanded = new Set();
+  let slashMatches = [];
+  let slashSegTabs = [];
+  const slashSegInd = h('span', { class: 'spop-segind', 'aria-hidden': 'true' });
+  const slashSeg = h('div', { class: 'spop-seg', role: 'tablist', 'aria-label': ui('commands_filter') }, slashSegInd);
+  const slashList = h('div', { class: 'spop-list', id: 'spop-list' });
+  const slashPop = h('div', { class: 'spop', role: 'group', 'aria-label': ui('commands_panel'), hidden: true },
+    h('div', { class: 'spop-segwrap' }, slashSeg), slashList,
+    h('div', { class: 'spop-foot', 'aria-hidden': 'true' },
+      h('span', {}, h('b', {}, '↑↓'), ' ', ui('commands_hint_navigate')),
+      h('span', {}, h('b', {}, '⇥'), ' ', ui('commands_hint_complete')),
+      h('span', {}, h('b', {}, 'esc'), ' ', ui('commands_hint_close'))));
+  const slashLive = h('p', { class: 'sr', id: 'spop-live', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+  form.append(slashPop, slashLive);
+  slashPop.addEventListener('mousedown', (e) => e.preventDefault());
+  // Escape closes the panel from its own controls too, giving the keyboard
+  // back to the composer.
+  slashPop.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault?.();
+    e.stopPropagation?.();
+    slashDismissed = true;
+    closeSlash();
+    input.focus();
+  });
+  // Focus may move between the composer and the panel's own controls (a filter
+  // tab, a row): the panel stays open while it stays in there.
+  slashPop.addEventListener('focusout', (e) => {
+    if (focusInSlash(e.relatedTarget)) return;
+    closeSlash();
+  });
+
+  function focusInSlash(node) {
+    return Boolean(node) && (node === input || node === slashPop || slashPop.contains(node));
+  }
+
+  function selectSlashTab(id) {
+    if (slashFilter === id) return;
+    slashFilter = id;
+    slashSelected = 0;
+    drawSlashList(true);
+    slashList.scrollTop = 0;
+  }
+  slashSeg.addEventListener('keydown', (e) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step || !slashSegTabs.length) return;
+    e.preventDefault?.();
+    const at = Math.max(0, slashSegTabs.findIndex((entry) => entry.id === slashFilter));
+    const entry = slashSegTabs[(at + step + slashSegTabs.length) % slashSegTabs.length];
+    entry.el.focus?.();
+    selectSlashTab(entry.id);
+  });
+
+  function slashGroupLabel(group) {
+    return {
+      Gentle: ui('commands_group_gentle'),
+      Extensions: ui('commands_group_extensions'),
+      Skills: ui('commands_group_skills'),
+      Prompts: ui('commands_group_prompts'),
+    }[group] || group;
+  }
+
+  function slashTabLabel(id) {
+    if (id === 'all') return ui('commands_all');
+    if (id === 'Extensions') return ui('commands_tab_ext');
+    return slashGroupLabel(id);
+  }
+
+  function placeSlashIndicator(animate) {
+    const tab = slashSegTabs.find((entry) => entry.id === slashFilter) || slashSegTabs[0];
+    if (!tab) return;
+    slashSegInd.classList.toggle('anim', Boolean(animate));
+    slashSegInd.style.width = `${tab.el.offsetWidth}px`;
+    slashSegInd.style.transform = `translateX(${tab.el.offsetLeft}px)`;
+  }
+
+  function drawSlashSeg(view, animate) {
+    const tabs = view.tabs;
+    const same = slashSegTabs.length === tabs.length && slashSegTabs.every((entry, i) => entry.id === tabs[i].id);
+    if (same) {
+      slashSegTabs.forEach((entry, i) => {
+        entry.countEl.textContent = String(tabs[i].count);
+        entry.el.setAttribute('aria-selected', String(entry.id === slashFilter));
+        entry.el.setAttribute('tabindex', entry.id === slashFilter ? '0' : '-1');
+      });
+      placeSlashIndicator(animate);
+      return;
+    }
+    for (const old of [...slashSeg.querySelectorAll('.spop-tab')]) old.remove();
+    slashSegTabs = tabs.map((tab) => {
+      const countEl = h('span', { class: 'n' }, String(tab.count));
+      const selected = tab.id === slashFilter;
+      const el = h('button', {
+        type: 'button', class: 'spop-tab', role: 'tab', 'aria-controls': 'spop-list',
+        'aria-selected': String(selected), tabindex: selected ? '0' : '-1',
+        onclick: (e) => { e.preventDefault?.(); selectSlashTab(tab.id); },
+      }, h('span', {}, slashTabLabel(tab.id), countEl));
+      slashSeg.append(el);
+      return { id: tab.id, el, countEl };
+    });
+    placeSlashIndicator(animate);
+  }
+
+  // `reveal` brings the selected row into view: for a move of the selection,
+  // never for a redraw that should leave the list where the reader is.
+  function drawSlashList(animate = false, reveal = true) {
+    if (!slashQuery) return;
+    const view = commandSearch(slashItems, slashQuery.q, { filter: slashFilter, expanded: slashExpanded });
+    slashFilter = view.filter;
+    drawSlashSeg(view, animate);
+    if (slashSelected >= view.matches) slashSelected = 0;
+    const parts = [];
+    const rows = [];
+    for (const [groupAt, section] of view.sections.entries()) {
+      const headId = `spop-grp-${groupAt}`;
+      const shown = [];
+      for (const item of section.shown) {
+        const index = rows.length;
+        rows.push(item);
+        const name = h('span', { class: 'spop-name' },
+          ...commandHighlight(item.label, view.query).map((part) => (part.match ? h('b', {}, part.text) : part.text)));
+        shown.push(h('button', {
+          type: 'button', class: `spop-row${index === slashSelected ? ' sel' : ''}`, id: `spop-opt-${index}`,
+          role: 'option', 'aria-selected': String(index === slashSelected),
+          onclick: () => completeSlash(item),
+        }, name, h('span', { class: 'spop-desc' }, item.desc)));
+      }
+      parts.push(h('div', { class: 'spop-sec' },
+        h('div', { class: 'spop-group', id: headId }, slashGroupLabel(section.group)),
+        h('div', { class: 'spop-opts', role: 'listbox', 'aria-labelledby': headId }, shown),
+        section.more > 0
+          ? h('button', { type: 'button', class: 'spop-showall', onclick: () => { slashExpanded.add(section.group); drawSlashList(false, false); } },
+            ui('commands_show_all', { n: section.items.length }))
+          : null));
+    }
+    slashMatches = rows;
+    if (!rows.length) parts.push(h('p', { class: 'spop-empty' }, ui('commands_nothing', { q: view.query }), h('span', {}, ui('commands_try_fewer'))));
+    slashList.replaceChildren(...parts);
+    if (reveal && slashMatches.length) slashList.querySelector('.spop-row.sel')?.scrollIntoView?.({ block: 'nearest' });
+    if (slashPop.hidden) return;
+    if (slashMatches.length) input.setAttribute('aria-activedescendant', `spop-opt-${slashSelected}`);
+    else input.removeAttribute('aria-activedescendant');
+    const said = slashMatches.length
+      ? (view.counts.all === slashMatches.length
+        ? ui(slashMatches.length === 1 ? 'commands_result' : 'commands_results', { n: slashMatches.length })
+        : ui('commands_results_of', { shown: slashMatches.length, total: view.counts.all }))
+      : ui('commands_nothing', { q: view.query });
+    if (slashLive.textContent !== said) slashLive.textContent = said;
+  }
+
+  function placeSlash() {
+    const composer = form.getBoundingClientRect();
+    const bar = keybar.getBoundingClientRect();
+    const anchor = Math.min(composer.top, bar.height ? bar.top : composer.top);
+    const field = box.getBoundingClientRect();
+    const height = globalThis.window?.innerHeight || globalThis.innerHeight || 0;
+    slashPop.style.left = `${Math.max(8, field.left)}px`;
+    slashPop.style.width = `${field.width}px`;
+    const above = anchor - 68;
+    const below = height - composer.bottom - 8;
+    // The composer at the top of the page (an installed phone on its side):
+    // nothing fits above it, so the list hangs under it, where it is seen.
+    if (height > 0 && above < 120 && below > above) {
+      slashPop.style.top = `${composer.bottom + 8}px`;
+      slashPop.style.bottom = 'auto';
+      slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, below))}px`;
+      return;
+    }
+    slashPop.style.top = 'auto';
+    slashPop.style.bottom = `${Math.max(8, height - anchor + 8)}px`;
+    slashPop.style.maxHeight = `${Math.max(120, Math.min(height * 0.45, above))}px`;
+  }
+
+  let slashExit = null;
+  function openSlash() {
+    placeSlash();
+    if (slashPop.hidden || slashPop.classList.contains('closing')) {
+      slashExit?.cancel();
+      slashExit = null;
+      slashPop.classList.toggle('closing', false);
+      slashPop.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      drawKeybar();
+    }
+    drawSlashList(false);
+  }
+
+  function closeSlash(instant = false) {
+    slashQuery = null;
+    if (slashPop.hidden) {
+      if (instant) {
+        slashExit?.cancel();
+        slashExit = null;
+        slashPop.classList.toggle('closing', false);
+      }
+      return;
+    }
+    slashPop.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    drawKeybar();
+    slashExit?.cancel();
+    slashExit = null;
+    slashPop.classList.toggle('closing', false);
+    if (instant) return;
+    slashPop.classList.toggle('closing', true);
+    slashExit = exitSpring(slashPop, () => { slashPop.classList.toggle('closing', false); slashExit = null; }, motionReduced() ? 160 : 240);
+  }
+
+  function updateSlash() {
+    if (slashDismissed) return;
+    const next = slashToken(input.value, input.selectionStart ?? input.value.length);
+    if (!next) {
+      closeSlash();
+      return;
+    }
+    if (!slashQuery || slashQuery.q !== next.q) {
+      slashSelected = 0;
+      slashFilter = 'all';
+      slashExpanded.clear();
+      slashList.scrollTop = 0;
+    }
+    slashQuery = next;
+    if (slashCommands === null) {
+      readCommands();
+      return;
+    }
+    openSlash();
+  }
+
+  function completeSlash(item) {
+    if (!item || !slashQuery) return;
+    const current = slashQuery;
+    const next = input.value.slice(0, current.start) + item.insert + input.value.slice(current.end);
+    setInputValue(next, current.start + item.insert.length);
+    closeSlash();
+    input.focus();
+  }
+
+  function moveSlash(delta) {
+    if (slashPop.hidden || !slashMatches.length) return;
+    slashSelected = ((slashSelected + delta) % slashMatches.length + slashMatches.length) % slashMatches.length;
+    drawSlashList(false);
+  }
+
+  function slashKeys(e) {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      send();
+      return;
+    }
+    if (slashPop.hidden) return;
+    // An input method's Enter, arrows and Tab confirm or move its composition,
+    // not the list.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      slashDismissed = true;
+      closeSlash();
+      return;
+    }
+    // The caret can move without an input event (Home, the arrows, a tap): only
+    // the token at it is completed, so a stale one never rewrites other text.
+    const token = slashToken(input.value, input.selectionStart ?? input.value.length);
+    if (!token) {
+      closeSlash();
+      return;
+    }
+    if (!slashQuery || token.start !== slashQuery.start || token.end !== slashQuery.end || token.q !== slashQuery.q) updateSlash();
+    if (!slashMatches.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveSlash(e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Tab' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      completeSlash(slashMatches[slashSelected]);
+    } else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      completeSlash(slashMatches[slashSelected]);
+    }
+  }
+
+  const slashResize = () => {
+    if (slashPop.hidden) return;
+    placeSlash();
+    placeSlashIndicator(false);
+  };
+  globalThis.window?.addEventListener?.('resize', slashResize);
+  globalThis.visualViewport?.addEventListener?.('resize', slashResize);
+
+  const slash = {
+    open() {
+      slashDismissed = false;
+      updateSlash();
+      return !slashPop.hidden;
+    },
+    close: () => {
+      slashDismissed = true;
+      closeSlash();
+    },
+    move: moveSlash,
+    complete: () => completeSlash(slashMatches[slashSelected]),
+    isOpen: () => !slashPop.hidden,
+    refresh: updateSlash,
+  };
+
+  const keybar = h('div', { class: 'keybar', role: 'toolbar', 'aria-label': ui('keys_label') });
+  let keyInput = false;
+  const syncKeybar = () => {
+    document.documentElement?.classList.toggle('keybar-off', !keybarShown());
+    document.documentElement?.classList.toggle('typing', keyInput && keybarShown() && globalThis.matchMedia?.('(pointer: coarse)')?.matches === true);
+  };
+  function toggleKeybar() {
+    const on = !keybarShown();
+    setKeybarShown(on);
+    syncKeybar();
+    sendError.textContent = ui(on ? 'keybar_on' : 'keybar_off');
+    ran('/keybar');
+  }
+  syncKeybar();
+  let keyState = '';
+  const keyRepeats = new Set();
+  function stopKeyRepeats() {
+    for (const stop of [...keyRepeats]) stop();
+    keyRepeats.clear();
+  }
+
+  function setInputValue(value, caret) {
+    input.value = value;
+    input.setSelectionRange?.(caret, caret);
+    if (typeof input.dispatchEvent === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+    else {
+      grow();
+      drawAct();
+      updateSlash();
+    }
+  }
+  function insertText(text) {
+    const value = input.value;
+    const start = input.selectionStart ?? value.length;
+    // What is selected gives way to the character; a collapsed caret keeps the rest.
+    const end = Math.max(start, input.selectionEnd ?? start);
+    setInputValue(value.slice(0, start) + text + value.slice(end), start + text.length);
+    input.focus();
+  }
+  function moveCaret(delta) {
+    const value = input.value;
+    let pos = Math.min(value.length, Math.max(0, (input.selectionStart ?? value.length) + delta));
+    const high = (at) => value.charCodeAt(at) >= 0xD800 && value.charCodeAt(at) <= 0xDBFF;
+    const low = (at) => value.charCodeAt(at) >= 0xDC00 && value.charCodeAt(at) <= 0xDFFF;
+    // Step over the two halves of a surrogate pair, never between them.
+    if (delta < 0 && pos > 0 && pos < value.length && low(pos) && high(pos - 1)) pos -= 1;
+    else if (delta > 0 && pos > 0 && pos < value.length && high(pos - 1) && low(pos)) pos += 1;
+    input.focus();
+    input.setSelectionRange?.(pos, pos);
+  }
+  function recallLast() {
+    for (let i = c.items.length - 1; i >= 0; i -= 1) {
+      const item = c.items[i];
+      if (item?.kind !== 'user') continue;
+      const text = String(item.text || '').trim();
+      if (!text) continue;
+      // A draft in the composer stays: the last prompt goes ahead of it, a blank
+      // line apart, as the messages the session had waiting do.
+      const draft = input.value;
+      if (draft.trim()) {
+        const whole = joined([text, draft]);
+        setInputValue(whole, whole.length);
+      } else {
+        setInputValue(text, text.length);
+      }
+      input.focus();
+      return;
+    }
+  }
+  const keybarWorking = () => isWorking() && !Boolean(c.ended) && !c.gone && meta().machine?.status !== 'unreachable';
+  function keybarRows(state) {
+    const writing = () => [
+      ['/', ui('key_slash'), () => insertText('/'), false, null],
+      ['@', ui('key_mention'), () => insertText('@'), false, null],
+      ['←', ui('key_left'), () => moveCaret(-1), false, 'repeat'],
+      ['→', ui('key_right'), () => moveCaret(1), false, 'repeat'],
+      ['↺', ui('key_recall'), recallLast, false, null],
+    ];
+    if (state === 'C') return [
+      ['↑', ui('key_up'), () => slash.move(-1), false, null],
+      ['↓', ui('key_down'), () => slash.move(1), false, null],
+      ['⇥', ui('key_complete'), () => slash.complete(), false, null],
+      ['esc', ui('key_close'), () => slash.close(), true, null],
+    ];
+    if (state === 'B') return [...writing(), ['esc', ui('key_interrupt'), () => stop(), true, 'interrupt']];
+    return writing();
+  }
+  function drawKeybar(force = false) {
+    const state = !slashPop.hidden ? 'C' : (keybarWorking() ? 'B' : 'A');
+    if (!force && state === keyState) return;
+    keyState = state;
+    stopKeyRepeats();
+    keybar.dataset.state = state;
+    keybar.setAttribute('data-state', state);
+    keybar.replaceChildren(...keybarRows(state).map(([glyph, label, action, word, kind]) => {
+      const key = h('button', { type: 'button', class: `keybar-key${word ? ' word' : ''}${kind === 'interrupt' ? ' interrupt' : ''}`, 'aria-label': label }, h('span', {}, glyph));
+      let delay = 0;
+      let rep = 0;
+      let repeated = false;
+      const stopRepeat = () => {
+        clearTimeout(delay);
+        clearInterval(rep);
+        delay = 0;
+        rep = 0;
+        keyRepeats.delete(stopRepeat);
+      };
+      key.addEventListener('pointerdown', (event) => {
+        event?.preventDefault?.();
+        if (kind !== 'repeat') return;
+        stopRepeat();
+        repeated = false;
+        keyRepeats.add(stopRepeat);
+        delay = setTimeout(() => {
+          repeated = true;
+          rep = setInterval(() => action(), 60);
+        }, 350);
+      });
+      if (kind === 'repeat') {
+        key.addEventListener('pointerup', stopRepeat);
+        key.addEventListener('pointercancel', stopRepeat);
+        key.addEventListener('pointerleave', stopRepeat);
+      }
+      key.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        stopRepeat();
+        if (!repeated) action();
+        repeated = false;
+      });
+      return key;
+    }));
+  }
+
+  function machineOpen() {
+    return machineButton.getAttribute('aria-expanded') === 'true';
+  }
+  function finePointer() {
+    return globalThis.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches === true;
+  }
+  function placeMachineBubble() {
+    const face = machineButton.querySelector?.('.mach-face') || machineButton;
+    const rect = face.getBoundingClientRect?.() || { left: 0, width: 0, bottom: 0 };
+    const winW = globalThis.window?.innerWidth || Math.max(390, (rect.left || 0) + (rect.width || 0) + 8);
+    const bw = machineBubble.offsetWidth || 148;
+    const cx = (rect.left || 0) + (rect.width || 0) / 2;
+    const left = Math.min(Math.max(8, cx - bw / 2), Math.max(8, winW - bw - 8));
+    machineBubble.style.left = `${Math.round(left)}px`;
+    machineBubble.style.top = `${Math.round((rect.bottom || 0) + 8)}px`;
+    const caret = `${Math.round(cx - left)}px`;
+    if (machineBubble.style.setProperty) {
+      machineBubble.style.setProperty('--mach-origin-x', caret);
+      machineBubble.style.setProperty('--mach-caret-x', caret);
+    } else {
+      machineBubble.style['--mach-origin-x'] = caret;
+      machineBubble.style['--mach-caret-x'] = caret;
+    }
+  }
+  function openMachineBubble() {
+    if (machineButton.hidden || machineOpen()) return;
+    placeMachineBubble();
+    machineBubble.classList.toggle('open', true);
+    machineButton.setAttribute('aria-expanded', 'true');
+  }
+  function closeMachineBubble() {
+    if (!machineOpen()) return;
+    machineBubble.classList.toggle('open', false);
+    machineButton.setAttribute('aria-expanded', 'false');
+  }
+
+  function placeAttachMenu(popup) {
+    const rect = attachButton.getBoundingClientRect?.() || {};
+    const width = popup.offsetWidth || 192;
+    const height = popup.offsetHeight || 96;
+    const winW = globalThis.window?.innerWidth || (rect.left || 0) + width + 16;
+    const winH = globalThis.window?.innerHeight || (rect.top || 0) + height + 16;
+    const left = Math.max(8, Math.min(rect.left || 0, winW - width - 8));
+    const below = winH - (rect.bottom || 0) - 8;
+    const flip = height > below && (rect.top || 0) - 8 > below;
+    popup.style.left = `${Math.round(left)}px`;
+    if (flip) popup.style.bottom = `${Math.round(winH - (rect.top || 0) + 6)}px`;
+    else popup.style.top = `${Math.round((rect.bottom || 0) + 6)}px`;
+    const center = (rect.left || 0) + (rect.width || 0) / 2 - left;
+    const x = `${Math.round(Math.min(width - 12, Math.max(12, center)))}px`;
+    const setVar = (name, value) => {
+      if (popup.style.setProperty) popup.style.setProperty(name, value);
+      else popup.style[name] = value;
+    };
+    setVar('--attach-origin-x', x);
+    setVar('--attach-origin-y', flip ? '100%' : '0');
+    setVar('--attach-shift', flip ? '4px' : '-4px');
+  }
+  function attachMenuOutside(event) {
+    if (!attachPopup) return;
+    if (attachPopup.contains?.(event.target) || attachButton.contains?.(event.target)) return;
+    closeAttachMenu(false);
+  }
+  function attachMenuKeys(event) {
+    if (!attachPopup || event?.key !== 'Escape') return;
+    event.preventDefault?.();
+    closeAttachMenu(true);
+  }
+  function closeAttachMenu(restore = false, instant = false) {
+    if (!attachPopup) return;
+    const popup = attachPopup;
+    if (!popup.classList.contains('open')) {
+      if (instant) {
+        attachExit?.cancel();
+        attachExit = null;
+        popup.remove();
+        attachPopup = null;
+      }
+      return;
+    }
+    popup.classList.toggle('open', false);
+    attachButton.setAttribute('aria-expanded', 'false');
+    attachButton.removeAttribute?.('aria-controls');
+    document.removeEventListener('pointerdown', attachMenuOutside);
+    document.removeEventListener('keydown', attachMenuKeys, true);
+    if (restore) attachButton.focus?.();
+    attachExit?.cancel();
+    if (instant) {
+      attachExit = null;
+      popup.remove();
+      attachPopup = null;
+      return;
+    }
+    attachExit = exitSpring(popup, () => {
+      if (attachPopup === popup) attachPopup = null;
+      attachExit = null;
+      popup.remove();
+    }, motionReduced() ? 160 : 200);
+  }
+  function openAttachMenu() {
+    if (attachPopup?.classList.contains('open')) return closeAttachMenu();
+    if (attachButton.disabled) return;
+    if (attachPopup) {
+      const popup = attachPopup;
+      attachExit?.cancel();
+      attachExit = null;
+      placeAttachMenu(popup);
+      popup.classList.toggle('open', true);
+      document.addEventListener('pointerdown', attachMenuOutside);
+      document.addEventListener('keydown', attachMenuKeys, true);
+      attachButton.setAttribute('aria-expanded', 'true');
+      attachButton.setAttribute('aria-controls', 'attach-menu');
+      popup.querySelector?.('button')?.focus?.();
+      return;
+    }
+    const say = (why) => { sendError.textContent = why; };
+    const choices = [
+      { text: ui('attach_choose'), glyph: 'clip', run: () => picker.click() },
+      ...(canPasteImage() ? [{ text: ui('attach_paste'), glyph: 'paste', run: () => pasteFromClipboard(attach, say) }] : []),
+    ];
+    const popup = h('div', { id: 'attach-menu', class: 'workspace-menu attach-menu', role: 'menu', 'aria-label': ui('attach_files') });
+    const rows = choices.map(({ text, glyph, run }) => h('button', {
+      type: 'button', role: 'menuitem', tabindex: '-1', class: 'workspace-picker-item',
+      onclick: () => {
+        if (!popup.isConnected || !popup.classList.contains('open')) return;
+        closeAttachMenu(false);
+        return run();
+      },
+    }, icon(glyph), h('span', {}, text)));
+    popup.append(...rows);
+    popup.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault?.();
+        closeAttachMenu(true);
+        return;
+      }
+      const at = rows.indexOf(document.activeElement);
+      const next = { ArrowDown: (at + 1) % rows.length, ArrowUp: (at + rows.length - 1) % rows.length, Home: 0, End: rows.length - 1 }[event.key];
+      if (typeof next !== 'number') return;
+      event.preventDefault?.();
+      rows[next].focus();
+    });
+    attachPopup = popup;
+    form.append(popup);
+    placeAttachMenu(popup);
+    popup.classList.toggle('open', true);
+    document.addEventListener('pointerdown', attachMenuOutside);
+    document.addEventListener('keydown', attachMenuKeys, true);
+    attachButton.setAttribute('aria-expanded', 'true');
+    attachButton.setAttribute('aria-controls', 'attach-menu');
+    rows[0]?.focus?.();
+  }
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineButton), detailsButton),
     strip,
     h('main', {},
-      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, keybar, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -4931,6 +5870,7 @@ export function conversation(machineId, sessionId) {
     input.blur();
   });
   tx.addEventListener('scroll', () => {
+    closeMachineBubble();
     scrolledAt = Date.now();
     const noInput = !dragging && !touched;
     const settling = Date.now() - resizedAt < 500 && noInput;
@@ -4951,7 +5891,6 @@ export function conversation(machineId, sessionId) {
     resizedAt = Date.now();
     touched = false;
     hold();
-    edge();
     nearTop();
   });
   resized.observe(tx);
@@ -4959,14 +5898,6 @@ export function conversation(machineId, sessionId) {
   function grow() {
     input.style.height = 'auto';
     input.style.height = `${input.scrollHeight}px`;
-  }
-
-  // How many options of the bar are out of sight, and the fade that says so.
-  function edge() {
-    const right = chips.scrollLeft + chips.clientWidth;
-    const hidden = [...chips.children].filter((el) => el.offsetLeft + el.offsetWidth > right + 1).length;
-    chips.classList?.toggle('end', hidden === 0);
-    more.textContent = hidden ? `+${hidden}` : '';
   }
 
   // -- model
@@ -5136,8 +6067,22 @@ export function conversation(machineId, sessionId) {
     title.textContent = name;
     title.title = name;
     document.title = `${name} · Gentle Shell`;
-    machineChip.hidden = !machine;
-    machineChip.replaceChildren(icon(osIcon(machine?.os), 'm'), machine?.name || '');
+    machineButton.hidden = !machine;
+    const machineName = machine?.name || '';
+    if (machineName) machineButton.setAttribute('aria-label', ui('machine_label', { name: machineName }));
+    const iconName = osIcon(machine?.os);
+    if (machineFace.dataset.icon !== iconName) {
+      machineFace.dataset.icon = iconName;
+      machineFace.replaceChildren(icon(iconName, 'm'));
+    }
+    const sub = machine?.host === true ? ui('machine_this') : ui('machine_remote');
+    const content = machineName ? [machineName, sub] : [];
+    const mark = JSON.stringify(content);
+    if (machineBubble.dataset.content !== mark) {
+      machineBubble.dataset.content = mark;
+      machineBubble.replaceChildren(...(machineName ? [h('span', { class: 'mach-name' }, machineName), h('span', { class: 'mach-sub' }, sub)] : []));
+    }
+    if (machineOpen()) placeMachineBubble();
   }
 
   // The reader's way out of a session that is over: a new one in its folder.
@@ -5234,6 +6179,7 @@ export function conversation(machineId, sessionId) {
     attachButton.disabled = over || off;
     input.placeholder = waits ? ui('composer_waits') : working ? 'Steer the agent…' : 'Message the agent…';
     drawAct();
+    drawKeybar();
     follow();
   }
 
@@ -5307,11 +6253,13 @@ export function conversation(machineId, sessionId) {
     // Alone, as on the desktop; with anything more it is a message.
     if (!attached && text === '/resume' && offers('list_sessions')) return showResume();
     if (!attached && text === '/reload') return reload();
+    if (!attached && text === '/keybar') return toggleKeybar();
     // Those of a send that failed and those added meanwhile.
     if (tooMuch(files)) {
       sendError.textContent = ui('files_limit', { name: files.at(-1).name });
       return;
     }
+    closeSlash();
     c.sending = true;
     c.sendingText = text;
     sendError.textContent = '';
@@ -5484,7 +6432,10 @@ export function conversation(machineId, sessionId) {
 
   // Clear the composer of the command it ran, unless it was edited since.
   function ran(name) {
-    if (input.value.trim() === name) input.value = '';
+    if (input.value.trim() === name) {
+      input.value = '';
+      closeSlash();
+    }
     grow();
   }
 
@@ -5504,6 +6455,7 @@ export function conversation(machineId, sessionId) {
       await request('api/restart', { machine: machineId, session: sessionId });
       ran('/reload');
       live.reopen();
+      refreshCommands();
     } catch (error) {
       sendError.textContent = ui('reload_failed', { error: error.message });
     }
@@ -5538,6 +6490,7 @@ export function conversation(machineId, sessionId) {
       c.stick = true;
       schedule();
       live.reopen();
+      refreshCommands();
     };
 
     async function choose(entry, button) {
@@ -5715,14 +6668,55 @@ export function conversation(machineId, sessionId) {
 
   // -- the composer bar
 
-  function chip(iconName, text, label, onclick, tone = '') {
-    return h('button', { class: `chip-btn ${tone}`.trim(), type: 'button', 'aria-label': label, onclick },
-      h('span', { class: 'pill' }, icon(iconName), h('span', {}, text)));
+  const modelNow = () => bar.model || c.state?.model;
+  const thinkingNow = () => bar.thinking ?? c.state?.thinkingLevel;
+  const defaultLevels = ['off', 'minimal', 'low', 'medium', 'high'];
+  const fallbackLevels = (model = modelNow()) => rules.SUBSCRIPTIONS.includes(model?.provider)
+    ? (rules.supportedLevels([model], `${model.provider}/${model.id}`) || defaultLevels)
+    : defaultLevels;
+  async function readLevels() {
+    let levels;
+    try {
+      levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
+    } catch { /* the defaults */ }
+    return Array.isArray(levels) && levels.length ? levels : fallbackLevels();
+  }
+  const shortModelName = (model) => modelName(model).replace(/^Claude\s+/i, '');
+  let runAgents = [];
+  const agentsOf = () => [...bar.agents || [], ...runAgents];
+  const changesOf = () => {
+    const files = bar.changes?.files || [];
+    const added = files.reduce((a, f) => a + (Number(f.added) || 0), 0);
+    const deleted = files.reduce((a, f) => a + (Number(f.deleted) || 0), 0);
+    return { files, added, deleted };
+  };
+  const agentValue = () => {
+    const agents = agentsOf();
+    const running = agents.filter(isLiveAgent).length;
+    return bar.agents ? `${running || agents.length}` : '…';
+  };
+  const jobsValue = () => {
+    const running = (bar.jobs || []).filter(isLiveJob).length;
+    return bar.jobs ? `${running || bar.jobs.length}` : '…';
+  };
+  const changesValue = () => {
+    const { files, added, deleted } = changesOf();
+    return bar.changes ? (files.length ? `${files.length} · +${added} −${deleted}` : '0') : '…';
+  };
+  const optionChanged = () => [
+    unsavedProfiles(machineId).length > 0,
+    agentsOf().length > 0,
+    (bar.jobs || []).length > 0,
+    changesOf().files.length > 0,
+  ].filter(Boolean).length;
+
+  function changesValueNode() {
+    const { files, added, deleted } = changesOf();
+    if (!bar.changes) return h('span', {}, '…');
+    if (!files.length) return h('span', {}, '0');
+    return h('span', {}, `${files.length} · `, h('span', { class: 'add' }, `+${added}`), ' ', h('span', { class: 'del' }, `−${deleted}`));
   }
 
-  // The agents of `run_agent`: Gentle Shell doesn't list them, their widget
-  // does (`pi_rpc::extensions`).
-  let runAgents = [];
   let agentsChanged = null; // draws the open list of agents again
   function hearRunAgents(r) {
     const states = (list) => list.map((a) => `${a.id} ${a.status}`).join();
@@ -5755,47 +6749,707 @@ export function conversation(machineId, sessionId) {
     }
   }
 
-  let profileChip = null;
   function drawBar() {
-    const model = bar.model || c.state?.model;
-    const thinking = bar.thinking ?? c.state?.thinkingLevel;
-    const items = [];
-    if (model && !unknown.has('get_available_models') && !unknown.has('set_model')) {
-      const name = modelName(model);
-      const { nextModel } = meta().session || {};
-      // The list says it a moment more once it arrived.
-      const next = nextModel && nextModel !== `${model.provider}/${model.id}` && nameOf(nextModel);
-      if (next && !models.length) naming ??= readModels().then(drawBar, () => {});
-      items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
+    const model = modelNow();
+    const thinking = thinkingNow();
+    const modelOk = Boolean(model) && !unknown.has('get_available_models') && !unknown.has('set_model');
+    const { nextModel } = meta().session || {};
+    const next = modelOk && nextModel && nextModel !== `${model.provider}/${model.id}` && nameOf(nextModel);
+    if (next && !models.length) naming ??= readModels().then(drawBar, () => {});
+    modelPill.hidden = !modelOk;
+    modelPill.classList.toggle('next', Boolean(next));
+    if (modelOk) {
+      modelNameEl.textContent = next ? `${shortModelName(model)} → ${next}` : shortModelName(model);
+      modelEffEl.textContent = thinking ? ` · ${thinking}` : '';
+      modelEffEl.hidden = !thinking;
+      modelPill.setAttribute('aria-label', next
+        ? ui('model_next', { model: modelName(model), next })
+        : thinking
+          ? ui('bar_model', { model: modelName(model), effort: thinking })
+          : ui('bar_model_only', { model: modelName(model) }));
     }
-    if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
-    if (bar.mode && offers('set_permission_mode')) items.push(chip('shield', modeText(bar.mode), ui('mode_chip', { mode: modeText(bar.mode) }), showModes, bar.mode === 'super-yolo' ? 'warn' : ''));
-    if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
-    profileChip = null;
-    if (offers('get_config')) {
+    gauge.hidden = unknown.has('get_session_stats');
+    const pctText = percentText(bar.percent);
+    const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+    ringArc.setAttribute('stroke-dasharray', `${(ringC * pct / 100).toFixed(2)} ${ringC.toFixed(2)}`);
+    ringNum.textContent = pctText;
+    gauge.setAttribute('aria-label', ui('bar_context', { percent: pctText }));
+    gauge.classList.toggle('warn', typeof bar.percent === 'number' && bar.percent >= 80);
+    const changed = optionChanged();
+    tuneButton.setAttribute('aria-label', changed ? ui('bar_changed', { n: changed }) : ui('bar_label'));
+    tuneDot.classList.toggle('on', changed !== 0);
+    // What is open says the state as it is now: the subagents, the processes
+    // and the changes arrive after its rows were built.
+    if (optPopOpen) optPopRefs?.refresh?.();
+    optSheetRefresh?.();
+  }
+
+
+  let optPopOpen = false;
+  let optPopLevel = 1;
+  let optPopRefs = null;
+  let optPopExit = null;
+  let optSheetRefresh = null; // draws the open options sheet again
+  let optModelsChanged = null; // draws the open popover's model pane when the models arrive
+
+  const desktopOptions = () => globalThis.matchMedia?.('(min-width: 56rem) and (hover: hover) and (pointer: fine)')?.matches === true;
+
+  function optionRowNode({ iconName, label, value = '', valueNode = null, key, tone = '', aria = null, onclick }) {
+    return h('button', {
+      class: `opts-row${tone ? ` ${tone}` : ''}`,
+      type: 'button',
+      'data-opt': key,
+      'aria-label': aria || ui('options_row', { label, value }),
+      onclick: (event) => {
+        event?.preventDefault?.();
+        onclick();
+      },
+    }, h('span', { class: 'oi' }, icon(iconName)), h('span', { class: 'ol' }, label),
+    h('span', { class: 'ov' }, valueNode || value), icon('chev', 'go'));
+  }
+
+  function optionSectionNode(label, rows) {
+    return h('div', { class: 'opts-sec' }, h('p', { class: 'opts-seclabel' }, label),
+      h('div', { class: 'opts-group' }, rows));
+  }
+
+  // What the touch options sheet displays: its rows are rebuilt only when this
+  // changes, so a transcript redraw never takes a pressed row away.
+  function optionsSheetSignature() {
+    const model = modelNow();
+    const thinking = thinkingNow();
+    const pctText = percentText(bar.percent);
+    const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+    const unsaved = unsavedProfiles(machineId).length > 0;
+    const profile = bar.profile || ui('profiles_chip');
+    return JSON.stringify([
+      !unknown.has('get_available_models') && !unknown.has('set_model'), ui('profiles_model'), model ? modelName(model) : '…',
+      !unknown.has('set_thinking_level'), ui('profiles_effort'), thinking || '…',
+      Boolean(bar.mode) && offers('set_permission_mode'), ui('details_permissions'), bar.mode ? modeText(bar.mode) : '', bar.mode === 'super-yolo',
+      !unknown.has('get_session_stats'), ui('details_context'), pctText, pct,
+      !finePointer(), ui('options_keybar'), keybarShown(),
+      offers('get_config'), ui('profiles_title'), profile, unsaved,
+      offers('list_subagents'), ui('options_subagents'), agentValue(), bar.agents ? String(agentsOf().length) : ui('options_loading'),
+      offers('list_jobs'), ui('options_processes'), jobsValue(), bar.jobs ? String(bar.jobs.length) : ui('options_loading'),
+      offers('get_changes'), ui('options_changes'), changesValue(), bar.changes ? String(changesOf().files.length) : ui('options_loading'),
+      ui('options_agent'), ui('options_session'),
+    ]);
+  }
+
+  function optionsRowsTouch(sheet) {
+    const model = modelNow();
+    const thinking = thinkingNow();
+    const pctText = percentText(bar.percent);
+    const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+    const unsaved = unsavedProfiles(machineId).length > 0;
+    const profile = bar.profile || ui('profiles_chip');
+    const dismiss = (fn) => () => {
+      sheet.close();
+      fn();
+    };
+    const agent = [
+      !unknown.has('get_available_models') && !unknown.has('set_model') && optionRowNode({ key: 'model', iconName: 'brain', label: ui('profiles_model'), value: model ? modelName(model) : '…',
+        aria: model ? ui('bar_model_only', { model: modelName(model) }) : ui('options_row', { label: ui('profiles_model'), value: ui('options_loading') }),
+        onclick: dismiss(() => showModels()) }),
+      !unknown.has('set_thinking_level') && optionRowNode({ key: 'effort', iconName: 'gauge', label: ui('profiles_effort'), value: thinking || '…',
+        aria: ui('options_row', { label: ui('profiles_effort'), value: thinking || ui('options_loading') }),
+        onclick: dismiss(() => showLevels()) }),
+      bar.mode && offers('set_permission_mode') && optionRowNode({ key: 'mode', iconName: 'shield', label: ui('details_permissions'), value: modeText(bar.mode), tone: bar.mode === 'super-yolo' ? 'warn' : '',
+        aria: ui('mode_chip', { mode: modeText(bar.mode) }), onclick: dismiss(() => showModes()) }),
+      !unknown.has('get_session_stats') && optionRowNode({ key: 'context', iconName: 'chart', label: ui('details_context'), value: pctText,
+        valueNode: [h('span', { class: 'opts-track' }, h('span', { class: 'opts-fill', style: `width:${pct}%` })), pctText],
+        aria: ui('bar_context', { percent: pctText }),
+        onclick: dismiss(() => showStats()) }),
+    ].filter(Boolean);
+    const keybarToggle = h('span', { class: `toggle${keybarShown() ? ' on' : ''}`, 'aria-hidden': 'true' });
+    const keybarRow = h('button', {
+      class: 'opts-row switch', type: 'button', role: 'switch', 'data-opt': 'keybar', 'aria-checked': String(keybarShown()),
+      onclick: () => {
+        const on = !keybarShown();
+        setKeybarShown(on);
+        syncKeybar();
+        keybarRow.setAttribute('aria-checked', String(on));
+        keybarToggle.classList.toggle('on', on);
+      },
+    }, h('span', { class: 'oi' }, icon('grid')), h('span', { class: 'ol' }, ui('options_keybar')), keybarToggle);
+    const session = [
+      offers('get_config') && optionRowNode({ key: 'profiles', iconName: 'profile', label: ui('profiles_title'), value: profile, tone: unsaved ? 'warn' : '',
+        aria: unsaved ? ui('profiles_chip_unsaved') : ui('options_row', { label: ui('profiles_title'), value: profile }),
+        onclick: dismiss(() => showProfiles()) }),
+      offers('list_subagents') && optionRowNode({ key: 'agents', iconName: 'agents', label: ui('options_subagents'), value: agentValue(),
+        aria: ui('options_row', { label: ui('options_subagents'), value: bar.agents ? String(agentsOf().length) : ui('options_loading') }),
+        onclick: dismiss(() => showAgents()) }),
+      offers('list_jobs') && optionRowNode({ key: 'jobs', iconName: 'jobs', label: ui('options_processes'), value: jobsValue(),
+        aria: ui('options_row', { label: ui('options_processes'), value: bar.jobs ? String(bar.jobs.length) : ui('options_loading') }),
+        onclick: dismiss(() => showJobs()) }),
+      offers('get_changes') && optionRowNode({ key: 'changes', iconName: 'diff', label: ui('options_changes'), value: changesValue(),
+        valueNode: changesValueNode(),
+        aria: ui('options_row', { label: ui('options_changes'), value: bar.changes ? String(changesOf().files.length) : ui('options_loading') }),
+        onclick: dismiss(() => showChanges()) }),
+      !finePointer() && keybarRow,
+    ].filter(Boolean);
+    return [
+      agent.length && optionSectionNode(ui('options_agent'), agent),
+      session.length && optionSectionNode(ui('options_session'), session),
+    ].filter(Boolean);
+  }
+
+  function openOptionsSheet() {
+    const content = h('div', { class: 'opts-sheet-body' });
+    const sheet = openSheet(ui('bar_label'), content, {
+      closeLabel: ui('workspace_dismiss'),
+      returnFocus: tuneButton,
+      spring: true,
+      reuse: 'options',
+      onClose: () => {
+        optSheetRefresh = null;
+        tuneButton.setAttribute('aria-expanded', 'false');
+        tuneButton.removeAttribute?.('aria-controls');
+      },
+    });
+    sheet.back.classList.toggle('opts-sheet-back', true);
+    sheet.shell.classList.toggle('opts-sheet', true);
+    sheet.shell.id = 'opts-sheet';
+    tuneButton.setAttribute('aria-expanded', 'true');
+    tuneButton.setAttribute('aria-controls', 'opts-sheet');
+    // The rows are built from the state as it is now, keeping the row that had
+    // the focus and where the sheet was scrolled to. Unchanged rows stay put.
+    let drawnSignature = null;
+    const draw = () => {
+      const signature = optionsSheetSignature();
+      if (signature === drawnSignature) return;
+      drawnSignature = signature;
+      const focused = document.activeElement;
+      const at = focused?.getAttribute?.('data-opt') || null;
+      const keep = at && content.contains?.(focused) ? at : null;
+      const scroll = sheet.body.scrollTop;
+      content.replaceChildren();
+      append(content, optionsRowsTouch(sheet));
+      sheet.body.scrollTop = scroll;
+      if (keep) buttonsIn(content).find((el) => el.getAttribute('data-opt') === keep)?.focus();
+    };
+    optSheetRefresh = draw;
+    if (sheet.reused) {
+      sheet.body.replaceChildren(content);
+      draw();
+      return;
+    }
+    draw();
+    const header = sheet.header;
+    header.classList.toggle('opts-grabzone', true);
+    let startY = 0;
+    let startT = 0;
+    let dy = 0;
+    let dragging = false;
+    let clearTimer = 0;
+    let lastY = 0;
+    let lastT = 0;
+    let vy = 0;
+    const clearSnap = () => {
+      clearTimeout(clearTimer);
+      clearTimer = 0;
+      if (!sheet.back.isConnected) return;
+      sheet.shell.style.transform = '';
+      sheet.back.style.opacity = '';
+      sheet.shell.style.transitionDuration = '';
+      sheet.back.style.transitionDuration = '';
+    };
+    header.addEventListener('pointerdown', (event) => {
+      if (dragging) return;
+      if (event.target?.tagName === 'BUTTON' || event.target?.closest?.('button')) return;
+      dragging = true;
+      startY = event.clientY ?? 0;
+      startT = Date.now();
+      lastY = startY;
+      lastT = startT;
+      vy = 0;
+      dy = 0;
+      clearTimeout(clearTimer);
+      sheet.shell.style.transitionDuration = '';
+      sheet.back.style.transitionDuration = '';
+      sheet.shell.classList.toggle('opts-drag', true);
+      try { header.setPointerCapture?.(event.pointerId); } catch { /* no pointer capture */ }
+    });
+    header.addEventListener('pointermove', (event) => {
+      if (!dragging) return;
+      const y = event.clientY ?? 0;
+      const now = Date.now();
+      if (now > lastT) {
+        vy = (y - lastY) / (now - lastT);
+        lastY = y;
+        lastT = now;
+      }
+      const raw = y - startY;
+      dy = raw < 0 ? raw * 0.2 : raw;
+      sheet.shell.style.transform = `translateY(${Math.max(0, dy)}px)`;
+      sheet.back.style.opacity = String(Math.max(0.2, 1 - Math.max(0, dy) / (sheet.shell.offsetHeight || 1)));
+    });
+    const up = () => {
+      if (!dragging) return;
+      dragging = false;
+      sheet.shell.classList.toggle('opts-drag', false);
+      const away = Math.max(0, dy);
+      const velocity = Date.now() - lastT > 80 ? 0 : Math.max(0, vy);
+      if (away > (sheet.shell.offsetHeight || 0) * 0.33 || velocity > 0.11) {
+        const ms = Math.round(Math.max(160, 220 - Math.min(70, velocity * 130)));
+        clearSnap();
+        sheet.shell.style.transitionDuration = `${ms}ms`;
+        sheet.back.style.transitionDuration = `${ms}ms`;
+        sheet.close();
+        return;
+      }
+      const ms = Math.round(Math.max(180, 280 - Math.min(80, velocity * 150)));
+      sheet.shell.style.transform = 'translateY(0)';
+      sheet.back.style.opacity = '1';
+      sheet.shell.style.transitionDuration = `${ms}ms`;
+      sheet.back.style.transitionDuration = `${ms}ms`;
+      clearTimeout(clearTimer);
+      const settle = () => clearSnap();
+      sheet.shell.addEventListener('transitionend', settle, { once: true });
+      clearTimer = setTimeout(() => { sheet.shell.removeEventListener?.('transitionend', settle); clearSnap(); }, ms + 20);
+    };
+    header.addEventListener('pointerup', up);
+    header.addEventListener('pointercancel', up);
+  }
+
+  function placeOptionsPopover(pop) {
+    const boxRect = box.getBoundingClientRect();
+    const tuneRect = tuneButton.getBoundingClientRect();
+    const pw = pop.offsetWidth || 316;
+    const ph = pop.offsetHeight || 0;
+    const winW = globalThis.window?.innerWidth || pw + 16;
+    const winH = globalThis.window?.innerHeight || ph + 16;
+    const left = Math.min(Math.max(8, boxRect.right - pw), Math.max(8, winW - pw - 8));
+    const top = Math.max(8, tuneRect.top - ph - 10);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.maxHeight = `${Math.max(160, Math.min(winH * 0.7, 560, tuneRect.top - 18 || 560))}px`;
+    const caret = Math.round(Math.min(pw - 18, Math.max(18, tuneRect.left + tuneRect.width / 2 - left)));
+    const setVar = (name, value) => {
+      if (pop.style.setProperty) pop.style.setProperty(name, value);
+      else pop.style[name] = value;
+    };
+    setVar('--opts-origin-x', `${caret}px`);
+    setVar('--opts-caret-x', `${caret}px`);
+  }
+
+  function closeOptionsPopover(focusBack = true, instant = false) {
+    if (!optPopOpen) {
+      if (instant) {
+        optPopExit?.cancel();
+        optPopExit = null;
+        optPopRefs?.pop?.remove();
+        optPopRefs = null;
+        optModelsChanged = null;
+      }
+      return;
+    }
+    optPopOpen = false;
+    optModelsChanged = null;
+    const refs = optPopRefs;
+    optPopLevel = 1;
+    tuneButton.setAttribute('aria-expanded', 'false');
+    tuneButton.removeAttribute?.('aria-controls');
+    if (refs?.onKey) document.removeEventListener('keydown', refs.onKey, true);
+    if (refs?.onOutside) document.removeEventListener('pointerdown', refs.onOutside, true);
+    if (refs?.pop) {
+      const pop = refs.pop;
+      pop.classList.toggle('open', false);
+      optPopExit?.cancel();
+      if (instant) {
+        optPopExit = null;
+        if (optPopRefs === refs) optPopRefs = null;
+        pop.remove();
+      } else {
+        optPopExit = exitSpring(pop, () => {
+          if (optPopRefs === refs) optPopRefs = null;
+          optPopExit = null;
+          pop.remove();
+        }, motionReduced() ? 160 : 200);
+      }
+    }
+    if (focusBack) tuneButton.focus();
+  }
+
+  function buildOptionsPopover(pop = null) {
+    pop ??= h('div', { class: 'opts-pop' });
+    pop.className = 'opts-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-modal', 'false');
+    pop.setAttribute('aria-label', ui('bar_label'));
+    pop.setAttribute('tabindex', '-1');
+    pop.setAttribute('id', 'opts-pop');
+    pop.setAttribute('data-level', '1');
+    pop.replaceChildren();
+    const pane1 = h('div', { class: 'opts-pane', 'data-level': '1' });
+    const pane2 = h('div', { class: 'opts-pane', 'data-level': '2' });
+    pane2.inert = true;
+    pane2.setAttribute('aria-hidden', 'true');
+    const pane2List = h('div', { class: 'opts-list', id: 'opts-models' });
+    const optErr = h('p', { class: 'opts-err', role: 'alert', hidden: true });
+    const showError = (message) => {
+      optErr.textContent = message;
+      optErr.hidden = false;
+    };
+    const cap = (text) => h('p', { class: 'opts-cap' }, text);
+    const sep = () => h('div', { class: 'opts-sep' });
+    const popRow = ({ iconName, label, value = '', valueNode = null, key, chevron = true, aria = null }) => {
+      const row = h('button', { type: 'button', class: `opts-row2${chevron ? '' : ' noch'}`, 'data-opt': key, 'aria-label': aria },
+        h('span', { class: 'oi' }, icon(iconName)), h('span', { class: 'ol' }, label),
+        h('span', { class: 'ov' }, valueNode || value));
+      if (chevron) row.append(h('span', { class: 'oc' }, icon('chev')));
+      return row;
+    };
+    const seg = h('span', { class: 'opts-seg', role: 'group', 'aria-label': ui('profiles_effort') });
+    let segEntries = [];
+    const setPressed = (level) => {
+      const current = String(level || '').toLowerCase();
+      for (const entry of segEntries) entry.el?.setAttribute('aria-pressed', String(entry.level === current));
+    };
+    async function chooseEffort(level) {
+      try {
+        await command({ type: 'set_thinking_level', level });
+        bar.thinking = level;
+        setPressed(level);
+        drawBar();
+      } catch (error) {
+        showError(error.message);
+      }
+    }
+    // The levels the model falls back to stand until the session says its own.
+    // A level that is still offered keeps its button, so the keyboard stays on
+    // it; when the one it was on is gone, the level the session has takes it.
+    const drawLevels = (levels) => {
+      const current = String(thinkingNow() || '').toLowerCase();
+      const wanted = [...new Set(levels)];
+      const same = wanted.length === segEntries.length && wanted.every((level, at) => segEntries[at].level === level);
+      if (!same) {
+        const on = segEntries.find((entry) => entry.el === document.activeElement)?.level;
+        const had = new Map(segEntries.map((entry) => [entry.level, entry]));
+        segEntries = wanted.map((level) => had.get(level) || ({
+          level,
+          el: h('button', { type: 'button',
+            onclick: (event) => {
+              event?.preventDefault?.();
+              chooseEffort(level);
+            } }, level),
+        }));
+        seg.replaceChildren(...segEntries.map((entry) => entry.el));
+        if (on) (segEntries.find((entry) => entry.level === on) || segEntries.find((entry) => entry.level === current) || segEntries[0])?.el?.focus();
+      }
+      setPressed(current);
+    };
+    drawLevels(fallbackLevels(modelNow()));
+    readLevels().then(drawLevels);
+    let modelRow = null;
+    // The rows say the state as it is now: drawBar() asks for them again while
+    // the popover is open, since the subagents, the processes, the changes and
+    // the permission mode arrive after they were first built.
+    const drawRows = () => {
+      const model = modelNow();
+      modelRow = popRow({ key: 'model', iconName: 'brain', label: ui('profiles_model'),
+        value: model ? modelName(model) : '…',
+        aria: model ? ui('bar_model_only', { model: modelName(model) }) : ui('options_row', { label: ui('profiles_model'), value: ui('options_loading') }) });
+      modelRow.setAttribute('aria-expanded', String(optPopLevel === 2));
+      modelRow.setAttribute('aria-controls', 'opts-models');
+      modelRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        goLevel(2, true);
+      });
+      const effortRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'effort' },
+        h('span', { class: 'oi' }, icon('gauge')), h('span', { class: 'ol' }, ui('profiles_effort')), seg);
+      const modeRow = bar.mode && offers('set_permission_mode')
+        ? popRow({ key: 'mode', iconName: 'shield', label: ui('details_permissions'), value: modeText(bar.mode),
+          aria: ui('mode_chip', { mode: modeText(bar.mode) }) }) : null;
+      if (modeRow) {
+        if (bar.mode === 'super-yolo') modeRow.classList.toggle('warn', true);
+        modeRow.addEventListener('click', (event) => {
+          event?.preventDefault?.();
+          closeOptionsPopover();
+          showModes();
+        });
+      }
+      const pctText = percentText(bar.percent);
+      const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+      const contextRow = h('div', { class: 'opts-row2 opts-static noch', 'data-opt': 'context' },
+        h('span', { class: 'oi' }, icon('chart')), h('span', { class: 'ol' }, ui('details_context')),
+        h('span', { class: 'ov' }, h('span', { class: 'opts-track' }, h('span', { class: 'opts-fill', style: `width:${pct}%` })), pctText));
       const unsaved = unsavedProfiles(machineId).length > 0;
-      profileChip = chip('profile', bar.profile || ui('profiles_chip'), ui(unsaved ? 'profiles_chip_unsaved' : 'profiles_title'), showProfiles, unsaved ? 'warn' : '');
-      items.push(profileChip);
+      const profile = bar.profile || ui('profiles_chip');
+      const profilesRow = popRow({ key: 'profiles', iconName: 'profile', label: ui('profiles_title'), value: profile,
+        aria: unsaved ? ui('profiles_chip_unsaved') : ui('options_row', { label: ui('profiles_title'), value: profile }) });
+      if (unsaved) profilesRow.classList.toggle('warn', true);
+      profilesRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showProfiles();
+      });
+      const agentsRow = popRow({ key: 'agents', iconName: 'agents', label: ui('options_subagents'), value: agentValue(),
+        aria: ui('options_row', { label: ui('options_subagents'), value: bar.agents ? String(agentsOf().length) : ui('options_loading') }) });
+      agentsRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showAgents();
+      });
+      const jobsRow = popRow({ key: 'jobs', iconName: 'jobs', label: ui('options_processes'), value: jobsValue(),
+        aria: ui('options_row', { label: ui('options_processes'), value: bar.jobs ? String(bar.jobs.length) : ui('options_loading') }) });
+      jobsRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showJobs();
+      });
+      const changesRow = popRow({ key: 'changes', iconName: 'diff', label: ui('options_changes'), value: changesValue(),
+        valueNode: changesValueNode(),
+        aria: ui('options_row', { label: ui('options_changes'), value: bar.changes ? String(changesOf().files.length) : ui('options_loading') }) });
+      changesRow.addEventListener('click', (event) => {
+        event?.preventDefault?.();
+        closeOptionsPopover();
+        showChanges();
+      });
+      const agentRows = [
+        !unknown.has('get_available_models') && !unknown.has('set_model') ? modelRow : null,
+        !unknown.has('set_thinking_level') ? effortRow : null,
+        modeRow,
+        !unknown.has('get_session_stats') ? contextRow : null,
+      ].filter(Boolean);
+      const sessionRows = [
+        offers('get_config') ? profilesRow : null,
+        offers('list_subagents') ? agentsRow : null,
+        offers('list_jobs') ? jobsRow : null,
+        offers('get_changes') ? changesRow : null,
+      ].filter(Boolean);
+      pane1.replaceChildren();
+      if (agentRows.length) pane1.append(cap(ui('options_agent')), ...agentRows);
+      if (sessionRows.length) pane1.append(sep(), cap(ui('options_session')), ...sessionRows);
+    };
+    const paneRowsSignature = () => {
+      const model = modelNow();
+      const pctText = percentText(bar.percent);
+      const pct = typeof bar.percent === 'number' && Number.isFinite(bar.percent) ? Math.max(0, Math.min(100, bar.percent)) : 0;
+      const unsaved = unsavedProfiles(machineId).length > 0;
+      const profile = bar.profile || ui('profiles_chip');
+      return JSON.stringify([
+        !unknown.has('get_available_models') && !unknown.has('set_model'), ui('profiles_model'), model ? modelName(model) : '…',
+        !unknown.has('set_thinking_level'), ui('profiles_effort'),
+        Boolean(bar.mode) && offers('set_permission_mode'), ui('details_permissions'), bar.mode ? modeText(bar.mode) : '', bar.mode === 'super-yolo',
+        !unknown.has('get_session_stats'), ui('details_context'), pctText, pct,
+        offers('get_config'), ui('profiles_title'), profile, unsaved,
+        offers('list_subagents'), ui('options_subagents'), agentValue(), bar.agents ? String(agentsOf().length) : ui('options_loading'),
+        offers('list_jobs'), ui('options_processes'), jobsValue(), bar.jobs ? String(bar.jobs.length) : ui('options_loading'),
+        offers('get_changes'), ui('options_changes'), changesValue(), bar.changes ? String(changesOf().files.length) : ui('options_loading'),
+        ui('options_agent'), ui('options_session'),
+      ]);
+    };
+    drawRows();
+    let drawnRows = paneRowsSignature();
+    const modelBack = h('button', { type: 'button', class: 'opts-row2 opts-back', 'aria-label': ui('options_model_back'),
+      onclick: (event) => {
+        event?.preventDefault?.();
+        goLevel(1, true);
+      } },
+    h('span', { class: 'oc opts-back-ic' }, icon('chev')), h('span', { class: 'ol' }, ui('profiles_model')));
+    pane2.append(modelBack, sep(), pane2List);
+    const track = h('div', { class: 'opts-move' }, pane1, pane2);
+    const view = h('div', { class: 'opts-view' }, track);
+    pop.append(view, optErr);
+    let modelsAsked = false; // the list was read: opening the pane again doesn't ask again
+    let modelsRead = 0; // each read starts a new one: an older answer is dropped
+    const replaceList = (nodes, entries = []) => {
+      const focused = document.activeElement;
+      const inList = Boolean(focused) && pane2List.contains?.(focused) === true;
+      const provider = inList ? focused.getAttribute?.('data-provider') : null;
+      const id = inList ? focused.getAttribute?.('data-model') : null;
+      const scroll = pane2List.scrollTop ?? 0;
+      pane2List.replaceChildren(...nodes);
+      pane2List.scrollTop = scroll;
+      if (!inList) return;
+      const same = entries.find(({ model }) => model.provider === provider && model.id === id)?.el;
+      (same || modelBack)?.focus?.();
+    };
+    async function readModels(again = false) {
+      if (modelsAsked && !again) return;
+      modelsAsked = true;
+      const read = ++modelsRead;
+      // A refresh keeps the rows that are there until the answer comes.
+      if (!(again && (pane2List.childNodes?.length || 0) > 0)) {
+        pane2List.replaceChildren(h('p', { class: 'opts-loading' }, ui('options_models_loading')));
+      }
+      try {
+        const data = (await command({ type: 'get_available_models' }))?.data;
+        if (read !== modelsRead) return;
+        const list = Array.isArray(data?.models) ? data.models : [];
+        // Its server still asks other agents for theirs: the list is the one it
+        // has so far, and a note says more are on their way.
+        const loading = data?.loading === true;
+        if (!list.length) {
+          replaceList([h('p', { class: 'opts-loading' }, ui(loading ? 'options_models_loading' : 'options_models_empty'))]);
+          return;
+        }
+        const current = modelNow();
+        const isCurrent = (m) => current?.id === m.id && current?.provider === m.provider;
+        const ordered = [...list.filter(isCurrent), ...list.filter((m) => !isCurrent(m))];
+        const entries = ordered.map((m) => {
+          const on = isCurrent(m);
+          const el = h('button', { type: 'button', class: `opts-row2 opts-model${on ? ' on' : ''}`, 'aria-pressed': String(on),
+            'data-provider': m.provider || '', 'data-model': m.id || '',
+            onclick: async (event) => {
+              event?.preventDefault?.();
+              try {
+                const answer = await command({ type: 'set_model', provider: m.provider, modelId: m.id });
+                if (!answer?.data?.waits) bar.model = m;
+                closeOptionsPopover();
+                drawBar();
+                refreshAgent();
+              } catch (error) {
+                showError(error.message);
+              }
+            } }, h('span', { class: 'oi' }, on ? icon('check') : null),
+          h('span', { class: 'ol' }, m.name || m.id), h('span', { class: 'ov' }, m.provider || ''));
+          return { model: m, el };
+        });
+        const rows = entries.map((entry) => entry.el);
+        if (loading) rows.push(h('p', { class: 'opts-loading' }, ui('models_loading')));
+        replaceList(rows, entries);
+      } catch (error) {
+        if (read !== modelsRead) return;
+        modelsAsked = false; // the pane asks again when it is opened again
+        replaceList([h('p', { class: 'opts-err' }, ui('options_models_failed', { error: error.message }))]);
+      }
     }
-    if (offers('list_subagents')) {
-      const agents = [...bar.agents || [], ...runAgents];
-      const running = agents.filter(isLiveAgent).length;
-      items.push(chip('agents', bar.agents ? `${running || agents.length}` : '…', `Subagents: ${bar.agents ? agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+    optModelsChanged = () => readModels(true);
+    function fit() {
+      const h1 = pane1.offsetHeight;
+      if (!h1) return;
+      if (pop.style.setProperty) pop.style.setProperty('--opts-h', `${h1}px`);
+      else pop.style['--opts-h'] = `${h1}px`;
+      view.style.height = `${h1}px`;
     }
-    if (offers('list_jobs')) {
-      const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
-      items.push(chip('jobs', bar.jobs ? `${jobsRunning || bar.jobs.length}` : '…', `Background processes: ${bar.jobs ? bar.jobs.length : 'loading'}`, showJobs, jobsRunning ? 'live' : ''));
+    function goLevel(level, focusInto = false) {
+      optPopLevel = level;
+      pop.setAttribute('data-level', String(level));
+      pop.classList.toggle('level2', level === 2);
+      pane1.inert = level !== 1;
+      pane2.inert = level !== 2;
+      pane1.setAttribute('aria-hidden', String(level !== 1));
+      pane2.setAttribute('aria-hidden', String(level !== 2));
+      modelRow.setAttribute('aria-expanded', String(level === 2));
+      if (level === 2) readModels();
+      if (focusInto) (level === 2 ? modelBack : modelRow)?.focus();
     }
-    if (offers('get_changes')) {
-      const files = bar.changes?.files || [];
-      const added = files.reduce((a, f) => a + (Number(f.added) || 0), 0);
-      const deleted = files.reduce((a, f) => a + (Number(f.deleted) || 0), 0);
-      items.push(chip('diff', bar.changes ? (files.length ? `${files.length} · +${added} −${deleted}` : '0') : '…', `Changes: ${files.length} files`, showChanges));
+    // drawBar() calls this: the rows are built again from the state as it is
+    // now, keeping the row that had the focus, where the pane was scrolled to
+    // and the level the popover is on.
+    function refresh() {
+      setPressed(thinkingNow());
+      const signature = paneRowsSignature();
+      if (signature === drawnRows) return;
+      drawnRows = signature;
+      const focused = document.activeElement;
+      const inPane = Boolean(focused) && pane1.contains?.(focused) === true;
+      const at = inPane ? focused.getAttribute('data-opt') : null;
+      const onSeg = inPane && segEntries.some((entry) => entry.el === focused) ? focused : null;
+      const scroll = pane1.scrollTop;
+      drawRows();
+      pane1.scrollTop = scroll;
+      if (at) buttonsIn(pane1).find((el) => el.getAttribute('data-opt') === at)?.focus();
+      else if (onSeg) onSeg.focus();
+      else if (inPane) pop.focus();
+      fit();
     }
-    const focused = document.activeElement?.closest?.('.cbar') ? [...chips.children].indexOf(document.activeElement) : -1;
-    chips.replaceChildren(...items);
-    if (focused >= 0) chips.children[focused]?.focus();
-    edge();
+    return { pop, pane1, pane2, view, get modelRow() { return modelRow; }, goLevel, fit, refresh };
+  }
+
+  function openOptionsPopover(viaKeyboard = false) {
+    const host = document.querySelector('.app') || document.body;
+    let refs;
+    if (optPopRefs && !optPopOpen && optPopExit) {
+      // Reopened while its exit plays: keep the node, but its rows and marks
+      // come from the state as it is now.
+      const pop = optPopRefs.pop;
+      optPopExit.cancel();
+      optPopExit = null;
+      optPopRefs = null;
+      refs = buildOptionsPopover(pop);
+    } else {
+      optPopExit?.cancel();
+      optPopExit = null;
+      for (let old = host.querySelector?.('.opts-pop'); old; old = host.querySelector?.('.opts-pop')) old.remove();
+      refs = buildOptionsPopover();
+      host.append(refs.pop);
+    }
+    optPopOpen = true;
+    optPopLevel = 1;
+    optPopRefs = refs;
+    refs.goLevel(1);
+    refs.fit();
+    placeOptionsPopover(refs.pop);
+    refs.pop.classList.toggle('open', true);
+    tuneButton.setAttribute('aria-controls', refs.pop.id);
+    tuneButton.setAttribute('aria-expanded', 'true');
+    if (viaKeyboard) refs.modelRow.focus();
+    else refs.pop.focus();
+    const onKey = (event) => {
+      if (!optPopOpen) return;
+      if (event.key === 'Escape') {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        if (optPopLevel === 2) refs.goLevel(1, true);
+        else closeOptionsPopover();
+        return;
+      }
+      const pane = optPopLevel === 2 ? refs.pane2 : refs.pane1;
+      const items = buttonsIn(pane);
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (!items.length) return;
+        event.preventDefault?.();
+        const at = items.indexOf(document.activeElement);
+        if (at < 0) items[event.key === 'ArrowDown' ? 0 : items.length - 1].focus();
+        else items[(at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+        return;
+      }
+      if (event.key === 'ArrowRight' && optPopLevel === 1 && document.activeElement === refs.modelRow) {
+        event.preventDefault?.();
+        refs.goLevel(2, true);
+        return;
+      }
+      if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && optPopLevel === 2) {
+        event.preventDefault?.();
+        refs.goLevel(1, true);
+        return;
+      }
+      if (event.key === 'Tab') {
+        if (!items.length) return;
+        const at = document.activeElement;
+        if (event.shiftKey && (at === items[0] || !pane.contains?.(at))) {
+          event.preventDefault?.();
+          items[items.length - 1].focus();
+        } else if (!event.shiftKey && at === items[items.length - 1]) {
+          event.preventDefault?.();
+          items[0].focus();
+        } else if (!pane.contains?.(at)) {
+          event.preventDefault?.();
+          items[0].focus();
+        }
+        return;
+      }
+      if (event.key === 'Enter') {
+        const at = document.activeElement;
+        if (at && at.tagName === 'BUTTON' && pane.contains?.(at)) {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          at.click();
+        }
+      }
+    };
+    const onOutside = (event) => {
+      if (!optPopOpen) return;
+      if (refs.pop.contains(event.target) || tuneButton.contains(event.target)) return;
+      closeOptionsPopover(false);
+    };
+    refs.onKey = onKey;
+    refs.onOutside = onOutside;
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onOutside, true);
   }
 
   async function refreshAgent() {
@@ -5946,16 +7600,8 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showLevels() {
-    let levels;
-    try {
-      levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
-    } catch { /* the defaults */ }
-    if (!Array.isArray(levels) || !levels.length) {
-      const model = bar.model || c.state?.model;
-      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
-      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
-    }
-    const current = bar.thinking ?? c.state?.thinkingLevel;
+    const levels = await readLevels();
+    const current = thinkingNow();
     const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),
       onclick: async () => {
@@ -6041,8 +7687,7 @@ export function conversation(machineId, sessionId) {
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),
       edited: () => onScreen(view?.machine === machineId).drawBar(),
-      // The bar drew its chips again meanwhile.
-      closed: () => profileChip?.focus(),
+      closed: () => tuneButton?.focus(),
     });
   }
 
@@ -6202,6 +7847,7 @@ export function conversation(machineId, sessionId) {
         // These are no part of the transcript.
         if (r?.type === 'available_models_changed') {
           modelsChanged?.();
+          optModelsChanged?.();
           if (library?.session === sessionId) library.modelsChanged();
           return;
         }
@@ -6354,13 +8000,25 @@ export function conversation(machineId, sessionId) {
     drawBar,
     leave() {
       left = true;
+      closeSlash(true);
+      document.documentElement?.classList.toggle('typing', false);
+      stopKeyRepeats();
+      closeOptionsPopover(false);
+      closeAttachMenu(false, true);
+      closeMachineBubble();
+      machineBubble.remove();
+      document.removeEventListener('pointerdown', machineOutside);
+      document.removeEventListener('keydown', machineKeys);
+      globalThis.window?.removeEventListener?.('resize', machineResize);
+      globalThis.window?.removeEventListener?.('resize', slashResize);
+      globalThis.visualViewport?.removeEventListener?.('resize', slashResize);
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
       found();
       live.close();
       stopTick();
       stopPoll();
-      sheetOpen?.();
+      sheetOpen?.(true);
       resized.disconnect();
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);

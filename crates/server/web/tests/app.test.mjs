@@ -1529,7 +1529,7 @@ test('the one-row composer goes with the short layout, even pinch-zoomed, and ne
 });
 
 test('the one-row composer keeps the message and Send, hides the rest, and fits in 60 px', () => {
-  for (const hidden of ['html.tight .composer .attach', 'html.tight .composer .cbar', 'html.tight .composer .more', 'html.tight .composer .thumbs']) {
+  for (const hidden of ['html.tight .composer .attach', 'html.tight .composer .bar-row', 'html.tight .composer .tune-btn', 'html.tight .composer .thumbs']) {
     assert.match(rule(hidden), /^ ?display: none ?$/, hidden);
   }
   assert.match(rule('html.tight .composer .box'), /flex-direction: row/);
@@ -2648,8 +2648,23 @@ class Dom extends FakeElement {
     };
   }
   append(...nodes) { super.append(...nodes); for (const n of nodes) if (n instanceof Dom) n.parent = this; }
-  replaceChildren(...nodes) { for (const n of this.childNodes) if (n instanceof Dom) n.parent = null; super.replaceChildren(...nodes); for (const n of nodes) if (n instanceof Dom) n.parent = this; }
-  remove() { if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this); this.parent = null; }
+  loseFocus(removed) {
+    const active = globalThis.document?.activeElement;
+    if (active && removed.some((n) => all(n).includes(active))) globalThis.document.activeElement = globalThis.document.body ?? null;
+  }
+  replaceChildren(...nodes) {
+    const removed = [...this.childNodes];
+    for (const n of this.childNodes) if (n instanceof Dom) n.parent = null;
+    super.replaceChildren(...nodes);
+    for (const n of nodes) if (n instanceof Dom) n.parent = this;
+    this.loseFocus(removed);
+  }
+  remove() {
+    const removed = [this];
+    if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this);
+    this.parent = null;
+    this.loseFocus(removed);
+  }
   before(...nodes) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes.splice(at, 0, ...nodes); for (const n of nodes) n.parent = this.parent; }
   insertBefore(node, reference) {
     if (node !== reference) {
@@ -2659,10 +2674,20 @@ class Dom extends FakeElement {
     }
     return node;
   }
-  replaceWith(node) { const at = this.parent.childNodes.indexOf(this); this.parent.childNodes[at] = node; node.parent = this.parent; this.parent = null; }
+  replaceWith(node) {
+    const removed = [this];
+    const at = this.parent.childNodes.indexOf(this);
+    this.parent.childNodes[at] = node;
+    node.parent = this.parent;
+    this.parent = null;
+    this.loseFocus(removed);
+  }
   getBoundingClientRect() { return this.bounds ?? { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   closest() { return null; }
   contains(node) { return all(this).includes(node); }
+  dispatchEvent(event) { return this.fire(event.type, event); }
+  setSelectionRange(start, end = start) { this.selectionStart = start; this.selectionEnd = end; }
+  scrollIntoView() {}
   querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
   querySelectorAll(sel) {
     if (sel.startsWith('button')) { // the sheet's focusable elements
@@ -2691,11 +2716,13 @@ function page(t, machines = [], route) {
   globalThis.document = {
     createElement: (tag) => new Dom(tag),
     createElementNS: (_, tag) => new Dom(tag),
+    documentElement: new Dom('html'),
     querySelector: () => appEl,
     addEventListener: documentEvents.addEventListener.bind(documentEvents),
     removeEventListener(name, fn) { documentEvents.listeners[name] = documentEvents.listeners[name]?.filter((f) => f !== fn); },
     fire: documentEvents.fire.bind(documentEvents),
     activeElement: null,
+    body: appEl,
     visibilityState: 'visible',
   };
   globalThis.location = { hash: '' };
@@ -6292,6 +6319,24 @@ function listSheet(t, route) {
   return { ...env, view, stream };
 }
 const sheetBodyOf = (env) => ofClass(env.appEl, 'sheet-body')[0];
+const tuneOf = (root) => classed(root, 'tune-btn')[0];
+const optionRowOf = (root, name) => all(root).find((n) => n.getAttribute?.('data-opt') === name);
+const optionsSheetOf = (env) => ofClass(env.appEl, 'sheet-back')[0];
+async function openOptionsOf(env) {
+  await tuneOf(env.root).click();
+  await settle();
+  await settle();
+  return optionsSheetOf(env);
+}
+async function optionSnapshot(env, name) {
+  const sheet = await openOptionsOf(env);
+  const row = optionRowOf(sheet, name);
+  const out = { row, value: textOf(ofClass(row, 'ov')[0]), aria: row.getAttribute('aria-label'), warn: hasClass(row, 'warn') };
+  const close = buttonNamed(sheet, 'Close');
+  if (close) await close.click();
+  await settle();
+  return out;
+}
 const listRows = (body) => byTag(body, 'LI').filter((li) => all(li).some((n) => n.tagName === 'BUTTON'));
 const rowName = (li) => byTag(li, 'B')[0].textContent;
 const shownRows = (body) => listRows(body).filter((li) => !li.hidden).map(rowName);
@@ -6397,9 +6442,15 @@ async function modelPage(t, { on = {}, entry = {}, machine = {}, state = {} } = 
     await settled();
   };
   await says();
-  const chip = (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name));
+  const chip = () => ofClass(env.root, 'model-pill')[0];
+  const openOption = async (name) => {
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, name).click();
+    await settled();
+  };
   const times = (name) => asked.filter(([method]) => method === name).length;
-  return { ...env, view, stream, says, asked, chip, times,
+  return { ...env, view, stream, says, asked, chip, openOption, times,
+    profile: () => optionSnapshot(env, 'profiles'),
     composer: byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer'),
     problem: () => ofClass(env.root, 'err').map(textOf).join(''),
     body: () => sheetBodyOf(env),
@@ -6494,8 +6545,7 @@ test('a model that arrived isn’t one that waits', async (t) => {
 test('the profiles’ list of models names them too', async (t) => {
   const store = { status: 'ok', value: { active: 'work', profiles: { work: {} } } };
   const env = await modelPage(t, { on: { get_config: () => answer({ ok: true, data: store }) } });
-  await env.chip('Profiles').click();
-  await settled();
+  await env.openOption('profiles');
   await document.fire('keydown', { key: 'Escape' });
   await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
@@ -6614,7 +6664,8 @@ test('the efforts are asked again: another model has others', async (t) => {
   let levels = ['off', 'high'];
   const env = await modelPage(t, { state: { thinkingLevel: 'high' }, on: { get_available_thinking_levels: () => answer({ success: true, data: { levels } }) } });
   const offered = async () => {
-    await env.chip('Effort').click();
+    const options = await openOptionsOf(env);
+    await optionRowOf(options, 'effort').click();
     await settled();
     return byTag(env.body(), 'BUTTON').map(textOf);
   };
@@ -6628,13 +6679,14 @@ for (const [provider, expected] of [['claude-code', ['low', 'high', 'max']], ['a
   test(`when the efforts can’t be read, a model of ${provider} offers ${expected.join(', ')}`, async (t) => {
     const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
     const env = await modelPage(t, { state: { thinkingLevel: 'high', model: { provider, id: 'm', reasoning: true, thinkingLevelMap } }, on: { get_available_thinking_levels: () => answer({ success: false, error: 'no' }) } });
-    await env.chip('Effort').click();
+    const options = await openOptionsOf(env);
+    await optionRowOf(options, 'effort').click();
     await settled();
     assert.deepEqual(byTag(env.body(), 'BUTTON').map(textOf), expected);
   });
 }
 
-// The permission mode of the session, chosen from its bar.
+// The permission mode of the session, chosen from its options.
 async function modeSheet(t, { mode = 'normal', provider = 'claude-code', methods = ['get_permission_mode', 'set_permission_mode'], set = () => answer({ ok: true, data: {} }) } = {}) {
   const env = await modelPage(t, { state: { model: { ...nativeModels[0], provider } }, on: {
     capabilities: () => answer({ ok: true, data: { methods } }),
@@ -6642,23 +6694,24 @@ async function modeSheet(t, { mode = 'normal', provider = 'claude-code', methods
     set_permission_mode: set,
   } });
   const rows = () => byTag(env.body(), 'BUTTON').map((b) => ({ name: textOf(byTag(b, 'B')[0]), says: textOf(ofClass(b, 'd')[0]), on: b.getAttribute('aria-checked') === 'true', off: b.getAttribute('disabled') !== null }));
-  return { ...env, rows, open: async () => { await env.chip('Permission').click(); await settled(); } };
+  const shown = () => optionSnapshot(env, 'mode');
+  return { ...env, rows, shown, open: async () => { const options = await openOptionsOf(env); await optionRowOf(options, 'mode').click(); await settled(); } };
 }
 
-test('the permission mode is chosen for this session, and the bar says it', async (t) => {
+test('the permission mode is chosen for this session, and the options say it', async (t) => {
   const env = await modeSheet(t);
-  assert.equal(textOf(env.chip('Permission')), 'Normal');
+  assert.equal((await env.shown()).value, 'Normal');
   await env.open();
   assert.deepEqual(env.rows().map(({ name, on, off }) => [name, on, off]), [['Normal', true, false], ['Auto', false, false], ['YOLO', false, false], ['Super YOLO', false, false]]);
   assert.match(textOf(env.body()), /only to this session/);
   await byTag(env.body(), 'BUTTON')[2].click();
   await settled();
   assert.deepEqual(env.asked.filter(([name]) => name === 'set_permission_mode'), [['set_permission_mode', { mode: 'yolo' }, 's1']]);
-  assert.equal(textOf(env.chip('Permission')), 'YOLO');
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closed');
-  // Changed on the computer, the bar follows it.
+  assert.equal((await env.shown()).value, 'YOLO');
+  // Changed on the computer, the options follow it.
   await env.hears(desktopEvent('permission_mode_changed', { mode: 'auto' }));
-  assert.equal(textOf(env.chip('Permission')), 'Auto');
+  assert.equal((await env.shown()).value, 'Auto');
 });
 
 test('a mode chosen elsewhere while this one is answered is the one the bar keeps', async (t) => {
@@ -6671,7 +6724,7 @@ test('a mode chosen elsewhere while this one is answered is the one the bar keep
   set.finish();
   await choosing;
   await settled();
-  assert.equal(textOf(env.chip('Permission')), 'Normal');
+  assert.equal((await env.shown()).value, 'Normal');
 });
 
 test('Antigravity can be put in every mode, Super YOLO too', async (t) => {
@@ -6691,12 +6744,16 @@ test('a mode the session refuses says why, and the bar keeps the one it has', as
   await byTag(env.body(), 'BUTTON')[1].click();
   await settled();
   assert.match(textOf(env.body()), /Auto isn’t in your plan/);
-  assert.equal(textOf(env.chip('Permission')), 'Normal');
+  await document.fire('keydown', { key: 'Escape' });
+  await settled();
+  assert.equal((await env.shown()).value, 'Normal');
 });
 
 test('a session that can’t change its mode has no control for it', async (t) => {
   const env = await modeSheet(t, { methods: ['get_permission_mode'] });
-  assert.equal(env.chip('Permission'), undefined);
+  const options = await openOptionsOf(env);
+  assert.equal(optionRowOf(options, 'mode'), undefined);
+  await document.fire('keydown', { key: 'Escape' });
 });
 
 test('models that arrive later show in the open list, with what was searched kept', async (t) => {
@@ -6730,7 +6787,7 @@ test('after a snapshot the permission mode and the profile are asked again, and 
   profile = 'work';
   await env.says();
   assert.match(await details(), /Permission modeYOLO/, 'the one it really runs in');
-  assert.equal(textOf(env.chip('Profiles')), 'work');
+  assert.equal((await env.profile()).value, 'work');
   await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
   assert.match(await details(), /Permission modeNormal/);
   assert.equal(env.times('set_permission_mode'), 0);
@@ -6752,10 +6809,10 @@ test('a snapshot that comes while the session is being read has it read again', 
 test('a profile chosen elsewhere shows on the chip, and its model is read', async (t) => {
   let profile = 'fable';
   const env = await modelPage(t, { on: { get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }), get_state: () => answer({ success: true, data: { model: nativeModels[profile === 'fable' ? 0 : 3] } }) } });
-  assert.equal(textOf(env.chip('Profiles')), 'fable');
+  assert.equal((await env.profile()).value, 'fable');
   profile = 'work';
   await env.hears(desktopEvent('profile_binding_changed'));
-  assert.equal(textOf(env.chip('Profiles')), 'work');
+  assert.equal((await env.profile()).value, 'work');
   await env.hears(desktopEvent('profile_applied'));
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
 });
@@ -6786,8 +6843,7 @@ test('a session on Claude or Antigravity reads its machine’s profiles itself, 
     apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
   } });
   app.state.machines[0].sessions.push({ id: 'near', cwd: '/work/x' });
-  await env.chip('Profiles').click();
-  await settled();
+  await env.openOption('profiles');
   await buttonNamed(env.body(), byTag(env.body(), 'BUTTON').find((b) => /^work/.test(textOf(b))).textContent).click();
   await settled();
   const [back] = ofClass(env.appEl, 'sheet-back');
@@ -6801,9 +6857,707 @@ test('a session on Claude or Antigravity reads its machine’s profiles itself, 
 
 test('a session that doesn’t read the profiles offers none, and no other one is asked', async (t) => {
   const env = await modelPage(t, { on: { capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile'] } }) } });
-  assert.equal(env.chip('Profiles'), undefined);
+  const sheet = await openOptionsOf(env);
+  assert.equal(optionRowOf(sheet, 'profiles'), undefined);
+  await document.fire('keydown', { key: 'Escape' });
 });
 
+function optionsEnv(t, opts = {}) {
+  const sent = opts.sent ?? [];
+  const desktop = opts.desktop ?? [];
+  const o = {
+    models: modelList,
+    levels: ['low', 'medium', 'high'],
+    levelsFail: false,
+    agents: [{ id: 'a0', agent: 'worker', status: 'running' }],
+    jobs: [{ id: 'j1', label: 'tests', status: 'running' }, { id: 'j2', label: 'fmt', status: 'completed' }],
+    changes: { roots: [{ id: 'r', label: 'repo' }], files: [
+      { root: 'r', path: 'a.js', added: 5, deleted: 2 }, { root: 'r', path: 'b.js', added: 4, deleted: 3 },
+    ] },
+    binding: { kind: 'explicit', profile: 'current', origin: 'session' },
+    model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' },
+    thinking: 'medium',
+    percent: 17,
+    ...opts,
+  };
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/command' && request?.method === 'POST') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      if (command.type === 'get_available_models') return answer({ data: { models: o.models } });
+      if (command.type === 'get_available_thinking_levels') return o.levelsFail ? answer({ success: false, error: 'no' }) : answer({ data: { levels: o.levels } });
+      if (command.type === 'set_model') {
+        o.model = o.models.find((m) => m.provider === command.provider && m.id === command.modelId) || o.model;
+        return answer({ success: true, data: {} });
+      }
+      if (command.type === 'set_thinking_level') {
+        o.thinking = command.level;
+        return answer({ success: true, data: {} });
+      }
+      if (command.type === 'get_state') return answer({ data: { model: o.model, thinkingLevel: o.thinking } });
+      if (command.type === 'get_session_stats') {
+        return answer({ data: { contextUsage: { percent: o.percent, tokens: 123, contextWindow: 200000 }, tokens: {}, cost: 0.1, totalMessages: 2, toolCalls: 1 } });
+      }
+      return answer({ success: true, data: {} });
+    }
+    if (path === 'api/desktop') {
+      const body = JSON.parse(request.body);
+      desktop.push(body);
+      const { method } = body;
+      if (method === 'capabilities') return answer({ ok: true, data: { methods: ['get_permission_mode', 'list_subagents', 'list_jobs', 'get_changes', 'get_profile_binding', 'get_config'] } });
+      if (method === 'list_subagents') return answer({ ok: true, data: { agents: o.agents } });
+      if (method === 'list_jobs') return answer({ ok: true, data: { jobs: o.jobs } });
+      if (method === 'get_changes') return answer({ ok: true, data: o.changes });
+      if (method === 'get_profile_binding') return answer({ ok: true, data: o.binding });
+      if (method === 'get_config') {
+        return answer({ ok: true, data: { store: 'profiles', status: 'ok', value: {
+          active: 'fable', profiles: { fable: { orchestrator: { model: 'bridge/claude-opus-5-6' } }, work: {} },
+        } } });
+      }
+      if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
+      if (method === 'save_profile') return answer({ ok: true, data: { status: 'saved', notes: [] } });
+      return answer({ ok: true, data: {} });
+    }
+    if (path.startsWith('api/session-details?')) return answer({ subagents: [] });
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { model: o.model, thinkingLevel: o.thinking, isStreaming: false }, questions: [] });
+  return { ...env, sent, desktop, o };
+}
+
+test('composer control row: model pill, context gauge, tune button and Send replace the scrolling chips', async (t) => {
+  const env = optionsEnv(t, { agents: [], jobs: [], changes: { roots: [], files: [] } });
+  await settled();
+  const composer = classed(env.root, 'composer')[0];
+  assert.equal(ofClass(composer, 'cbar').length, 0, 'no scrolling bar of chips');
+  assert.equal(ofClass(composer, 'more').length, 0, 'no “+N”');
+  const row = ofClass(composer, 'bar-row')[0];
+  assert.deepEqual(ofClass(row, 'model-pill').length, 1);
+  assert.deepEqual(ofClass(row, 'gauge-btn').length, 1);
+  assert.equal(ofClass(composer, 'ft')[0].childNodes.filter((n) => n.tagName === 'BUTTON' && hasClass(n, 'attach')).length, 1, 'one attach');
+  assert.ok(ofClass(composer, 'tune-btn').length === 1);
+  assert.ok(ofClass(composer, 'act').length === 1);
+  const pill = ofClass(composer, 'model-pill')[0];
+  assert.equal(textOf(pill), 'Opus 5.5 · medium');
+  assert.equal(textOf(ofClass(pill, 'model-eff')[0]), '· medium');
+  assert.equal(pill.getAttribute('aria-label'), 'Model: Claude Opus 5.5, effort medium. Change it');
+  const gauge = ofClass(composer, 'gauge-btn')[0];
+  assert.equal(textOf(ofClass(gauge, 'num')[0]), '17%');
+  assert.equal(gauge.getAttribute('aria-label'), 'Context used: 17%. Session stats');
+  assert.equal(ofClass(gauge, 'bar').length, 1);
+  const tune = ofClass(composer, 'tune-btn')[0];
+  assert.equal(tune.getAttribute('aria-label'), 'Session options');
+  assert.equal(hasClass(ofClass(tune, 'dot')[0], 'on'), false, 'no dot when everything is default');
+  assert.match(rule('.model-eff'), /display: none/);
+  assert.match(css, /@media \(min-width: 22rem\) \{\s*\.model-eff \{ display: inline \}\s*\}/);
+  assert.match(rule('.gauge-btn .tr'), /color-mix\(in srgb, var\(--fg\) 42%, transparent\)/);
+  assert.match(rule('.gauge-btn .bar'), /stroke: var\(--petal\)/);
+  assert.match(rule('.model-pill > span.pill'), /height: 30px/);
+  const before = env.sent.length;
+  await pill.click();
+  await settle();
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Model');
+  assert.ok(env.sent.slice(before).some((c) => c.type === 'get_available_models'));
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  const beforeStats = env.sent.filter((c) => c.type === 'get_session_stats').length;
+  await gauge.click();
+  await settled();
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Session');
+  assert.equal(env.sent.filter((c) => c.type === 'get_session_stats').length, beforeStats + 1);
+});
+
+test('the model pill shrinks inside the composer row instead of overflowing its chips', () => {
+  const pill = rule('.chip-btn.model-pill');
+  assert.match(pill, /flex: 0 1 auto/, 'wins over the shared .chip-btn flex: none');
+  assert.match(pill, /padding: 0(?:;|\s*$)/, 'keeps the pill’s own padding');
+});
+
+test('the first options pane scrolls inside the popover so its session actions stay reachable', () => {
+  assert.match(rule('.opts-move'), /height: 100%/);
+  const pane = rule('.opts-pane[data-level="1"]');
+  assert.match(pane, /max-height: 100%/);
+  assert.match(pane, /overflow-y: auto/);
+  assert.match(pane, /overscroll-behavior: contain/);
+});
+
+test('the desktop effort row makes room for seven levels in the narrow popover', () => {
+  const row = rule('.opts-row2[data-opt="effort"]');
+  assert.match(row, /height: auto/, 'the row grows in height with its buttons');
+  assert.match(row, /min-height: 34px/);
+  assert.match(row, /padding-top: 4px/);
+  const seg = rule('.opts-row2[data-opt="effort"] .opts-seg');
+  assert.match(seg, /grid-row: 2/, 'the levels take a line of their own under the label');
+  assert.match(seg, /grid-column: 1 \/ -1/, 'across the whole row');
+  assert.match(seg, /flex-wrap: wrap/, 'the levels wrap instead of leaving the row sideways');
+  assert.match(seg, /min-width: 0/, 'and shrink to the room the row has');
+  assert.match(seg, /height: auto/);
+});
+
+test('tune button marks non-default options and opens the inset-grouped sheet on touch', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  assert.equal(tune.getAttribute('aria-label'), 'Session options, 3 changed');
+  assert.equal(hasClass(ofClass(tune, 'dot')[0], 'on'), true);
+  tune.focus();
+  await tune.click();
+  await settled();
+  const back = optionsSheetOf(env);
+  assert.ok(back, 'touch opens the app sheet');
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  assert.equal(textOf(byTag(back, 'H2')[0]), 'Session options');
+  assert.deepEqual(ofClass(back, 'opts-seclabel').map(textOf), ['Agent', 'Session']);
+  assert.deepEqual(ofClass(back, 'opts-row').map((r) => textOf(ofClass(r, 'ol')[0])),
+    ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background processes', 'Changes', 'Keyboard bar']);
+  assert.equal(textOf(ofClass(optionRowOf(back, 'model'), 'ov')[0]), 'Claude Opus 5.5');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'effort'), 'ov')[0]), 'medium');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'context'), 'ov')[0]), '17%');
+  assert.equal(ofClass(optionRowOf(back, 'context'), 'opts-track').length, 1);
+  assert.equal(textOf(ofClass(optionRowOf(back, 'profiles'), 'ov')[0]), 'current');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'agents'), 'ov')[0]), '1');
+  assert.equal(textOf(ofClass(optionRowOf(back, 'jobs'), 'ov')[0]), '1');
+  const changes = optionRowOf(back, 'changes');
+  assert.match(textOf(changes), /2 · \+9 −5/);
+  assert.equal(textOf(ofClass(changes, 'add')[0]), '+9');
+  assert.equal(textOf(ofClass(changes, 'del')[0]), '−5');
+  assert.equal(document.activeElement.tagName, 'H2', 'focus moves into the sheet');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(optionsSheetOf(env), back, 'kept until its exit ends');
+  assert.equal(back.getAttribute('data-closing'), '');
+  assert.equal(document.activeElement, tune, 'focus comes back to the tune button');
+  await back.fire('transitionend', { target: back });
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  // Dragging the sheet down dismisses it.
+  await tune.click();
+  await settled();
+  const sheet = optionsSheetOf(env);
+  const header = byTag(sheet, 'HEADER')[0];
+  await header.fire('pointerdown', { clientY: 0, pointerId: 1 });
+  await header.fire('pointermove', { clientY: 300, pointerId: 1 });
+  await header.fire('pointerup', { clientY: 300, pointerId: 1 });
+  assert.equal(sheet.getAttribute('data-closing'), '', 'leaves after its 200 ms exit');
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('each session option runs the same real requests the old chips did', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const openSheetNamed = async (name) => {
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, name).click();
+    await settled();
+    return ofClass(env.appEl, 'sheet-back')[0];
+  };
+  const close = async () => {
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    await settle();
+  };
+  const model = await openSheetNamed('model');
+  assert.equal(textOf(byTag(model, 'H2')[0]), 'Model');
+  assert.ok(env.sent.some((c) => c.type === 'get_available_models'));
+  await close();
+  const effort = await openSheetNamed('effort');
+  assert.equal(textOf(byTag(effort, 'H2')[0]), 'Effort');
+  assert.ok(env.sent.some((c) => c.type === 'get_available_thinking_levels'));
+  await buttonNamed(effort, 'high').click();
+  await settled();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'high' }]);
+  assert.equal(textOf(ofClass(env.root, 'model-eff')[0]), '· high');
+  const stats = await openSheetNamed('context');
+  assert.equal(textOf(byTag(stats, 'H2')[0]), 'Session');
+  assert.ok(env.sent.some((c) => c.type === 'get_session_stats'));
+  await close();
+  const profiles = await openSheetNamed('profiles');
+  assert.equal(textOf(byTag(profiles, 'H2')[0]), 'Profiles on studio');
+  assert.ok(env.desktop.some((d) => d.method === 'get_config' && d.params?.store === 'profiles'));
+  await close();
+  const agentsBefore = env.desktop.filter((d) => d.method === 'list_subagents').length;
+  const agents = await openSheetNamed('agents');
+  assert.equal(textOf(byTag(agents, 'H2')[0]), 'Subagents');
+  assert.ok(env.desktop.filter((d) => d.method === 'list_subagents').length > agentsBefore);
+  await close();
+  const jobsBefore = env.desktop.filter((d) => d.method === 'list_jobs').length;
+  const jobs = await openSheetNamed('jobs');
+  assert.equal(textOf(byTag(jobs, 'H2')[0]), 'Background processes');
+  assert.ok(env.desktop.filter((d) => d.method === 'list_jobs').length > jobsBefore);
+  await close();
+  const changesBefore = env.desktop.filter((d) => d.method === 'get_changes').length;
+  const changes = await openSheetNamed('changes');
+  assert.equal(textOf(byTag(changes, 'H2')[0]), 'Changes');
+  assert.ok(env.desktop.filter((d) => d.method === 'get_changes').length > changesBefore);
+});
+
+test('options are a bottom sheet on touch and the native V2 popover on desktop', async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? 'desktop' : 'touch', async (t) => {
+      globalThis.matchMedia = (query) => ({ matches: desktop && query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+      t.after(() => { delete globalThis.matchMedia; });
+      const env = optionsEnv(t);
+      await settled();
+      await tuneOf(env.root).click();
+      await settle();
+      if (!desktop) {
+        assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+        assert.equal(ofClass(env.appEl, 'sheet-back').length, 1);
+        return;
+      }
+      const pop = ofClass(env.appEl, 'opts-pop')[0];
+      assert.ok(pop);
+      assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'no sheet on desktop');
+      assert.equal(pop.getAttribute('role'), 'dialog');
+      assert.equal(pop.getAttribute('aria-modal'), 'false');
+      assert.equal(pop.getAttribute('aria-label'), 'Session options');
+      assert.deepEqual(ofClass(pop, 'opts-cap').map(textOf), ['Agent', 'Session']);
+      assert.deepEqual(ofClass(pop, 'opts-row2').filter((r) => r.getAttribute('data-opt')).map((r) => r.getAttribute('data-opt')),
+        ['model', 'effort', 'context', 'profiles', 'agents', 'jobs', 'changes']);
+      assert.equal(optionRowOf(pop, 'keybar'), undefined, 'no keyboard bar row on desktop');
+      const seg = ofClass(pop, 'opts-seg')[0];
+      assert.equal(seg.getAttribute('role'), 'group');
+      assert.equal(seg.getAttribute('aria-label'), 'Effort');
+      assert.deepEqual(byTag(seg, 'BUTTON').map((b) => [textOf(b), b.getAttribute('aria-pressed')]),
+        [['low', 'false'], ['medium', 'true'], ['high', 'false']]);
+      assert.equal(ofClass(optionRowOf(pop, 'context'), 'opts-static').length, 1);
+      assert.equal(byTag(optionRowOf(pop, 'context'), 'BUTTON').length, 0, 'Context is info, no chevron action');
+      assert.match(rule('.opts-pop'), /width: min\(316px, calc\(100vw - 16px\)\)/);
+      assert.match(rule('.opts-pop'), /backdrop-filter: blur\(20px\) saturate\(140%\)/);
+      assert.match(css, /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\)/);
+      assert.match(rule('.opts-row2'), /height: 34px/);
+    });
+  }
+});
+
+test('desktop options: Effort segmented sends the thinking command and the Model submenu loads the real models', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.ok(pop);
+  assert.equal(document.activeElement, optionRowOf(pop, 'model'), 'keyboard opening focuses the first row');
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(pop.getAttribute('data-level'), '2');
+  assert.equal(ofClass(pop, 'level2').length, 1);
+  assert.ok(env.sent.some((c) => c.type === 'get_available_models'));
+  const gpt = all(pop).find((n) => hasClass(n, 'opts-model') && textOf(n).includes('GPT-5.2'));
+  assert.ok(gpt, 'the real model list is listed');
+  await gpt.click();
+  await settle();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }]);
+  assert.equal(pop.classList.contains('open'), false, 'picking a model starts closing the popover');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover leaves after its exit');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · medium');
+  await tune.click();
+  await settled();
+  const pop2 = ofClass(env.appEl, 'opts-pop')[0];
+  assert.equal(document.activeElement, pop2, 'mouse opening leaves the panel focused, no row ring');
+  const high = byTag(ofClass(pop2, 'opts-seg')[0], 'BUTTON').find((b) => textOf(b) === 'high');
+  await high.click();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'high' }]);
+  assert.equal(high.getAttribute('aria-pressed'), 'true');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · high');
+  optionRowOf(pop2, 'model').focus();
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(pop2.getAttribute('data-level'), '2');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(pop2.getAttribute('data-level'), '1', 'Esc in the submenu goes back one level');
+  assert.equal(document.activeElement, optionRowOf(pop2, 'model'));
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(pop2.classList.contains('open'), false);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  assert.equal(document.activeElement, tune, 'Esc in level 1 restores focus to tune');
+});
+
+test('desktop options: the effort choices are the levels the session supports', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t, { levels: ['off', 'xhigh'], thinking: 'xhigh' });
+  await settled();
+  await tuneOf(env.root).click();
+  await settled();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const seg = ofClass(pop, 'opts-seg')[0];
+  const buttons = byTag(seg, 'BUTTON');
+  assert.deepEqual(buttons.map(textOf), ['off', 'xhigh'], 'not the fixed low, medium, high');
+  assert.deepEqual(buttons.map((b) => b.getAttribute('aria-pressed')), ['false', 'true'], 'the current unsupported level is pressed');
+  await buttons[0].click();
+  await settle();
+  assert.deepEqual(env.sent.filter((c) => c.type === 'set_thinking_level'), [{ type: 'set_thinking_level', level: 'off' }]);
+  assert.equal(buttons[0].getAttribute('aria-pressed'), 'true');
+});
+
+test('desktop options: a failed level read falls back to the model’s supported levels', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const thinkingLevelMap = { off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max' };
+  const env = optionsEnv(t, { levelsFail: true, thinking: 'high', model: { provider: 'claude-code', id: 'm', name: 'Mine', reasoning: true, thinkingLevelMap } });
+  await settled();
+  await tuneOf(env.root).click();
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.deepEqual(byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').map(textOf), ['low', 'high', 'max']);
+});
+
+test('desktop options: reopening during the exit refreshes the rows and model marks', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.click();
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const gpt = all(pop).find((n) => hasClass(n, 'opts-model') && textOf(n).includes('GPT-5.2'));
+  await gpt.click();
+  await settle();
+  assert.equal(pop.classList.contains('open'), false, 'picking a model starts closing');
+  assert.equal(textOf(ofClass(env.root, 'model-pill')[0]), 'GPT-5.2 · medium');
+  await tune.click();
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop')[0], pop, 'reuses the node');
+  assert.equal(textOf(ofClass(optionRowOf(pop, 'model'), 'ov')[0]), 'GPT-5.2', 'the Model row shows the new model');
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const marks = all(pop).filter((n) => hasClass(n, 'opts-model')).map((n) => [textOf(ofClass(n, 'ol')[0]), n.getAttribute('aria-pressed')]);
+  assert.deepEqual(marks, [['GPT-5.2', 'true'], ['Opus 5.5', 'false'], ['Sonnet 5.5', 'false'], ['Gemini 3 Flash', 'false'], ['Gemini 3 Pro', 'false']]);
+});
+
+test('the test DOM drops focus to the body when the focused element is removed', (t) => {
+  const { appEl } = page(t);
+  const parent = new Dom('div');
+  const child = new Dom('button');
+  parent.append(child);
+  appEl.append(parent);
+  child.focus();
+  assert.equal(document.activeElement, child);
+  parent.replaceChildren();
+  assert.equal(child.isConnected, false);
+  assert.equal(document.activeElement, document.body, 'focus goes back to the body');
+});
+
+test('desktop options: the effort levels arriving keep the focus on their level', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const levels = held(() => answer({ success: true, data: { levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] } }));
+  const env = await modelPage(t, { on: { get_available_thinking_levels: levels.answer }, state: { thinkingLevel: 'low' } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const low = byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').find((b) => textOf(b) === 'low');
+  assert.ok(low, 'the levels the model falls back to are there while the read is out');
+  assert.equal(low.getAttribute('aria-pressed'), 'true');
+  low.focus();
+  levels.finish();
+  await settled();
+  assert.deepEqual(byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').map(textOf), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(document.activeElement, byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').find((b) => textOf(b) === 'low'), 'the focused level keeps the focus');
+  assert.equal(textOf(document.activeElement), 'low');
+});
+
+test('desktop options: a level that is no longer offered leaves the focus on the level that is chosen', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const levels = held(() => answer({ success: true, data: { levels: ['off', 'low'] } }));
+  const env = await modelPage(t, { on: { get_available_thinking_levels: levels.answer }, state: { thinkingLevel: 'low' } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const medium = byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').find((b) => textOf(b) === 'medium');
+  medium.focus();
+  levels.finish();
+  await settled();
+  assert.deepEqual(byTag(ofClass(pop, 'opts-seg')[0], 'BUTTON').map(textOf), ['off', 'low']);
+  assert.equal(textOf(document.activeElement), 'low', 'the focus goes to the level the session has');
+  assert.equal(all(pop).includes(document.activeElement), true, 'and stays in the popover');
+});
+
+test('desktop options: the model pane says it is loading and redraws as the models arrive', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_available_models: () => {
+    reads += 1;
+    if (reads === 1) return answer({ success: true, data: { models: [{ provider: 'openai', id: 'gpt-9', name: 'GPT-9' }], loading: true } });
+    return answer({ success: true, data: { models: [...nativeModels, { provider: 'openai', id: 'gpt-10', name: 'GPT-10' }] } });
+  } } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const list = all(pop).find((n) => n.getAttribute?.('id') === 'opts-models');
+  const names = () => all(list).filter((n) => hasClass(n, 'opts-model')).map((n) => textOf(ofClass(n, 'ol')[0]));
+  assert.deepEqual(names(), ['GPT-9'], 'the ones it has so far are listed');
+  assert.match(textOf(list), /loading more…/, 'and it says more are on their way');
+  env.stream.fire('record', { type: 'available_models_changed' });
+  await settled();
+  assert.ok(reads >= 2, 'the models arriving are read again');
+  assert.equal(names().at(-1), 'GPT-10', 'and the pane says what came');
+  assert.equal(names().length, 7);
+  assert.doesNotMatch(textOf(list), /loading more…/);
+});
+
+test('desktop options: a model list that can’t be read is tried again when the pane is opened again', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_available_models: () => {
+    reads += 1;
+    return reads === 1 ? answer({ success: false, error: 'nobody is signed in' }) : answer({ success: true, data: { models: [{ provider: 'openai', id: 'gpt-9', name: 'GPT-9' }] } });
+  } } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const list = all(pop).find((n) => n.getAttribute?.('id') === 'opts-models');
+  assert.match(textOf(list), /Couldn’t load models: nobody is signed in/);
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(pop.getAttribute('data-level'), '1');
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  assert.equal(reads, 2, 'opening the pane again reads them again');
+  assert.deepEqual(all(list).filter((n) => hasClass(n, 'opts-model')).map((n) => textOf(ofClass(n, 'ol')[0])), ['GPT-9']);
+});
+
+test('desktop options: a model discovery refresh keeps the rows, scroll and focus on the same model', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const next = held(() => answer({ success: true, data: { models: [...nativeModels, { provider: 'openai', id: 'gpt-10', name: 'GPT-10' }] } }));
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_available_models: () => {
+    reads += 1;
+    return reads === 1 ? answer({ success: true, data: { models: nativeModels } }) : next.answer();
+  } } });
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  await optionRowOf(pop, 'model').click();
+  await settled();
+  const list = all(pop).find((n) => n.getAttribute?.('id') === 'opts-models');
+  const names = () => all(list).filter((n) => hasClass(n, 'opts-model')).map((n) => textOf(ofClass(n, 'ol')[0]));
+  const rowFor = (name) => all(list).find((n) => hasClass(n, 'opts-model') && textOf(ofClass(n, 'ol')[0]) === name);
+  const before = rowFor('Opus of mine');
+  assert.ok(before);
+  before.focus();
+  list.scrollTop = 37;
+  env.stream.fire('record', { type: 'available_models_changed' });
+  await settle();
+  assert.deepEqual(names(), ['GPT-9', 'Opus', 'Opus', 'Opus of mine', 'Gemini', 'Gemini of mine'], 'the rows stay while the answer is out');
+  assert.equal(rowFor('Opus of mine'), before, 'the same row is still there');
+  assert.equal(document.activeElement, before, 'focus stays on it while loading');
+  assert.equal(list.scrollTop, 37, 'and the scroll stays too');
+  next.finish();
+  await settled();
+  assert.equal(names().length, 7);
+  assert.equal(names().at(-1), 'GPT-10');
+  const after = rowFor('Opus of mine');
+  assert.ok(after && after !== before, 'the new rows are installed');
+  assert.equal(document.activeElement, after, 'focus returns to the same provider and model');
+  assert.equal(list.scrollTop, 37, 'and the scroll is kept');
+});
+
+test('the in-place Model row exposes its submenu with aria-expanded and aria-controls, not aria-haspopup', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  await tuneOf(env.root).fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  const row = optionRowOf(pop, 'model');
+  assert.equal(row.getAttribute('aria-haspopup'), null);
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+  const target = row.getAttribute('aria-controls');
+  assert.equal(target, 'opts-models');
+  const pane = all(pop).find((n) => n.getAttribute?.('id') === target);
+  assert.ok(pane);
+  await document.fire('keydown', { key: 'ArrowRight' });
+  await settled();
+  assert.equal(row.getAttribute('aria-expanded'), 'true');
+  assert.equal(pop.getAttribute('data-level'), '2');
+  assert.ok(all(pane).some((n) => hasClass(n, 'opts-model')));
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(row.getAttribute('aria-expanded'), 'false');
+});
+
+test('desktop options: the permission mode row shows the session’s mode and opens its sheet', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = await modelPage(t, { on: {
+    capabilities: () => answer({ ok: true, data: { methods: ['get_permission_mode', 'set_permission_mode'] } }),
+    get_permission_mode: () => answer({ ok: true, data: { mode: 'super-yolo' } }),
+  } });
+  await tuneOf(env.root).click();
+  await settle();
+  const row = optionRowOf(ofClass(env.appEl, 'opts-pop')[0], 'mode');
+  assert.equal(textOf(ofClass(row, 'ov')[0]), 'Super YOLO');
+  assert.equal(hasClass(row, 'warn'), true, 'the mode that asks nothing stands out');
+  await row.click();
+  await settled();
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Permission mode');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover gives way to the sheet');
+});
+
+test('leaving the conversation closes the desktop options popover and drops every document listener it added', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = page(t, [studio([{ id: 'sleave', state: 'idle', title: 'Opts', cwd: '/work/x' }])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: [] } });
+      if (command.type === 'get_state') return answer({ success: true, data: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' } });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      if (command.type === 'get_available_models') return answer({ success: true, data: { models: modelList } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const live = [];
+  const add = document.addEventListener;
+  const remove = document.removeEventListener;
+  document.addEventListener = (name, fn, opts) => { live.push([name, fn]); return add(name, fn, opts); };
+  document.removeEventListener = (name, fn, opts) => {
+    const at = live.findIndex(([n, f]) => n === name && f === fn);
+    if (at >= 0) live.splice(at, 1);
+    return remove(name, fn, opts);
+  };
+  const view = app.conversation('m', 'sleave');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  stream.fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  await settled();
+  await classed(env.root, 'tune-btn')[0].fire('click', { detail: 0 });
+  await settle();
+  assert.ok(ofClass(env.appEl, 'opts-pop')[0], 'the popover is open');
+  const mach = byTag(env.root, 'BUTTON').find((b) => /^Machine: /.test(b.getAttribute('aria-label') || ''));
+  await mach.click();
+  assert.equal(mach.getAttribute('aria-expanded'), 'true', 'the bubble is open');
+  await classed(env.root, 'attach')[0].click();
+  assert.ok(ofClass(env.root, 'attach-menu')[0], 'the attach menu is open');
+  const field = byTag(classed(env.root, 'composer')[0], 'TEXTAREA')[0];
+  field.focus();
+  field.value = '/';
+  field.selectionStart = field.selectionEnd = 1;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(ofClass(env.root, 'spop')[0].hidden, false, 'the slash list is open');
+  assert.ok(live.length > 2, 'the popover and the composer listen on the document');
+  env.leaves.length = 0;
+  view.leave();
+  assert.equal(ofClass(env.appEl, 'opts-pop')[0].classList.contains('open'), false, 'the popover closes');
+  assert.equal(mach.getAttribute('aria-expanded'), 'false', 'the bubble closes');
+  assert.equal(ofClass(env.root, 'spop')[0].hidden, true, 'the slash list closes');
+  assert.deepEqual(ofClass(env.root, 'attach-menu').length, 0, 'the attach menu leaves');
+  assert.deepEqual(live.map(([name]) => name), [], 'no document listener outlives the screen');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'the popover leaves after its exit');
+  assert.equal(ofClass(env.appEl, 'mach-bubble').length, 0, 'the bubble leaves');
+});
+
+test('options left open say the session’s values as they arrive', async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? 'desktop popover' : 'touch sheet', async (t) => {
+      globalThis.matchMedia = (query) => ({ matches: desktop && query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+      t.after(() => { delete globalThis.matchMedia; });
+      const agents = held(() => answer({ ok: true, data: { agents: [{ id: 'a1', agent: 'worker', status: 'running' }] } }));
+      const jobs = held(() => answer({ ok: true, data: { jobs: [{ id: 'j1', label: 'tests', status: 'running' }] } }));
+      const changes = held(() => answer({ ok: true, data: { roots: [], files: [{ root: 'r', path: 'a.js', added: 5, deleted: 2 }] } }));
+      const mode = held(() => answer({ ok: true, data: { mode: 'super-yolo' } }));
+      const env = listSheet(t, async (path, request) => {
+        if (path === 'api/command') {
+          const { command } = JSON.parse(request.body);
+          if (command.type === 'get_state') return answer({ data: { model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' } });
+          if (command.type === 'get_session_stats') return answer({ data: { contextUsage: { percent: 17 } } });
+          return answer({ success: true, data: {} });
+        }
+        if (path === 'api/desktop') {
+          const { method } = JSON.parse(request.body);
+          if (method === 'capabilities') return answer({ ok: true, data: { methods: ['get_permission_mode', 'set_permission_mode', 'list_subagents', 'list_jobs', 'get_changes', 'get_profile_binding'] } });
+          if (method === 'list_subagents') return agents.answer();
+          if (method === 'list_jobs') return jobs.answer();
+          if (method === 'get_changes') return changes.answer();
+          if (method === 'get_permission_mode') return mode.answer();
+          if (method === 'get_profile_binding') return answer({ ok: true, data: { kind: 'explicit', profile: 'current' } });
+          return answer({ ok: true, data: {} });
+        }
+        return answer({ ok: true, success: true, data: {} });
+      });
+      env.stream.fire('snapshot', { messages: [], state: { model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium', isStreaming: false }, questions: [] });
+      await settled();
+      await tuneOf(env.root).click();
+      await settle();
+      const open = desktop ? ofClass(env.appEl, 'opts-pop')[0] : optionsSheetOf(env);
+      assert.ok(open);
+      const valueOf = (name) => textOf(ofClass(optionRowOf(open, name), 'ov')[0]);
+      assert.equal(valueOf('agents'), '…', 'the subagents are still on their way');
+      assert.equal(valueOf('jobs'), '…');
+      assert.equal(valueOf('changes'), '…');
+      assert.equal(optionRowOf(open, 'mode'), undefined, 'no mode row before the mode is known');
+      optionRowOf(open, 'agents').focus();
+      for (const answer of [agents, jobs, changes, mode]) answer.finish();
+      await settled();
+      assert.equal(valueOf('agents'), '1', 'the subagents count arrives');
+      assert.equal(valueOf('jobs'), '1');
+      assert.match(valueOf('changes'), /1 · \+5 −2/);
+      assert.equal(textOf(ofClass(optionRowOf(open, 'mode'), 'ov')[0]), 'Super YOLO', 'the mode row is there');
+      assert.equal(optionRowOf(open, 'agents'), document.activeElement, 'the focused row keeps the focus');
+      assert.equal(ofClass(open, 'opts-seg').length, desktop ? 1 : 0, 'the rows are not stacked twice');
+    });
+  }
+});
+
+test('options left open keep their rows while the transcript streams and redraw when a value changes', async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? 'desktop popover' : 'touch sheet', async (t) => {
+      globalThis.matchMedia = (query) => ({ matches: desktop && query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+      t.after(() => { delete globalThis.matchMedia; });
+      const env = optionsEnv(t, { percent: 17 });
+      await settled();
+      await tuneOf(env.root).click();
+      await settle();
+      await settle();
+      const open = desktop ? ofClass(env.appEl, 'opts-pop')[0] : optionsSheetOf(env);
+      assert.ok(open);
+      const rows = () => all(open).filter((n) => n.getAttribute?.('data-opt') && hasClass(n, desktop ? 'opts-row2' : 'opts-row'));
+      const before = rows();
+      assert.ok(before.length > 0);
+      for (let i = 0; i < 2; i += 1) {
+        env.stream.fire('record', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: `stream ${i}` } });
+        await settled();
+        assert.equal(rows().length, before.length, `no row is dropped on redraw ${i}`);
+        rows().forEach((row, at) => assert.equal(row, before[at], `row ${at} keeps its node on redraw ${i}`));
+      }
+      env.o.percent = 42;
+      env.stream.fire('record', { type: 'response', success: true });
+      await settled();
+      const context = optionRowOf(open, 'context');
+      assert.notEqual(context, before.find((row) => row.getAttribute('data-opt') === 'context'), 'a changed value rebuilds the rows');
+      assert.match(textOf(context), /42%/);
+      assert.equal(rows().length, before.length);
+    });
+  }
+});
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
 // contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
 // it answers instead to a method, `asked` every request made of it.
@@ -6869,7 +7623,8 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
     await settle();
   };
   const open = async (...path) => {
-    await ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))).click();
+    const sheet = await openOptionsOf(env);
+    await optionRowOf(sheet, 'profiles').click();
     await settle();
     await settle();
     for (const name of path) await tap(name);
@@ -6877,12 +7632,12 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
   // What a row of the sheet says under its name.
   const says = (name) => textOf(button(name) ?? listRows(body()).find((li) => rowName(li) === name)).replace(name, '').trim();
   return { ...env, shell, asked, enter, back, body, button, tap, open, says, title: () => textOf(byTag(back(), 'H2')[0]),
-    status: () => ofClass(back(), 'told').map(textOf).join(' '), chip: () => ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))) };
+    status: () => ofClass(back(), 'told').map(textOf).join(' '), profile: () => optionSnapshot(env, 'profiles') };
 }
 
 test('the profile chip and the list show the session’s profile, not the default, and name the machine', async (t) => {
   const phone = await profilesPage(t);
-  assert.equal(textOf(phone.chip()), 'fable');
+  assert.equal((await phone.profile()).value, 'fable');
   await phone.open();
   assert.equal(phone.title(), 'Profiles on studio');
   assert.deepEqual(shownRows(phone.body()).map((name) => name.replace(/ .*/, '')), ['fablesession', 'workdefault']);
@@ -6910,7 +7665,7 @@ test('a session with no profile known shows none, never the default', async (t) 
   for (const on of [{ get_profile_binding: () => refusedWith('unsupported_method') }, { get_profile_binding: () => answer({ ok: true, data: { kind: 'inherited', profile: null, origin: null } }) }]) {
     await t.test('page', async (t) => {
       const phone = await profilesPage(t, { on });
-      assert.equal(textOf(phone.chip()), 'Profile');
+      assert.equal((await phone.profile()).value, 'Profile');
     });
   }
 });
@@ -7184,17 +7939,18 @@ test('unsaved edits outlive the profile, the sheet and the conversation, and say
   assert.match(textOf(listRows(phone.body())[1]), /^workdefaultunsaved/);
   await phone.tap('Close');
   assert.equal(phone.back(), undefined);
-  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles. There are unsaved changes');
-  assert.ok(hasClass(phone.chip(), 'warn'));
+  const unsaved = await phone.profile();
+  assert.equal(unsaved.aria, 'Profiles. There are unsaved changes');
+  assert.ok(unsaved.warn);
   await phone.enter('s2');
-  assert.ok(hasClass(phone.chip(), 'warn'));
+  assert.ok((await phone.profile()).warn);
   await phone.open('workdefaultunsaved');
   assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
   assert.ok(phone.button('Save 1 change'));
   assert.equal(saves(phone.asked).length, 0);
   await phone.tap('Save 1 change');
   await phone.tap('Close');
-  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles');
+  assert.equal((await phone.profile()).warn, false, 'saved: no unsaved mark');
 });
 
 test('a profile that changed elsewhere isn’t overwritten: the edits go on top of the latest, saved only when asked', async (t) => {
@@ -7277,15 +8033,16 @@ test('saving the default says its confirmation is given on the computer, and nev
   assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
 });
 
-test('a profile is applied to the session only, and the chip follows', async (t) => {
+test('a profile is applied to the session only, and the options row follows', async (t) => {
   const phone = await profilesPage(t);
   await phone.open('workdefault', 'Use in this session');
   assert.deepEqual(asksOf(phone.asked, 'apply_profile'), [{ profile: 'work', mode: 'session' }]);
   assert.equal(phone.status(), 'Using “work” in this session on studio.');
-  assert.equal(textOf(phone.chip()), 'work');
   assert.match(textOf(phone.body()), /On studio · In this session · Default for new sessions/);
   assert.ok(phone.button('Apply to this session again'), 'a save doesn’t reach a session that has it');
   for (const other of ['Make default', 'Delete', 'Export', 'Import', 'New profile', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
+  await phone.tap('Close');
+  assert.equal((await phone.profile()).value, 'work');
 });
 
 test('an apply that didn’t happen, or may have, says so and isn’t tried again', async (t) => {
@@ -7301,7 +8058,8 @@ test('an apply that didn’t happen, or may have, says so and isn’t tried agai
       await phone.open('workdefault', 'Use in this session');
       assert.ok(phone.status().includes(said), `${phone.status()} says ${said}`);
       assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
-      assert.equal(textOf(phone.chip()), 'fable');
+      await phone.tap('Close');
+      assert.equal((await phone.profile()).value, 'fable');
     });
   }
 });
@@ -7545,7 +8303,8 @@ test('an apply that asks for a confirmation wasn’t done, and says what it asks
     'Switch accounts?', 'It bills another plan.', 'This session restarts.']);
   assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
   assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
-  assert.equal(textOf(phone.chip()), 'fable');
+  await phone.tap('Close');
+  assert.equal((await phone.profile()).value, 'fable');
 });
 
 test('leaving a profile while it is applied offers no second apply, and its outcome waits', async (t) => {
@@ -7694,9 +8453,9 @@ test('an apply that ends after its session was left and entered again reaches th
         phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
         await settled();
       };
-      const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
       await enter('s1');
-      await chip().click();
+      const sheet = await openOptionsOf(phone);
+      await optionRowOf(sheet, 'profiles').click();
       await settled();
       const press = async (name) => {
         byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
@@ -7706,10 +8465,10 @@ test('an apply that ends after its session was left and entered again reaches th
       await press('Use in this session');
       phone.go('#/');
       await enter(other ? 's2' : 's1');
-      assert.equal(textOf(chip()), 'fable');
+      assert.equal((await optionSnapshot(phone, 'profiles')).value, 'fable');
       apply.finish();
       await settled();
-      assert.equal(textOf(chip()), other ? 'fable' : 'work');
+      assert.equal((await optionSnapshot(phone, 'profiles')).value, other ? 'fable' : 'work');
     });
   }
 });
@@ -7739,17 +8498,17 @@ test('a profile read older than an apply doesn’t put the previous profile back
   phone.go('#/s/m/s1');
   phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
   await settled();
-  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
-  await chip().click();
+  const sheet = await openOptionsOf(phone);
+  await optionRowOf(sheet, 'profiles').click();
   await settled();
   for (const name of ['work', 'Use in this session']) {
     byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
     await settled();
   }
-  assert.equal(textOf(chip()), 'work');
+  assert.equal((await optionSnapshot(phone, 'profiles')).value, 'work');
   old.finish();
   await settled();
-  assert.equal(textOf(chip()), 'work');
+  assert.equal((await optionSnapshot(phone, 'profiles')).value, 'work');
 });
 
 test('a save that ends in another session of the machine clears its unsaved mark', async (t) => {
@@ -7773,10 +8532,10 @@ test('a save that ends in another session of the machine clears its unsaved mark
     phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
     await settled();
   };
-  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
   await enter('s1');
-  const saved = chip().getAttribute('aria-label');
-  await chip().click();
+  const saved = (await optionSnapshot(phone, 'profiles')).aria;
+  const sheet = await openOptionsOf(phone);
+  await optionRowOf(sheet, 'profiles').click();
   await settled();
   for (const name of ['fable', 'Controlled Engineering', 'Save 1 change']) {
     byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
@@ -7784,10 +8543,10 @@ test('a save that ends in another session of the machine clears its unsaved mark
   }
   phone.go('#/');
   await enter('s2');
-  assert.notEqual(chip().getAttribute('aria-label'), saved, 'still to be saved');
+  assert.notEqual((await optionSnapshot(phone, 'profiles')).aria, saved, 'still to be saved');
   save.finish();
   await settled();
-  assert.equal(chip().getAttribute('aria-label'), saved);
+  assert.equal((await optionSnapshot(phone, 'profiles')).aria, saved);
 });
 
 test('while searching or with a maker chosen the groups can’t be folded, and offer no toggle', async (t) => {
@@ -7811,12 +8570,13 @@ test('while searching or with a maker chosen the groups can’t be folded, and o
 // `/resume` and `/reload` from the composer: `desktop` answers the session's
 // Desktop requests, `restart` the restart; every POST is kept in `sent`.
 const past = (id, extra = {}) => ({ id, firstMessage: `Talk ${id}`, modified: Date.now(), messageCount: 3, project: 'x', current: false, ...extra });
-async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {} } = {}) {
+async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {}, commands = null } = {}) {
   const sent = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
     if (body.method === 'capabilities') return gentleShellSays();
     if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
+    if (path === 'api/command' && body.command.type === 'get_commands' && commands) return commands();
     if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
     sent.push([path, body]);
     if (path === 'api/restart') return restart();
@@ -8436,7 +9196,7 @@ test('fields: 16 px so iOS does not zoom, and a border that keeps 3:1', () => {
 
 test('touch targets: every control a thumb presses is at least 44 px', () => {
   for (const [selector, property] of [['.iconbtn', 'height: 44px'], ['.back', 'min-height: 44px'], ['.btn', 'min-height: 44px'], ['.tool-line', 'min-height: 44px'],
-    ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
+    ['.chip-btn', 'min-height: 44px'], ['.act', 'height: 44px'], ['.attach', 'height: 44px'], ['.tune-btn', 'height: 44px'], ['.gauge-btn', 'width: 44px; height: 44px'], ['.todo-pill', 'min-height: 44px'], ['.ghost', 'min-height: 44px'],
     ['.fb', 'min-height: 44px'], ['.ck-row', 'min-height: 44px'], ['.surface figcaption .expand', 'height: 44px'], ['.seg a', 'min-height: 44px'],
     ['.session-search input', 'min-height: 44px'], ['.space-row', 'min-height: 44px'], ['.workspace-agent', 'min-height: 44px'], ['.workspace-add', 'min-height: 44px'], ['.workspace-menu button', 'min-height: 44px'],
     ['.card.session-row', 'min-height: 52px']]) {
@@ -9049,8 +9809,7 @@ async function tapComposerAndModels(t, pointerType, expect) {
   for (const [name, target] of [
     ['Send', () => classed(composer, 'act')[0]],
     ['attach', () => byTag(classed(composer, 'attach')[0], 'SVG')[0]],
-    ['effort chip', () => pill('Effort: medium. Change it')],
-    ['model chip', () => pill('Model: Opus 5.5. Change it')],
+    ['model pill', () => pill('Model: Opus 5.5, effort medium. Change it')],
   ]) {
     field.focus();
     const tapped = await tap(target(), pointerType);
@@ -9058,7 +9817,7 @@ async function tapComposerAndModels(t, pointerType, expect) {
   }
   await settle();
   const body = () => sheetBodyOf(env);
-  assert.equal(countLine(body()), '5 models', 'the model chip opened its sheet');
+  assert.equal(countLine(body()), '5 models', 'the model pill opened its sheet');
   const search = searchField(body());
   search.focus();
   await typed(body, 'gem');
@@ -9294,7 +10053,8 @@ test('a copied image is pasted by its button, and what can’t be is said', asyn
   const copy = copied(t, ['text/html', 'image/png']);
   const { root, attached, error, submit, sent } = await filesOf(t);
   const press = async () => {
-    await buttonNamed(root, 'Paste a copied image').click();
+    await classed(classed(root, 'composer')[0], 'attach')[0].click();
+    await buttonNamed(ofClass(root, 'attach-menu')[0], 'Paste image').click();
     await settle();
   };
   await press();
@@ -9310,9 +10070,14 @@ test('a copied image is pasted by its button, and what can’t be is said', asyn
   assert.equal(attached().length, 0);
 });
 
-test('where the browser can’t read what was copied there is no paste button', async (t) => {
+test('where the browser can’t read what was copied the attach menu offers only files', async (t) => {
   const { root } = await filesOf(t);
   assert.equal(buttonNamed(root, 'Paste a copied image'), undefined);
+  await classed(classed(root, 'composer')[0], 'attach')[0].click();
+  const menu = ofClass(root, 'attach-menu')[0];
+  assert.ok(menu);
+  assert.deepEqual(byTag(menu, 'BUTTON').map(textOf), ['Choose files']);
+  assert.equal(buttonNamed(menu, 'Paste image'), undefined);
 });
 
 test('a message takes up to 15 MB of files: one past it is refused by name and the others stay', async (t) => {
@@ -10389,7 +11154,8 @@ for (const [what, subagents, tasks] of [
     });
     env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
     await settled();
-    await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+    const options = await openOptionsOf(env);
+    await optionRowOf(options, 'agents').click();
     await settled();
     const rows = byTag(sheetBodyOf(env), 'LI');
     assert.deepEqual(rows.map((li) => classed(li, 'run-task').map(textOf)[0] ?? null), tasks);
@@ -10428,9 +11194,9 @@ test('a subagent that waits for a permission is at work, and can be cancelled', 
   });
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  const chip = all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
-  assert.equal(textOf(chip), '1', 'the one at work');
-  await chip.click();
+  assert.equal((await optionSnapshot(env, 'agents')).value, '1', 'the one at work');
+  const choices = await openOptionsOf(env);
+  await optionRowOf(choices, 'agents').click();
   await settled();
   const [cancel, ...others] = byTag(sheetBodyOf(env), 'BUTTON').filter((b) => textOf(b) === 'Cancel');
   assert.deepEqual(others, []);
@@ -10450,7 +11216,8 @@ test('a conversation’s subagents say their cost only when it is known', async 
   });
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'agents').click();
   await settled();
   const said = byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]);
   assert.deepEqual(said, ['1 turns', '1 turns', '1 turns · $0.000', '1 turns · $0.270']);
@@ -10465,7 +11232,8 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
       : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'agents').click();
   await settled();
   const stop = buttonNamed(sheetBodyOf(env), 'Cancel');
   assert.ok(stop);
@@ -10490,17 +11258,22 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
     if (body.method === 'cancel_subagent' || body.command?.type === 'prompt') asked.push(body.params || body.command);
     return answer({ ok: true, success: true, data: body.method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} });
   });
-  const chip = () => all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
-  const count = () => chip().getAttribute('aria-label');
+  const count = async () => {
+    const row = optionRowOf(await openOptionsOf(env), 'agents');
+    const said = row.getAttribute('aria-label');
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    return said;
+  };
   const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(running|completed|cancelled)/)?.slice(1).join(' '));
   const stops = () => all(sheetBodyOf(env)).filter((n) => n.tagName === 'BUTTON' && textOf(n) === 'Cancel');
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
-  assert.equal(count(), 'Subagents: 1');
+  assert.equal(await count(), 'Subagents: 1');
   env.stream.fire('record', runAgentsSay(['agent-1', 'running'], ['agent-2', 'completed']));
   await settled();
-  assert.equal(count(), 'Subagents: 3');
-  await chip().click();
+  assert.equal(await count(), 'Subagents: 3');
+  await optionRowOf(await openOptionsOf(env), 'agents').click();
   await settled();
   assert.deepEqual(rows(), ['worker running', 'reviewer running', 'reviewer completed']);
   assert.equal(stops().length, 2);
@@ -10516,7 +11289,7 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   // Another conversation has none.
   env.stream.fire('record', runAgentsSay());
   await settled();
-  assert.equal(count(), 'Subagents: 1');
+  assert.equal(await count(), 'Subagents: 1');
 });
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
@@ -11243,14 +12016,22 @@ async function agentScreen(t, { methods, on = {}, entry = {} }) {
     await settled();
   };
   await says();
-  const chips = () => ofClass(env.root, 'cbar')[0].childNodes.map((b) => b.getAttribute('aria-label').split(/[: ]/)[0]);
-  return { ...env, asked, opened, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
+  const labels = { model: 'Model', effort: 'Effort', context: 'Context', profiles: 'Profiles', agents: 'Subagents', jobs: 'Background', changes: 'Changes' };
+  const chips = async () => {
+    const sheet = await openOptionsOf(env);
+    const out = ofClass(sheet, 'opts-row').map((r) => labels[r.getAttribute('data-opt')]).filter(Boolean);
+    await document.fire('keydown', { key: 'Escape' });
+    await settle();
+    await sheet.fire('transitionend', { target: sheet });
+    return out;
+  };
+  return { ...env, asked, opened, says, chips, chip: (name) => name === 'Model' ? ofClass(env.root, 'model-pill')[0] : undefined };
 }
 
 test('a session shows only what its agent announces, and is never asked for the rest', async (t) => {
   const env = await agentScreen(t, { methods: ['capabilities', 'get_snapshot', 'list_subagents', 'cancel_subagent'], entry: { agent: 'claude' } });
   assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
-  assert.deepEqual(env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
+  assert.deepEqual(await env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
   assert.deepEqual(env.asked.filter((name) => !name.startsWith('get_s')), ['capabilities', 'list_subagents']);
   // Without past conversations to list, `/resume` is a message like any other.
   const field = byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer');
@@ -11267,24 +12048,25 @@ test('Gentle Shell keeps every control, unnamed, and a lost announcement is aske
   const env = await agentScreen(t, { methods: () => (lost ? answer({ error: 'no answer' }, 502) : answer({ ok: true, data: { methods } })) });
   const every = ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background', 'Changes'];
   assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Gentle Shell/);
-  assert.deepEqual(env.chips(), every);
+  assert.deepEqual(await env.chips(), every);
   assert.ok(!env.asked.includes('list_jobs'), 'nothing it has not announced');
   lost = false;
   await env.says();
-  assert.deepEqual(env.chips(), every);
+  assert.deepEqual(await env.chips(), every);
   for (const method of methods.slice(0, 4)) assert.ok(env.asked.includes(method), method);
 });
 
 test('a control goes once its session says it doesn’t know the command, and stays after any other failure', async (t) => {
   const env = await agentScreen(t, { methods: [], on: { get_session_stats: 'Unknown command: get_session_stats', set_thinking_level: 'Unknown command: set_thinking_level', get_available_models: 'no network' } });
-  assert.deepEqual(env.chips(), ['Model', 'Effort']);
-  await env.chip('Effort').click();
+  assert.deepEqual(await env.chips(), ['Model', 'Effort']);
+  const options = await openOptionsOf(env);
+  await optionRowOf(options, 'effort').click();
   await settled();
   await byTag(sheetBodyOf(env), 'BUTTON')[0].click();
   await settled();
   await env.chip('Model').click();
   await settled();
-  assert.deepEqual(env.chips(), ['Model']);
+  assert.deepEqual(await env.chips(), ['Model']);
 });
 
 test('Stats asks a session that announces the usage, and none that doesn’t', async (t) => {
@@ -11335,4 +12117,1249 @@ test('Stats goes on to the next session when one fails, and tells why only when 
   assert.doesNotMatch(lost, /lost2/);
   // One that has it and can't say it isn't one without it.
   assert.match(await shown('e', 'broken', 'none'), /broken has none/);
+});
+
+const SLASH_GENTLE = [
+  ['gentle:agents', 'Show this session’s active subagents'],
+  ['gentle:apply', 'Apply a profile to this session'],
+  ['gentle:jobs', 'Show background jobs'],
+  ['gentle:log', 'Append a note to the feature log'],
+  ['gentle:memory', 'Search the project memory'],
+  ['gentle:mode', 'Switch the working mode'],
+  ['gentle:plan', 'Write the task plan'],
+  ['gentle:profiles', 'List profiles'],
+];
+const SLASH_COMMANDS = [
+  ...SLASH_GENTLE.map(([name, description]) => ({ name, description, source: 'extension' })),
+  { name: 'other:tool', description: 'Other extension tool', source: 'extension' },
+  { name: 'skill:agents-sdk', description: 'Build agent SDK apps', source: 'skill' },
+  { name: 'skill:jobs-helper', description: 'Helper for jobs', source: 'skill' },
+  { name: 'skill-creation', description: 'Create a skill', source: 'prompt' },
+];
+const opusState = { model: { id: 'opus-5.5', name: 'Claude Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' };
+
+function slashPage(t) {
+  const calls = [];
+  let listed = SLASH_COMMANDS;
+  const env = page(t, [studio([{ id: 'sp', state: 'idle', title: 'Slash', cwd: '/work/x' }])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      calls.push(command);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: listed } });
+      if (command.type === 'get_state') return answer({ success: true, data: opusState });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 'sp');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  stream.fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  return { ...env, view, calls, setListed: (next) => { listed = next; } };
+}
+const slashField = (root) => byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+const slashPopOf = (root) => ofClass(root, 'spop')[0];
+const slashRows = (root) => ofClass(root, 'spop-row');
+const slashRowName = (row) => textOf(ofClass(row, 'spop-name')[0]);
+const slashTabs = (root) => ofClass(root, 'spop-tab');
+const slashTabLabel = (tab) => textOf(tab.childNodes[0].childNodes[0]);
+const slashTabCount = (tab) => textOf(ofClass(tab, 'n')[0]);
+const slashLiveOf = (root) => all(root).find((n) => n.getAttribute?.('id') === 'spop-live');
+const inRole = (node, role) => {
+  for (let n = node.parent; n; n = n.parent) if (n.getAttribute?.('role') === role) return true;
+  return false;
+};
+async function typeInto(field, text) {
+  field.focus();
+  field.value = text;
+  field.selectionStart = field.selectionEnd = text.length;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+}
+async function keyOn(field, key, extra = {}) {
+  const seen = { prevented: 0, stopped: 0 };
+  await field.fire('keydown', {
+    key,
+    preventDefault() { seen.prevented += 1; },
+    stopPropagation() { seen.stopped += 1; },
+    ...extra,
+  });
+  return seen;
+}
+
+test('the built-ins send() runs are listed in the Gentle group instead of «Nothing matches»', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  await typeInto(field, '/reload');
+  assert.equal(slashPopOf(env.root).hidden, false, 'the list opens');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['reload']);
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0, 'not the empty state');
+  assert.deepEqual(ofClass(env.root, 'spop-group').map(textOf), ['Gentle']);
+  assert.equal(textOf(ofClass(env.root, 'spop-desc')[0]), 'Restart the agent, keeping the conversation');
+  await typeInto(field, '/resume');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['resume']);
+  assert.equal(textOf(ofClass(env.root, 'spop-desc')[0]), 'Switch to another past conversation in this folder');
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0);
+  await typeInto(field, '/re');
+  assert.deepEqual(slashRows(env.root).map(slashRowName), ['reload', 'resume']);
+  assert.equal(ofClass(env.root, 'spop-empty').length, 0);
+});
+
+test('with no matches Enter, Tab and ↑↓ pass through, Ctrl+Enter and Send send as on main', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  const sent = () => env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message);
+  await typeInto(field, '/zzz');
+  assert.equal(slashPopOf(env.root).hidden, false);
+  assert.deepEqual(slashRows(env.root).length, 0);
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 0, 'Enter is not swallowed');
+  assert.equal(enter.stopped, 0);
+  assert.equal(field.value, '/zzz', 'and completes nothing');
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 0, 'Tab is not swallowed');
+  const down = await keyOn(field, 'ArrowDown');
+  assert.equal(down.prevented, 0, 'nor are ↑↓');
+  assert.equal(slashRows(env.root).length, 0, 'nothing was selected or completed');
+  const ctrl = await keyOn(field, 'Enter', { ctrlKey: true });
+  assert.equal(ctrl.prevented, 1);
+  await settled();
+  assert.deepEqual(sent(), ['/zzz']);
+  await typeInto(field, '/zzz');
+  assert.deepEqual(slashRows(env.root).length, 0);
+  await classed(env.root, 'composer')[0].fire('submit', { preventDefault() {} });
+  await settled();
+  assert.deepEqual(sent(), ['/zzz', '/zzz']);
+});
+
+test('plain text in the composer keeps its keys: Enter and Tab are not swallowed, Ctrl+Enter sends', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const field = slashField(env.root);
+  await typeInto(field, 'hello');
+  assert.equal(slashPopOf(env.root).hidden, true);
+  assert.equal((await keyOn(field, 'Enter')).prevented, 0);
+  assert.equal((await keyOn(field, 'Tab')).prevented, 0);
+  assert.equal(field.value, 'hello');
+  assert.equal((await keyOn(field, 'Enter', { ctrlKey: true })).prevented, 1);
+  await settled();
+  assert.deepEqual(env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message), ['hello']);
+});
+
+test('slash ARIA: headers and Show all sit outside the listboxes, tabs rove with aria-controls', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  assert.equal(slashPopOf(root).hidden, false);
+  const list = all(root).find((n) => n.getAttribute?.('id') === 'spop-list');
+  assert.ok(list);
+  assert.equal(list.getAttribute('role'), null, 'the scroll box is no longer the listbox');
+  assert.equal(field.getAttribute('aria-controls'), 'spop-list');
+  const heads = ofClass(root, 'spop-group');
+  assert.deepEqual(heads.map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  const boxes = all(root).filter((n) => n.getAttribute?.('role') === 'listbox');
+  assert.equal(boxes.length, 4, 'one listbox per group');
+  for (const head of heads) {
+    assert.ok(head.getAttribute('id'), 'a header has an id to be named by');
+    assert.equal(inRole(head, 'listbox'), false, 'a header is not owned by a listbox');
+    const box = boxes.find((b) => b.getAttribute('aria-labelledby') === head.getAttribute('id'));
+    assert.ok(box, 'its listbox is labelled by it');
+    assert.ok(box.childNodes.length > 0);
+    assert.ok(box.childNodes.every((n) => n.getAttribute?.('role') === 'option'), 'only options live in a listbox');
+    assert.ok(list.contains(box), 'the listboxes sit in the scrollable list');
+  }
+  const showAll = ofClass(root, 'spop-showall');
+  assert.equal(showAll.length, 1);
+  assert.equal(inRole(showAll[0], 'listbox'), false, 'Show all is not owned by a listbox');
+  assert.equal(list.contains(showAll[0]), true, 'yet it stays in the list');
+  const tabs = slashTabs(root);
+  assert.deepEqual(tabs.map(slashTabLabel), ['All', 'Gentle', 'Ext', 'Skills', 'Prompts']);
+  assert.deepEqual(tabs.map((tab) => [tab.getAttribute('aria-controls'), tab.getAttribute('tabindex'), tab.getAttribute('aria-selected')]),
+    [['spop-list', '0', 'true'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false'], ['spop-list', '-1', 'false']]);
+  await tabs[3].click();
+  const after = slashTabs(root);
+  assert.deepEqual(after.map((tab) => [tab.getAttribute('tabindex'), tab.getAttribute('aria-selected')]),
+    [['-1', 'false'], ['-1', 'false'], ['-1', 'false'], ['0', 'true'], ['-1', 'false']]);
+  assert.deepEqual(after.map((tab) => tab.getAttribute('aria-controls')), ['spop-list', 'spop-list', 'spop-list', 'spop-list', 'spop-list']);
+  const seg = ofClass(root, 'spop-seg')[0];
+  after[3].focus();
+  // Moving focus to a tab blurs the composer, as a browser does: the panel stays.
+  await field.fire('blur', { relatedTarget: after[3] });
+  assert.equal(slashPopOf(root).hidden, false, 'the panel is still in sight with focus on its tab');
+  await seg.fire('keydown', { key: 'ArrowLeft', preventDefault() {} });
+  assert.equal(slashPopOf(root).hidden, false, 'and after moving between its tabs');
+  const moved = slashTabs(root);
+  const chosen = moved.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+  assert.equal(chosen.length, 1);
+  assert.equal(slashTabLabel(chosen[0]), 'Ext');
+  assert.equal(chosen[0].getAttribute('tabindex'), '0');
+  assert.equal(document.activeElement, chosen[0]);
+});
+
+test('the slash panel filters as the reader types, highlighting the match and counting results', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jobs');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['jobs-helper', 'gentle:jobs']);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills', 'Gentle'], 'the best group leads');
+  assert.deepEqual(ofClass(root, 'spop-name').map((n) => byTag(n, 'B').map(textOf)), [['jobs'], ['jobs']]);
+  assert.deepEqual(slashTabs(root).map(slashTabLabel), ['All', 'Gentle', 'Skills']);
+  assert.deepEqual(slashTabs(root).map(slashTabCount), ['2', '1', '1']);
+  const live = slashLiveOf(root);
+  assert.equal(live.getAttribute('role'), 'status');
+  assert.equal(live.getAttribute('aria-live'), 'polite');
+  assert.equal(live.getAttribute('aria-atomic'), 'true');
+  assert.equal(textOf(live), '2 results');
+  await slashRows(root)[0].click();
+  assert.equal(field.value, '/skill:jobs-helper ');
+  assert.equal(slashPopOf(root).hidden, true);
+  assert.equal(field.getAttribute('aria-activedescendant'), null);
+});
+
+test('slash tabs switch the list between groups, keeping every count', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  assert.deepEqual(slashTabs(root).map((tab) => [slashTabLabel(tab), slashTabCount(tab)]),
+    [['All', '15'], ['Gentle', '11'], ['Ext', '1'], ['Skills', '2'], ['Prompts', '1']]);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  await slashTabs(root).find((tab) => slashTabLabel(tab) === 'Skills').click();
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
+  assert.equal(textOf(slashLiveOf(root)), '2 of 15 results');
+  assert.equal(slashTabs(root).find((tab) => tab.getAttribute('aria-selected') === 'true').childNodes[0].childNodes[0].textContent, 'Skills');
+  await slashTabs(root).find((tab) => slashTabLabel(tab) === 'All').click();
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle', 'Extensions', 'Skills', 'Prompts']);
+  assert.equal(textOf(slashLiveOf(root)), '12 of 15 results', 'the capped rows are counted as shown');
+});
+
+test('the slash panel says nothing matches in its empty state and live region', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/zzz');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).length, 0);
+  assert.deepEqual(ofClass(root, 'spop-group').length, 0);
+  assert.equal(all(root).filter((n) => n.getAttribute?.('role') === 'listbox').length, 0, 'no empty listbox');
+  const empty = ofClass(root, 'spop-empty')[0];
+  assert.match(textOf(empty), /^Nothing matches \/zzz/);
+  assert.match(textOf(empty), /Try fewer letters\.$/);
+  assert.equal(textOf(slashLiveOf(root)), 'Nothing matches /zzz');
+  assert.equal(field.getAttribute('aria-activedescendant'), null, 'nothing active to point at');
+  await typeInto(field, '/gentle:jobs');
+  assert.equal(textOf(slashLiveOf(root)), '1 result');
+});
+
+test('Show all N expands a capped group and leaves once it is open', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const gentleRows = () => ofClass(ofClass(root, 'spop-sec')[0], 'spop-row');
+  assert.equal(gentleRows().length, 8, 'capped at eight rows');
+  assert.equal(ofClass(root, 'spop-row').length, 12);
+  assert.equal(textOf(slashLiveOf(root)), '12 of 15 results');
+  const showAll = ofClass(root, 'spop-showall')[0];
+  assert.equal(textOf(showAll), 'Show all 11');
+  await showAll.click();
+  assert.equal(gentleRows().length, 11);
+  assert.deepEqual(gentleRows().map(slashRowName).slice(-2), ['reload', 'resume']);
+  assert.deepEqual(ofClass(root, 'spop-showall').length, 0, 'the button leaves once the group is whole');
+  assert.equal(ofClass(root, 'spop-row').length, 15);
+  assert.equal(textOf(slashLiveOf(root)), '15 results');
+});
+
+test('get_commands is read once per screen and read again after /reload', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const reads = () => env.calls.filter((c) => c.type === 'get_commands').length;
+  await typeInto(field, '/');
+  assert.equal(reads(), 1);
+  assert.equal(ofClass(root, 'spop-row').length, 12);
+  await typeInto(field, '/jo');
+  assert.equal(reads(), 1, 'a new query reuses the session’s list');
+  await typeInto(field, '/zzz');
+  assert.equal(reads(), 1);
+  env.setListed([...SLASH_COMMANDS, { name: 'gentle:review', description: 'Review the diff', source: 'extension' }, { name: 'reload', description: 'from the session', source: 'builtin' }]);
+  await typeInto(field, '/reload');
+  await classed(root, 'composer')[0].fire('submit', { preventDefault() {} });
+  await settled();
+  assert.equal(reads(), 2, 'reload refreshes the session’s commands once');
+  assert.equal(slashPopOf(root).hidden, true, 'the reload clears the composer and closes the list');
+  await typeInto(field, '/review');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:review'], 'the refreshed list is what the panel shows');
+  assert.equal(reads(), 2, 'and it is not asked again');
+  await typeInto(field, '/reload');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['reload'], 'a built-in the session also lists appears once');
+});
+
+test('the slash panel finds a skill by the command name it inserts, keeping its short label', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/skill:agents');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk'], 'listed as the skill reads in the panel');
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Skills']);
+  await slashRows(root)[0].click();
+  assert.equal(field.value, '/skill:agents-sdk ', 'and it inserts the whole command');
+  await typeInto(field, '/skill:');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'jobs-helper']);
+  await typeInto(field, '/agents');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['agents-sdk', 'gentle:agents'], 'the short name still matches');
+});
+
+test('a refreshed command list starts a fresh read and ignores the one it replaced', async (t) => {
+  const pending = [];
+  const env = await slashOf(t, {
+    desktop: (method) => (method === 'switch_session' ? { ok: true, data: { id: 'b', changed: true } } : listing(past('a'), past('b'))),
+    commands: () => new Promise((resolve) => pending.push(resolve)).then((list) => answer({ success: true, data: { commands: list } })),
+  });
+  const root = env.root;
+  const field = env.field;
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/');
+  assert.equal(pending.length, 1, 'the first read is on its way');
+  await env.submit('/reload');
+  await settled();
+  assert.equal(pending.length, 2, '/reload asks again, instead of reusing the read already out');
+  pending[0]([{ name: 'old-command', description: 'Before the reload', source: 'extension' }]);
+  await settled();
+  pending[1]([{ name: 'gentle:review', description: 'Review the diff', source: 'extension' }]);
+  await settled();
+  await type('/old');
+  assert.deepEqual(slashRows(root).map(slashRowName), [], 'the answer from before the reload never fills the cache');
+  assert.equal(textOf(slashLiveOf(root)), 'Nothing matches /old');
+  await type('/review');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:review'], 'the fresh read does');
+  assert.equal(pending.length, 2, 'and the cache is filled without asking again');
+  await env.submit('/resume');
+  await settled();
+  await byTag(sheetBodyOf(env), 'BUTTON').filter((b) => hasClass(b, 'opt'))[1].click();
+  await settled();
+  assert.equal(pending.length, 3, '/resume refreshes the commands the same way');
+});
+
+test('a failed command refresh keeps the list the session last gave', async (t) => {
+  let reads = 0;
+  const env = await slashOf(t, {
+    commands: () => {
+      reads += 1;
+      return reads === 1
+        ? answer({ success: true, data: { commands: [{ name: 'gentle:keep', description: 'Still here', source: 'extension' }] } })
+        : answer({ success: false, error: 'agent restarting' });
+    },
+  });
+  const root = env.root;
+  const field = env.field;
+  field.focus();
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/keep');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:keep']);
+  await env.submit('/reload');
+  await settled();
+  assert.equal(reads, 2, 'the reload asked again and failed');
+  await type('/keep');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:keep'], 'the last list is still there to suggest');
+});
+
+test('a slash panel closed with Escape stays closed when a command refresh ends', async (t) => {
+  let reads = 0;
+  const pending = [];
+  const env = await slashOf(t, {
+    commands: () => {
+      reads += 1;
+      if (reads === 1) return Promise.resolve(answer({ success: true, data: { commands: [{ name: 'gentle:keep', description: 'Still here', source: 'extension' }] } }));
+      return new Promise((resolve) => pending.push(resolve)).then((list) => answer({ success: true, data: { commands: list } }));
+    },
+  });
+  const root = env.root;
+  const field = env.field;
+  field.focus();
+  const type = async (text) => {
+    field.value = text;
+    field.setSelectionRange(text.length, text.length);
+    await field.fire('input');
+    await settled();
+  };
+  await type('/keep');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:keep']);
+  await env.submit('/reload');
+  await settled();
+  assert.equal(pending.length, 1, 'the reload’s read is on its way');
+  await type('/keep');
+  assert.equal(slashPopOf(root).hidden, false, 'the list it last had opens while the new one comes');
+  const escape = await keyOn(field, 'Escape');
+  assert.equal(escape.prevented, 1);
+  assert.equal(slashPopOf(root).hidden, true, 'Escape closes the panel');
+  pending[0]([{ name: 'gentle:keep', description: 'Still here', source: 'extension' }, { name: 'gentle:more', description: 'New one', source: 'extension' }]);
+  await settled();
+  assert.equal(slashPopOf(root).hidden, true, 'the refresh finishing does not open it again');
+  assert.equal(field.getAttribute('aria-expanded'), 'false');
+  await type('/mor');
+  assert.equal(slashPopOf(root).hidden, false, 'typing opens it again');
+  assert.deepEqual(slashRows(root).map(slashRowName), ['gentle:more'], 'with the refreshed list');
+});
+
+test('the slash panel stays open while focus moves to its own controls, and closes when it leaves them', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const elsewhere = classed(root, 'convhead')[0];
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'a filter tab of the panel takes focus without closing it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: field });
+  assert.equal(slashPopOf(root).hidden, false, 'coming back to the composer keeps it');
+  await slashPopOf(root).fire('focusout', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'focus going anywhere else closes it');
+  await typeInto(field, '/');
+  await field.fire('blur', { relatedTarget: elsewhere });
+  assert.equal(slashPopOf(root).hidden, true, 'and so does leaving the composer for the page');
+  await typeInto(field, '/');
+  let prevented = 0;
+  await slashPopOf(root).fire('mousedown', { preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1, 'a tap on the panel still keeps focus in the composer');
+});
+
+test('Show all keeps the list where the reader scrolled to, and ↑↓ brings the selected row into view', async (t) => {
+  const revealed = [];
+  const scrollIntoView = Dom.prototype.scrollIntoView;
+  Dom.prototype.scrollIntoView = function reveal() { revealed.push(textOf(ofClass(this, 'spop-name')[0])); };
+  t.after(() => { Dom.prototype.scrollIntoView = scrollIntoView; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const list = all(root).find((n) => n.getAttribute?.('id') === 'spop-list');
+  revealed.length = 0;
+  list.scrollTop = 140;
+  await ofClass(root, 'spop-showall')[0].click();
+  assert.equal(ofClass(root, 'spop-row').length, 15);
+  assert.equal(list.scrollTop, 140, 'the list stays where the reader scrolled to');
+  assert.deepEqual(revealed, [], 'Show all drags nothing back into view');
+  await keyOn(field, 'ArrowDown');
+  assert.deepEqual(revealed, ['gentle:apply'], 'a move from the keyboard shows the row it moved to');
+});
+
+test('the slash panel hangs below a composer that the page puts at the top', async (t) => {
+  globalThis.window = { innerHeight: 372 };
+  t.after(() => { delete globalThis.window; });
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  const form = classed(root, 'composer')[0];
+  const box = classed(root, 'box')[0];
+  const place = (top) => {
+    form.bounds = { top, bottom: top + 96, left: 0, right: 390, width: 390, height: 96 };
+    box.bounds = { top: top + 4, bottom: top + 56, left: 8, right: 382, width: 374, height: 52 };
+  };
+  place(0);
+  await typeInto(field, '/');
+  const pop = slashPopOf(root);
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.bottom, 'auto', 'nothing above the composer to hang from');
+  assert.equal(pop.style.top, '104px', 'it opens under the composer, where it is seen');
+  assert.equal(pop.style.maxHeight, '167.4px', 'no taller than the short screen allows');
+  assert.equal(pop.style.left, '8px');
+  assert.equal(pop.style.width, '374px');
+  place(276);
+  await typeInto(field, '/');
+  assert.equal(pop.style.top, 'auto', 'with the composer at the bottom it still opens above');
+  assert.equal(pop.style.bottom, '104px');
+});
+
+test('Escape closes the slash panel from its own controls and gives focus back to the composer', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/');
+  const tab = slashTabs(root).find((entry) => slashTabLabel(entry) === 'Skills');
+  tab.focus();
+  await field.fire('blur', { relatedTarget: tab });
+  assert.equal(slashPopOf(root).hidden, false, 'focus on a tab keeps the panel open');
+  const seen = { prevented: 0, stopped: 0 };
+  await slashPopOf(root).fire('keydown', {
+    key: 'Escape',
+    preventDefault() { seen.prevented += 1; },
+    stopPropagation() { seen.stopped += 1; },
+  });
+  assert.equal(seen.prevented, 1);
+  assert.equal(seen.stopped, 1);
+  assert.equal(slashPopOf(root).hidden, true, 'Escape closes the panel from its tab');
+  assert.equal(document.activeElement, field, 'and the composer has the keyboard again');
+});
+
+test('Tab completes the whole slash token when the caret sits inside it', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  field.setSelectionRange(2, 2);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 1);
+  assert.equal(field.value, '/skill:jobs-helper ', 'the token after the caret is replaced too');
+  assert.equal(field.selectionStart, '/skill:jobs-helper '.length);
+});
+
+test('the picker follows the caret: Tab and Enter complete nothing the caret left behind', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, 'hello /jo');
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['jobs-helper', 'gentle:jobs']);
+  field.setSelectionRange(0, 0);
+  const tab = await keyOn(field, 'Tab');
+  assert.equal(tab.prevented, 0, 'Tab keeps its own meaning at position 0');
+  assert.equal(field.value, 'hello /jo', 'and nothing at the end is replaced');
+  assert.equal(slashPopOf(root).hidden, true, 'the list of the token the caret left closes');
+  await typeInto(field, '/jo');
+  field.setSelectionRange(0, 0);
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 0, 'Enter is not swallowed either');
+  assert.equal(field.value, '/jo');
+  await typeInto(field, 'hello /jo');
+  const completed = await keyOn(field, 'Tab');
+  assert.equal(completed.prevented, 1, 'with the caret on the token Tab still completes it');
+  assert.equal(field.value, 'hello /skill:jobs-helper ');
+});
+
+test('an input method confirming a composition keeps its Enter, arrows and Escape', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jo');
+  assert.equal(slashRows(root).length, 2);
+  const legacy = await keyOn(field, 'Enter', { keyCode: 229 });
+  assert.equal(legacy.prevented, 0, 'a legacy IME Enter with keyCode 229 keeps its meaning');
+  assert.equal(field.value, '/jo', 'and completes nothing');
+  for (const key of ['Enter', 'Tab', 'ArrowDown', 'ArrowUp', 'Escape']) {
+    const seen = await keyOn(field, key, { isComposing: true });
+    assert.equal(seen.prevented, 0, `the composition keeps ${key}`);
+    assert.equal(seen.stopped, 0);
+  }
+  assert.equal(field.value, '/jo', 'no command was written in while composing');
+  assert.equal(slashPopOf(root).hidden, false, 'and the list is still there');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0', 'the selection did not move');
+  const enter = await keyOn(field, 'Enter');
+  assert.equal(enter.prevented, 1, 'once the composition is confirmed Enter completes as before');
+  assert.equal(field.value, '/skill:jobs-helper ');
+});
+
+test('aria-activedescendant follows the highlighted row with ↑↓ and leaves with the list', async (t) => {
+  const env = slashPage(t);
+  await settled();
+  const root = env.root;
+  const field = slashField(root);
+  await typeInto(field, '/jobs');
+  const selectedName = () => slashRowName(slashRows(root).find((row) => hasClass(row, 'sel')));
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0');
+  assert.equal(selectedName(), 'jobs-helper');
+  await keyOn(field, 'ArrowDown');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-1');
+  assert.equal(selectedName(), 'gentle:jobs');
+  assert.equal(slashRows(root).find((row) => hasClass(row, 'sel')).getAttribute('aria-selected'), 'true');
+  await keyOn(field, 'ArrowDown');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-0', 'it wraps back to the top');
+  await keyOn(field, 'ArrowUp');
+  assert.equal(field.getAttribute('aria-activedescendant'), 'spop-opt-1', 'and up to the last');
+  await keyOn(field, 'Escape');
+  assert.equal(slashPopOf(root).hidden, true);
+  assert.equal(field.getAttribute('aria-activedescendant'), null);
+});
+
+const T3_COMMANDS = [
+  { name: 'gamma', description: 'Third command', source: 'skill' },
+  { name: 'alpha', description: 'First command', source: 'prompt' },
+  { name: 'beta', description: 'Second command', source: 'prompt' },
+];
+const keybarOf = (root) => ofClass(root, 'keybar')[0];
+const composerField = (root) => byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+const barKey = (root, glyph) => byTag(keybarOf(root), 'BUTTON').find((b) => b.textContent.trim() === glyph);
+const barState = (root) => keybarOf(root).dataset.state ?? keybarOf(root).getAttribute('data-state');
+
+function t3Conversation(t, entry = {}, { working = false, messages = [] } = {}) {
+  const id = entry.id || 't3';
+  const session = { id, state: working ? 'working' : 'idle', title: 'Bar', cwd: '/work/x', ...entry };
+  const env = page(t, [studio([session])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: T3_COMMANDS } });
+      if (command.type === 'get_state') return answer({ success: true, data: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, thinkingLevel: 'medium' } });
+      if (command.type === 'get_session_stats') return answer({ success: true, data: { contextUsage: { percent: 17 } } });
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', id);
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  stream.fire('snapshot', { messages, state: { isStreaming: working }, questions: [] });
+  return { ...env, view, stream };
+}
+
+test('contextual keyboard bar: writing state A, insertions, caret moves and last-prompt recall', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-a' }, { messages: [{ role: 'user', content: 'last prompt I sent' }] });
+  await settled();
+  const { root } = env;
+  assert.ok(keybarOf(root));
+  assert.equal(keybarOf(root).getAttribute('role'), 'toolbar');
+  assert.equal(keybarOf(root).getAttribute('aria-label'), 'Keyboard shortcuts');
+  assert.equal(barState(root), 'A');
+  assert.deepEqual(byTag(keybarOf(root), 'BUTTON').map((b) => [b.textContent.trim(), b.getAttribute('aria-label')]), [
+    ['/', 'Insert a slash command'],
+    ['@', 'Mention a file'],
+    ['←', 'Move the cursor one character left'],
+    ['→', 'Move the cursor one character right'],
+    ['↺', 'Bring back the last prompt you sent'],
+  ]);
+  assert.match(rule('.keybar'), /display: none/);
+  assert.match(rule('html.keyboard .keybar'), /display: flex/);
+  assert.match(rule('html.tight .keybar'), /display: none/);
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*html\.keyboard \.keybar \{ display: none \}/);
+  let prevented = 0;
+  await barKey(root, '@').fire('pointerdown', { preventDefault() { prevented += 1; } });
+  assert.equal(prevented, 1);
+  const field = composerField(root);
+  field.value = 'ab';
+  field.selectionStart = field.selectionEnd = 1;
+  field.focus();
+  await barKey(root, '@').click();
+  assert.equal(field.value, 'a@b');
+  assert.equal(field.selectionStart, 2);
+  await barKey(root, '←').click();
+  assert.equal(field.selectionStart, 1);
+  await barKey(root, '→').click();
+  assert.equal(field.selectionStart, 2);
+  await barKey(root, '↺').click();
+  assert.equal(field.value, 'last prompt I sent\n\na@b', 'the draft stays, the last prompt goes ahead of it');
+  field.value = '';
+  field.setSelectionRange(0, 0);
+  await barKey(root, '↺').click();
+  assert.equal(field.value, 'last prompt I sent', 'an empty composer takes the prompt alone');
+  assert.equal(field.selectionStart, 'last prompt I sent'.length);
+  assert.equal(document.activeElement, field, 'the composer keeps the keyboard');
+});
+
+test('contextual keyboard bar: an insertion replaces what is selected', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-selection' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'abc';
+  field.setSelectionRange(1, 2);
+  field.focus();
+  await barKey(env.root, '@').click();
+  assert.equal(field.value, 'a@c', 'the selected text gives way to the inserted one');
+  assert.equal(field.selectionStart, 2);
+  field.value = 'ab';
+  field.setSelectionRange(1, 1);
+  await barKey(env.root, '@').click();
+  assert.equal(field.value, 'a@b', 'a caret with nothing selected still inserts');
+});
+
+test('contextual keyboard bar: ←/→ step over whole characters', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-emoji' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'A😀B';
+  field.selectionStart = field.selectionEnd = 3;
+  field.focus();
+  await barKey(env.root, '←').click();
+  assert.equal(field.selectionStart, 1, 'left lands before the emoji, not between its halves');
+  await barKey(env.root, '→').click();
+  assert.equal(field.selectionStart, 3, 'right lands after the emoji');
+  field.selectionStart = field.selectionEnd = 1;
+  await barKey(env.root, '→').click();
+  assert.equal(field.selectionStart, 3, 'right from before skips the whole emoji');
+  field.selectionStart = field.selectionEnd = 4;
+  await barKey(env.root, '←').click();
+  assert.equal(field.selectionStart, 3, 'left still moves one ordinary character');
+  field.selectionStart = field.selectionEnd = 1;
+  await barKey(env.root, '@').click();
+  assert.equal(field.value, 'A@😀B', 'inserting at the boundary keeps the emoji whole');
+});
+
+test('contextual keyboard bar: ←/→ repeat after 350 ms, then every 60 ms', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const env = t3Conversation(t, { id: 'sbar-repeat' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'abc';
+  field.selectionStart = field.selectionEnd = 3;
+  field.focus();
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(349);
+  assert.equal(field.selectionStart, 3);
+  t.mock.timers.tick(61);
+  assert.equal(field.selectionStart, 3, 'the hold waits 350 ms, then a 60 ms beat');
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 2);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 1);
+  await barKey(env.root, '←').fire('pointerup');
+  t.mock.timers.tick(240);
+  assert.equal(field.selectionStart, 1, 'lifting stops the repeat');
+});
+
+test('the keybar hold stops when the bar swaps state mid-hold and when the screen is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const env = t3Conversation(t, { id: 'sbar-repeat-swap' });
+  await settled();
+  const field = composerField(env.root);
+  field.value = 'abcdef';
+  field.selectionStart = field.selectionEnd = 6;
+  field.focus();
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(350);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 5, 'repeating while the key is held');
+  field.value = '/';
+  field.selectionStart = field.selectionEnd = 1;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(barState(env.root), 'C');
+  t.mock.timers.tick(240);
+  assert.equal(field.selectionStart, 1, 'the dropped key no longer moves the caret');
+  field.value = 'abcd';
+  field.selectionStart = field.selectionEnd = 4;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(barState(env.root), 'A');
+  await barKey(env.root, '←').fire('pointerdown', { preventDefault() {} });
+  t.mock.timers.tick(350);
+  t.mock.timers.tick(60);
+  assert.equal(field.selectionStart, 3, 'repeating again');
+  env.leaves.length = 0;
+  env.view.leave();
+  t.mock.timers.tick(300);
+  assert.equal(field.selectionStart, 3, 'leaving stops the repeat');
+});
+
+test('contextual keyboard bar: state B adds esc in warning tone and sends the same stop as Send', async (t) => {
+  const sent = [];
+  const env = page(t, [studio([
+    { id: 'sbar-stop-button', state: 'working', title: 'Busy', cwd: '/work/x' },
+    { id: 'sbar-stop-bar', state: 'working', title: 'Busy', cwd: '/work/x' },
+  ])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      return answer({ success: true, data: {} });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  const open = (id) => {
+    const view = app.conversation('m', id);
+    env.leaves.push(() => view.leave());
+    const stream = env.sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+    return view;
+  };
+  open('sbar-stop-button');
+  await settled();
+  sent.length = 0;
+  await classed(env.root, 'act')[0].click();
+  await settled();
+  const buttonSent = sent.map((c) => c.type);
+
+  open('sbar-stop-bar');
+  await settled();
+  assert.equal(barState(env.root), 'B');
+  const keys = byTag(keybarOf(env.root), 'BUTTON');
+  assert.deepEqual(keys.map((b) => b.textContent.trim()), ['/', '@', '←', '→', '↺', 'esc']);
+  const esc = keys.at(-1);
+  assert.equal(esc.getAttribute('aria-label'), 'Interrupt the agent');
+  assert.equal(hasClass(esc, 'interrupt'), true);
+  assert.match(rule('.keybar-key.interrupt > span'), /color: var\(--warning\)/);
+  sent.length = 0;
+  await esc.click();
+  await settled();
+  assert.deepEqual(sent.map((c) => c.type), buttonSent);
+  assert.deepEqual(buttonSent, ['clear_queue', 'abort']);
+});
+
+test('contextual keyboard bar: state C drives the slash list move, complete and close', async (t) => {
+  const env = t3Conversation(t, { id: 'sbar-c' });
+  await settled();
+  const { root } = env;
+  const field = composerField(root);
+  await barKey(root, '/').click();
+  assert.equal(field.value, '/');
+  await settled();
+  const pop = ofClass(root, 'spop')[0];
+  assert.equal(pop.hidden, false, 'the slash panel opened');
+  assert.equal(barState(root), 'C');
+  assert.deepEqual(byTag(keybarOf(root), 'BUTTON').map((b) => [b.textContent.trim(), b.getAttribute('aria-label')]), [
+    ['↑', 'Previous command'],
+    ['↓', 'Next command'],
+    ['⇥', 'Complete the highlighted command'],
+    ['esc', 'Close the list'],
+  ]);
+  const selected = () => ofClass(root, 'spop-row').find((r) => hasClass(r, 'sel'));
+  assert.equal(selected().getAttribute('id'), 'spop-opt-0');
+  await barKey(root, '↓').click();
+  assert.equal(selected().getAttribute('id'), 'spop-opt-1');
+  await barKey(root, '↑').click();
+  assert.equal(selected().getAttribute('id'), 'spop-opt-0');
+  await barKey(root, '⇥').click();
+  assert.equal(field.value, '/keybar ');
+  assert.equal(pop.hidden, true);
+  assert.equal(barState(root), 'A');
+  field.value = '';
+  field.selectionStart = field.selectionEnd = 0;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await barKey(root, '/').click();
+  assert.equal(pop.hidden, false);
+  await barKey(root, 'esc').click();
+  assert.equal(pop.hidden, true);
+  assert.equal(barState(root), 'A');
+});
+
+test('the keyboard bar follows the focused composer on a touch screen without html.keyboard', async (t) => {
+  phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = t3Conversation(t, { id: 'sbar-focus' });
+  await settled();
+  const { root } = env;
+  const field = composerField(root);
+  const html = document.documentElement;
+  assert.match(rule('html.typing .keybar'), /display: flex/);
+  assert.match(rule('html.keybar-off .keybar'), /display: none/);
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*html\.keyboard \.keybar \{ display: none \}\s*html\.typing \.keybar \{ display: none \}/);
+  assert.equal(hasClass(html, 'typing'), false);
+  assert.equal(hasClass(html, 'keyboard'), false);
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), true, 'typing shows the bar without html.keyboard');
+  assert.equal(hasClass(html, 'keyboard'), false);
+  document.activeElement = null;
+  await field.fire('blur');
+  assert.equal(hasClass(html, 'typing'), false, 'blur hides it');
+});
+
+test('/keybar toggles the keyboard bar from the composer, persists it and never reaches the agent', async (t) => {
+  const kept = phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = slashPage(t);
+  await settled();
+  const { root } = env;
+  const field = slashField(root);
+  const html = document.documentElement;
+  const sent = () => env.calls.filter((c) => c.type === 'prompt' || c.type === 'steer').map((c) => c.message);
+  const error = () => textOf(classed(classed(root, 'composer')[0], 'err')[0]);
+  const submit = async (text) => {
+    field.value = text;
+    field.selectionStart = field.selectionEnd = text.length;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await settled();
+    await classed(root, 'composer')[0].fire('submit', { preventDefault() {} });
+    await settled();
+  };
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), true);
+  field.value = '/key';
+  field.selectionStart = field.selectionEnd = 4;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await settled();
+  assert.equal(slashPopOf(root).hidden, false);
+  assert.deepEqual(ofClass(root, 'spop-group').map(textOf), ['Gentle']);
+  assert.deepEqual(slashRows(root).map(slashRowName), ['keybar']);
+  assert.equal(textOf(ofClass(root, 'spop-desc')[0]), 'Turn the keyboard bar on or off');
+  await submit('/keybar');
+  assert.equal(kept.get('gentle-shell.keybar'), 'off');
+  assert.equal(error(), 'Keyboard bar off');
+  assert.equal(field.value, '');
+  assert.deepEqual(sent(), [], 'the command is not sent to the agent');
+  assert.equal(hasClass(html, 'typing'), false, 'turning it off hides the bar while typing');
+  document.activeElement = null;
+  await field.fire('blur');
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(html, 'typing'), false, 'off: focus never shows the bar');
+  await submit('/keybar');
+  assert.equal(kept.get('gentle-shell.keybar'), 'on');
+  assert.equal(error(), 'Keyboard bar on');
+  assert.equal(hasClass(html, 'typing'), true, 'turning it on shows it while typing');
+  assert.deepEqual(sent(), []);
+});
+
+test('Session options has a Keyboard bar switch that shares the setting, with no desktop row', async (t) => {
+  const kept = phoneStorage(t);
+  globalThis.matchMedia = (query) => ({ matches: query === '(pointer: coarse)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const field = composerField(env.root);
+  field.focus();
+  await field.fire('focus');
+  const sheet = await openOptionsOf(env);
+  await field.fire('blur', { relatedTarget: byTag(sheet, 'H2')[0] });
+  assert.equal(hasClass(document.documentElement, 'typing'), false, 'opening the sheet moves focus off the composer');
+  const row = optionRowOf(sheet, 'keybar');
+  assert.ok(row);
+  assert.equal(row.getAttribute('role'), 'switch');
+  assert.equal(row.getAttribute('aria-checked'), 'true');
+  assert.equal(textOf(ofClass(row, 'ol')[0]), 'Keyboard bar');
+  assert.equal(hasClass(row, 'opts-row'), true);
+  const mark = () => ofClass(row, 'toggle')[0];
+  assert.equal(hasClass(mark(), 'on'), true);
+  assert.match(rule('.opts-row.switch'), /grid-template-columns: 28px minmax\(0, 1fr\) auto/);
+  await row.click();
+  await settle();
+  assert.equal(row.getAttribute('aria-checked'), 'false');
+  assert.equal(hasClass(mark(), 'on'), false);
+  assert.equal(kept.get('gentle-shell.keybar'), 'off');
+  assert.equal(hasClass(document.documentElement, 'typing'), false);
+  await row.click();
+  await settle();
+  assert.equal(row.getAttribute('aria-checked'), 'true');
+  assert.equal(hasClass(mark(), 'on'), true);
+  assert.equal(kept.get('gentle-shell.keybar'), 'on');
+  assert.equal(hasClass(document.documentElement, 'typing'), false, 'the sheet still holds the focus');
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  await settle();
+  field.focus();
+  await field.fire('focus');
+  assert.equal(hasClass(document.documentElement, 'typing'), true, 'back in the composer the bar shows');
+});
+
+test('machine button: round header icon, label, disclosure bubble with This computer/Remote, and its close paths', async (t) => {
+  const env = t3Conversation(t, { id: 'smach' });
+  await settled();
+  const { root, appEl } = env;
+  const button = byTag(root, 'BUTTON').find((b) => /^Machine: /.test(b.getAttribute('aria-label') || ''));
+  assert.ok(button);
+  assert.equal(button.getAttribute('aria-label'), 'Machine: studio');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(button.getAttribute('aria-controls'), 'machine-bubble');
+  assert.equal(hasClass(button, 'mach-btn'), true);
+  assert.equal(ofClass(button, 'mach-face').length, 1);
+  assert.equal(button.hidden, false);
+  assert.ok(all(classed(root, 'convhead')[0]).includes(button));
+  assert.match(rule('.mach-btn'), /width: 44px; height: 44px/);
+  assert.match(rule('.mach-face'), /width: 32px; height: 32px/);
+  assert.match(rule('.mach-face'), /color: var\(--info\)/);
+  const bubble = ofClass(appEl, 'mach-bubble')[0];
+  assert.ok(bubble, 'the disclosure bubble lives beside the app');
+  assert.equal(bubble.getAttribute('id'), 'machine-bubble');
+  assert.match(textOf(bubble), /studio/);
+  assert.match(textOf(bubble), /This computer/);
+  await button.click();
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  assert.equal(hasClass(bubble, 'open'), true);
+  await button.click();
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(hasClass(bubble, 'open'), false);
+  await button.click();
+  await document.fire('pointerdown', { target: new Dom('div') });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  await button.click();
+  await document.fire('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(document.activeElement, button);
+  await button.click();
+  const tx = ofClass(root, 'tx')[0];
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700, scrollTop: 0 });
+  await tx.fire('scroll');
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  globalThis.matchMedia = (query) => ({ matches: query === '(hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  await button.fire('pointerenter', { pointerType: 'mouse' });
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  await button.fire('pointerleave', { pointerType: 'mouse' });
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  const remote = { ...studio([{ id: 'smach', state: 'idle', title: 'Bar', cwd: '/work/x' }]), id: 'm', name: 'vps', host: false, os: 'linux' };
+  app.state.machines = [remote];
+  env.view.machines();
+  assert.equal(button.getAttribute('aria-label'), 'Machine: vps');
+  assert.match(textOf(bubble), /vps/);
+  assert.match(textOf(bubble), /Remote/);
+  assert.doesNotMatch(textOf(bubble), /This computer/);
+});
+
+test('attach opens a compact Choose files / Paste image menu and keeps paste reachable on the phone', async (t) => {
+  copied(t, ['text/html', 'image/png']);
+  const { root, attached, submit, sent, picker } = await filesOf(t);
+  const composer = classed(root, 'composer')[0];
+  const attach = classed(composer, 'attach')[0];
+  assert.ok(attach);
+  assert.equal(ofClass(composer, 'attach').length, 1, 'one attach control in the row');
+  assert.equal(rule('.composer .ft > .attach + .attach'), '', 'the rule hiding paste is gone');
+  assert.equal(attach.getAttribute('aria-expanded'), 'false');
+  let picked = 0;
+  picker.addEventListener('click', () => { picked += 1; });
+  await attach.click();
+  const menu = ofClass(root, 'attach-menu')[0];
+  assert.ok(menu);
+  assert.equal(menu.getAttribute('role'), 'menu');
+  assert.deepEqual(byTag(menu, 'BUTTON').map(textOf), ['Choose files', 'Paste image']);
+  assert.equal(attach.getAttribute('aria-expanded'), 'true');
+  await buttonNamed(menu, 'Choose files').click();
+  assert.equal(picked, 1, 'Choose files opens the file picker');
+  assert.equal(ofClass(root, 'attach-menu').length, 1, 'kept until its exit ends');
+  assert.equal(hasClass(menu, 'open'), false);
+  assert.equal(attach.getAttribute('aria-expanded'), 'false');
+  await menu.fire('transitionend', { target: menu });
+  assert.equal(ofClass(root, 'attach-menu').length, 0);
+  await attach.click();
+  const again = ofClass(root, 'attach-menu')[0];
+  await buttonNamed(again, 'Paste image').click();
+  await settle();
+  assert.equal(attached().length, 1);
+  assert.equal(ofClass(root, 'attach-menu').length, 1, 'kept until its exit ends');
+  await again.fire('transitionend', { target: again });
+  assert.equal(ofClass(root, 'attach-menu').length, 0);
+  await submit('look');
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'look', images: [pic('image/png', btoa(''))] }]);
+});
+
+test('T4 slash panel anchors above the contextual keybar when the virtual keyboard is up', async (t) => {
+  globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
+  t.after(() => { delete globalThis.window; });
+  const env = t3Conversation(t, { id: 't4-anchor' });
+  await settled();
+  const { root } = env;
+  const form = classed(root, 'composer')[0];
+  const box = classed(root, 'box')[0];
+  const keybar = keybarOf(root);
+  const pop = ofClass(root, 'spop')[0];
+  form.bounds = { top: 400, bottom: 508, left: 0, right: 390, width: 390, height: 108 };
+  box.bounds = { top: 406, bottom: 500, left: 8, right: 382, width: 374, height: 94 };
+  keybar.bounds = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+  const field = composerField(root);
+  const open = () => {
+    field.focus();
+    field.value = '/';
+    field.selectionStart = field.selectionEnd = 1;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  open();
+  await settled();
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.left, '8px');
+  assert.equal(pop.style.width, '374px');
+  assert.equal(pop.style.bottom, '452px', '8 px above the composer with no keyboard');
+  assert.equal(pop.style.maxHeight, '332px');
+  await document.fire('keydown', { key: 'Escape' });
+  keybar.bounds = { top: 355, bottom: 400, left: 0, right: 390, width: 390, height: 45 };
+  open();
+  await settled();
+  assert.equal(pop.hidden, false);
+  assert.equal(pop.style.bottom, '497px');
+  assert.equal(pop.style.maxHeight, '287px');
+});
+
+test('T4 dragging the options sheet down dismisses it after its 200 ms exit, and reduced motion closes at once', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.click();
+  await settled();
+  const back = optionsSheetOf(env);
+  const header = byTag(back, 'HEADER')[0];
+  const drag = async (dy) => {
+    await header.fire('pointerdown', { clientY: 0, pointerId: 1 });
+    await header.fire('pointermove', { clientY: dy, pointerId: 1 });
+    await header.fire('pointerup', { clientY: dy, pointerId: 1 });
+  };
+  await drag(300);
+  assert.equal(back.getAttribute('data-closing'), '', 'marked as leaving');
+  assert.match(byTag(back, 'SECTION')[0].style.transitionDuration, /^\d+ms$/, 'the release carries its velocity into the exit');
+  assert.ok(optionsSheetOf(env), 'kept in the page while its 200 ms exit plays');
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+  assert.equal(document.activeElement, tune, 'focus returns to the tune button');
+  globalThis.matchMedia = (query) => ({ matches: query === '(prefers-reduced-motion: reduce)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  await tune.click();
+  await settled();
+  const again = optionsSheetOf(env);
+  const header2 = byTag(again, 'HEADER')[0];
+  await header2.fire('pointerdown', { clientY: 0, pointerId: 1 });
+  await header2.fire('pointermove', { clientY: 300, pointerId: 1 });
+  await header2.fire('pointerup', { clientY: 300, pointerId: 1 });
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 1, 'kept for its short opacity exit');
+  assert.equal(again.getAttribute('data-closing'), '');
+  await again.fire('transitionend', { target: again });
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('T4 motion: closing surfaces stay until their exit ends and reopening reuses the node', async (t) => {
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  tune.focus();
+  await tune.click();
+  await settled();
+  const back = optionsSheetOf(env);
+  await document.fire('keydown', { key: 'Escape' });
+  await settle();
+  assert.equal(optionsSheetOf(env), back, 'kept while closing');
+  assert.equal(back.getAttribute('data-closing'), '');
+  assert.equal(document.activeElement, tune);
+  await tune.click();
+  await settle();
+  await settle();
+  assert.equal(optionsSheetOf(env), back, 'reopening during the close reuses the node');
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 1, 'no second sheet');
+  assert.equal(back.getAttribute('data-closing'), null);
+  await classed(back, 'iconbtn')[0]?.click();
+  await settle();
+  assert.equal(optionsSheetOf(env), back, 'the close button keeps it for its exit');
+  assert.equal(back.getAttribute('data-closing'), '');
+  await back.fire('transitionend', { target: back });
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'removed once its exit ends');
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.ok(pop);
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1, 'the popover stays until its exit ends');
+  assert.equal(pop.classList.contains('open'), false);
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1, 'reopening reuses the node');
+  assert.equal(ofClass(env.appEl, 'opts-pop')[0], pop);
+  assert.equal(pop.classList.contains('open'), true);
+  await document.fire('keydown', { key: 'Escape' });
+  await pop.fire('transitionend', { target: pop });
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0, 'removed once its exit ends');
+  const attach = classed(env.root, 'attach')[0];
+  await attach.click();
+  const menu = ofClass(env.root, 'attach-menu')[0];
+  await menu.fire('keydown', { key: 'Escape' });
+  assert.equal(ofClass(env.root, 'attach-menu').length, 1, 'the menu stays until its exit ends');
+  assert.equal(hasClass(menu, 'open'), false);
+  await attach.click();
+  assert.equal(ofClass(env.root, 'attach-menu').length, 1, 'reopening reuses the node');
+  assert.equal(ofClass(env.root, 'attach-menu')[0], menu);
+  assert.equal(hasClass(menu, 'open'), true);
+  await menu.fire('keydown', { key: 'Escape' });
+  await menu.fire('transitionend', { target: menu });
+});
+
+test('T4 the desktop options popover keeps its closing transition, removes itself after it, and never stacks two', async (t) => {
+  globalThis.matchMedia = (query) => ({ matches: query === '(min-width: 56rem) and (hover: hover) and (pointer: fine)' });
+  t.after(() => { delete globalThis.matchMedia; });
+  const env = optionsEnv(t);
+  await settled();
+  const tune = tuneOf(env.root);
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  const pop = ofClass(env.appEl, 'opts-pop')[0];
+  assert.ok(pop);
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(pop.classList.contains('open'), false);
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1);
+  assert.equal(document.activeElement, tune);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  await document.fire('keydown', { key: 'Escape' });
+  await tune.fire('click', { detail: 0 });
+  await settle();
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 1);
+  await document.fire('keydown', { key: 'Escape' });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.equal(ofClass(env.appEl, 'opts-pop').length, 0);
+});
+
+test('T4 motion: springs, exits, the 2 px sheet rhythm and reduced-motion opacity', () => {
+  assert.match(rule('.opts-sheet-body'), /gap: var\(--gap\)/);
+  assert.match(rule(':root'), /--spring-press: linear\(0, /);
+  assert.match(rule(':root'), /--spring-ui: linear\(0, /);
+  assert.match(rule(':root'), /--spring-sheet: linear\(0, /);
+  assert.doesNotMatch(css, /--spring-(?:in|out)\b/);
+  assert.match(css, /@supports not \(animation-timing-function: linear\(0, 1\)\) \{\s*:root \{ --spring-press: cubic-bezier\(\.2, \.8, \.2, 1\); --spring-ui: cubic-bezier\(\.2, \.8, \.2, 1\); --spring-sheet: cubic-bezier\(\.2, \.8, \.2, 1\) \}/);
+  for (const sel of ['.mach-btn', '.keybar-key > span', '.act', '.attach', '.model-pill', '.gauge-btn', '.tune-btn', '.opts-row', '.spop-row', '.spop-showall']) {
+    assert.match(rule(sel), /transition: transform[^;]*140ms var\(--spring-press\)/, sel);
+  }
+  assert.match(rule('.attach'), /background-color 140ms var\(--spring-ui\), color 140ms var\(--spring-ui\)/);
+  assert.match(rule('.attach:active:not\(:disabled\)'), /transform: scale\(\.94\)/);
+  assert.match(rule('.model-pill:active'), /transform: scale\(\.97\)/);
+  assert.match(rule('.gauge-btn:active'), /transform: scale\(\.94\)/);
+  assert.match(rule('.tune-btn:active'), /transform: scale\(\.94\)/);
+  assert.match(rule('.gauge-btn .bar'), /transition: stroke-dasharray 240ms var\(--spring-ui\)/);
+  assert.match(rule('.act::before'), /transition: background-color 180ms var\(--spring-ui\)/);
+  assert.match(rule('.act svg.i'), /transition: color 180ms var\(--spring-ui\)/);
+  assert.match(rule('.spop-segind.anim'), /transition: transform 180ms var\(--spring-ui\)/);
+  assert.match(rule('.sheet.opts-sheet'), /transition: transform 260ms var\(--spring-sheet\), opacity 220ms var\(--spring-sheet\)/);
+  assert.match(rule('.sheet-back.opts-sheet-back'), /transition: opacity 220ms var\(--spring-sheet\)/);
+  assert.match(rule('.sheet.opts-sheet'), /animation: none/);
+  assert.match(rule('.sheet-back.opts-sheet-back[data-closing]'), /opacity: 0/);
+  assert.match(rule('.sheet-back.opts-sheet-back[data-closing]'), /transition: opacity 180ms var\(--spring-sheet\)/);
+  assert.match(rule('.sheet-back.opts-sheet-back[data-closing] .opts-sheet'), /transform: translateY\(100%\)/);
+  assert.match(rule('.sheet-back.opts-sheet-back[data-closing] .opts-sheet'), /transition: transform 210ms var\(--spring-sheet\), opacity 170ms var\(--spring-sheet\)/);
+  assert.match(rule('.opts-pop'), /transform: translateY\(6px\) scale\(\.94\)/);
+  assert.match(rule('.opts-pop'), /transform-origin: var\(--opts-origin-x, 100%\) 100%/);
+  assert.match(rule('.opts-pop'), /transition: opacity 140ms var\(--spring-ui\), transform 140ms var\(--spring-ui\)/);
+  assert.match(rule('.opts-pop.open'), /transition: opacity 190ms var\(--spring-ui\), transform 190ms var\(--spring-ui\)/);
+  assert.match(rule('.opts-move'), /transition: transform 170ms var\(--spring-ui\)/);
+  assert.match(rule('.opts-pop.level2 .opts-move'), /transition: transform 200ms var\(--spring-ui\)/);
+  assert.match(rule('.mach-bubble'), /transform-origin: var\(--mach-origin-x, 50%\) 0/);
+  assert.match(rule('.mach-bubble'), /transition: opacity 130ms var\(--spring-ui\), transform 130ms var\(--spring-ui\)/);
+  assert.match(rule('.mach-bubble.open'), /transition: opacity 180ms var\(--spring-ui\), transform 180ms var\(--spring-ui\)/);
+  assert.match(rule('.attach-menu'), /transform-origin: var\(--attach-origin-x, 0\) var\(--attach-origin-y, 0\)/);
+  assert.match(rule('.attach-menu.open'), /transition: opacity 170ms var\(--spring-ui\), transform 170ms var\(--spring-ui\)/);
+  assert.match(rule('.spop.closing'), /opacity: 0; transform: translateY\(6px\) scale\(\.97\)/);
+  assert.match(rule('.spop.closing'), /transition: opacity 150ms var\(--spring-ui\), transform 150ms var\(--spring-ui\)/);
+  assert.match(rule('.spop'), /transform-origin: 0 100%/);
+  assert.match(rule('.keybar'), /transition: opacity 140ms var\(--spring-ui\), transform 140ms var\(--spring-ui\), display 140ms allow-discrete/);
+  assert.match(css, /@starting-style \{\s*html\.keyboard \.keybar, html\.typing \.keybar \{ opacity: 0; transform: translateY\(6px\) \}\s*\}/);
+  assert.match(rule('.tune-btn .dot'), /opacity: 0; transform: scale\(\.6\)/);
+  assert.match(rule('.tune-btn .dot.on'), /transition: opacity 160ms var\(--spring-ui\), transform 160ms var\(--spring-ui\)/);
+  const blocks = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
+  const motion = blocks.at(-1) || '';
+  assert.match(motion, /\.keybar \{ transition: opacity 100ms linear, display 100ms allow-discrete !important; transform: none !important \}/);
+  assert.match(motion, /\.spop, \.spop\.closing \{ transition: opacity 100ms linear !important; transform: none !important \}/);
+  assert.match(motion, /\.tune-btn \.dot, \.tune-btn \.dot\.on \{ transition: opacity 100ms linear !important; transform: none !important \}/);
+  assert.match(motion, /\.mach-bubble \{ transition: opacity 100ms linear, visibility 0s 100ms !important; transform: none !important \}/);
+  assert.match(motion, /\.opts-pop \{ transition: opacity 100ms linear, visibility 0s 100ms !important; transform: none !important \}/);
+  assert.match(motion, /\.opts-pop\.open \{ transition: opacity 100ms linear, visibility 0s 0s !important; transform: none !important \}/);
+  assert.match(motion, /\.opts-move \{ transition: none !important \}/);
+  assert.match(motion, /\.sheet\.opts-sheet \{ transition: opacity 90ms linear !important; transform: none !important; animation: none !important \}/);
+  assert.match(motion, /\.sheet-back\.opts-sheet-back \{ transition: opacity 90ms linear !important; animation: none !important \}/);
 });
