@@ -6183,20 +6183,15 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}&provisional=1`,
     {
       snapshot(snap) {
-        // The conversation file while the agent starts: show it, and keep
-        // the model controls waiting for the agent's own snapshot.
-        if (snap?.provisional) {
-          found();
-          c.tries = 0;
-          loadSnapshot(snap);
-          schedule();
-          return;
-        }
-        if (c.replaced) c.replaced = 'loaded';
+        // The conversation file while the agent starts is shown at once;
+        // only the agent's own snapshot resets what comes from it.
+        const provisional = Boolean(snap?.provisional);
+        if (!provisional && c.replaced) c.replaced = 'loaded';
         found();
         c.tries = 0;
         loadSnapshot(snap);
         schedule();
+        if (provisional) return;
         // Another agent may answer now, with its own model and permissions.
         announcing = null;
         bar.model = null;

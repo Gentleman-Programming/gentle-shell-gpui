@@ -1135,8 +1135,9 @@ struct Work {
     models: HashMap<String, u64>,
     /// Those that were answered, and whether the agent took the model.
     answered: Vec<(u64, bool)>,
-    /// Its agent answered a response since it started: before that it is
-    /// still starting, and a client attaching may see its conversation file.
+    /// An answer from its current agent has been seen (a `get_state` read
+    /// included): before that it is starting, and a client attaching may see
+    /// its conversation file.
     responding: bool,
     /// The last widget with the agents of `run_agent`: nobody can ask for it,
     /// so who attaches later is told it.
@@ -2201,6 +2202,20 @@ impl Server {
             .is_some_and(|session| session.session_file.as_deref() == Some(file))
     }
 
+    /// Remember that session `id`'s agent `process` answered: it is no longer
+    /// starting.
+    fn note_responding(&self, id: &str, process: &Arc<PiProcess>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = state.session(id)
+            && session
+                .process
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, process))
+        {
+            session.work.responding = true;
+        }
+    }
+
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
     fn read_agent_state(&self, id: &str) -> Option<AgentState> {
@@ -2210,16 +2225,7 @@ impl Server {
         }?;
         match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
             Ok(response) => {
-                let mut state = self.state.lock().unwrap();
-                if let Some(session) = state.session(id)
-                    && session
-                        .process
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &process))
-                {
-                    session.work.responding = true;
-                }
-                drop(state);
+                self.note_responding(id, &process);
                 Some(AgentState {
                     file: response.data["sessionFile"].as_str().map(str::to_string),
                     name: response.data["sessionName"].as_str().map(str::to_string),
@@ -5990,19 +5996,17 @@ impl Server {
         }
         let from_file = if provisional {
             state.session(session).and_then(|found| {
-                (!found.work.responding)
-                    .then(|| found.session_file.clone())
-                    .flatten()
-                    .map(|file| Provisional {
-                        file,
-                        working: found.running || !found.background.is_empty(),
-                        interrupted: found.interrupted,
-                        questions: found
-                            .questions
-                            .iter()
-                            .map(|(request, _)| ui_request_json(request))
-                            .collect(),
-                    })
+                if found.work.responding {
+                    return None;
+                }
+                let questions = provisional_questions(&found.questions)?;
+                let file = found.session_file.clone()?;
+                Some(Provisional {
+                    file,
+                    working: found.running || !found.background.is_empty(),
+                    interrupted: found.interrupted,
+                    questions,
+                })
             })
         } else {
             None
@@ -6308,6 +6312,12 @@ impl Forwarder {
     /// is known of the session, and its open questions. None when the file
     /// is gone or not one this server reads.
     fn provisional_snapshot(&self, provisional: Provisional) -> Option<Value> {
+        // A snapshot is bounded to one relay line: skip a conversation file
+        // bigger than that instead of reading it here.
+        let metadata = std::fs::metadata(&provisional.file).ok()?;
+        if metadata.len() > pi_rpc::remote::LINE_LIMIT as u64 {
+            return None;
+        }
         let text = std::fs::read_to_string(&provisional.file).ok()?;
         let messages = gentle_core::sessions::branch::messages(&text)?;
         let mut state = json!({"sessionFile": provisional.file});
@@ -6333,15 +6343,7 @@ impl Forwarder {
         let (Some(server), Some(process)) = (self.server.upgrade(), self.process.upgrade()) else {
             return;
         };
-        let mut state = server.state.lock().unwrap();
-        if let Some(session) = state.session(&self.session)
-            && session
-                .process
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &process))
-        {
-            session.work.responding = true;
-        }
+        server.note_responding(&self.session, &process);
     }
 
     /// Whether `record`, the next one, is a notice of one that takes the place
@@ -6759,8 +6761,9 @@ fn drain_stderr(
 }
 
 /// The extension UI request `request` as its agent wrote it, for a snapshot
-/// question: a provisional one isn't read from the agent's stream.
-fn ui_request_json(request: &UiRequest) -> Value {
+/// question: a provisional one isn't read from the agent's stream. Only
+/// questions (dialogs) can be rebuilt; anything else is none.
+fn ui_request_json(request: &UiRequest) -> Option<Value> {
     let mut record = json!({"type": "extension_ui_request", "id": request.id});
     if let Some(timeout) = request.timeout {
         record["timeout"] = json!(timeout);
@@ -6790,9 +6793,23 @@ fn ui_request_json(request: &UiRequest) -> Value {
                 record["prefill"] = json!(prefill);
             }
         }
-        _ => {}
+        UiMethod::Notify { .. }
+        | UiMethod::SetStatus { .. }
+        | UiMethod::SetWidget { .. }
+        | UiMethod::SetTitle { .. }
+        | UiMethod::SetEditorText { .. }
+        | UiMethod::Unknown => return None,
     }
-    record
+    Some(record)
+}
+
+/// The questions of `questions` as snapshot records, or none when any of
+/// them can't be rebuilt: a provisional snapshot never drops or hollows one.
+fn provisional_questions(questions: &[(UiRequest, u64)]) -> Option<Vec<Value>> {
+    questions
+        .iter()
+        .map(|(request, _)| ui_request_json(request))
+        .collect()
 }
 
 /// Whether `record` is a question the agent waits on: a dialog request.
@@ -6805,6 +6822,41 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provisional_question_keeps_its_fields_and_an_unknown_one_drops_the_snapshot() {
+        let request = |value: Value| -> UiRequest { serde_json::from_value(value).unwrap() };
+        let confirm: UiRequest = request(json!({"type": "extension_ui_request", "id": "q1",
+            "method": "confirm", "title": "Go?", "message": "Sure?"}));
+        assert_eq!(
+            ui_request_json(&confirm),
+            Some(json!({"type": "extension_ui_request", "id": "q1",
+                "method": "confirm", "title": "Go?", "message": "Sure?"}))
+        );
+        let select = request(json!({"type": "extension_ui_request", "id": "q2",
+            "method": "select", "title": "Pick", "options": ["a", "b"]}));
+        assert_eq!(
+            provisional_questions(&[(confirm.clone(), 0), (select, 0)]),
+            Some(vec![
+                json!({"type": "extension_ui_request", "id": "q1",
+                    "method": "confirm", "title": "Go?", "message": "Sure?"}),
+                json!({"type": "extension_ui_request", "id": "q2",
+                    "method": "select", "title": "Pick", "options": ["a", "b"]}),
+            ])
+        );
+        for value in [
+            json!({"type": "extension_ui_request", "id": "n", "method": "notify", "message": "hi"}),
+            json!({"type": "extension_ui_request", "id": "s", "method": "setStatus", "statusKey": "k"}),
+            json!({"type": "extension_ui_request", "id": "u", "method": "somethingElse"}),
+        ] {
+            let unsupported = request(value);
+            assert_eq!(ui_request_json(&unsupported), None);
+            assert_eq!(
+                provisional_questions(&[(confirm.clone(), 0), (unsupported, 0)]),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_prompt_of_files_alone_titles_its_session_by_their_names() {
