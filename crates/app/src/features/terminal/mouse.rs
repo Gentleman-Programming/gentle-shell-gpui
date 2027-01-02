@@ -32,6 +32,12 @@ pub(crate) fn modifiers(modifiers: &Modifiers) -> u8 {
     u8::from(modifiers.shift) * 4 + u8::from(modifiers.alt) * 8 + u8::from(modifiers.control) * 16
 }
 
+/// The row of the program's screen at `row` of the pane, which shows
+/// `display_offset` rows of scrollback first. None on one of those.
+pub(crate) fn screen_row(row: usize, display_offset: usize) -> Option<usize> {
+    row.checked_sub(display_offset)
+}
+
 /// `button` at `column` and `row` (0-based cells), pressed or released, as
 /// the program's modes ask: SGR (`SGR_MOUSE`), else UTF-8 (`UTF8_MOUSE`),
 /// else the normal encoding. `button` carries [`MOTION`] for a move.
