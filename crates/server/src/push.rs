@@ -692,15 +692,33 @@ pub fn detailed(
     // Another machine's folders are its own, whatever they are called here.
     let saved = if seen.host { saved } else { &[] };
     let workspace = part(&workspace_label(saved, &seen.cwd));
-    // The bot assignment's reference, which goes with the task it names: the
-    // session's title is its name, from its first prompt, so a reference in
-    // it is not what a later task is about.
-    let reference = part(seen.reference.as_deref().unwrap_or_default());
     let task = seen.task.as_deref().map(part).unwrap_or_default();
     let name = if seen.named {
         part(&seen.title)
     } else {
         String::new()
+    };
+    // The bot assignment's reference goes with the task it names: an automatic
+    // title comes from the first prompt, so a reference in it is not what a
+    // later task is about. A name its owner wrote is the owner's own: the
+    // reference in it stays even when the clip cuts it off the name, and is
+    // dropped when the clipped name still spells it.
+    let written = if seen.named {
+        reference(&seen.title)
+            .filter(|found| {
+                !name
+                    .to_ascii_lowercase()
+                    .contains(&found.to_ascii_lowercase())
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let assigned = part(seen.reference.as_deref().unwrap_or_default());
+    let reference = if assigned.is_empty() {
+        written
+    } else {
+        assigned
     };
     let fallback = if !seen.named && task.is_empty() {
         part(&seen.title)
@@ -1499,6 +1517,31 @@ mod tests {
         let named = seen_of(true, "PR #42 review", None, None);
         let out = detailed(base(), &named, &[], &Change::NeedsYou);
         assert_eq!(out["title"], "Example App · PR #42 review");
+    }
+
+    #[test]
+    fn a_manual_name_keeps_the_reference_the_clip_cuts_off() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = || message(&key, ("Fix the build", "mac"), &Change::NeedsYou, None);
+        // A name its owner wrote, long enough that the clip cuts `PR #42` off.
+        let long = "Review checkout integration and payment retry behavior for PR #42";
+        let named = seen_of(true, long, None, None);
+        let out = detailed(base(), &named, &[], &Change::NeedsYou);
+        assert_eq!(
+            out["title"],
+            "Example App · PR #42 · Review checkout integration and payment retry behavior for P…"
+        );
+        // The bot assignment's reference still goes with its task.
+        let assigned = seen_of(true, long, Some("Fix issue #7"), Some("Issue #7"));
+        let out = detailed(base(), &assigned, &[], &Change::NeedsYou);
+        assert_eq!(
+            out["title"],
+            "Example App · Issue #7 · Review checkout integration and payment retry behavior for P… · Fix issue #7"
+        );
+        // An automatic title says nothing of a later task, long or short.
+        let auto = seen_of(false, long, Some("Fix issue #7"), None);
+        let out = detailed(base(), &auto, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · Fix issue #7");
     }
 
     #[test]
