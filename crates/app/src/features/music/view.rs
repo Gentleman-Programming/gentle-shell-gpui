@@ -453,7 +453,7 @@ impl RenderOnce for MusicTrigger {
             } else {
                 Icon::new(IconName::Music)
                     .small()
-                    .text_color(ui::fg())
+                    .text_color(ui::accent())
                     .into_any_element()
             })
             .test_support()
