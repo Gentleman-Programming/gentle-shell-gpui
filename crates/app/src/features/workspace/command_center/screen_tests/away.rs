@@ -123,8 +123,9 @@ fn a_question_out_of_reach_takes_no_answer(cx: &mut TestAppContext) {
 
         assert_eq!(home.counts(), "Command center", "{id}");
         let doing = home.workspace.read_with(&home.cx, |ws, cx| {
-            let of = |space| ws.space_activity(space, cx).needs_you;
-            ws.spaces.iter().map(of).sum::<usize>()
+            let detached = ws.detached_sessions(cx);
+            let of = |index| ws.space_activity(index, &detached, cx).needs_you;
+            (0..ws.spaces.len()).map(of).sum::<usize>()
         });
         assert_eq!(doing, 0, "{id}: its tab says the same");
         home.says("Its machine is out of reach.\"");

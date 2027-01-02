@@ -4,7 +4,7 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 
-use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView, Renaming};
+use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView, Renaming, WorkspaceId};
 
 /// The keys that forget the selected recent folder: ⌘⇧⌫ on macOS,
 /// Ctrl+Shift+Backspace elsewhere. Shift keeps them clear of the search
@@ -95,7 +95,12 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_rename(
+        &mut self,
+        id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(row) = self.workspaces.iter().find(|w| w.id == id) else {
             return;
         };
@@ -115,6 +120,10 @@ impl PaletteView {
         };
         let typed = input.read(cx).value();
         let name = typed.trim();
+        // The workspace is named by its id, so a deletion behind the switcher
+        // never hands the name to another one; it makes the name unique
+        // itself and tells the switcher the committed one
+        // ([`PaletteView::workspace_renamed`]).
         // An untouched field renames nothing: the workspace may have got
         // another name since it opened.
         if commit && !name.is_empty() && typed != from {
@@ -124,8 +133,7 @@ impl PaletteView {
             }));
         }
         cx.emit(PaletteEvent::RenameClosed);
-        self.query.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
+        self.refocus(window, cx);
     }
 
     /// What Enter does: commit the rename in progress, else run the selected row.

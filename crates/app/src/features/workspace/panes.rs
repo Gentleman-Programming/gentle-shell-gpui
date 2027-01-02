@@ -332,6 +332,18 @@ impl Workspace {
                     let session = session.read(cx);
                     (session.session_file(), session.conversation())
                 };
+                // A canvas pane carries its floating agent's events with
+                // no session of its own for the pane chrome below to read,
+                // so the agent's own change never reaches the switcher
+                // through it — yet the switcher's badge counts the agent,
+                // reading it live ([`Self::space_activity`]): its chrome
+                // change re-lists an open switcher, as a pane's own
+                // session's does.
+                let floating = self
+                    .panes
+                    .get(&id)
+                    .is_some_and(|pane| pane.session.is_none())
+                    && self.pane_agent(id, cx).as_ref() == Some(session);
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
                 };
@@ -357,12 +369,12 @@ impl Workspace {
                 }
                 self.sync_profile_models(cx);
                 self.sync_marks(cx);
-                if changed {
+                if changed || floating {
                     // An open switcher lists every workspace's activity.
-                    if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
-                        view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
-                    }
+                    self.refresh_open_switcher(cx);
+                } else {
+                    // A failure counts there, and no pane flag carries it.
+                    self.refresh_switcher_activity(cx);
                 }
                 // Also when no pane's chrome changed: the Command center's
                 // count reads what the session asks.

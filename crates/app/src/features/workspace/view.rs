@@ -3,11 +3,15 @@
 use super::all_sessions::{saved_failed, saved_needs_you};
 use super::badge::{Mark, workspace_avatar};
 use super::menu::WorkspaceMenuSource;
+use super::sidebars::Detached;
 use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::backend::Backend;
+use gentle_core::remote_machines::Placement;
 use gentle_core::tab_attention::{TabStatus, tab_status};
+use gentle_core::workspace_groups::GroupStatus;
 use gpui_kit::component::Selectable as _;
 
 impl Workspace {
@@ -116,14 +120,67 @@ impl Workspace {
         )
     }
 
-    /// What the agents of `space` do.
-    pub(super) fn space_activity(&self, space: &Space, cx: &App) -> Activity {
+    /// What the agents of workspace `index` do, each counted once by
+    /// [`GroupStatus::of_agent`]: the ones its built tabs hold, the
+    /// sessions its tabs not built yet follow, and the sessions left
+    /// running in the background that still list under it (`detached`,
+    /// looked up once by the caller).
+    ///
+    /// A built pane's flags stay idle until its attach's first snapshot
+    /// lands, and are idle again once a turn ends over a running
+    /// background job, while its server keeps saying the session works:
+    /// so the server's tone counts for the pane's whole life, and a visit
+    /// that builds a restored tab never dips its workspace out of its
+    /// section, which would break a Next / Previous run walking them.
+    ///
+    /// An idle agent whose last run nobody has seen counts as done
+    /// (issue #586): only a built pane knows it, and its workspace stays
+    /// in the idle section.
+    pub(super) fn space_activity(&self, index: usize, detached: &[Detached], cx: &App) -> Activity {
+        let tabs = self
+            .spaces
+            .get(index)
+            .into_iter()
+            .flat_map(|space| &space.tabs);
+        let held = tabs.flat_map(|tab| match &tab.state {
+            TabState::Built { tree, .. } => tree
+                .leaves()
+                .into_iter()
+                .map(|pane| {
+                    let done = self.panes.get(&pane).is_some_and(|p| p.done_unseen);
+                    (self.pane_group_status(pane, cx), done)
+                })
+                .collect::<Vec<_>>(),
+            // No live pane yet: only the server can say what the session
+            // its saved pane follows does.
+            TabState::Unbuilt(saved) => saved
+                .layout
+                .leaves()
+                .into_iter()
+                .filter_map(|pane| pane.served)
+                .map(|served| {
+                    let status = GroupStatus::of_session(self.tone_here(&served, cx));
+                    (status, false)
+                })
+                .collect(),
+        });
+        // A session left running in the background — its tab closed,
+        // its detached row still listing under the workspace — is still
+        // the workspace's agent: what it does counts, wherever it draws.
+        let background = detached
+            .iter()
+            .filter(|session| session.placement == Placement::Workspace(index))
+            .map(|session| {
+                let tone = session.status.as_ref().map(|status| status.tone);
+                (GroupStatus::of_session(tone), false)
+            });
         let mut activity = Activity::default();
-        for status in space.tabs.iter().flat_map(|tab| self.tab_statuses(tab, cx)) {
+        for (status, done) in held.chain(background) {
             match status {
-                TabStatus::NeedsYou => activity.needs_you += 1,
-                TabStatus::Running => activity.working += 1,
-                TabStatus::DoneUnseen => activity.done += 1,
+                GroupStatus::NeedsYou => activity.needs_you += 1,
+                GroupStatus::Working => activity.working += 1,
+                GroupStatus::Idle if done => activity.done += 1,
+                GroupStatus::Idle => {}
             }
         }
         activity
@@ -146,16 +203,49 @@ impl Workspace {
         self.focused_pane()
     }
 
-    /// What the agents of the other workspaces do, for the workspace chip.
-    fn elsewhere_activity(&self, cx: &App) -> Activity {
-        let mut total = Activity::default();
-        for (index, space) in self.spaces.iter().enumerate() {
-            if index != self.current {
-                let activity = self.space_activity(space, cx);
-                total.working += activity.working;
-                total.needs_you += activity.needs_you;
-                total.done += activity.done;
+    /// What built pane `id`'s agent does, by its own flags, by whether it
+    /// failed ([`SessionView::failed`], what marks its tab) and by the
+    /// tone its server gives the session it follows. A canvas holds no
+    /// session of its own, so no cached flag carries its floating agent's
+    /// state: the agent itself is read, asleep staying idle. A tab whose
+    /// agent is a process of its own (a WSL distro's, a custom command's)
+    /// still keeps the id of the server session it had before: that
+    /// session's tone says nothing of it.
+    fn pane_group_status(&self, id: PaneId, cx: &App) -> GroupStatus {
+        let Some(pane) = self.panes.get(&id) else {
+            return GroupStatus::Idle;
+        };
+        let agent = self.pane_agent(id, cx);
+        let agent = agent.as_ref().map(|agent| agent.read(cx));
+        let (needs_you, running) = match agent {
+            Some(agent) if pane.session.is_none() => {
+                let awake = !agent.listed_asleep(cx);
+                (awake && agent.needs_you(), awake && agent.is_running())
             }
+            _ => (pane.needs_you, pane.running),
+        };
+        let failed = agent.is_some_and(|agent| agent.failed(cx));
+        let tone = agent
+            .and_then(|agent| Some((agent, agent.served()?)))
+            .filter(|(agent, _)| agent.credential_backend() == Backend::Local)
+            .and_then(|(_, served)| self.tone_here(served, cx));
+        GroupStatus::of_agent(needs_you || failed, running, tone)
+    }
+
+    /// What the agents of the other workspaces do, for the workspace chip.
+    pub(super) fn elsewhere_activity(&self, cx: &App) -> Activity {
+        let detached = self.detached_sessions(cx);
+        let mut total = Activity::default();
+        for (index, _) in self
+            .spaces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.current)
+        {
+            let activity = self.space_activity(index, &detached, cx);
+            total.working += activity.working;
+            total.needs_you += activity.needs_you;
+            total.done += activity.done;
         }
         total
     }
@@ -1466,6 +1556,18 @@ pub(super) mod tests {
                     next_id: 0,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    workspace_order_view: Default::default(),
+                    workspace_order_drawn: Vec::new(),
+                    machine_order_views: HashMap::new(),
+                    grouped_view: Default::default(),
+                    group_sections_drawn: Vec::new(),
+                    group_search_hidden: Vec::new(),
+                    machine_order_drawn: HashMap::new(),
+                    workspace_order_leave_pending: false,
+                    workspace_order_pointer_left_window: false,
+                    workspace_order_hover_swallowed: false,
+                    tab_panel_bounds: None,
+                    workspace_cycle: None,
                     home: None,
                     welcomed: Default::default(),
                     default_model_read: None,
@@ -1500,6 +1602,7 @@ pub(super) mod tests {
                     badge_picker: None,
                     bots: Default::default(),
                     open_menu: None,
+                    machine_launchers_open: Default::default(),
                     workspace_rename: None,
                     tab_selection: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),
@@ -1768,7 +1871,7 @@ pub(super) mod tests {
                     let done = [
                         ws.strip_status(tab.unwrap(), cx) == Some(TabStatus::DoneUnseen),
                         row.done_unseen,
-                        ws.space_activity(space, cx).done == 1,
+                        ws.space_activity(0, &ws.detached_sessions(cx), cx).done == 1,
                         drawn,
                     ];
                     (done, row.failed)
@@ -1941,7 +2044,7 @@ done
                 (
                     [
                         ws.strip_status(&space.tabs[0], cx) == Some(TabStatus::DoneUnseen),
-                        ws.space_activity(space, cx).done == 1,
+                        ws.space_activity(0, &ws.detached_sessions(cx), cx).done == 1,
                         drawn,
                     ],
                     row.failed,
@@ -1991,29 +2094,47 @@ done
             return;
         }
         type Change = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
-        let changes: [(&str, Change); 6] = [
-            ("nothing", |_, _, _| {}),
-            ("one above removed", |ws, window, cx| {
-                let (name, force) = ("a".into(), true);
-                ws.workspace_command(Command::Remove { name, force }, window, cx)
-                    .unwrap();
-            }),
-            ("the finished one removed", |ws, window, cx| {
-                ws.delete_workspace(2, window, cx)
-            }),
-            ("reordered", |ws, window, cx| {
-                ws.apply_workspace_order(&[2, 0, 1, 3, 4], window, cx)
-            }),
-            ("one added, one renamed", |ws, _, cx| {
-                ws.spaces.insert(1, Space::new("new".into(), ws.root()));
-                ws.rename_workspace(3, "renamed".into(), cx);
-            }),
-            ("two with one name", |ws, _, _| {
-                ws.spaces[1].name = ws.spaces[2].name.clone()
-            }),
+        // With each change, the rows still finished after the last agent fails,
+        // by the workspace index they carry. A removal re-lists the open
+        // switcher: the removed one's row drops and the rows after it take
+        // their live index. The other changes leave the indexes it opened with.
+        let changes: [(&str, Change, &[usize]); 6] = [
+            ("nothing", |_, _, _| {}, &[2]),
+            (
+                "one above removed",
+                |ws, window, cx| {
+                    let (name, force) = ("a".into(), true);
+                    ws.workspace_command(Command::Remove { name, force }, window, cx)
+                        .unwrap();
+                },
+                &[1],
+            ),
+            (
+                "the finished one removed",
+                |ws, window, cx| ws.delete_workspace(2, window, cx),
+                &[],
+            ),
+            (
+                "reordered",
+                |ws, window, cx| ws.apply_workspace_order(&[2, 0, 1, 3, 4], window, cx),
+                &[2],
+            ),
+            (
+                "one added, one renamed",
+                |ws, _, cx| {
+                    ws.spaces.insert(1, Space::new("new".into(), ws.root()));
+                    ws.rename_workspace(3, "renamed".into(), cx);
+                },
+                &[2],
+            ),
+            (
+                "two with one name",
+                |ws, _, _| ws.spaces[1].name = ws.spaces[2].name.clone(),
+                &[2],
+            ),
         ];
         let mut wrong = Vec::new();
-        for (what, change) in changes {
+        for (what, change, expected) in changes {
             // The third and the last finish a run unseen; the last fails.
             let spaces = ["shown", "a", "b", "c", "d"]
                 .map(|name| Space::new(name.into(), std::env::temp_dir()));
@@ -2054,6 +2175,11 @@ done
                 })
             });
             cx.run_until_parked();
+            // The failed one says that it needs you: the size of a badge
+            // tells its words.
+            let finished = cx
+                .debug_bounds("palette-activity-2")
+                .map(|bounds| bounds.size);
             let badges = |cx: &mut gpui_kit::VisualTestContext| -> Vec<usize> {
                 let selectors = [
                     "palette-activity-0",
@@ -2064,7 +2190,10 @@ done
                     "palette-activity-5",
                 ];
                 (0..selectors.len())
-                    .filter(|at| cx.debug_bounds(selectors[*at]).is_some())
+                    .filter(|at| {
+                        let size = cx.debug_bounds(selectors[*at]).map(|bounds| bounds.size);
+                        size.is_some() && size == finished
+                    })
                     .collect()
             };
             assert_eq!(badges(&mut cx), [2, 4], "{what}: finished");
@@ -2076,7 +2205,7 @@ done
                 assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
             });
             let is = badges(&mut cx);
-            if is != [2] {
+            if is != expected {
                 wrong.push((what, is));
             }
         }
@@ -2567,7 +2696,7 @@ done"#;
         cx.run_until_parked();
         workspace.read_with(&cx, |ws, cx| {
             assert!(ws.panes[&agent].done_unseen, "the run ended unseen");
-            assert_eq!(ws.space_activity(&ws.spaces[0], cx).done, 1);
+            assert_eq!(ws.space_activity(0, &ws.detached_sessions(cx), cx).done, 1);
             let tabs = ws.sidebar_tabs(0, cx);
             let entry = tabs.iter().find(|t| t.pane == Some(agent)).unwrap();
             assert!(entry.done_unseen, "the tab carries the mark");
@@ -2584,8 +2713,123 @@ done"#;
         });
         workspace.read_with(&cx, |ws, cx| {
             assert!(!ws.panes[&agent].done_unseen, "seen: the mark goes");
-            assert_eq!(ws.space_activity(&ws.spaces[0], cx).done, 0);
+            assert_eq!(ws.space_activity(0, &ws.detached_sessions(cx), cx).done, 0);
         });
+    }
+
+    /// Group by: Status goes by what marks a tab as failed: an agent whose
+    /// last turn failed puts its workspace under Needs you, until a new turn.
+    #[gpui::test]
+    fn a_failed_turn_puts_its_workspace_under_needs_you(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use serde_json::json;
+        if isolated(
+            "features::workspace::view::tests::a_failed_turn_puts_its_workspace_under_needs_you",
+        ) {
+            return;
+        }
+        let (workspace, mut cx, agent, session) = covered_agent(cx);
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let sections = |cx: &gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sections(&cx), [(GroupStatus::Idle, vec![0, 1])]);
+        let message = |stop: &str| {
+            json!({"role": "assistant", "stopReason": stop,
+                   "errorMessage": "529 overloaded", "content": []})
+        };
+        feed(
+            &session,
+            [
+                json!({"type": "agent_start"}),
+                json!({"type": "message_start", "message": message("")}),
+                json!({"type": "message_end", "message": message("error")}),
+                json!({"type": "agent_settled", "aborted": false}),
+            ]
+            .map(pi_rpc::Incoming::Event),
+            &mut cx,
+        );
+        workspace.read_with(&cx, |ws, cx| {
+            let rows = ws.sidebar_tabs(0, cx);
+            let row = rows.iter().find(|row| row.pane == Some(agent)).unwrap();
+            assert!(row.failed, "its tab says it failed");
+        });
+        assert_eq!(
+            sections(&cx),
+            [
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ]
+        );
+        feed(&session, [started()], &mut cx);
+        assert_eq!(
+            sections(&cx),
+            [
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "a new turn"
+        );
+    }
+
+    /// An agent that can't start says so in the open switcher by itself,
+    /// though none of its pane's flags changes.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_that_cannot_start_reaches_the_open_switcher(cx: &mut TestAppContext) {
+        use super::super::render::tests::drawn_workspace;
+        use crate::features::workspace::Category;
+        use gentle_core::backend::Backend;
+        if isolated(
+            "features::workspace::view::tests::an_agent_that_cannot_start_reaches_the_open_switcher",
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = crate::TestDir::new();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+        let session = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                let agent = ws.new_agent_pane(dir.0.clone(), None, None, false, window, cx);
+                let session = ws.panes[&agent].session.clone().unwrap();
+                session.update(cx, |session, _| {
+                    let launcher = dir.0.join("no-such-launcher");
+                    session.set_fork_backend(Backend::Command {
+                        prefix: vec![launcher.display().to_string()],
+                    })
+                });
+                ws.push_pane_tab(agent, window, cx);
+                ws.open_palette(Category::Workspaces, window, cx);
+                session
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-activity-0").is_none(), "idle");
+        cx.update(|window, cx| {
+            cx.remove_global::<crate::features::session::InertTestBackend>();
+            session.update(cx, |session, cx| session.restart_for_update(window, cx))
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !session.read_with(&cx, |session, _| session.backend_settled()) {
+            assert!(std::time::Instant::now() < deadline, "starting");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("palette-activity-0").is_some(),
+            "it needs you"
+        );
     }
 
     /// Issue #586: a run that ends in the focused pane of the active window
@@ -2624,7 +2868,7 @@ done"#;
         });
         workspace.read_with(&cx, |ws, cx| {
             assert!(!ws.panes[&agent].done_unseen, "the pane was seen");
-            assert_eq!(ws.space_activity(&ws.spaces[0], cx).done, 0);
+            assert_eq!(ws.space_activity(0, &ws.detached_sessions(cx), cx).done, 0);
         });
     }
 
@@ -2939,7 +3183,7 @@ done"#;
                     },
                 });
             }
-            let activity = ws.space_activity(&ws.spaces[0], cx);
+            let activity = ws.space_activity(0, &ws.detached_sessions(cx), cx);
             assert_eq!(activity.needs_you, 1);
             assert_eq!(activity.working, 1);
             assert_eq!(activity.done, 1);
@@ -3261,7 +3505,22 @@ exec /bin/cat >/dev/null
             .env("GENTLE_SHELL_ARGS", "")
             .env(MARKER, name)
             .current_dir(root);
-        let status = command.status().expect("run isolated menu test");
+        // A window that never stops redrawing never parks, so no deadline
+        // inside the child is ever read: it is stopped from here.
+        const CHILD_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+        let mut child = command.spawn().expect("run isolated menu test");
+        let deadline = std::time::Instant::now() + CHILD_WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for isolated menu test") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated menu test {name} never finished");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(status.success(), "isolated menu test failed: {status}");
         true
     }
@@ -3283,6 +3542,7 @@ exec /bin/cat >/dev/null
         crate::features::setup::mark_done();
         save(&SavedState {
             workspaces: vec![SavedWorkspace {
+                id: 1,
                 name: "shop".into(),
                 root: root.clone(),
                 tabs: vec![SavedTab {
@@ -3304,6 +3564,7 @@ exec /bin/cat >/dev/null
                 badge: Default::default(),
                 sidebar_expanded: true,
                 project_group: None,
+                opened: 0,
             }],
             ..Default::default()
         })
@@ -4459,6 +4720,18 @@ done"#;
                         next_id: 1,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        workspace_order_view: Default::default(),
+                        workspace_order_drawn: Vec::new(),
+                        machine_order_views: HashMap::new(),
+                        grouped_view: Default::default(),
+                        group_sections_drawn: Vec::new(),
+                        group_search_hidden: Vec::new(),
+                        machine_order_drawn: HashMap::new(),
+                        workspace_order_leave_pending: false,
+                        workspace_order_pointer_left_window: false,
+                        workspace_order_hover_swallowed: false,
+                        tab_panel_bounds: None,
+                        workspace_cycle: None,
                         home: None,
                         welcomed: Default::default(),
                         default_model_read: None,
@@ -4489,6 +4762,7 @@ done"#;
                         badge_picker: None,
                         bots: Default::default(),
                         open_menu: None,
+                        machine_launchers_open: Default::default(),
                         workspace_rename: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
