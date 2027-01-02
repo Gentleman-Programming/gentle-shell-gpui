@@ -158,7 +158,7 @@ export const state = {
   unfolded: new Set(), // the machines whose folded sessions the Command center shows
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
-  unsentImages: new Map(), // the same, of the images pasted for a session before it was there
+  unsentAttached: new Map(), // the same, of the images and files attached for a session before it was there
   profileEdits: new Map(), // `${machine}\n${profile}` -> its edits (`editOf`) and what came of them, kept until the page closes
   latest: new Map(), // `${machine}\n${session}` -> {lead, code} seen in its records
 };
@@ -632,6 +632,12 @@ const pastedFiles = (event) => [...(event.clipboardData?.items || [])].filter((x
 // The image `n` waiting to be sent, and the button that takes it out.
 const imageThumb = (image, n, remove) => h('li', {}, h('img', { src: image.url, alt: ui('image_n', { n }) }),
   h('button', { class: 'x', type: 'button', 'aria-label': ui('remove_image_n', { n }), onclick: remove }, icon('x')));
+// The same for a `file`, which says its size or, `sending`, that it is on its way.
+const fileThumb = (file, sending, remove) => h('li', { class: 'doc' },
+  icon('file'),
+  h('span', { class: 'dn' }, h('b', { title: file.name }, file.name), h('span', {}, sending ? ui('file_sending') : sizeText(file.size))),
+  h('button', { class: 'x', type: 'button', 'aria-label': ui('file_remove', { name: file.name }), onclick: remove }, icon('x')));
+const isImage = ({ type }) => type === 'image'; // of what is attached, read by `readImage`
 const sentImages = (images) => images.map(({ type, mimeType, data }) => ({ type, mimeType, data }));
 
 // `blob` as a data URL, or an error saying `problem`.
@@ -647,6 +653,31 @@ function dataUrl(blob, problem) {
 // The most the files of one message add up to, in bytes; images don't count.
 const FILES_LIMIT = 15 * 1024 * 1024;
 const tooMuch = (files) => files.reduce((sum, { size }) => sum + size, 0) > FILES_LIMIT;
+
+// Keep `files` on their session's machine for its agent, by `command` to that
+// session, each with its path there: those saved already aren't sent again.
+// Gives the ones still `wanted` at the end: one may be taken out meanwhile.
+async function saveFiles(files, wanted, command, machine) {
+  for (const file of files) {
+    if (!wanted(file)) continue;
+    try {
+      file.path ??= await saveFile(file, command, machine);
+    } catch (error) {
+      if (wanted(file)) throw error; // removed meanwhile, it isn't missed
+    }
+  }
+  return files.filter(wanted);
+}
+async function saveFile({ name, size, blob }, command, machine) {
+  const url = size ? await dataUrl(blob, ui('file_unreadable', { name })) : ''; // an empty one has no data to cut out
+  try {
+    return (await command({ type: 'save_file', name, data: url.slice(url.indexOf(',') + 1) })).data.path;
+  } catch (error) {
+    // A server from before it hands the command to the agent.
+    if (/^unknown command\b/i.test(error.message)) throw new Error(ui('files_unsupported', { machine: machine?.name || ui('its_machine') }));
+    throw error;
+  }
+}
 
 // A message's block naming its files by path, one per line, as the desktop
 // writes and reads it (`gentle_core::attachments`).
@@ -2407,7 +2438,7 @@ const BACK = 1000;
 const PAIRS = 4;
 // What is written to each session, and to a new one (''), until the page closes.
 const centerDrafts = new Map();
-const centerImages = new Map(); // and the images that go with it
+const centerAttached = new Map(); // and the images and files that go with it
 let centerScreen = null; // the one on screen: what is under way ends there, whichever began it
 let centerSending = false; // a text on its way, so it goes once however often the screen is left
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
@@ -2582,11 +2613,20 @@ export function center(was) {
     const pasted = pastedFiles(event).filter(({ type }) => IMAGE_TYPES.has(type));
     if (!pasted.length || purpose() === 'answer') return;
     if (!event.clipboardData.getData('text/plain')) event.preventDefault();
-    takeImages(pasted).catch((error) => say(error.message, true));
+    take(pasted);
   } });
   const thumbs = h('ul', { class: 'thumbs', 'aria-label': ui('attachments'), hidden: true });
-  const pasteImage = pasteButton(takeImages, (why) => say(why, true), () => draftKey());
-  const submit = h('button', { class: 'btn primary small', type: 'button', onclick: () => fresh() && send() });
+  let pickedFor; // the draft on screen when the clip was pressed
+  const filePicker = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => {
+    take([...e.target.files], pickedFor);
+    e.target.value = '';
+  } });
+  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach_files'), onclick: () => {
+    pickedFor = draftKey();
+    filePicker.click();
+  } }, icon('clip'));
+  const pasteImage = pasteButton(take, (why) => say(why, true), () => draftKey());
+  const submit = h('button', { class: 'act', type: 'button', onclick: () => fresh() && send() }, icon('up'));
   const note = h('p', { class: 'center-note', id: 'center-note', role: 'status' });
   const panel = h('section', { class: 'center-panel', hidden: true });
   const forYou = h('section', { class: 'center-you' });
@@ -2609,7 +2649,7 @@ export function center(was) {
   } });
   const scroll = h('div', { class: 'scroll session-scroll' },
     h('h1', { class: 'center-title', tabindex: '-1' }, ui('center_title')),
-    h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, to, pasteImage, submit)), note, panel, forYou, failed, finding, boxes, air.el);
+    h('div', { class: 'box center-box-input' }, thumbs, input, h('div', { class: 'ft' }, attachButton, pasteImage, to, submit)), note, panel, forYou, failed, finding, boxes, air.el, filePicker);
   const main = h('main', { class: 'session-page' },
     h('header', { class: 'topbar' }, h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell')), scroll, last, sections.nav);
   screen.replaceChildren(main);
@@ -2917,23 +2957,34 @@ export function center(was) {
     note.textContent = text;
     note.className = `center-note${bad ? ' err' : ''}`;
   }
-  const imagesFor = (k) => centerImages.get(k) || [];
-  function setImages(k, images) {
-    if (images.length) centerImages.set(k, images);
-    else centerImages.delete(k);
+  const attachedTo = (k) => centerAttached.get(k) || [];
+  function setAttached(k, attached) {
+    if (attached.length) centerAttached.set(k, attached);
+    else centerAttached.delete(k);
   }
-  // `files`, pasted for the draft `k`.
-  async function takeImages(files, k = draftKey()) {
-    const read = await Promise.all(files.map(readImage));
-    setImages(k, [...imagesFor(k), ...read]);
+  // What was `picked` or pasted for the draft `k`: an image travels in the
+  // message; any other file is saved on Send.
+  async function take(picked, k = draftKey()) {
+    const problems = [];
+    for (const blob of picked) {
+      try {
+        const one = IMAGE_TYPES.has(blob.type) ? await readImage(blob) : { name: blob.name || 'file', size: blob.size, blob };
+        const all = [...attachedTo(k), one];
+        if (!isImage(one) && tooMuch(all.filter((x) => !isImage(x)))) throw new Error(ui('files_limit', { name: one.name }));
+        setAttached(k, all);
+      } catch (error) {
+        problems.push(error.message);
+      }
+    }
+    if (problems.length) say(problems.join(' '), true);
     centerScreen?.sent();
   }
 
-  // `text` and `images` went to `target`: its draft goes, unless more was
-  // written since.
-  function went(target, text, images = []) {
+  // `text` and what was `attached` went to `target`: its draft goes, unless
+  // more was written since.
+  function went(target, text, attached = []) {
     const k = keyOf(target);
-    setImages(k, imagesFor(k).filter((image) => !images.includes(image)));
+    setAttached(k, attachedTo(k).filter((x) => !attached.includes(x)));
     centerScreen?.sent();
     if ((centerDrafts.get(k) || '').trim() !== text) return;
     centerDrafts.delete(k);
@@ -2952,14 +3003,17 @@ export function center(was) {
   async function send() {
     const text = input.value.trim();
     const what = purpose();
-    const images = what === 'answer' ? [] : imagesFor(draftKey());
-    if (!(text || images.length) || !what || centerSending || own) return;
+    const attached = what === 'answer' ? [] : attachedTo(draftKey());
+    if (!(text || attached.length) || !what || centerSending || own) return;
     if (what === 'answer') {
       const q = questionOf(chosen);
       return q.req.marks ? sendList(chosen, q, q.req.own, text) : answerWritten(chosen, q, text);
     }
     const at = place();
     if (what === 'start' && !at) return pickPlace();
+    // Two drafts joined, as a subagent's that went to its session, may not fit.
+    const files = attached.filter((x) => !isImage(x));
+    if (tooMuch(files)) return say(ui('files_limit', { name: files.at(-1).name }), true);
     let target = chosen;
     // Subagents listen only to their session: it is told which one it is about.
     const about = chosen?.agent ? person : null;
@@ -2980,12 +3034,25 @@ export function center(was) {
         // From here the text is that session's: sent again, it starts no other.
         target = { machine: at.machine.id, session: data.session };
         centerDrafts.set(keyOf(target), text);
-        setImages(keyOf(target), images);
-        went(null, text, images);
+        // What was taken out while it started stays out.
+        setAttached(keyOf(target), attached.filter((x) => attachedTo(from).includes(x)));
+        went(null, text, attached);
       }
-      await request('api/command', { machine: target.machine, session: target.session, command: { type: 'prompt', message, streamingBehavior: 'steer', ...(images.length && { images: sentImages(images) }) } });
-      went(target, text, images);
-      outcome = [about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui(what === 'start' ? 'center_started' : 'center_sent')];
+      const { machine, session } = target;
+      const command = (cmd) => request('api/command', { machine, session, command: cmd });
+      const k = keyOf(target);
+      const wanted = (x) => attachedTo(k).includes(x);
+      const saved = await saveFiles(files, wanted, command, state.machines.find(({ id }) => id === machine))
+        // The message didn't go, so why is all there is to say.
+        .catch((error) => { throw Object.assign(error, { refused: true }); });
+      const images = attached.filter((x) => isImage(x) && wanted(x));
+      const some = text || images.length || saved.length;
+      if (some) {
+        await command({ type: 'prompt', message: saved.length ? withFiles(message, saved.map(({ path }) => path)) : message, streamingBehavior: 'steer', ...(images.length && { images: sentImages(images) }) });
+      }
+      went(target, text, attached);
+      outcome = [what === 'start' ? ui('center_started') : !some ? ui('center_left_empty')
+        : about ? ui('center_subagent_sent', { session: title, name: about.name }) : ui('center_sent')];
     } catch (error) {
       let why = refusal(error);
       if (!chosen && target && !left) {
@@ -2994,10 +3061,10 @@ export function center(was) {
           // Its words go to its session, after any already written to it.
           const words = centerDrafts.get(keyOf(target)) || text;
           centerDrafts.delete(keyOf(target));
-          const pictures = imagesFor(keyOf(target));
-          setImages(keyOf(target), []);
+          const kept = attachedTo(keyOf(target));
+          setAttached(keyOf(target), []);
           target = { machine: target.machine, session: target.session };
-          setImages(keyOf(target), [...imagesFor(keyOf(target)), ...pictures]);
+          setAttached(keyOf(target), [...attachedTo(keyOf(target)), ...kept]);
           centerDrafts.set(keyOf(target), [centerDrafts.get(keyOf(target)), words].filter(Boolean).join('\n'));
           why += ` ${ui('center_subagent_back', { name: about.name, session: title })}`;
         }
@@ -3141,24 +3208,27 @@ export function center(was) {
     const hint = { start: 'center_write_new', message: 'center_write_message', answer: 'center_write_answer' }[what] || waits;
     input.placeholder = ui(what === 'message' && chosen.agent ? 'center_subagent_write' : hint);
     input.setAttribute('aria-label', chosen ? ui('center_to', { name }) : ui('new_session'));
-    submit.textContent = ui(centerSending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send');
-    const images = imagesFor(draftKey());
+    submit.setAttribute('aria-label', ui(centerSending || own || lists.has(draftKey()) ? 'ask_sending' : what === 'answer' ? 'ask_answer' : 'ask_send'));
+    const attached = attachedTo(draftKey());
     // An answer takes none: they wait for the next message.
-    submit.disabled = !(input.value.trim() || (what !== 'answer' && images.length)) || !what || centerSending || Boolean(own);
+    submit.disabled = !(input.value.trim() || (what !== 'answer' && attached.length)) || !what || centerSending || Boolean(own);
+    attachButton.hidden = what === 'answer';
     if (pasteImage) pasteImage.hidden = what === 'answer';
-    if (drawn.get(thumbs) !== images) {
-      drawn.set(thumbs, images);
-      refill(thumbs, images.map((image, at) => imageThumb(image, at + 1, () => {
-        setImages(draftKey(), images.filter((other) => other !== image));
+    if (drawn.get(thumbs) !== attached) {
+      drawn.set(thumbs, attached);
+      const without = (one) => () => {
+        setAttached(draftKey(), attachedTo(draftKey()).filter((other) => other !== one));
         drawInput();
-      })));
-      thumbs.hidden = !images.length;
+      };
+      refill(thumbs, [...attached.filter(isImage).map((image, at) => imageThumb(image, at + 1, without(image))),
+        ...attached.filter((x) => !isImage(x)).map((file) => fileThumb(file, false, without(file)))]);
+      thumbs.hidden = !attached.length;
     }
     show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
         h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
-      : [h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
-        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))]));
+      : [h('button', { class: 'chip-btn center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', 'aria-label': at && ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }), onclick: pickPlace },
+        h('span', { class: 'pill' }, icon('plus'), h('span', {}, at ? `${basename(at.root)} · ${machineName(at.machine)}` : ui('center_pick')), icon('down')))]));
   }
 
   const reason = (session) => session.failed || (session.error ? firstLine(session.error, 200) : '');
@@ -5314,15 +5384,7 @@ export function conversation(machineId, sessionId) {
     sending = files.slice();
     drawThumbs();
     try {
-      for (const file of sending) {
-        if (!files.includes(file)) continue;
-        try {
-          file.path ??= await saveFile(file);
-        } catch (error) {
-          if (files.includes(file)) throw error; // removed meanwhile, it isn't missed
-        }
-      }
-      sending = sending.filter((file) => files.includes(file)); // one may have been removed meanwhile
+      sending = await saveFiles(sending, (file) => files.includes(file), command, meta().machine);
       if (text || sent.length || sending.length) {
         // Asked once they are saved: the turn may have ended, or begun, while
         // they were.
@@ -5349,18 +5411,6 @@ export function conversation(machineId, sessionId) {
     drawChrome();
   }
 
-  // Keep `file` on the session's machine for its agent: its path there.
-  async function saveFile({ name, size, blob }) {
-    const url = size ? await dataUrl(blob, ui('file_unreadable', { name })) : ''; // an empty one has no data to cut out
-    try {
-      return (await command({ type: 'save_file', name, data: url.slice(url.indexOf(',') + 1) })).data.path;
-    } catch (error) {
-      // A server from before it hands the command to the agent.
-      if (/^unknown command\b/i.test(error.message)) throw new Error(ui('files_unsupported', { machine: meta().machine?.name || ui('its_machine') }));
-      throw error;
-    }
-  }
-
   // Put `texts` in the composer ahead of the draft, a blank line apart. With
   // the screen left, they wait for the session's next one.
   function putAhead(texts) {
@@ -5385,12 +5435,13 @@ export function conversation(machineId, sessionId) {
   function takeUnsent() {
     const id = key(machineId, sessionId);
     const texts = state.unsent.get(id) || [];
-    const pasted = state.unsentImages.get(id) || [];
-    if (left || !(texts.length || pasted.length) || c.sending) return; // the text on its way is still in the composer
+    const attached = state.unsentAttached.get(id) || [];
+    if (left || !(texts.length || attached.length) || c.sending) return; // the text on its way is still in the composer
     state.unsent.delete(id);
-    state.unsentImages.delete(id);
+    state.unsentAttached.delete(id);
     putAhead(texts);
-    images.push(...pasted);
+    images.push(...attached.filter(isImage));
+    files.push(...attached.filter((x) => !isImage(x)));
     drawThumbs();
     drawAct();
   }
@@ -5678,13 +5729,10 @@ export function conversation(machineId, sessionId) {
     refill(thumbs, [...images.map((img, i) => imageThumb(img, i + 1, () => {
       images.splice(i, 1);
       drawThumbs();
-    })), ...files.map((file) => h('li', { class: 'doc' },
-      icon('file'),
-      h('span', { class: 'dn' }, h('b', { title: file.name }, file.name), h('span', {}, sending.includes(file) ? ui('file_sending') : sizeText(file.size))),
-      h('button', { class: 'x', type: 'button', 'aria-label': ui('file_remove', { name: file.name }), onclick: () => {
-        files.splice(files.indexOf(file), 1);
-        drawThumbs();
-      } }, icon('x'))))]);
+    })), ...files.map((file) => fileThumb(file, sending.includes(file), () => {
+      files.splice(files.indexOf(file), 1);
+      drawThumbs();
+    }))]);
     thumbs.hidden = !images.length && !files.length;
     // A photo or a file is something to send: Send, not Stop, while the agent works.
     drawAct();
@@ -6465,11 +6513,11 @@ function machinesScreen() {
       // waits in that session's composer, unsent.
       if (history.state?.carries) {
         const text = centerDrafts.get('');
-        const pasted = centerImages.get('');
+        const attached = centerAttached.get('');
         if (text?.trim()) state.unsent.set(key(machine.id, data.session), [text]);
-        if (pasted) state.unsentImages.set(key(machine.id, data.session), pasted);
+        if (attached) state.unsentAttached.set(key(machine.id, data.session), attached);
         centerDrafts.delete('');
-        centerImages.delete('');
+        centerAttached.delete('');
       }
       location.hash = sessionHref(machine.id, data.session);
       return;
