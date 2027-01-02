@@ -1,0 +1,142 @@
+//! How the user's profile has the work done: Controlled Engineering and who
+//! writes the code, for the user's Claude and Antigravity and their roles.
+
+use serde_json::{Value, json};
+
+use crate::agy;
+use crate::children::*;
+use crate::claude::answers;
+use crate::mcp::Mcp;
+use crate::stand_in::*;
+
+const CONTROLLED: &str = "## Controlled Engineering";
+const BEFORE_WRITING: &str = "Before writing:";
+const DELEGATION: &str = "## Full delegation";
+
+fn has_workflows(folder: &Folder) {
+    let on = |mode: &str| json!({"orchestratorMode": mode, "controlledEngineering": true});
+    let file = json!({"kind": "gentle-pi.agent_model_profiles", "version": 1,
+        "active": "careful", "profiles": {"careful": {}, "plain": {}, "boss": {}},
+        "workflow": {"careful": on("organic"), "boss": on("full-delegation")}});
+    let dir = folder.dir.join("gentle-ai");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("profiles.json"), file.to_string()).unwrap();
+}
+
+fn says(pi: &mut Translator, text: &str) {
+    pi.prompt(text);
+    pi.settled();
+}
+
+fn uses(pi: &mut Translator, profile: &str) {
+    let params = json!({"profile": profile, "mode": "session"});
+    let answer = pi.desktop("apply_profile", params);
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+/// The text of each message the agent got.
+fn told(folder: &Folder, kind: &str) -> Vec<String> {
+    let received: Vec<Value> = match kind {
+        "agy" => folder.sent("session/prompt"),
+        _ => {
+            let mut lines = folder.received();
+            lines.retain(|line| line["type"] == "user");
+            lines
+        }
+    };
+    received.iter().map(Value::to_string).collect()
+}
+
+#[test]
+fn a_session_follows_its_profile_from_the_next_message() {
+    for kind in ["claude", "agy"] {
+        let folder = match kind {
+            "agy" => agy::with_agy(),
+            _ => Folder::of(kind),
+        };
+        let script = match kind {
+            "agy" => agy::answers("Hello"),
+            _ => answers("Hello"),
+        };
+        folder.script(0, &vec![script; 6].concat());
+        has_workflows(&folder);
+        let mut pi = folder.start();
+        says(&mut pi, "one");
+        says(&mut pi, "two");
+        uses(&mut pi, "boss");
+        says(&mut pi, "/context");
+        says(&mut pi, "three");
+        uses(&mut pi, "plain");
+        says(&mut pi, "four");
+        says(&mut pi, "five");
+
+        let told = told(&folder, kind);
+        let has = |at: usize, text: &str| told[at].contains(text);
+        assert_eq!(told.len(), 6, "{kind}: {told:?}");
+        assert!(has(0, CONTROLLED) && has(0, BEFORE_WRITING), "{kind}");
+        assert!(!has(0, DELEGATION), "{kind}");
+        assert!(!has(1, CONTROLLED), "{kind}: once is enough");
+        assert!(!has(2, DELEGATION), "{kind}: not in a command");
+        assert!(has(3, DELEGATION) && !has(3, CONTROLLED), "{kind}");
+        assert!(has(4, "no longer hold"), "{kind}");
+        assert!(
+            !has(5, "From the user's profile") && !has(5, "no longer"),
+            "{kind}"
+        );
+        // The user sees only what they wrote.
+        let shown = json!(pi.messages("user")).to_string();
+        assert!(
+            !shown.contains(CONTROLLED) && !shown.contains(DELEGATION),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn without_them_a_session_is_told_nothing() {
+    let folder = Folder::of("claude");
+    folder.script(0, &answers("Hello"));
+    let mut pi = folder.start();
+    says(&mut pi, "one");
+    let told = told(&folder, "claude");
+    assert!(
+        told[0].contains("one") && !told[0].contains("profile"),
+        "{told:?}"
+    );
+}
+
+/// Those that write and those that check, whoever writes the code.
+#[test]
+fn a_role_has_the_rules_of_its_work() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Hi"));
+    let folder = session("claude", &[&child]);
+    for name in ["gentle-ai-worker", "gentle-ai-verify", "jd-fix-agent"] {
+        role(&folder, name, "");
+    }
+    has_workflows(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", "0,60000"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    for (profile, name, rules, writes) in [
+        ("careful", "gentle-ai-worker", true, true),
+        ("boss", "gentle-ai-worker", true, true),
+        ("boss", "jd-fix-agent", true, true),
+        ("boss", "gentle-ai-verify", true, false),
+        ("careful", "explorer", false, false),
+        ("plain", "gentle-ai-worker", false, false),
+    ] {
+        uses(&mut pi, profile);
+        let before = child.starts();
+        let (said, failed) = mcp.run("run_agent", task(name, "x"));
+        assert!(!failed, "{said}");
+        assert!(soon(|| child.starts() == before + 1));
+        let got = args(&child, before + 1);
+        let file = after(&got, "--append-system-prompt-file").unwrap();
+        let read = std::fs::read_to_string(file).unwrap();
+        assert!(read.starts_with("You are"), "{read}");
+        assert_eq!(read.contains(CONTROLLED), rules, "{profile}: {name}");
+        assert_eq!(read.contains(BEFORE_WRITING), writes, "{profile}: {name}");
+        assert!(!read.contains(DELEGATION), "{profile}: {name}");
+        mcp.run("cancel_agent", json!({"id": id_in(&said)}));
+    }
+}
