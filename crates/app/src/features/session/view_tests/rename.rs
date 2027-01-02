@@ -1263,3 +1263,182 @@ fn a_rename_a_local_agent_exits_before_answering_goes_to_the_next_one(cx: &mut T
     assert_eq!(renames(&played), ["Plan"], "sent once");
     assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "once");
 }
+
+/// A process of the tab's own that exits at once, reading nothing.
+fn exits_at_once() -> pi_rpc::LaunchSpec {
+    #[cfg(windows)]
+    let (program, args) = ("cmd.exe", vec!["/c".into(), "exit 0".into()]);
+    #[cfg(not(windows))]
+    let (program, args) = ("/bin/sh", vec!["-c".into(), "exit 0".into()]);
+    pi_rpc::LaunchSpec {
+        program: program.into(),
+        args,
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        launcher: program.into(),
+        bundled: None,
+    }
+}
+
+/// [`exits_at_once`], leaving a process that holds its output open for a
+/// while: the tab doesn't see its end yet, and a write to it fails.
+#[cfg(unix)]
+fn exits_holding_its_output() -> pi_rpc::LaunchSpec {
+    pi_rpc::LaunchSpec {
+        args: vec!["-c".into(), "sleep 2 </dev/null & exit 0".into()],
+        ..exits_at_once()
+    }
+}
+
+/// A name `spec`'s agent never got, once `ready` holds for its process: it
+/// waits for the next agent, and whoever waited for the answer is let go,
+/// once.
+fn a_name_the_agent_never_got_goes_to_the_next_one(
+    spec: pi_rpc::LaunchSpec,
+    ready: impl Fn(&pi_rpc::PiProcess) -> bool,
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    cx.executor().allow_parking();
+    let (process, incoming) = pi_rpc::PiProcess::spawn(&spec).expect("spawn the agent");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready(&process) {
+        assert!(std::time::Instant::now() < deadline, "never ready");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The tab hasn't heard yet that the agent exited.
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(
+            &mut view.backend.status,
+            BackendStatus::Ready(Link::Local(process)),
+        )
+    });
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan".into(), cx));
+    while answered.try_recv() == Err(TryRecvError::Empty) {
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "let go");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    let exited = std::iter::from_fn(|| incoming.recv_blocking().ok())
+        .find(|incoming| matches!(incoming, Incoming::Exited(_)))
+        .expect("the agent exits");
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(vec![exited], window, cx);
+        cx.set_global(InertTestBackend(Default::default()));
+        view.restart_backend(window, cx);
+    });
+    linked_to_server(&view, up, cx);
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played), ["Plan"], "sent once");
+    assert_eq!(answered.try_recv(), Err(TryRecvError::Closed), "once");
+}
+
+/// This computer's agent had ended when the name was sent: it never left.
+#[gpui_kit::test]
+fn a_rename_sent_after_a_local_agent_ended_goes_to_the_next_one(cx: &mut TestAppContext) {
+    a_name_the_agent_never_got_goes_to_the_next_one(exits_at_once(), |p| p.ended(), cx);
+}
+
+/// The same when the tab's write to it fails before its end is seen.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_rename_a_local_agent_that_exited_could_not_read_goes_to_the_next_one(cx: &mut TestAppContext) {
+    let ready = |p: &pi_rpc::PiProcess| p.exited() && !p.ended();
+    a_name_the_agent_never_got_goes_to_the_next_one(exits_holding_its_output(), ready, cx);
+}
+
+/// A process of the tab's own that refuses the first command it reads
+/// (`gs-1`, the first its link numbers) and waits until its input ends.
+fn refuses_the_first_command(dir: &std::path::Path) -> pi_rpc::LaunchSpec {
+    let refusal = r#"{"type":"response","id":"gs-1","success":false,"error":"no"}"#;
+    #[cfg(windows)]
+    let (program, args) = {
+        let script = dir.join("refuses.cmd");
+        let lines =
+            format!("@echo off\r\nset /p command=\r\necho {refusal}\r\nset /p command=\r\n");
+        std::fs::write(&script, lines).unwrap();
+        (
+            "cmd.exe",
+            vec!["/c".into(), script.to_string_lossy().into_owned()],
+        )
+    };
+    #[cfg(not(windows))]
+    let (program, args) = {
+        let script = format!("read -r command; printf '%s\\n' '{refusal}'; read -r command");
+        ("/bin/sh", vec!["-c".into(), script])
+    };
+    pi_rpc::LaunchSpec {
+        program: program.into(),
+        args,
+        cwd: dir.to_path_buf(),
+        env: Vec::new(),
+        launcher: program.into(),
+        bundled: None,
+    }
+}
+
+/// A refusal from this computer's agent is no exit: the name goes back to
+/// the one it had, the tab says why, and nothing waits for the next agent.
+#[gpui_kit::test]
+fn a_rename_a_local_agent_refuses_goes_back_and_says_why(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    cx.executor().allow_parking();
+    let before = named(&view, cx);
+    let dir = std::env::temp_dir().join(format!(
+        "gs-rename-refuses-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (process, incoming) =
+        pi_rpc::PiProcess::spawn(&refuses_the_first_command(&dir)).expect("spawn the agent");
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(
+            &mut view.backend.status,
+            BackendStatus::Ready(Link::Local(process)),
+        )
+    });
+    let answered = view.update(cx, |view, cx| view.rename_answered("Plan".into(), cx));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while answered.try_recv() == Err(TryRecvError::Empty) {
+        assert!(std::time::Instant::now() < deadline, "never answered");
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(named(&view, cx), before);
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.last(),
+            Some(gentle_core::transcript::Item::Notice { text, .. }) if text == "no"
+        ));
+    });
+    // Its end sends nothing to the next agent.
+    let local = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, up)
+    });
+    if let BackendStatus::Ready(link) = local {
+        link.shutdown(std::time::Duration::ZERO);
+    }
+    let exited = std::iter::from_fn(|| incoming.recv_blocking().ok())
+        .find(|incoming| matches!(incoming, Incoming::Exited(_)))
+        .expect("the agent exits");
+    let _ = std::fs::remove_dir_all(&dir);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(vec![exited], window, cx);
+        cx.set_global(InertTestBackend(Default::default()));
+        view.restart_backend(window, cx);
+    });
+    let up = BackendStatus::Ready(Link::Remote(played.session.clone()));
+    linked_to_server(&view, up, cx);
+    snapshot_again(&mut played, &view, cx);
+    assert!(renames(&played).is_empty(), "{:?}", renames(&played));
+    assert_eq!(named(&view, cx), before);
+}

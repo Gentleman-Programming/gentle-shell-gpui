@@ -219,7 +219,7 @@ impl SessionView {
     pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
         let error = result.as_ref().err()?;
         let unknown =
-            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+            self.disconnected(error) || error.to_string() == pi_rpc::EXITED_BEFORE_ANSWERING;
         (!unknown).then(|| format!("{error:#}"))
     }
 
@@ -2280,9 +2280,10 @@ impl SessionView {
                 return;
             }
             // This computer's agent (a WSL or container one too) exited with
-            // it unanswered: it waits for the next agent, whose start sends
-            // it. Whoever waits for its answer is let go, as when the agent
-            // exits before it was sent: nothing answered it.
+            // it unanswered, or before it got it: it waits for the next
+            // agent, whose start sends it. Whoever waits for its answer is
+            // let go, as when the agent exits before it was sent: nothing
+            // answered it.
             if let Err(error) = &result
                 && this.exited_unanswered(error)
             {
@@ -2323,13 +2324,17 @@ impl SessionView {
     }
 
     /// Whether `error` is a request this computer's own agent left
-    /// unanswered when it exited: it may not have taken it.
+    /// unanswered when it exited (it may not have taken it), or never got
+    /// because it had: its end seen, or the write to it a broken pipe.
     fn exited_unanswered(&self, error: &anyhow::Error) -> bool {
+        use std::io::ErrorKind;
         matches!(self.link(), Some(Link::Local(_)))
-            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                error.kind() == std::io::ErrorKind::ConnectionAborted
-                    && error.to_string() == "gentle-shell exited before answering"
-            })
+            && (error.to_string() == pi_rpc::BACKEND_ENDED
+                || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    error.kind() == ErrorKind::BrokenPipe
+                        || error.kind() == ErrorKind::ConnectionAborted
+                            && error.to_string() == pi_rpc::EXITED_BEFORE_ANSWERING
+                }))
     }
 
     /// Whether the snapshot the tab applied last is its server session's
