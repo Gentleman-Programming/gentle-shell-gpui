@@ -2174,6 +2174,7 @@
   "workspace.delete.tabs.other": "tabs",
   "workspace.delete.tabs.prefix": "Its",
   "workspace.delete.tabs.suffix": "close. An agent a server runs keeps running in the background; any other running agent in them stops. Files and conversations stay on disk.",
+  "workspace.delete.tabs.affected": "Tabs that close:",
   "workspace.delete.title.prefix": "Delete workspace",
   "workspace.devices.tooltip": "Devices: simulators and emulators",
   "workspace.empty.no_agents": "No agents in this workspace yet",

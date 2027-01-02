@@ -2174,6 +2174,7 @@
   "workspace.delete.tabs.other": "pestañas",
   "workspace.delete.tabs.prefix": "Sus",
   "workspace.delete.tabs.suffix": "se cierran. Un agente que corre en un servidor sigue corriendo en segundo plano; cualquier otro agente que corra ahí se detiene. Los archivos y las conversaciones quedan en el disco.",
+  "workspace.delete.tabs.affected": "Pestañas que se cierran:",
   "workspace.delete.title.prefix": "¿Eliminar el espacio de trabajo",
   "workspace.devices.tooltip": "Dispositivos: simuladores y emuladores",
   "workspace.empty.no_agents": "Todavía no hay agentes en este espacio de trabajo",

@@ -387,6 +387,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Drop selected tabs that list under workspace `folded`, whose rows
+    /// a fold just hid: a tab stored in the selection's workspace can
+    /// list under another one (#1090), and the bulk actions on a visible
+    /// selected row must not reach a hidden tab. The caller keeps the
+    /// selection while an Accordion search still draws folded rows.
+    pub(super) fn drop_selected_listed_under(&mut self, folded: usize, cx: &App) {
+        let Some(sel) = self.tab_selection.clone() else {
+            return;
+        };
+        let listing = self.tab_listing(cx);
+        let Some(space) = self.spaces.get(sel.space) else {
+            return;
+        };
+        let Some(listed) = listing.get(sel.space) else {
+            return;
+        };
+        let existing: Vec<usize> = space
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| listed.get(*i).copied() != Some(folded))
+            .map(|(_, tab)| tab.id)
+            .collect();
+        let active = space.tabs.get(space.active).map(|tab| tab.id);
+        let fallback = match active {
+            Some(id) if existing.contains(&id) => Some(id),
+            _ => existing.first().copied(),
+        };
+        self.tab_selection = pruned_selection(&sel, &existing, fallback);
+    }
+
     /// A left click on a tab of the shown workspace. Modifiers decide before
     /// the click count, so a Cmd/Ctrl/Shift double-click never renames.
     /// `visible` are the tab ids shown (the sidebar's search filter), for

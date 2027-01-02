@@ -502,6 +502,62 @@ impl Workspace {
             .map(|space| std::mem::replace(&mut space.name, name))
     }
 
+    /// What deleting workspace `index` says it closes: the tabs stored
+    /// in it, which are the ones that close even when a tab lists under
+    /// the workspace its agent runs in instead (#1090).
+    fn delete_workspace_description(&self, index: usize, cx: &App) -> Option<String> {
+        let space = self.spaces.get(index)?;
+        let tabs = space.tabs.len();
+        let mut description = format!(
+            "{} {tabs} {} {}",
+            language::text(cx, "workspace.delete.tabs.prefix"),
+            language::text(
+                cx,
+                if tabs == 1 {
+                    "workspace.delete.tabs.one"
+                } else {
+                    "workspace.delete.tabs.other"
+                }
+            ),
+            language::text(cx, "workspace.delete.tabs.suffix")
+        );
+        let affected: Vec<String> = space
+            .tabs
+            .iter()
+            .map(|tab| match &tab.state {
+                TabState::Unbuilt(_) => tab
+                    .state
+                    .saved_focused()
+                    .map(|pane| super::sidebars::saved_title(pane, cx).to_string())
+                    .unwrap_or_default(),
+                TabState::Built { focused, .. } => {
+                    let title = self.pane_title(*focused);
+                    if title.is_empty() {
+                        self.panes
+                            .get(focused)
+                            .map(|pane| {
+                                pane.cwd
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| pane.cwd.display().to_string())
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        title.to_string()
+                    }
+                }
+            })
+            .collect();
+        if !affected.is_empty() {
+            description.push_str(&format!(
+                " {} {}",
+                language::text(cx, "workspace.delete.tabs.affected"),
+                affected.join("; ")
+            ));
+        }
+        Some(description)
+    }
+
     pub(super) fn confirm_delete_workspace(
         &mut self,
         index: usize,
@@ -519,20 +575,9 @@ impl Workspace {
             language::text(cx, "workspace.delete.title.prefix"),
             space.name
         );
-        let tabs = space.tabs.len();
-        let description = format!(
-            "{} {tabs} {} {}",
-            language::text(cx, "workspace.delete.tabs.prefix"),
-            language::text(
-                cx,
-                if tabs == 1 {
-                    "workspace.delete.tabs.one"
-                } else {
-                    "workspace.delete.tabs.other"
-                }
-            ),
-            language::text(cx, "workspace.delete.tabs.suffix")
-        );
+        let Some(description) = self.delete_workspace_description(index, cx) else {
+            return;
+        };
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let this = this.clone();
@@ -1169,6 +1214,88 @@ mod tests {
         });
     }
 
+    /// An agent tab stored under workspace A whose session runs in
+    /// workspace B's folder lists under B in the sidebar, with B's count;
+    /// a tab whose session runs in its own workspace and a tab with no
+    /// live session yet keep the listing they had (#1090).
+    #[gpui::test]
+    fn a_tab_lists_under_the_workspace_its_agent_runs_in(cx: &mut TestAppContext) {
+        let a = Folder::new("listed-a");
+        let b = Folder::new("listed-b");
+        let (a_root, b_root) = (a.0.clone(), b.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a_root.clone()),
+            Space::new("B".into(), b_root.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            // Stored under A (the shown workspace) but running in B.
+            let mismatched = ws.new_agent_pane(b_root.clone(), None, None, false, window, cx);
+            // Stored under A and running in A: unchanged.
+            let matching = ws.new_agent_pane(a_root.clone(), None, None, false, window, cx);
+            let built = |id, pane| Tab {
+                id,
+                pinned: false,
+                state: TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Leaf(pane),
+                    focused: pane,
+                },
+            };
+            let (mismatched_id, matching_id) = (9001, 9002);
+            ws.spaces[0].tabs = vec![
+                built(mismatched_id, mismatched),
+                built(matching_id, matching),
+            ];
+            // No live session yet: an unbuilt tab keeps its listing even
+            // though the folder it saved could belong to B.
+            ws.spaces[0].tabs.push(Tab {
+                id: 9003,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    stamps: Default::default(),
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Agent,
+                        cwd: b_root.clone(),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                        agent: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                }),
+            });
+            // B's own pinned tab: the combined listing under B draws it
+            // ahead of A's unpinned tab attributed to B, though A's tabs
+            // are collected first.
+            let pinned_b = ws.new_agent_pane(b_root.clone(), None, None, false, window, cx);
+            ws.spaces[1].tabs = vec![Tab {
+                id: 9004,
+                pinned: true,
+                state: TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Leaf(pinned_b),
+                    focused: pinned_b,
+                },
+            }];
+            let listed = |space: usize, cx: &gpui_kit::App| {
+                let mut ids: Vec<usize> = ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(listed(0, cx), [matching_id, 9003]);
+            assert_eq!(listed(1, cx), [mismatched_id, 9004]);
+            let drawn_b: Vec<usize> = ws.sidebar_tabs(1, cx).iter().map(|tab| tab.id).collect();
+            assert_eq!(drawn_b, [9004, mismatched_id]);
+            let counts: Vec<usize> = ws.sidebar_spaces(cx).iter().map(|s| s.tabs).collect();
+            assert_eq!(counts, [2, 2]);
+        });
+    }
+
     /// The agent tabs of the shown workspace are the ones whose focused pane
     /// is an agent, as the sidebar marks them, built or not: terminals,
     /// files, canvases and a split whose focused pane is a terminal are not.
@@ -1233,6 +1360,59 @@ mod tests {
             ws.on_next_agent(&NextAgent, window, cx);
             ws.on_prev_agent(&PrevAgent, window, cx);
             assert_eq!((ws.current, ws.spaces[0].active), (0, 4));
+        });
+    }
+
+    /// Deleting a workspace closes the tabs stored in it, wherever they
+    /// list: the confirmation names those tabs, not the tab shown under
+    /// its heading that belongs to another workspace (#1090).
+    #[gpui::test]
+    fn delete_confirmation_names_the_stored_tabs_across_workspaces(cx: &mut TestAppContext) {
+        let a = Folder::new("delete-a");
+        let b = Folder::new("delete-b");
+        let (a_root, b_root) = (a.0.clone(), b.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a_root.clone()),
+            Space::new("B".into(), b_root.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            let built = |ws: &mut Workspace,
+                         window: &mut gpui_kit::Window,
+                         cx: &mut gpui_kit::Context<Workspace>,
+                         run: PathBuf,
+                         storage: usize,
+                         id: usize,
+                         title: &str| {
+                let pane = ws.new_agent_pane(run, None, None, false, window, cx);
+                if let Some(p) = ws.panes.get_mut(&pane) {
+                    p.title = title.into();
+                }
+                ws.spaces[storage].tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Built {
+                        zoomed: false,
+                        tree: PaneTree::Leaf(pane),
+                        focused: pane,
+                    },
+                });
+            };
+            // Stored in A, running in B: lists under B, closes with A.
+            built(ws, window, cx, b_root.clone(), 0, 9001, "Alpha closes");
+            // Stored in B, running in A: lists under A, stays open.
+            built(ws, window, cx, a_root.clone(), 1, 9002, "Beta stays");
+            let description = ws.delete_workspace_description(0, cx).unwrap();
+            assert!(
+                description.contains("Alpha closes"),
+                "the A-owned tab shown under B is named: {description}"
+            );
+            assert!(
+                !description.contains("Beta stays"),
+                "the B-owned tab shown under A is not named: {description}"
+            );
         });
     }
 }
