@@ -162,7 +162,7 @@ impl Relays {
 #[cfg(not(target_os = "macos"))]
 enum Paint {
     Started,
-    /// Its HTML is there, and again as its styles and the rest come.
+    /// It shows something, and again as its HTML, styles and the rest come.
     Loaded,
     /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
     Scheme(u64, String),
@@ -243,10 +243,11 @@ const ESCAPE_SCRIPT: &str = r#"addEventListener("keydown",function(e){if(e.key==
 const ESCAPE_MESSAGE: &str = "gentle:escape";
 
 /// A page shows its text long before it finishes loading, which waits for
-/// every image. This tells when its HTML is there, to paint behind it then,
-/// and when a stylesheet comes later, which can change its color scheme.
+/// every image. This tells when its body starts (a slow script can hold the
+/// rest of it), when its HTML is there, and when a stylesheet comes later:
+/// each can change its color scheme.
 #[cfg(not(target_os = "macos"))]
-const READY_SCRIPT: &str = r#"(function(){if(location.href==="about:blank")return;function ready(){if(window.ipc)window.ipc.postMessage("gentle:ready")}addEventListener("DOMContentLoaded",ready);document.addEventListener("load",function(e){if(e.target.tagName==="LINK")ready()},true)})()"#;
+const READY_SCRIPT: &str = r#"(function(){if(location.href==="about:blank")return;function ready(){if(window.ipc)window.ipc.postMessage("gentle:ready")}addEventListener("DOMContentLoaded",ready);var body=new MutationObserver(function(){if(document.body&&document.body.firstChild){body.disconnect();ready()}});body.observe(document,{childList:true,subtree:true});document.addEventListener("load",function(e){if(e.target.tagName==="LINK")ready()},true)})()"#;
 
 /// The message [`READY_SCRIPT`] posts.
 #[cfg(not(target_os = "macos"))]
@@ -1980,11 +1981,11 @@ mod tests {
         assert_eq!(pump_interval(false, false), PUMP_IDLE);
     }
 
-    /// The HTML being there paints behind the page, without waiting for its
-    /// images; Esc and the page's own messages don't.
+    /// A page that shows something is painted behind, without waiting for its
+    /// images; Esc and its own messages don't do that.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn a_page_is_painted_behind_as_soon_as_its_html_is_there() {
+    fn a_page_is_painted_behind_as_soon_as_it_says_it_shows() {
         let (paint, paints) = async_channel::unbounded();
         let (escapes, escaped) = async_channel::unbounded();
         let relays = super::Relays {
