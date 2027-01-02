@@ -224,7 +224,10 @@ impl Log {
                 self.totals.context = entry["data"]["tokens"].as_u64();
             }
             Some("custom") if entry["customType"] == RULES => {
-                self.has_rules = entry["data"]["hold"] == true;
+                // Another agent's says nothing of what this one was told.
+                if entry["data"]["kind"] == self.kind {
+                    self.has_rules = entry["data"]["hold"] == true;
+                }
             }
             Some("custom") if entry["customType"] == MODE => {
                 self.chosen_mode = text(&entry["data"]["mode"]);
@@ -390,7 +393,7 @@ impl Log {
 
     /// Whether the agent has rules of the profile from now on.
     pub fn rules(&mut self, hold: bool) -> Result<()> {
-        self.custom(RULES, json!({"hold": hold}))
+        self.custom(RULES, json!({"kind": self.kind, "hold": hold}))
     }
 
     /// The user chose the permission mode `mode`.

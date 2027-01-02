@@ -83,7 +83,10 @@ fn has_surfaces(task: &str) -> bool {
         let path = if line.starts_with("**") { line } else { path };
         let path = path.trim_matches('`');
         let first = path.trim_start_matches("./");
-        !path.starts_with(['/', '~']) && !["", ".", "..", "*", "**", "**/*"].contains(&first)
+        let leaves = path.split(['/', '\\']).any(|part| part == "..");
+        !leaves
+            && !path.starts_with(['/', '~'])
+            && !["", ".", "..", "*", "**", "**/*"].contains(&first)
     };
     listed.peek().is_some() && listed.all(is_narrow)
 }

@@ -163,7 +163,14 @@ fn in_full_delegation_a_worker_needs_the_files_it_may_change() {
     };
     let listing =
         |entry: &str| format!("Do x.\n## Allowed edit surfaces\n\n{entry}\n## More\na.rs");
-    for entry in ["", "- .", "- /etc/a", "- a.rs\n- **"] {
+    for entry in [
+        "",
+        "- .",
+        "- /etc/a",
+        "- a.rs\n- **",
+        "- src/..",
+        "- ../a.rs",
+    ] {
         assert!(
             !runs(&mut pi, "boss", "gentle-ai-worker", &listing(entry)),
             "{entry:?}"
@@ -195,5 +202,51 @@ fn a_session_opened_again_is_told_that_the_rules_are_gone() {
         says(&mut pi, text);
         assert_eq!(gone(&folder), is_told, "{text}");
         pi.finish();
+    }
+}
+
+/// An agent can drop a message that it refused.
+#[test]
+fn after_a_turn_that_failed_the_rules_go_again() {
+    let folder = agy::with_agy();
+    let refused = json!({"say": {"jsonrpc": "2.0", "id": "$p/id",
+        "error": {"code": -32603, "message": "Out of quota"}}});
+    let mut steps = vec![agy::want_prompt("p"), refused];
+    steps.extend(agy::answers("Hello"));
+    steps.extend(agy::answers("Hello"));
+    folder.script(0, &steps);
+    has_workflows(&folder);
+    let mut pi = folder.start();
+    for text in ["one", "two", "three"] {
+        says(&mut pi, text);
+    }
+    let has: Vec<_> = told(&folder, "agy")
+        .iter()
+        .map(|text| text.contains(CONTROLLED))
+        .collect();
+    assert_eq!(has, [true, true, false]);
+}
+
+/// Claude and Antigravity can take turns in a conversation, and each knows only
+/// what it was told.
+#[test]
+fn each_agent_of_a_conversation_has_its_own_rules() {
+    let claude = Folder::of("claude");
+    claude.script(0, &answers("Hello"));
+    has_workflows(&claude);
+    let mut pi = claude.start();
+    says(&mut pi, "one");
+    let file = pi.file();
+    pi.finish();
+    std::fs::remove_file(claude.dir.join("gentle-ai").join("profiles.json")).unwrap();
+    let agy = agy::with_agy();
+    agy.script(0, &agy::answers("Hello"));
+    for (folder, kind, is_told) in [(&agy, "agy", false), (&claude, "claude", true)] {
+        let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+        says(&mut pi, "next");
+        pi.finish();
+        let told = told(folder, kind);
+        let has = told.last().unwrap().contains("no longer hold");
+        assert_eq!(has, is_told, "{kind}");
     }
 }

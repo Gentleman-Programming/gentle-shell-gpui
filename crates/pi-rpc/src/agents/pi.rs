@@ -114,8 +114,9 @@ pub(super) struct Pi {
     pub grants: Grants,
     pub running: bool,
     pub compacting: bool,
-    /// How many there were.
-    pub compactions: u32,
+    /// How many times the agent could lose what it was told: a compaction, or a
+    /// run that failed.
+    pub losses: u32,
     pub subagents: Subagents,
     pub jobs: Jobs,
     /// The output is gone: nobody reads any more.
@@ -184,7 +185,7 @@ impl Pi {
             grants: Grants::default(),
             running: false,
             compacting: false,
-            compactions: 0,
+            losses: 0,
             subagents: Subagents::default(),
             jobs: Jobs::default(),
             broken: false,
@@ -941,6 +942,7 @@ impl Pi {
 
     /// The run failed for `error`, which the talk shows.
     pub fn fail(&mut self, error: String) {
+        self.losses += 1;
         self.end_retry(Some(&error));
         self.handed = false;
         self.begin_message();
@@ -1184,7 +1186,7 @@ impl Pi {
 
     fn compaction_end(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
         self.compacting = false;
-        self.compactions += 1;
+        self.losses += 1;
         let result = json!({"summary": summary, "tokensBefore": before,
             "estimatedTokensAfter": after});
         self.emit(&json!({"type": "compaction_end", "result": result, "aborted": false}));

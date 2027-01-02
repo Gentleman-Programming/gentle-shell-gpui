@@ -94,7 +94,7 @@ struct Host {
     /// What the agent has to know with the next message.
     later: Vec<Message>,
     /// The rules of the user's profile that the agent was told since it started,
-    /// and after how many compactions: one can lose them.
+    /// and after how many of [`Pi::losses`].
     told: (Option<&'static str>, u32),
     /// The commands of the user that run, and how many there were.
     shells: Vec<(Shell, Reply)>,
@@ -823,9 +823,9 @@ impl Host {
     /// How the user's profile has the work done, when the agent doesn't know.
     fn new_rules(&mut self) -> Option<String> {
         let rules = self.gentle.as_ref()?.children.workflow().orchestrator();
-        let (told, compactions) = self.told;
-        let forgot = !rules.is_empty() && compactions != self.pi.compactions;
-        self.told = (Some(rules), self.pi.compactions);
+        let (told, losses) = self.told;
+        let forgot = !rules.is_empty() && losses != self.pi.losses;
+        self.told = (Some(rules), self.pi.losses);
         let had = self.pi.log.has_rules;
         let knows = match told {
             Some(told) => told == rules && !forgot,
