@@ -111,7 +111,7 @@ impl SessionView {
     pub(crate) fn conversation_id(&self) -> Option<&str> {
         self.going_to()
             .or_else(|| file_session_id(self.file_ahead()?))
-            .or_else(|| file_session_id(self.launching_session()?))
+            .or_else(|| file_session_id(self.backend.launching_session.as_ref()?))
             .or_else(|| self.pi_id())
             .or_else(|| file_session_id(self.session_file.as_ref()?))
     }

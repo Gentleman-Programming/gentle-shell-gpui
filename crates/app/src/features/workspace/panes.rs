@@ -330,7 +330,7 @@ impl Workspace {
             SessionEvent::ChromeChanged => {
                 let (file, conversation) = {
                     let session = session.read(cx);
-                    (session.session_file(), session.conversation())
+                    (session.conversation_file(), session.conversation())
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
@@ -3072,6 +3072,95 @@ mod tests {
             session.update(cx, |session, cx| session.ensure_started(window, cx));
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
             assert_eq!(window.notifications(cx).len(), 0);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A restored tab is saved with its conversation and its server's session
+    /// all along: before it starts, while it does, and once that failed.
+    /// Renamed from Sessions, it is saved with that name, also tried again.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restored_agent_is_saved_with_its_conversation_while_it_starts(cx: &mut TestAppContext) {
+        use crate::features::remote::{MachineState, load, set_this_machine};
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::workspace::panes::tests::a_restored_agent_is_saved_with_its_conversation_while_it_starts",
+            false,
+        ) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("gs-restore-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conversation = root.join("conversation.jsonl");
+        std::fs::write(&conversation, "").unwrap();
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: Some(conversation),
+            served: Some("one".into()),
+            agent: None,
+            title: Some("Saved conversation".into()),
+        };
+        cx.executor().allow_parking();
+        let space = Space::new("shop".into(), root.clone());
+        let tab = Rc::new(std::cell::RefCell::new(None));
+        let (shown, expected) = (tab.clone(), saved.clone());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            load(None, None, false, cx);
+            set_this_machine(MachineState::Connecting, cx);
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+            let session = workspace.panes[&id].session.clone().unwrap();
+            session.update(cx, |session, cx| {
+                session.set_fork_backend(gentle_core::backend::Backend::Local);
+                session.ensure_started(window, cx);
+            });
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+            set_this_machine(MachineState::Refused("down.".into()), cx);
+            *shown.borrow_mut() = Some((cx.entity(), session, id, window.window_handle()));
+        });
+        let (workspace, session, id, window) = tab.take().unwrap();
+        let fails = |cx: &mut TestAppContext| {
+            let began = std::time::Instant::now();
+            while !session.read_with(cx, |session, cx| session.failed(cx)) {
+                assert!(began.elapsed().as_secs() < 10, "it never failed");
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(100));
+                cx.run_until_parked();
+            }
+        };
+        fails(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            // Opened from Sessions it shows this tab, not a second one on it.
+            let open = workspace.open_conversations(cx);
+            let open: Vec<_> = open.into_iter().map(|tab| Some(tab.file)).collect();
+            assert_eq!(open, std::slice::from_ref(&expected.session));
+            // What a canvas saves of its agent's.
+            assert_eq!(workspace.panes[&id].session_file, expected.session);
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&expected));
+        });
+        let files = Vec::from_iter(expected.session.clone());
+        let renamed = Some(SavedPane {
+            title: Some("Renamed".into()),
+            ..expected
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_renamed(&files, "Renamed", cx);
+            assert_eq!(workspace.saved_pane(id, cx), renamed);
+        });
+        cx.update_window(window, |_, window, cx| {
+            session.update(cx, |session, cx| session.retry_start(window, cx));
+            assert!(!session.read(cx).failed(cx), "it was not tried again");
+        })
+        .unwrap();
+        fails(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.saved_pane(id, cx), renamed);
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

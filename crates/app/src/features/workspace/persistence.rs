@@ -297,7 +297,7 @@ impl Workspace {
             path: pane.path.clone(),
             // A canvas keeps its floating agent's conversation.
             session: match &pane.session {
-                Some(session) => session.read(cx).session_file(),
+                Some(session) => session.read(cx).conversation_file(),
                 None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
                 None => None,
             },

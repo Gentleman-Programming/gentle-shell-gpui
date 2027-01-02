@@ -326,11 +326,11 @@ pub struct SessionView {
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
     /// The next start only follows `served` again (it already runs there),
-    /// instead of starting it again.
+    /// instead of starting it again. Kept until it is followed.
     attach_served: bool,
-    /// The conversation file of `served` on this machine, as its server
-    /// listed it: shown at the next start while the agent wakes.
-    served_file: Option<PathBuf>,
+    /// Another tab follows `served`: until this one does, nothing restarts
+    /// the agent that tab uses.
+    refused: bool,
     /// "Leave running in background": closing the tab only detaches from
     /// its server's session, which then lists detached.
     keep_running: bool,
@@ -722,7 +722,7 @@ impl SessionView {
             from_outside: None,
             served: None,
             attach_served: false,
-            served_file: None,
+            refused: false,
             keep_running: false,
             end_remote: false,
             remote_shown: None,
@@ -966,7 +966,7 @@ impl SessionView {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.served = Some(id);
         this.attach_served = true;
-        this.served_file = file;
+        this.backend.pending_session = file;
         this.sync_agent(cx);
         this
     }
@@ -1056,6 +1056,7 @@ impl SessionView {
     /// first start of a tab restored from the saved workspace.
     pub fn follow_served(&mut self, served: Option<String>) {
         self.attach_served = served.is_some();
+        self.refused = false;
         self.served = served;
     }
 
@@ -1147,6 +1148,9 @@ impl SessionView {
     /// ran it (the Sessions screen renamed it): the tab shows that name, which
     /// is the one its backend reads when it resumes the file.
     pub fn renamed_on_disk(&mut self, name: String, cx: &mut Context<Self>) {
+        // A start forgets the session's name: until the file is read again,
+        // or if that fails, the restored one shows.
+        self.restored_title = Some(name.clone());
         self.session_name = Some(name);
         self.sync_chrome(cx);
     }
@@ -1227,6 +1231,7 @@ impl SessionView {
         self.in_turn()
             || !self.hero_shown()
             || self.backend.pending_session.is_some()
+            || self.backend.launching_session.is_some()
             || self.going_to().is_some()
     }
 
@@ -1238,7 +1243,6 @@ impl SessionView {
         let new = self.session_file.is_none() && self.served.is_none() && !self.is_remote();
         (self.conversation_read || new)
             && !self.has_conversation()
-            && self.launching_session().is_none()
             && self.backend.pending_prompt.is_none()
             && self.conversation() == self.conversation_shown()
             && !self.stopped()
@@ -1380,20 +1384,13 @@ impl SessionView {
         waiting.or(opening.map(|(_, file)| file))
     }
 
-    /// The conversation a start is launching to resume, while that launch is
-    /// in flight: kept after `pending_session` is taken so open-tab checks
-    /// still see it until `session_file` takes over (or the launch fails).
-    ///
-    /// A launch is in flight only while the backend is `Starting`: once it is
-    /// up, failed, exited or never started (its folder gone), or its launch
-    /// task was dropped and the tab left without a backend, the tab is not
-    /// launching anything, whatever the field still holds. Checking the
-    /// status here is the one place that covers every way a launch ends, so
-    /// a path that abandons one can't leave the conversation counted as open.
-    pub(crate) fn launching_session(&self) -> Option<&PathBuf> {
-        matches!(self.backend.status, state::BackendStatus::Starting)
-            .then_some(self.backend.launching_session.as_ref())
-            .flatten()
+    /// The tab's conversation, whatever became of its start: also the one a
+    /// start on its way, or that failed, is to resume. Tried again, the tab
+    /// goes on with it, so it counts as open here.
+    pub(crate) fn conversation_file(&self) -> Option<PathBuf> {
+        let launching = self.backend.launching_session.as_ref();
+        let file = self.file_ahead().or(launching);
+        file.or(self.session_file.as_ref()).cloned()
     }
 
     /// Put the tab in the middle of a resume launch of `path`, as `start`
