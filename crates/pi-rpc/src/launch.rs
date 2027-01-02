@@ -2907,6 +2907,41 @@ mod tests {
         }
     }
 
+    /// The login shell runs `-i`, so job control would take the launching
+    /// terminal's foreground; killed at the deadline, it could never give
+    /// it back and that terminal stops answering. It runs as the leader of
+    /// a session of its own, with no controlling terminal to take.
+    #[test]
+    fn the_login_shell_runs_in_a_session_of_its_own() {
+        let dir = login_dir("session");
+        // The stand-in shell leaves its PID and stays alive a moment, so the
+        // test can ask the kernel for its session; no external tool is used.
+        let shell = fake_shell(
+            &dir,
+            r#"echo $$ > "$0.pid"; sleep 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /bin"#,
+        );
+        let pid_file = PathBuf::from(format!("{shell}.pid"));
+        let probe = std::thread::spawn({
+            let shell = shell.clone();
+            move || login_shell_path(&shell)
+        });
+        let mut pid = 0;
+        wait_until("the stand-in shell wrote its PID", || {
+            pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0);
+            pid > 0
+        });
+        // SAFETY: plain queries about a live process; no memory is touched.
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        probe.join().unwrap().expect("the shell answered");
+        assert!(sid > 0, "the kernel reported no session for the probe");
+        assert_eq!(sid, pid, "the probe leads a session of its own (setsid)");
+        assert_eq!(pgid, pid, "the probe leads its own process group");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A launch with a saved login PATH starts its first session on it
     /// without waiting for a slow login shell; the shell's answer, read in
     /// the background, is what later sessions get and what the next launch
