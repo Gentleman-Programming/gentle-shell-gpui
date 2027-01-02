@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds dist/gentle-shell-gpui-<version>-linux-<arch>.tar.gz containing
-# gentle-shell-gpui-<version>/{gentle-shell-gpui,gentle-shell-server,gentle-shell-gpui.desktop,gentle-shell-gpui.png}:
+# gentle-shell-gpui-<version>/{gentle-shell-gpui,gentle-shell-server,dev.gentle-shell.gpui.desktop,gentle-shell-gpui.png}:
 # the app and the server its agents run in, so they outlive it.
 #
 #   packaging/linux/package.sh x86_64-unknown-linux-gnu 0.1.0
@@ -46,7 +46,7 @@ rm -rf "$stage"
 mkdir -p "$stage"
 install -m 755 "$binary" "$stage/gentle-shell-gpui"
 install -m 755 "$server" "$stage/gentle-shell-server"
-install -m 644 packaging/linux/gentle-shell-gpui.desktop "$stage/gentle-shell-gpui.desktop"
+install -m 644 packaging/linux/dev.gentle-shell.gpui.desktop "$stage/dev.gentle-shell.gpui.desktop"
 install -m 644 packaging/icons/icon-512.png "$stage/gentle-shell-gpui.png"
 
 tarball="dist/$name-linux-$arch.tar.gz"
