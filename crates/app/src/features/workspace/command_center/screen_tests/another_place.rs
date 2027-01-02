@@ -72,10 +72,12 @@ fn the_keyboard_opens_the_panel(cx: &mut TestAppContext) {
     assert_eq!(home.message(), "fix");
 }
 
-/// With no workspace the menu opens too, with its one new session.
+/// With no workspace the menu opens too, with its one new session, before the
+/// welcome is known.
 #[gpui::test]
 fn it_is_there_with_no_workspace(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    home.says_nothing_yet();
     home.leaves_spaces(0);
     home.new_session();
     assert!(home.shows(HERE) && !home.shows(IN_B));
@@ -102,8 +104,8 @@ fn esc_goes_back_to_everything_as_it_was(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.target("command-center-target-0");
     home.types("fix");
-    // From the message, and then past Send, New session and the search.
-    for from in ["", "tab tab tab tab tab tab"] {
+    // From the message, and then past Send, New session, the search and the view.
+    for from in ["", "tab tab tab tab tab tab tab"] {
         if !from.is_empty() {
             home.keys(from);
         }

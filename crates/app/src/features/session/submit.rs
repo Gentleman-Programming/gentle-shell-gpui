@@ -12,7 +12,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde_json::json;
 
-use super::attach::{self, Beside, Tile, chip};
+use super::attach::{self, Beside, Tile};
 use super::attachments::Kind;
 use super::message::{Attached, Message};
 use super::state::Link;
@@ -67,12 +67,24 @@ pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
 }
 
 impl SessionView {
+    /// Why nothing can be sent for now, while the tab goes to another
+    /// conversation: a message would stay in the one it leaves.
+    fn moving(&self, cx: &App) -> Option<String> {
+        let why = if self.fork_pending {
+            "session.submit.fork_pending"
+        } else if self.going_to().is_some() {
+            "session.submit.resume_pending"
+        } else {
+            return None;
+        };
+        Some(language::text(cx, why))
+    }
+
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }
@@ -82,7 +94,7 @@ impl SessionView {
         // A send while recording cuts the transcription: the recognized text
         // commits over the provisional region and submits once its decode
         // lands. A second send while the cut awaits starts nothing.
-        if self.dictating() {
+        if self.dictating(cx) {
             self.voice_send_cut(cx);
             return;
         }
@@ -115,12 +127,14 @@ impl SessionView {
         if alone
             && let Some((name, _)) = builtins::split_command(&typed)
             && matches!(name, "bug" | "gentle:music")
+            && self.runs_command(name)
         {
             self.open_screen_command(typed.trim_start_matches('/'), window, cx);
             return;
         }
         if alone
             && let Some((name, "")) = builtins::split_command(&typed)
+            && self.runs_command(name)
             && matches!(
                 name,
                 "model"
@@ -428,8 +442,7 @@ impl SessionView {
     /// Run a slash command the way typing it would: built-ins and natively
     /// shown commands run here, the rest goes to Pi.
     pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }
@@ -449,6 +462,11 @@ impl SessionView {
             let refusal = no_arguments(name, cx);
             self.note(refusal, cx);
             return true;
+        }
+        if let Some((name, _)) = builtins::split_command(text)
+            && !self.runs_command(name)
+        {
+            return self.refuse_command(name, cx);
         }
         match builtins::classify(text) {
             builtins::Submit::Builtin(builtin) => {
@@ -473,6 +491,41 @@ impl SessionView {
             }
             builtins::Submit::Prompt => self.intercept_pi_builtin(text, cx),
         }
+    }
+
+    /// Whether the app runs its own command `name` in this tab: with another
+    /// agent, only those that don't need Gentle Shell.
+    fn runs_command(&self, name: &str) -> bool {
+        self.agent.is_none() || gentle_core::commands::works_with_any_agent(name)
+    }
+
+    /// `/name` in another agent's tab, which the app doesn't run there: false
+    /// sends it to the agent, for its own commands and those nobody knows. One
+    /// of Gentle Shell's never goes as a prompt: the tab says it isn't here. But
+    /// Gentle Design runs beside the agent too, and answers its own command.
+    fn refuse_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        // Any agent starts another conversation, by its own RPC.
+        if name == "new" {
+            self.replace_session(json!({"type": "new_session"}), cx);
+            return true;
+        }
+        if name == "gentle:design" {
+            return false;
+        }
+        let gentle = name.starts_with("gentle:");
+        let own = self.commands.iter().any(|(command, _)| command == name);
+        let known = gentle
+            || name == "clone"
+            || builtins::description_key(name).is_some()
+            || gentle_core::commands::route(name).is_some();
+        let Some(agent) = self.agent.filter(|_| known && (gentle || !own)) else {
+            return false;
+        };
+        let says = language::text(cx, "session.agent.no_command")
+            .replace("{command}", &format!("/{name}"))
+            .replace("{agent}", &language::provider_name(cx, agent.provider()));
+        self.note(says, cx);
+        true
     }
 
     /// A Pi built-in the session feed lists (none on a Shell without it):
@@ -847,10 +900,10 @@ impl SessionView {
     }
 
     /// Commit the finished decode into the draft: over the provisional
-    /// region while voice owns it, else at the cursor. A long transcript
-    /// keeps the paste path's chip semantics. Returns whether text was
-    /// committed; an empty outcome removes the provisional and notifies.
-    /// Never sends by itself — the caller decides.
+    /// region while voice owns it, else at the cursor. However long, it is
+    /// text the user can read and edit, never a paste chip. Returns whether
+    /// text was committed; an empty outcome removes the provisional and
+    /// notifies. Never sends by itself — the caller decides.
     pub(super) fn commit_dictation(
         &mut self,
         text: String,
@@ -864,28 +917,8 @@ impl SessionView {
             return false;
         }
         self.voice_writing = true;
-        if attachments::is_long_paste(&text) {
-            if let Some(region) = self.voice_provisional.take(&self.composer, cx) {
-                // The chip replaces exactly the region voice owned.
-                self.pasted.push(attachments::PastedText::new(text));
-                let n = self.pasted.len();
-                self.composer.update(cx, |state, cx| {
-                    state.set_selected_range(region, cx);
-                    if state
-                        .replace_with_token(chip(Kind::Pasted, n), window, cx)
-                        .is_err()
-                    {
-                        state.replace(attachments::token(Kind::Pasted, n), window, cx);
-                    }
-                    state.insert(" ", window, cx);
-                });
-            } else {
-                self.paste_text(text, window, cx);
-            }
-        } else {
-            self.voice_provisional
-                .confirm(&self.composer, text, window, cx);
-        }
+        self.voice_provisional
+            .confirm(&self.composer, text, window, cx);
         self.voice_done_writing(cx);
         cx.notify();
         true
@@ -893,8 +926,8 @@ impl SessionView {
 
     /// Write a live partial into the draft: the first inserts at the cursor
     /// and starts the provisional region; each later one replaces exactly
-    /// that region. A region the user edited into is detached, never
-    /// clobbered: the partial inserts at the cursor instead.
+    /// that region. Words the user edited are theirs: only what follows them
+    /// is written.
     pub(super) fn voice_write_partial(
         &mut self,
         text: String,
@@ -909,7 +942,7 @@ impl SessionView {
     }
 
     /// Remove the provisional region from the draft, leaving every other
-    /// byte as it was. A detached or mismatched region is left as-is.
+    /// byte as it was, text the user edited included.
     pub(super) fn voice_remove_provisional(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.voice_writing = true;
         let removed = self.voice_provisional.remove(&self.composer, window, cx);

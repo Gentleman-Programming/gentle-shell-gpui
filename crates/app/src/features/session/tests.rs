@@ -220,7 +220,8 @@ done"#;
 
         // The user picks a, and c answers again before a ever did.
         let a = ModelInfo::parse(&model("a")).unwrap();
-        tab.view.update(tab.cx, |view, cx| view.set_model(a, cx));
+        tab.view
+            .update(tab.cx, |view, cx| view.set_model(a, false, cx));
         tab.settle();
         tab.settle();
         assert_eq!(tab.current(), "a");
@@ -257,7 +258,8 @@ done"#;
         assert_eq!(tab.get_states(), read + 3, "a, the state says b");
         assert_eq!(tab.current(), "b");
         let c = ModelInfo::parse(&model("c")).unwrap();
-        tab.view.update(tab.cx, |view, cx| view.set_model(c, cx));
+        tab.view
+            .update(tab.cx, |view, cx| view.set_model(c, false, cx));
         tab.settle();
         tab.settle();
         assert_eq!(tab.current(), "c");

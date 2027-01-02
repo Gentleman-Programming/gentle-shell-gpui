@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use gentle_core::command_center::{End, LETTER_MOST, Launches, Letter, Said, one_line, writes};
 use gentle_core::transcript::content_text;
 use pi_rpc::desktop_rpc::PROMPT_COMMAND;
+use pi_rpc::extensions::{RELOAD_MODELS, STOP_RUN_AGENT};
 use serde_json::{Value, json};
 
 use super::details::said;
@@ -122,7 +123,10 @@ impl Letters {
 pub fn written(command: &Value) -> Option<String> {
     let kind = command["type"].as_str()?;
     let text = command["message"].as_str()?;
-    if !["prompt", "steer", "follow_up"].contains(&kind) || text.starts_with(PROMPT_COMMAND) {
+    let of_the_app = [PROMPT_COMMAND, STOP_RUN_AGENT, RELOAD_MODELS]
+        .iter()
+        .any(|c| text.starts_with(c));
+    if !["prompt", "steer", "follow_up"].contains(&kind) || of_the_app {
         return None;
     }
     let text = one_line(text, LETTER_MOST);
@@ -146,7 +150,10 @@ fn entry(letter: &Letter, called: impl Fn(&str) -> Option<String>) -> Value {
         End::Itself => json!({}),
         End::Subagent(id) => json!({"subagent": id, "name": called(id)}),
         End::Other { id, name } => json!({"session": id, "name": name}),
-        End::Linked { machine, session } => {
+        End::Linked {
+            machine, session, ..
+        } => {
+            let machine = &gentle_core::intercom::plain_machine(machine).to_owned();
             let name = session.as_ref().map(|name| format!("{name} · {machine}"));
             json!({"linked": true, "name": name.as_ref().unwrap_or(machine)})
         }
@@ -305,6 +312,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_of_the_app_is_nothing_the_user_wrote() {
+        let prompt = |text: &str| written(&json!({"type": "prompt", "message": text}));
+        assert_eq!(prompt("Fix it"), Some("Fix it".into()));
+        assert_eq!(prompt("/gentle:desktop {}"), None);
+        assert_eq!(prompt("/gentle-run-agents:stop agent-1"), None);
+        assert_eq!(prompt("/gentle-run-agents:reload-models 7"), None);
+    }
+
+    #[test]
     fn a_message_between_sessions_is_handed_once_whichever_end_tells_it() {
         let find = |id: &str| {
             ["/s/2026_a-1.jsonl", r"C:\s\2026_b-2.jsonl"]
@@ -330,12 +346,36 @@ mod tests {
         assert_eq!(post.since(post.count()), [json!(null); 0]);
     }
 
+    /// The phone reads what people call the machine, not the intercom.
+    #[test]
+    fn a_linked_machine_is_called_by_its_plain_name() {
+        let named = |machine: &str, session: Option<&str>| {
+            let away = End::Linked {
+                machine: machine.into(),
+                session: session.map(str::to_owned),
+                activation: None,
+            };
+            let letter = Letter {
+                id: None,
+                from: End::Itself,
+                to: away,
+                said: Said::Message,
+                text: "Hi".into(),
+            };
+            entry(&letter, |_| None)["to"]["name"].clone()
+        };
+        assert_eq!(named("box.app", Some("Api")), "Api · box");
+        assert_eq!(named("box.app", None), "box");
+        assert_eq!(named("workbox", None), "workbox");
+    }
+
     #[test]
     fn a_message_between_linked_machines_is_whole_with_both_ends_in_any_order() {
         let session = Some("Api".to_string());
         let away = End::Linked {
             machine: "box".into(),
             session,
+            activation: None,
         };
         let told = |from: &End, to: &End, id: Option<&str>| {
             let letter = Letter {
