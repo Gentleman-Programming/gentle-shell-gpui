@@ -19,7 +19,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::activity::{ChipPopoverOptions, chip_popover};
+use super::activity::{CardContext, ChipPopoverOptions, chip_popover};
 use super::attach::{attach_strip, attach_token, token_chip};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
@@ -90,12 +90,50 @@ impl SessionView {
         cx.notify();
     }
 
-    fn render_context_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The popover belongs to this card and conversation, not the hidden composer.
+    pub(crate) fn card_context(
+        session: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+        press: impl Fn(&MouseDownEvent, &mut App) + 'static,
+        may_act: impl Fn(&mut App) -> bool + 'static,
+    ) -> Option<AnyElement> {
+        let view = session.read(cx);
+        if !view.usage.context_visible(view.backend.is_ready())
+            || view.usage.context_percent.is_none()
+        {
+            return None;
+        }
+        let id = SharedString::from(format!(
+            "card-context-{:?}-{}-{}",
+            session.entity_id(),
+            view.conversation_shown(),
+            view.usage.compacting
+        ));
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| CardContext::new(press));
+        let control =
+            session
+                .read(cx)
+                .render_context_control(session.clone(), Some(state), may_act, cx);
+        Some(div().id(id).child(control).into_any_element())
+    }
+
+    fn render_context_control(
+        &self,
+        session: Entity<Self>,
+        card: Option<Entity<CardContext>>,
+        may_act: impl Fn(&mut App) -> bool + 'static,
+        cx: &App,
+    ) -> gpui_kit::component::popover::Popover {
         let compacting = self.usage.compacting;
         let auto = self.usage.auto_compaction;
         // Another agent compacts by its own rules: there is no switch.
         let switches_auto = self.agent.is_none();
-        let ready = self.backend.is_ready();
+        let ready = if card.is_some() {
+            self.can_manage_context(cx)
+        } else {
+            self.backend.is_ready()
+        };
         let prefix = if self.usage.context_estimated {
             "~"
         } else {
@@ -139,7 +177,11 @@ impl SessionView {
         } else {
             ui::success()
         };
-        let expanded = self.usage.session_details_expanded;
+        let expanded = card
+            .as_ref()
+            .map_or(self.usage.session_details_expanded, |state| {
+                state.read(cx).expanded
+            });
         let stats = if expanded {
             self.usage.session_stats.clone()
         } else {
@@ -189,17 +231,18 @@ impl SessionView {
             }
             (texts, rows)
         });
-        let weak = cx.entity().downgrade();
+        let weak = session.downgrade();
         let options = ChipPopoverOptions::new("context-ring", IconName::Gauge, color, label)
             .title(language::text(cx, "session.composer.context_title"))
-            .ring(
-                percent as f32,
-                cx.entity(),
-                self.usage.context_details_open,
-                self.usage.context_ring_hovered,
-                compacting,
-                cx,
-            );
+            .ring(percent as f32, self, session, card.clone(), cx);
+        let from_card = card.is_some();
+        let act = Rc::new(move |cx: &mut App| {
+            if !may_act(cx) {
+                return None;
+            }
+            let session = weak.upgrade()?;
+            (!from_card || session.read(cx).can_manage_context(cx)).then_some(session)
+        });
         let advice = if percent >= 90. {
             language::text(cx, "session.composer.advice_full")
         } else if percent >= 70. {
@@ -216,8 +259,8 @@ impl SessionView {
         let auto_compact = language::text(cx, "session.composer.auto_compact");
         let session_info = language::text(cx, "session.composer.session_info");
         chip_popover(options, move || {
-            let compact = weak.clone();
-            let toggle = weak.clone();
+            let compact = act.clone();
+            let toggle = act.clone();
             let advice = advice.clone();
             let instruction = instruction.clone();
             let compact_now = compact_now.clone();
@@ -283,6 +326,7 @@ impl SessionView {
                     .pt_1()
                     .child(
                         Button::new("context-compact")
+                            .debug_selector(|| "context-compact".into())
                             .small()
                             .primary()
                             .cursor(CursorStyle::Arrow)
@@ -291,7 +335,9 @@ impl SessionView {
                             .loading(compacting)
                             .disabled(compacting || !ready)
                             .on_click(move |_, _, cx| {
-                                let _ = compact.update(cx, |this, cx| this.compact(None, cx));
+                                if let Some(session) = compact(cx) {
+                                    session.update(cx, |this, cx| this.compact(None, cx));
+                                }
                             }),
                     )
                     .into_any_element(),
@@ -317,15 +363,18 @@ impl SessionView {
                     .child(auto_compact)
                     .when_some(auto.filter(|_| ready), |d, enabled| {
                         d.on_click(move |_, _, cx| {
-                            let _ = toggle
-                                .update(cx, |this, cx| this.set_auto_compaction(!enabled, cx));
+                            if let Some(session) = toggle(cx) {
+                                session
+                                    .update(cx, |this, cx| this.set_auto_compaction(!enabled, cx));
+                            }
                         })
                     })
                     .test_support()
                     .a11y_disabled(auto.is_none() || !ready)
                     .into_any_element()
             }));
-            let toggle_details = weak.clone();
+            let toggle_details = act.clone();
+            let card = card.clone();
             rows.push(
                 Button::new("context-session-details-toggle")
                     .debug_selector(|| "context-session-details-toggle".into())
@@ -337,9 +386,18 @@ impl SessionView {
                         IconName::ChevronRight
                     }))
                     .label(session_info)
-                    .on_click(move |_, _, cx| {
-                        let _ = toggle_details.update(cx, |this, cx| {
-                            this.usage.session_details_expanded = !expanded;
+                    .disabled(from_card && !ready)
+                    .on_click(move |_, window, cx| {
+                        let Some(session) = toggle_details(cx) else {
+                            return;
+                        };
+                        session.update(cx, |this, cx| {
+                            if let Some(card) = &card {
+                                card.update(cx, |state, _| state.expanded = !expanded);
+                                window.refresh();
+                            } else {
+                                this.usage.session_details_expanded = !expanded;
+                            }
                             if !expanded {
                                 this.refresh_stats(cx);
                             }
@@ -689,7 +747,7 @@ impl SessionView {
                     .debug_selector(|| "context-ring".into())
                     .relative()
                     .flex_shrink_0()
-                    .child(self.render_context_control(cx))
+                    .child(self.render_context_control(cx.entity(), None, |_| true, cx))
                     .when(self.usage.compacting, |ring| {
                         ring.child(
                             self.live_slots

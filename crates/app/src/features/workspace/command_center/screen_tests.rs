@@ -7,6 +7,7 @@ mod at_work;
 mod attaching;
 mod away;
 mod closing;
+mod context;
 mod glance;
 mod keyboard;
 mod load_all;
@@ -259,12 +260,16 @@ impl Home {
                 })
                 .filter(|line: &Value| {
                     let message = line["message"].as_str().unwrap_or_default();
-                    ["prompt", "steer", "extension_ui_response"]
+                    ["prompt", "steer", "extension_ui_response", "compact", "set_auto_compaction"]
                         .contains(&line["type"].as_str().unwrap_or_default())
                         // What the app asks on its own.
                         && !message.starts_with(PROMPT_COMMAND)
                 })
                 .map(|line| match line["type"].as_str() {
+                    Some("set_auto_compaction") => {
+                        json!({"type": "set_auto_compaction", "enabled": line["enabled"]})
+                    }
+                    Some("compact") => json!({"type": "compact"}),
                     Some("extension_ui_response") => match &line["value"] {
                         Value::Null => json!([line["id"], line["confirmed"]]),
                         value => json!([line["id"], value]),

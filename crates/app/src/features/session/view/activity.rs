@@ -1053,6 +1053,37 @@ pub(super) type ChipFooterAction = ChipHeaderAction;
 /// What a click on the card's row at this index does; the card closes first.
 pub(super) type ChipRowClick = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
+type CardPress = std::rc::Rc<dyn Fn(&MouseDownEvent, &mut App)>;
+
+pub(super) struct CardContext {
+    open: bool,
+    hovered: bool,
+    pub(super) expanded: bool,
+    press: CardPress,
+}
+
+impl CardContext {
+    pub(super) fn new(press: impl Fn(&MouseDownEvent, &mut App) + 'static) -> Self {
+        Self {
+            open: false,
+            hovered: false,
+            expanded: false,
+            press: std::rc::Rc::new(press),
+        }
+    }
+}
+
+struct ContextRing {
+    percent: f32,
+    style: ButtonCustomVariant,
+    session: WeakEntity<SessionView>,
+    card: Option<Entity<CardContext>>,
+    open: bool,
+    hovered: bool,
+    compacting: bool,
+    label: String,
+}
+
 /// The slots of a chip card's header, shared by every chip popover: the
 /// trigger's id, icon and color, its label, the card's title, and either a
 /// count in `ui::mono()` or a header action where the count would sit.
@@ -1076,14 +1107,7 @@ pub(super) struct ChipPopoverOptions {
     /// Hung off its parent's width, not its chip (see
     /// [`ChipPopoverOptions::spanning`]).
     spanning: bool,
-    ring: Option<(
-        f32,
-        ButtonCustomVariant,
-        Entity<SessionView>,
-        bool,
-        bool,
-        bool,
-    )>,
+    ring: Option<ContextRing>,
 }
 
 impl ChipPopoverOptions {
@@ -1139,20 +1163,23 @@ impl ChipPopoverOptions {
     pub(super) fn ring(
         mut self,
         percent: f32,
+        view: &SessionView,
         session: Entity<SessionView>,
-        open: bool,
-        hovered: bool,
-        compacting: bool,
+        card: Option<Entity<CardContext>>,
         cx: &App,
     ) -> Self {
-        self.ring = Some((
+        let usage = &view.usage;
+        let state = card.as_ref().map(|card| card.read(cx));
+        self.ring = Some(ContextRing {
             percent,
-            ButtonCustomVariant::new(cx),
-            session,
-            open,
-            hovered,
-            compacting,
-        ));
+            style: ButtonCustomVariant::new(cx),
+            session: session.downgrade(),
+            open: state.map_or(usage.context_details_open, |s| s.open),
+            hovered: state.map_or(usage.context_ring_hovered, |s| s.hovered),
+            compacting: usage.compacting,
+            label: language::text(cx, "session.activity.context_tooltip"),
+            card,
+        });
         self
     }
 
@@ -1263,9 +1290,10 @@ pub(super) fn chip_popover(
         Some((width, height)) => (width.into(), height),
         None => (rems(360. / 16.).into(), rems(380. / 16.)),
     };
+    let press = ring.as_ref().and_then(|r| r.card.clone());
     let ring_session = ring
         .as_ref()
-        .map(|(_, _, session, open, _, compacting)| (session.downgrade(), *open && !compacting));
+        .map(|r| (r.session.clone(), r.card.clone(), r.open && !r.compacting));
     let popover =
         Popover::new(SharedString::from(format!("{id}-popover"))).anchor(Anchor::BottomRight);
     // A spanning card's chip is drawn apart: it builds no trigger here.
@@ -1273,13 +1301,24 @@ pub(super) fn chip_popover(
         popover
             .trigger(CardAnchor { open: false })
             .trigger_style(StyleRefinement::default().w_full())
-    } else if let Some((percent, style, session, open, hovered, compacting)) = ring {
-        let hover_session = session.downgrade();
+    } else if let Some(ContextRing {
+        percent,
+        style,
+        session: hover_session,
+        card,
+        open,
+        hovered,
+        compacting,
+        label,
+    }) = ring
+    {
+        let diameter = rems(if card.is_some() { 18. / 16. } else { 25. / 16. });
         popover.trigger(
             Button::new("context-ring-trigger")
                 .custom(style)
                 .xsmall()
-                .size(rems(25. / 16.))
+                .size(diameter)
+                .accessibility_label(label)
                 .p_0()
                 .flex()
                 .items_center()
@@ -1287,7 +1326,12 @@ pub(super) fn chip_popover(
                 .rounded_full()
                 .cursor(CursorStyle::Arrow)
                 .disabled(compacting)
-                .on_hover(move |hovered, _, cx| {
+                .on_hover(move |hovered, window, cx| {
+                    if let Some(card) = &card {
+                        card.update(cx, |s, _| s.hovered = *hovered && !compacting);
+                        window.refresh();
+                        return;
+                    }
                     let _ = hover_session.update(cx, |session, cx| {
                         let hovered = *hovered && !session.usage.compacting;
                         if session.usage.context_ring_hovered != hovered {
@@ -1316,7 +1360,7 @@ pub(super) fn chip_popover(
                             percent / 100.,
                             color,
                             hovered && !compacting,
-                            rems(25. / 16.),
+                            diameter,
                         )),
                 ),
         )
@@ -1326,8 +1370,18 @@ pub(super) fn chip_popover(
     popover
         .w(width)
         .appearance(false)
-        .when_some(ring_session, |popover, (session, open)| {
-            popover.open(open).on_open_change(move |open, _, cx| {
+        .when_some(ring_session, |popover, (session, card, open)| {
+            popover.open(open).on_open_change(move |open, window, cx| {
+                if let Some(card) = &card {
+                    card.update(cx, |s, _| {
+                        s.open = *open;
+                        if !s.open {
+                            s.expanded = false;
+                        }
+                    });
+                    window.refresh();
+                    return;
+                }
                 let _ = session.update(cx, |session, cx| {
                     session.usage.context_details_open = *open && !session.usage.compacting;
                     if !session.usage.context_details_open {
@@ -1365,6 +1419,12 @@ pub(super) fn chip_popover(
             let len = rows.len();
             let list = v_flex()
                 .id(SharedString::from(format!("{id}-popover-list")))
+                // The deferred popover can receive clicks outside the center's
+                // hitbox. Start the same guarded press on the list itself.
+                .when_some(press.as_ref(), |list, card| {
+                    let press = card.read(cx).press.clone();
+                    list.capture_any_mouse_down(move |event, _, cx| press(event, cx))
+                })
                 .min_h_0()
                 .flex_shrink(1.)
                 .overflow_y_scroll()

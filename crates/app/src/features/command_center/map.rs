@@ -861,7 +861,7 @@ impl CommandCenter {
                     let showing = self.showing(&folds, &entry.key, cx);
                     let says = [&told, &notices];
                     let says = says.map(|of| of.get(&entry.key).map(String::as_str));
-                    self.render_card(entry, says, showing, on, item, cx)
+                    self.render_card(entry, says, showing, on, item, (window, cx))
                 }
                 (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
                 (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
@@ -1402,7 +1402,7 @@ impl CommandCenter {
         showing: Subagents,
         on: Cursor,
         item: &Item<SessionKey>,
-        cx: &mut Context<Self>,
+        (window, cx): (&mut Window, &mut Context<Self>),
     ) -> AnyElement {
         let key = entry.key.clone();
         let ix = self.sessions.iter().position(|other| other.key == key);
@@ -1410,6 +1410,42 @@ impl CommandCenter {
         let (mut heard, state, color, number) = self.session_words(entry, cx);
         let line = || h_flex().min_w_0().text_xs().line_height(rems(1.));
         let agent = self.agent(&key);
+        let meter = agent.as_ref().and_then(|agent| {
+            if !super::indicator::shown(cx) {
+                return None;
+            }
+            let talk = self.talk(&key, cx);
+            let id = agent.entity_id();
+            let center = cx.weak_entity();
+            let press = center.clone();
+            let ring = crate::features::session::SessionView::card_context(
+                agent,
+                window,
+                cx,
+                move |event, cx| {
+                    let _ = press.update(cx, |center, cx| center.on_mouse_press(event, cx));
+                },
+                move |cx| {
+                    center
+                        .update(cx, |center, cx| {
+                            center.may_act()
+                                && center.place(&talk, cx) == super::Place::Here
+                                && center
+                                    .agent(&talk.key)
+                                    .is_some_and(|agent| agent.entity_id() == id)
+                        })
+                        .unwrap_or(false)
+                },
+            )?;
+            Some(
+                div()
+                    .id(("card-context", id))
+                    .debug_selector(move || format!("command-center-meter-{ix}"))
+                    .flex_none()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(ring),
+            )
+        });
         // How far its tasks got, over the one it is on.
         let tasks = agent.as_ref().filter(|_| !self.map.minimal);
         let tasks = tasks.and_then(|agent| {
@@ -1463,7 +1499,8 @@ impl CommandCenter {
             .text_color(ui::muted())
             .child(project.child(entry.workspace.name.clone()))
             .child("·")
-            .child(div().flex_none().text_color(color).child(state));
+            .child(div().flex_none().text_color(color).child(state))
+            .when_some(meter, |line, meter| line.child("·").child(meter));
         let count = agent.map_or(0, |agent| agent.read(cx).subagents().len());
         let folds = count > 0 && !self.searches(cx) && !self.map.minimal;
         let fold = folds.then(|| {

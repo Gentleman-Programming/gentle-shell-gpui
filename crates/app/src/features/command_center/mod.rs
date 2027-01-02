@@ -9,6 +9,7 @@
 //! ask nothing: only sending, or asking to load a session, does.
 
 mod attach;
+pub mod indicator;
 mod map;
 mod motion;
 mod notice;
@@ -498,6 +499,8 @@ impl EventEmitter<CommandCenterEvent> for CommandCenter {}
 
 impl CommandCenter {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<indicator::Indicator>(|_, cx| cx.notify())
+            .detach();
         // Like the composer: its new line key adds a line, and Enter sends.
         let hint = language::text(cx, "command_center.placeholder");
         let message = cx.new(|cx| {

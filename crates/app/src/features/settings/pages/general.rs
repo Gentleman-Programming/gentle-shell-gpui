@@ -1,5 +1,4 @@
-//! General's Gentle Shell page: the homes and launcher, Gentle Shell's own
-//! status and the setup checklist. Its other pages are single sections.
+//! General's Gentle Shell page.
 
 use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
@@ -10,11 +9,41 @@ use pi_rpc::desktop_rpc::ShellStatus;
 
 use super::super::{
     SettingsView,
-    layout::{actions, pending_row, row, section},
+    layout::{actions, pending_row, row, section, setting, switch},
     shell_status::{status_rows, warns},
     snapshot::Snapshot,
 };
+use crate::features::command_center::indicator;
 use crate::shared::{language, ui};
+
+pub(super) fn command_center(view: &SettingsView, cx: &mut Context<SettingsView>) -> Div {
+    let label = language::text(cx, "settings.general.command_center.context");
+    // Keep Tab in the initial search field while the launcher is checking,
+    // unless the user is already searching for settings.
+    let tab_stop = view.load.probed() || !view.settings_search.read(cx).value().trim().is_empty();
+    section(
+        IconName::LayoutDashboard,
+        language::text(cx, "command_center.name"),
+    )
+    .child(setting(
+        label.clone(),
+        None,
+        div()
+            .debug_selector(|| "settings-command-center-context".into())
+            .child(
+                switch(
+                    "command-center-context",
+                    indicator::shown(cx),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        indicator::set_shown(*on, cx);
+                        cx.notify();
+                    }),
+                )
+                .accessibility_label(label)
+                .tab_stop(tab_stop),
+            ),
+    ))
+}
 
 pub(super) fn shell(
     view: &SettingsView,
