@@ -569,8 +569,12 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
                     }
                 }
                 // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
+                // A null scoped above to keep a chord carries a context the
+                // user never wrote: it is not a contextual override.
                 let canonical;
-                let (entry, global) = if let Some(predicate) = binding.predicate() {
+                let (entry, global) = if let Some(predicate) =
+                    binding.predicate().filter(|_| entry.context.is_some())
+                {
                     canonical = keymap::Binding {
                         context: Some(predicate.to_string()),
                         ..entry.clone()

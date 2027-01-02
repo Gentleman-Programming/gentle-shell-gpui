@@ -1027,6 +1027,16 @@ mod tests {
         cx.update(|_, cx| crate::app::bind_keys_from(file, cx));
         conversation(&view, cx, vec![thought("plan", "first")]);
         type_now(&view, cx, "draft", 5);
+        let warnings = cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#),
+                cx,
+            )
+        });
+        assert!(
+            warnings.iter().all(|m| !m.contains("bound globally")),
+            "a null written without a context is no contextual override: {warnings:?}"
+        );
         press(cx, "ctrl-t");
         assert_eq!(
             view.read_with(cx, |view, _| view.expanded.len()),
