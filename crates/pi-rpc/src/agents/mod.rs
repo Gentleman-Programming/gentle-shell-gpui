@@ -23,6 +23,7 @@ pub mod grants;
 mod guard;
 mod handover;
 mod host;
+mod jobs;
 mod kept;
 mod link;
 mod log;
@@ -216,7 +217,7 @@ impl Options {
     /// started with: where the agent can't be left without asking, we answer
     /// for the user.
     fn is_super_yolo_role(&self) -> bool {
-        self.role_prompt.is_some() && self.mode.as_deref() == Some("super-yolo")
+        self.role_prompt.is_some() && self.mode.as_deref() == Some(SUPER_YOLO)
     }
 
     /// Sets one of the options that aren't a path.
@@ -471,6 +472,11 @@ trait Agent {
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
 
+    /// Whether it says what it leaves running in the background (`pi.jobs`).
+    fn has_jobs(&self) -> bool {
+        false
+    }
+
     /// The user answered the dialog `pi.ask` gave the id `dialog`.
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link);
 
@@ -520,6 +526,9 @@ enum Reply {
         set: Option<String>,
     },
 }
+
+/// The permission mode where nothing asks.
+const SUPER_YOLO: &str = "super-yolo";
 
 /// What the user can answer to a tool that asks for permission.
 const ALLOW: &str = "Allow once";

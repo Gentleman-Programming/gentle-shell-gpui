@@ -23,7 +23,7 @@ use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
-    NotSignedIn, Options, Reply, Spec, permission_title, roles, uuid,
+    NotSignedIn, Options, Reply, SUPER_YOLO, Spec, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -144,8 +144,8 @@ impl Claude {
         let leaving = self
             .asked
             .values()
-            .any(|asked| matches!(asked, Asked::Mode { mode, .. } if mode != "super-yolo"));
-        self.options.is_super_yolo_role() || pi.mode == "super-yolo" && !leaving
+            .any(|asked| matches!(asked, Asked::Mode { mode, .. } if mode != SUPER_YOLO));
+        self.options.is_super_yolo_role() || pi.mode == SUPER_YOLO && !leaving
     }
 
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
@@ -574,7 +574,21 @@ impl Claude {
                 );
             }
             Some("task_started" | "task_progress" | "task_notification") => {
+                if record["subtype"] == "task_notification"
+                    && let Some(id) = record["task_id"].as_str()
+                    && let Some(status) = record["status"].as_str()
+                    && pi.jobs.went(id, status)
+                {
+                    pi.publish_jobs();
+                }
                 self.subagent(record, pi);
+            }
+            // All that runs in the background now.
+            Some("background_tasks_changed") => {
+                let tasks = record["tasks"].as_array();
+                if tasks.is_some_and(|tasks| pi.jobs.at_work(tasks)) {
+                    pi.publish_jobs();
+                }
             }
             _ => {}
         }
@@ -922,7 +936,14 @@ impl Agent for Claude {
         self.ask(link, request, Asked::StopTask { id, reply });
     }
 
+    fn has_jobs(&self) -> bool {
+        true
+    }
+
     fn left(&mut self, pi: &mut Pi) {
+        if pi.jobs.clear() {
+            pi.publish_jobs();
+        }
         if let Some(reply) = self.compact.take() {
             pi.reply(reply, Err("Another conversation was opened".into()));
         }
@@ -1108,7 +1129,7 @@ fn claude_mode(mode: &str) -> &'static str {
         // Edits go by themselves and the rest still asks: the nearest it has
         // to ordinary work running freely.
         "yolo" => "acceptEdits",
-        "super-yolo" => "bypassPermissions",
+        SUPER_YOLO => "bypassPermissions",
         _ => "default",
     }
 }
@@ -1119,7 +1140,7 @@ fn pi_mode(mode: &str) -> &'static str {
     match mode {
         "auto" => "auto",
         "acceptEdits" => "yolo",
-        "bypassPermissions" => "super-yolo",
+        "bypassPermissions" => SUPER_YOLO,
         _ => "normal",
     }
 }
