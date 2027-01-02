@@ -1432,9 +1432,15 @@ pub(super) mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
+    #[cfg(unix)]
+    use gentle_core::workspaces::LastTabClose;
+    #[cfg(unix)]
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::InputState;
     use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, WindowOptions};
 
+    #[cfg(unix)]
+    use super::super::last_tab;
     use super::super::{
         DevicePanel, Invisible, Music, Notices, Pane, PaneFactories, PaneId, PaneItem, PaneKind,
         PaneTree, SessionView, Space, Tab, TabLayout, TabState, Workspace,
@@ -3594,6 +3600,144 @@ exec /bin/cat >/dev/null
             assert!(
                 ws.panes[&first].item.focus.is_focused(window),
                 "the remaining tab has the keyboard"
+            );
+        });
+    }
+
+    /// Workspaces A and B with a terminal each, B shown, and the pane of each.
+    #[cfg(unix)]
+    fn two_terminals(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        gpui_kit::VisualTestContext,
+        [PaneId; 2],
+    ) {
+        use crate::features::terminal::TerminalView;
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let panes = cx.update(|window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                let shell = || {
+                    let args = vec!["-c".to_string(), "exec /bin/sleep 30".into()];
+                    ("/bin/sh".to_string(), args)
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                [0, 1].map(|space| {
+                    ws.switch_workspace(space, window, cx);
+                    ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                    ws.focused_pane().expect("the terminal tab opened")
+                })
+            })
+        });
+        (ws, cx, panes)
+    }
+
+    /// The shell of terminal `pane` ends by itself, and the window follows.
+    #[cfg(unix)]
+    fn exit_shell(
+        ws: &gpui_kit::Entity<Workspace>,
+        pane: PaneId,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        use crate::features::terminal::{TerminalEvent, TerminalView};
+        cx.update(|_, cx| {
+            let view = ws.read(cx).panes[&pane].item.view.clone();
+            let terminal = view.downcast::<TerminalView>().ok().unwrap();
+            terminal.update(cx, |_, cx| cx.emit(TerminalEvent::Exited));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// The question a last tab's close opens keeps the keyboard, though the
+    /// person was typing in the tab search.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_shell_exiting_leaves_the_keyboard_to_the_dialog_it_opens(cx: &mut TestAppContext) {
+        if isolated(
+            "features::workspace::view::tests::a_shell_exiting_leaves_the_keyboard_to_the_dialog_it_opens",
+        ) {
+            return;
+        }
+        let (ws, mut cx, [_, exiting]) = two_terminals(cx);
+        cx.update(|window, cx| {
+            cx.set_global(last_tab::Choice(LastTabClose::Ask));
+            ws.update(cx, |ws, cx| {
+                ws.tab_layout = TabLayout::Vertical;
+                ws.tab_search
+                    .update(cx, |search, cx| search.focus(window, cx));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        cx.simulate_input("a");
+        let typed = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| ws.read(cx).tab_search.read(cx).value().to_string())
+        };
+        assert_eq!(typed(&mut cx), "a", "the search has the keyboard");
+        exit_shell(&ws, exiting, &mut cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_input("b");
+        assert_eq!(typed(&mut cx), "a", "typing stays out of the search");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "Esc answers the dialog"
+        );
+        assert_eq!(cx.update(|_, cx| ws.read(cx).spaces.len()), 2);
+    }
+
+    /// A workspace that closes with its last shell takes its name field with
+    /// it: the terminal shown next gets the keyboard.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_shell_exiting_with_its_workspace_being_renamed_hands_the_keyboard_on(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::menu::WorkspaceMenuSource;
+        if isolated(
+            "features::workspace::view::tests::a_shell_exiting_with_its_workspace_being_renamed_hands_the_keyboard_on",
+        ) {
+            return;
+        }
+        let (ws, mut cx, [left, exiting]) = two_terminals(cx);
+        cx.update(|window, cx| {
+            cx.set_global(last_tab::Choice(LastTabClose::CloseWorkspace));
+            ws.update(cx, |ws, cx| {
+                ws.start_workspace_rename(1, WorkspaceMenuSource::Chip, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let rename = ws.read(cx).workspace_rename.as_ref().expect("renaming");
+            assert!(rename.input.focus_handle(cx).is_focused(window));
+        });
+        exit_shell(&ws, exiting, &mut cx);
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.spaces.len(), 1, "the workspace closed");
+            assert!(ws.workspace_rename.is_none());
+            assert!(
+                ws.panes[&left].item.focus.is_focused(window),
+                "the terminal shown next has the keyboard"
             );
         });
     }

@@ -2008,7 +2008,9 @@ impl Workspace {
 
     /// Run `close` for a pane whose shell exited by itself. Closing moves the
     /// keyboard to the active pane; when the exited pane didn't hold it, the
-    /// keyboard goes back to where the person was typing.
+    /// keyboard goes back to where the person was typing. It stays where the
+    /// close left it when that opened a dialog, or took away the workspace's
+    /// name field.
     fn close_exited(
         &mut self,
         pane: PaneId,
@@ -2021,8 +2023,18 @@ impl Workspace {
             .get(&pane)
             .is_some_and(|p| p.item.focus.contains_focused(window, cx));
         let typing = window.focused(cx);
+        let (dialog, renaming) = (
+            window.has_active_dialog(cx),
+            self.workspace_rename.is_some(),
+        );
         close(self, window, cx);
-        if !held && let Some(typing) = typing {
+        let asks = !dialog && window.has_active_dialog(cx);
+        let field_gone = renaming && self.workspace_rename.is_none();
+        if !held
+            && !asks
+            && !field_gone
+            && let Some(typing) = typing
+        {
             window.focus(&typing, cx);
         }
     }
