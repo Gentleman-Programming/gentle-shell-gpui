@@ -1815,7 +1815,20 @@ impl State {
         })
     }
 
-    fn sessions(&self) -> Value {
+    /// The session list as client `via` may see it: the Engram endpoint
+    /// (below) rides along only for a client that may run programs here
+    /// — the same gate as reading this machine's Engram directly
+    /// ([`Via::runs_programs`]) — so an admitted tailnet non-owner never
+    /// receives any component of the configured endpoint. `None` (via
+    /// unresolvable) gets none either: deny by default.
+    fn sessions(&self, via: Option<Via>) -> Value {
+        // The endpoint every agent here inherits from this server's
+        // environment: reported so the desktop's Engram watcher probes
+        // the endpoint the agent actually uses, whatever the desktop's
+        // own environment says.
+        let engram_url = via
+            .is_some_and(Via::runs_programs)
+            .then(crate::engram::endpoint);
         let list: Vec<SessionInfo> = self
             .sessions
             .iter()
@@ -1831,6 +1844,7 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: s.asleep(),
                 session_file: s.session_file.clone(),
+                engram_url: engram_url.clone(),
                 // Its extras say it.
                 question: None,
                 agent: s.agent,
@@ -1873,17 +1887,29 @@ impl State {
 
     /// Send every client the session list, after it changed, with what was
     /// told since the last one, which goes to the clients there now alone: no
-    /// list asked for says it.
+    /// list asked for says it. Each client's own `via` decides whether its
+    /// copy carries the Engram endpoint (`sessions`), built once per kind of
+    /// client.
     fn announce(&mut self) {
-        let mut sessions = self.sessions();
-        for (ix, session) in self.sessions.iter_mut().enumerate() {
-            let letters = session.told.letters();
-            if !letters.is_empty() {
-                sessions["sessions"][ix]["messages"] = letters.into();
-            }
-        }
+        let (mut allowed, mut denied) = (None, None);
+        let letters: Vec<Vec<Value>> = self
+            .sessions
+            .iter_mut()
+            .map(|session| session.told.letters())
+            .collect();
         for client in &self.clients {
-            let _ = client.connection.send(&sessions);
+            let via = client.via;
+            let sessions = if via.runs_programs() {
+                allowed.get_or_insert_with(|| self.sessions(Some(via)))
+            } else {
+                denied.get_or_insert_with(|| self.sessions(Some(via)))
+            };
+            for (ix, letters) in letters.iter().enumerate() {
+                if !letters.is_empty() {
+                    sessions["sessions"][ix]["messages"] = letters.clone().into();
+                }
+            }
+            let _ = client.connection.send(sessions);
         }
     }
 
@@ -3063,7 +3089,10 @@ impl Server {
             }
         };
         match message {
-            DeviceMessage::List => Ok(Some(self.state.lock().unwrap().sessions())),
+            DeviceMessage::List => {
+                let v = via();
+                Ok(Some(self.state.lock().unwrap().sessions(v)))
+            }
             DeviceMessage::IdleTimeout { id, seconds } => {
                 owner("configure the server's idle timeout")?;
                 let mut state = self.state.lock().unwrap();
@@ -6723,6 +6752,33 @@ mod tests {
             stop_details(Some(Via::Local), &StderrTail::new(), None),
             (None, Vec::new())
         );
+    }
+
+    /// The session list reports the Engram endpoint only to a client that
+    /// may run programs here (the same gate as reading this machine's
+    /// Engram): an admitted tailnet non-owner gets the list without it,
+    /// so no component of the configured endpoint reaches it.
+    #[test]
+    fn session_list_reports_engram_only_to_clients_that_may_run_programs() {
+        let server = stopped_agent_server("list-engram-via", "work", &[], 3);
+        for (via, reported) in [
+            (Via::Local, true),
+            (Via::Tailnet { owner: true }, true),
+            (Via::Tailnet { owner: false }, false),
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&json!({"type": "list"})).unwrap();
+            let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            let entry = &reply["sessions"][0];
+            assert_eq!(entry["id"], "work", "{via:?}: {reply}");
+            assert_eq!(
+                entry.get("engramUrl").is_some(),
+                reported,
+                "{via:?}: {reply}"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
     }
 
     /// What a bot may do is only the owner's to set.
