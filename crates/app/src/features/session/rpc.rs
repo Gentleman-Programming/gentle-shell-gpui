@@ -1230,6 +1230,16 @@ impl SessionView {
         self.prompt_history.seed(bodies);
     }
 
+    /// The server names the file the conversation is saved in. Its pinned
+    /// surfaces are kept by that file, and the saved conversation can be on
+    /// screen already, with an answer that changes no row.
+    pub(super) fn apply_session_file(&mut self, state: &Value, cx: &mut Context<Self>) {
+        self.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+        let session = self.session_file();
+        self.genui.settle_pins(session.as_deref(), cx);
+        cx.notify();
+    }
+
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
         self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
@@ -1241,7 +1251,7 @@ impl SessionView {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
-                this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                this.apply_session_file(&state, cx);
             }
             // One with images waited for its model.
             if up && !this.awaiting_workspace_snapshot && !this.reconnecting {
@@ -1429,7 +1439,7 @@ impl SessionView {
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
-            self.session_file = snapshot["state"]["sessionFile"].as_str().map(PathBuf::from);
+            self.apply_session_file(&snapshot["state"], cx);
             let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
             if let Some(messages) = all {
                 self.conversation_answered(shown, messages);
