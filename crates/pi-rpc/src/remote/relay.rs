@@ -87,7 +87,13 @@
 //!   ([`Launch`]: variables from [`LAUNCH_ENV`] only, never others; the
 //!   app's instructions, Pi extensions and toolchain folders, on top of the
 //!   server's own choice of `gentle-shell`), and `"resume":"<conversation
-//!   file>"` (`--session`). To a server whose `hello` says
+//!   file>"` (`--session`). With `resume`, a session no client is attached to
+//!   that runs that conversation already (closed with `undo`, left running,
+//!   asleep or just started) is the one `opened` names, instead of a second
+//!   agent on the file, and attaching to it undoes its close; idle in another
+//!   folder or with another `launch` or `agent` than the one sent it is ended
+//!   first, and working it is given with its own. Answered apart, maybe after
+//!   the answers to later messages. To a server whose `hello` says
 //!   `"agents": true` ([`supports_agents`]), any client may add
 //!   `"agent":"claude"` or `"antigravity"` ([`Agent`]): the session runs
 //!   that agent instead of Gentle Shell. A name the server doesn't know is

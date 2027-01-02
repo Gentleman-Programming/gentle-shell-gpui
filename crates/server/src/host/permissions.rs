@@ -261,6 +261,10 @@ impl Waking {
     pub(super) fn hold(&mut self, asked: Asked) {
         self.held.push(asked);
     }
+
+    pub(super) fn held(&self) -> &[Asked] {
+        &self.held
+    }
 }
 
 /// The permission mode that `command`, a client's Desktop request, chooses.

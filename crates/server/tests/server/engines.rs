@@ -592,6 +592,61 @@ fn a_message_whose_client_left_still_reaches_the_new_one() {
     assert_eq!(engines.heard("get_commands"), Vec::<String>::new());
 }
 
+/// Its client left while another one starts in it: whoever opens the
+/// conversation by its file gets that session, whatever folder it asks for, and
+/// not a second agent. Idle and on another agent than the one asked for, it is
+/// ended first.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn an_open_by_its_file_in_the_middle_of_a_change_gives_the_session() {
+    let engines = Engines::new("eng-one", &[("asks-agy", "")]);
+    engines.choose("m", "antigravity/gemini");
+    Engines::asked(&engines.client);
+    engines
+        .client
+        .send(&relay::detach(&engines.session))
+        .unwrap();
+    next(&engines.client, "detached");
+    let file = engines.project.join("conversation.jsonl");
+    let open = |folder: &Path, agent: Option<&str>| {
+        let launch = relay::Launch::default();
+        let mut open = relay::open_with("o", folder.to_str().unwrap(), &launch, file.to_str());
+        if let Some(agent) = agent {
+            open["agent"] = json!(agent);
+        }
+        engines.client.send(&open).unwrap();
+        next(&engines.client, "opened")["session"].clone()
+    };
+    assert_eq!(open(&engines.scratch.0, None), *engines.session);
+    attach_for_sweep(&engines.client, &engines.session);
+    engines.trust("Open");
+    engines.entry(|entry| entry["agent"] == "antigravity");
+    assert_eq!(engines.started().len(), 2);
+
+    engines
+        .client
+        .send(&relay::detach(&engines.session))
+        .unwrap();
+    next(&engines.client, "detached");
+    quiet();
+    assert_eq!(
+        open(&engines.project, Some("antigravity")),
+        *engines.session
+    );
+    attach_for_sweep(&engines.client, &engines.session);
+    engines
+        .client
+        .send(&relay::detach(&engines.session))
+        .unwrap();
+    next(&engines.client, "detached");
+    quiet();
+    let other = open(&engines.project, Some("claude"));
+    assert_ne!(other, *engines.session);
+    attach_for_sweep(&engines.client, other.as_str().unwrap());
+    assert_eq!(engines.read("overlaps"), "", "one at a time");
+    assert_eq!(running_agents(&engines.scratch), 1);
+}
+
 /// A model of the one that is left is never told to the next.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
