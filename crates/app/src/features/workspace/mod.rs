@@ -1215,7 +1215,11 @@ impl Workspace {
                 crate::features::devices::hub(cx).update(cx, |hub, cx| hub.ensure(cx))
             }
             Request::Open(query) => panel.open_query(query, cx),
-            Request::Close { query, shutdown } => panel.close_query(&query, shutdown, cx),
+            Request::Close {
+                query,
+                shutdown,
+                ios_only,
+            } => panel.close_query(&query, shutdown, ios_only, cx),
         });
     }
 

@@ -50,7 +50,12 @@ It boots the device without a separate window, shows it in the app's device pane
 - Never start or drive a device yourself: no `xcrun simctl boot`, `open -a Simulator`, \
 `emulator -avd`, `adb shell input`, `idb`, or scripts that wrap them. Build with the project's \
 usual tools, then install and launch through `agent-device`.
-- `gentle-device close \"<name>\" --shutdown` turns a device off when you're done with it.
+- Android: first run the printed `agent-device` command with `open` (inspect only) or `open <package>`. \
+It must succeed before any other command, even snapshot. Keep the printed `--session` throughout. \
+On DEVICE_IN_USE stop: do not snapshot, close or shut down; wait for release or pick another device. \
+Never reuse someone else's session. After successful acquisition, always run `gentle-device close \"<name>\"` \
+when done, even if later steps fail. Add `--shutdown` only to turn off a device you acquired.
+- For iOS, `gentle-device close \"<name>\" --shutdown` turns the simulator off.
 ";
 
 /// The guide to making app themes, written into the app's themes folder.
