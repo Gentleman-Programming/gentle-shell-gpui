@@ -128,6 +128,17 @@ fn change_own<T>(
     Ok(Some(changed))
 }
 
+pub(crate) fn labels(state: &Path) -> Vec<(String, String)> {
+    let rows = match desktop() {
+        Some(dir) => read(&dir.join(FILE)).ok(),
+        None => read_own(state).ok(),
+    };
+    rows.unwrap_or_default()
+        .into_iter()
+        .map(|(workspace, _)| (workspace.root, workspace.name))
+        .collect()
+}
+
 pub(super) fn catalog(state: &Path) -> Answer {
     let (owner, saved) = match desktop() {
         Some(dir) => {

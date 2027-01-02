@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::{THIS, agents, details};
 
+const ALERT_LETTERS: usize = 80;
 /// How the options of a list that is asked again after each choice begin, and
 /// whether each is marked.
 const TOGGLES: [(&str, bool); 5] = [
@@ -74,6 +75,9 @@ pub struct Listed {
     failed: Option<String>,
     /// The model it goes on with once its work ends (`provider/id`).
     next_model: Option<String>,
+    named: bool,
+    task: Option<String>,
+    reference: Option<String>,
 }
 
 impl Listed {
@@ -98,6 +102,15 @@ impl Listed {
         if let Some(model) = &self.next_model {
             entry["nextModel"] = json!(model);
         }
+        if self.named {
+            entry["named"] = json!(true);
+        }
+        if let Some(task) = &self.task {
+            entry["task"] = json!(task);
+        }
+        if let Some(reference) = &self.reference {
+            entry["reference"] = json!(reference);
+        }
     }
 }
 
@@ -115,6 +128,9 @@ pub fn listed(message: &Value) -> HashMap<String, Listed> {
                     .as_str()
                     .filter(|model| model.len() <= MODEL_BYTES)
                     .map(str::to_string),
+                named: entry["named"] == true,
+                task: details::said(&entry["task"], ALERT_LETTERS),
+                reference: details::said(&entry["reference"], ALERT_LETTERS),
             };
             Some((entry["id"].as_str()?.to_string(), listed))
         })
@@ -260,6 +276,26 @@ mod tests {
 
     fn asks(value: Value) -> Question {
         Question::parse(&value).unwrap()
+    }
+
+    #[test]
+    fn a_sessions_manual_name_task_and_reference_reach_its_entry() {
+        let message = json!({"sessions": [{"id": "s", "state": "working", "named": true,
+            "task": "Review checkout", "reference": "PR #42"}]});
+        let known = listed(&message).remove("s").unwrap();
+        let mut entry = json!({"id": "s"});
+        known.add_to(&mut entry, Activity::Idle);
+        assert_eq!(entry["named"], json!(true));
+        assert_eq!(entry["task"], json!("Review checkout"));
+        assert_eq!(entry["reference"], json!("PR #42"));
+        let plain = listed(&json!({"sessions": [{"id": "s", "state": "idle"}]}))
+            .remove("s")
+            .unwrap();
+        let mut entry = json!({"id": "s"});
+        plain.add_to(&mut entry, Activity::Idle);
+        assert_eq!(entry.get("named"), None);
+        assert_eq!(entry.get("task"), None);
+        assert_eq!(entry.get("reference"), None);
     }
 
     #[test]

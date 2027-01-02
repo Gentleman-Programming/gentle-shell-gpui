@@ -7928,6 +7928,14 @@ export function settingsScreen() {
       return;
     }
     const on = Boolean(st.subscribed);
+    const events = st.events;
+    const eventRow = (key, symbol, label, note) => h('button', {
+      class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(events[key]),
+      disabled: push.busy, 'data-key': `push-${key}`,
+      onclick: () => act(() => pushEvents({ ...events, [key]: !events[key] })),
+    },
+    h('span', { class: 'ci' }, icon(symbol)), h('b', {}, label), h('span', { class: 'd' }, note),
+    h('span', { class: `toggle${events[key] ? ' on' : ''}`, 'aria-hidden': 'true' }));
     refill(notes, [
       h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(on), disabled: push.busy, 'data-key': 'push',
         onclick: () => act(on ? pushOff : pushOn) },
@@ -7935,6 +7943,14 @@ export function settingsScreen() {
       h('b', {}, 'Notify this phone'),
       h('span', { class: 'd' }, st.permission === 'denied' ? 'Blocked in the browser’s site settings' : 'When a session needs you, stops with an error or finishes. Only its title and state; Approve or Deny right from the notification.'),
       h('span', { class: `toggle${on ? ' on' : ''}`, 'aria-hidden': 'true' })),
+      on ? h('p', { class: 'hint' }, ui('push_events_note')) : null,
+      on ? eventRow('needsYou', 'bell', ui('push_event_needs_you'), ui('push_event_needs_you_note')) : null,
+      on ? eventRow('failed', 'error', ui('push_event_failed'), ui('push_event_failed_note')) : null,
+      on ? eventRow('finished', 'check', ui('push_event_finished'), ui('push_event_finished_note')) : null,
+      on ? h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(Boolean(st.details)), disabled: push.busy, 'data-key': 'push-details',
+        onclick: () => act(() => pushDetails(!st.details)) },
+      h('span', { class: 'ci' }, icon('folder')), h('b', {}, ui('push_details')), h('span', { class: 'd' }, ui('push_details_note')),
+      h('span', { class: `toggle${st.details ? ' on' : ''}`, 'aria-hidden': 'true' })) : null,
       on ? h('button', { class: 'btn sec small', type: 'button', disabled: push.busy, onclick: () => act(pushTest) }, 'Send a test') : null,
       push.note ? h('p', { class: 'hint', role: 'status' }, push.note) : null,
       push.error || st.error ? h('p', { class: 'err', role: 'alert' }, push.error || st.error) : null,
@@ -7972,17 +7988,26 @@ function keyBytes(key) {
   return Uint8Array.from(text, (c) => c.charCodeAt(0));
 }
 
+const ALL_PUSH_EVENTS = { needsYou: true, failed: true, finished: true };
+
 function pushReady() {
   return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
 }
 
-// Whether this phone is subscribed with the host's current key.
 async function pushStatus() {
   if (!pushReady()) return { supported: false };
   const registration = await navigator.serviceWorker.ready;
   const subscription = await registration.pushManager.getSubscription();
   const info = await request(`api/push${subscription ? `?endpoint=${encodeURIComponent(subscription.endpoint)}` : ''}`);
-  return { supported: true, permission: Notification.permission, subscription, key: info.key, subscribed: Boolean(subscription && info.subscribed) };
+  return {
+    supported: true,
+    permission: Notification.permission,
+    subscription,
+    key: info.key,
+    subscribed: Boolean(subscription && info.subscribed),
+    events: { ...ALL_PUSH_EVENTS, ...info.events },
+    details: Boolean(info.details),
+  };
 }
 
 async function pushOn() {
@@ -8013,12 +8038,29 @@ async function pushOff() {
   return 'Notifications are off on this phone.';
 }
 
-async function pushTest() {
+async function pushSubscription() {
   const registration = await navigator.serviceWorker.ready;
   const subscription = await registration.pushManager.getSubscription();
   if (!subscription) throw new Error('This phone isn’t subscribed.');
+  return subscription;
+}
+
+async function pushTest() {
+  const subscription = await pushSubscription();
   await request('api/push', { test: subscription.endpoint });
   return 'The push service took it: it should arrive in a few seconds.';
+}
+
+async function pushEvents(events) {
+  const { endpoint } = await pushSubscription();
+  await request('api/push', { events: { endpoint, ...events } });
+  return '';
+}
+
+async function pushDetails(details) {
+  const subscription = await pushSubscription();
+  await request('api/push', { details: { endpoint: subscription.endpoint, on: Boolean(details) } });
+  return '';
 }
 
 // iOS ignores interactive-widget=resizes-content. Fit the page, including its
