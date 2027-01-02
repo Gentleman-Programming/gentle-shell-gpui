@@ -2911,6 +2911,10 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// The private bot that started it, when a bot did: how the session
+    /// lists as the bot's wherever sessions list. Absent on the wire for
+    /// sessions no bot started, and from servers that don't send it.
+    pub bot_id: Option<String>,
     /// What it waits on, which a client answers without attaching when the
     /// server takes that ([`super::plain::answers_listed`]).
     pub question: Option<Question>,
@@ -2933,6 +2937,7 @@ impl SessionInfo {
             closed: false,
             hibernated: false,
             session_file: None,
+            bot_id: None,
             question: None,
             agent: None,
         }
@@ -2966,6 +2971,9 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(bot) = &self.bot_id {
+            entry["botId"] = json!(bot);
         }
         if let Some(question) = &self.question {
             entry["question"] = question.to_json();
@@ -3004,6 +3012,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                bot_id: text(entry, "botId"),
                 question: Question::parse(&entry["question"]),
                 agent: entry["agent"].as_str().and_then(Agent::parse),
             })
@@ -4989,6 +4998,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_started_session_names_its_bot_and_an_older_list_names_none() {
+        let list = [SessionInfo {
+            bot_id: Some("bot-1".into()),
+            ..SessionInfo::named("s", "Slack channel")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["botId"], "bot-1");
+        assert_eq!(parse_sessions(&sent), list);
+        // A server from before bot marking sends no `botId`: the session
+        // reads as no bot's, and a list without one leaves the field out.
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].bot_id, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("botId"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -5004,6 +5032,7 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                bot_id: None,
                 question: Question::parse(
                     &json!({"id": "q", "method": "select", "title": "Which?",
                     "options": ["A", "B"], "asked": 7}),

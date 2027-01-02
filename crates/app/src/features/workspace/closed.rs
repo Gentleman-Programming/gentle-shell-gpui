@@ -472,6 +472,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                attach_only: false,
                 agent: None,
             }),
             pinned: false,
@@ -724,6 +725,7 @@ mod tests {
                 path: None,
                 session: None,
                 served: None,
+                attach_only: false,
                 title: None,
                 agent: None,
             };
@@ -851,6 +853,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             path: None,
             served: None,
+            attach_only: false,
             session: None,
             title: None,
             agent: None,

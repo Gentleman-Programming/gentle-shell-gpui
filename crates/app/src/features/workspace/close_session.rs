@@ -205,6 +205,7 @@ impl Workspace {
                     session: file.map(PathBuf::from),
                     title: Some(at.title.clone()),
                     served: Some(at.session),
+                    attach_only: false,
                     agent: None,
                 }),
                 false => Slot::Remote(at),

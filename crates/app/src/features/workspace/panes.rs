@@ -1003,10 +1003,15 @@ impl Workspace {
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 self.run_pane_by(id, saved.agent, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
-                    let (title, served) = (saved.title.clone(), saved.served.clone());
+                    let (title, served, attach_only) =
+                        (saved.title.clone(), saved.served.clone(), saved.attach_only);
                     session.update(cx, |s, cx| {
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
+                        // An exact-attach pane follows its exact
+                        // session or fails, never launching a new one
+                        // (CR 5048840156).
+                        s.set_attach_only(attach_only);
                     });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
@@ -2766,6 +2771,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    attach_only: false,
                     agent: None,
                 }),
                 pinned: false,
@@ -3030,6 +3036,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            attach_only: false,
             agent: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
@@ -3057,6 +3064,7 @@ mod tests {
             path: None,
             session: Some(conversation),
             served: None,
+            attach_only: false,
             title: None,
             agent: None,
         };

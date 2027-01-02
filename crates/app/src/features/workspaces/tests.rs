@@ -16,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        attach_only: false,
         agent: None,
     };
     let terminal = SavedPane {
@@ -25,6 +26,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        attach_only: false,
         agent: None,
     };
     let file = SavedPane {
@@ -34,6 +36,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        attach_only: false,
         agent: None,
     };
     SavedState {
@@ -549,6 +552,29 @@ fn folders_saved_inside_the_managed_install_come_back_at_the_profile() {
         .collect();
     assert_eq!(cwds, [profile, gone.clone(), installer]);
     assert_eq!(state.recent_folders, [gone]);
+}
+
+/// A pane's attach_only flag (CR 5048840156): an older file whose panes
+/// have no such field loads them as not attach-only, and the flag
+/// round-trips when set.
+#[test]
+fn a_pane_without_attach_only_loads_as_attach_only_false() {
+    let old = serde_json::json!({
+        "kind": "agent",
+        "cwd": "/tmp/project",
+        "served": "bot-started"
+    });
+    let pane: SavedPane = serde_json::from_value(old).unwrap();
+    assert_eq!(pane.served.as_deref(), Some("bot-started"));
+    assert!(!pane.attach_only);
+    let exact = serde_json::json!({
+        "kind": "agent",
+        "cwd": "/tmp/project",
+        "served": "bot-started",
+        "attach_only": true
+    });
+    let pane: SavedPane = serde_json::from_value(exact).unwrap();
+    assert!(pane.attach_only);
 }
 
 /// A tab's stamps round-trip; a tab without them (an older file, or never

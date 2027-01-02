@@ -1140,6 +1140,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    attach_only: false,
                     agent: None,
                 }),
                 pinned: false,

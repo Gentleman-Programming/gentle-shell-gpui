@@ -1831,6 +1831,7 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: s.asleep(),
                 session_file: s.session_file.clone(),
+                bot_id: s.bot_id.clone(),
                 // Its extras say it.
                 question: None,
                 agent: s.agent,

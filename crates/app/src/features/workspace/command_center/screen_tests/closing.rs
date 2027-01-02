@@ -703,7 +703,7 @@ fn one_its_server_is_opening_waits(cx: &mut TestAppContext) {
     let launch = relay::Launch::default();
     let _answer = home.cx.update(|_, cx| {
         agent.update(cx, |agent, cx| {
-            agent.open_here(None, false, "/srv/app", &launch, None, cx)
+            agent.open_here(None, false, false, "/srv/app", &launch, None, cx)
         })
     });
     assert_eq!(home.asked_all(&end, "open", 1).len(), 1);

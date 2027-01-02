@@ -2550,6 +2550,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            attach_only: false,
             agent: None,
         };
         let space = Space::new("A".into(), root.clone());
@@ -3166,6 +3167,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        attach_only: false,
                         agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
@@ -3237,6 +3239,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        attach_only: false,
                         agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();

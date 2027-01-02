@@ -100,6 +100,7 @@ fn only_a_conversation_keeps_its_agent(cx: &mut TestAppContext) {
         session: None,
         title: None,
         served: None,
+        attach_only: false,
         agent: Some(Agent::Antigravity),
     };
     cx.update(|window, cx| {
@@ -127,7 +128,7 @@ fn the_server_chooses_the_agent(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         remote::open_session(&key, "/srv/app", cx).unwrap();
         let old = Some("/srv/claude.jsonl");
-        remote::start_here(None, false, "/srv/app", &Default::default(), old, cx).unwrap();
+        remote::start_here(None, false, false, "/srv/app", &Default::default(), old, cx).unwrap();
     });
     let incoming = server.incoming();
     let deadline = Instant::now() + Duration::from_secs(10);
