@@ -318,6 +318,18 @@ const rule = (selector) => {
   return found ? found[2].replace(/\s+/g, ' ') : '';
 };
 
+test('every page of the menu keeps the same side margins, heading indent and card corners', () => {
+  assert.match(rule(':root'), /--page-gutter: calc\(var\(--inset\) \+ 3px\)/);
+  assert.match(rule('.scroll'), /padding: 0 var\(--page-gutter\) var\(--section\)/);
+  assert.match(rule('.session-scroll'), /padding: 3px var\(--page-gutter\) var\(--section\)/);
+  assert.match(rule('.workspace-body'), /padding: var\(--gap\) var\(--page-gutter\) var\(--section\)/);
+  // A bot's page sets its own padding.
+  assert.match(rule('.bot-scroll'), /padding: 0 var\(--page-gutter\) var\(--section\)/);
+  for (const heading of ['.bot-scroll .label', '.bot-history .label']) assert.match(rule(heading), /padding: 0 0 0 var\(--gutter\)/, heading);
+  for (const heading of ['.scroll .label', '.scroll .shead', '.scroll .space-machine h2', '.scroll .center-box h2']) assert.match(rule(heading), /padding-left: var\(--gutter\)/, heading);
+  for (const box of ['.card', '.opt', '.sgroup', '.space-row']) assert.match(rule(box), /border-radius: var\(--panel-radius\)/, box);
+});
+
 test('only the lists scroll: the page stays put and the keyboard resizes the layout', () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /name="viewport" content="[^"]*interactive-widget=resizes-content/);
