@@ -18,6 +18,8 @@ mod engines;
 mod library;
 #[path = "server/models.rs"]
 mod models;
+#[path = "server/new.rs"]
+mod new;
 #[path = "server/profiles.rs"]
 mod profiles;
 
@@ -47,7 +49,11 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
 /// can't be read in time. `get_messages` gets no answer while its folder holds
-/// `stall-messages`. A `startup` file in its folder is sourced before it reads
+/// `stall-messages`. With `fresh` in its folder it is an empty conversation
+/// whose Pi session is `pi-fixture`, and a `prompt` leaves `prompted` there.
+/// `set_session_name` is refused while its folder holds `refuses-name`, and
+/// gets a question and no answer while it holds `asks-on-name`. A
+/// `startup` file in its folder is sourced before it reads
 /// any command. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
@@ -77,6 +83,18 @@ while IFS= read -r line; do
   data='{}'
   command=x
   case "$line" in
+    *'"type":"set_session_name"'*)
+      command=set_session_name
+      if [ -f refuses-name ]; then
+        printf '{"type":"response","id":"%s","command":"set_session_name","success":false,"error":"name refused"}\n' "$id"
+        continue
+      fi
+      if [ -f asks-on-name ]; then
+        printf '%s\n' '{"type":"extension_ui_request","method":"confirm","id":"trust","title":"Trust this folder?"}'
+        continue
+      fi
+      name=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '{"type":"session_info_changed","name":"%s"}\n' "$name" ;;
     *'"type":"get_messages"'*)
       command=get_messages
       if [ -f stall-messages ]; then continue; fi
@@ -92,7 +110,9 @@ while IFS= read -r line; do
         printf '"},{"role":"user","content":"recent"}]}}\n'
         continue
       fi
-      if [ -f big-image ]; then
+      if [ -f fresh ]; then
+        data='{"messages":[]}'
+      elif [ -f big-image ]; then
         big=$(head -c 300000 /dev/zero | tr '\0' A)
         data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
       else
@@ -130,7 +150,9 @@ while IFS= read -r line; do
       if [ -f emit-activity ]; then
         printf '%s\n' '{"type":"message_update","message":{"role":"assistant","content":[]}}'
       fi
-      if [ -f no-file ]; then
+      if [ -f fresh ]; then
+        data='{"isStreaming":false,"sessionId":"pi-fixture"}'
+      elif [ -f no-file ]; then
         data='{"isStreaming":false}'
       elif [ -f agent-busy ] && IFS= read -r flag < agent-busy && [ -n "$flag" ]; then
         data="{\"$flag\":true,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
@@ -211,7 +233,9 @@ while IFS= read -r line; do
     *'"type":"crash"'*) exit 3 ;;
     *'"type":"crash-with-stderr"'*) printf 'first stderr line\nsecond stderr line\n' >&2; exit 3 ;;
     *'"type":"warn"'*) printf 'warn line one\nwarn line two\n' >&2 ;;
-    *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
+    *'"type":"prompt"'*)
+      if [ -f fresh ]; then touch prompted; fi
+      data='{"disposition":"handled"}' ;;
   esac
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
 done

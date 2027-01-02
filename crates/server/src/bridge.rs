@@ -34,7 +34,7 @@ pub fn stdio(paths: &Paths) -> Result<()> {
 }
 
 /// Join the account's server, starting it in the background when none
-/// answers (`stdio`, `rpc`).
+/// answers (`stdio`, `rpc`, `new`).
 pub fn reach(paths: &Paths) -> Result<LocalStream> {
     if (local::lock_held(paths) || local::answers(paths))
         && let Ok(socket) = local::connect(paths)

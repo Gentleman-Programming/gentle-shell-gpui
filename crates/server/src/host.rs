@@ -6670,7 +6670,7 @@ fn drain_stderr(
 }
 
 /// Whether `record` is a question the agent waits on: a dialog request.
-fn is_question(record: &Value) -> bool {
+pub(crate) fn is_question(record: &Value) -> bool {
     record["type"] == "extension_ui_request"
         && serde_json::from_value::<UiRequest>(record.clone())
             .is_ok_and(|request| request.method.is_dialog())

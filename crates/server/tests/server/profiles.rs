@@ -6,7 +6,7 @@ use super::*;
 
 const NOT_THERE: &str = "is not in the model catalog; this session keeps its current model.";
 
-fn has_profiles(scratch: &Scratch, active: &str) {
+pub(super) fn has_profiles(scratch: &Scratch, active: &str) {
     let on = |model: &str| json!({"orchestrator": {"model": model}});
     let file = json!({"kind": "gentle-pi.agent_model_profiles", "version": 1, "active": active,
         "profiles": {"claude": on("claude-code/opus"), "gemini": on("antigravity/gemini"),
