@@ -589,6 +589,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_prev_agent)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_composer)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_files)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_focus_projects)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_changes)))
             .on_action(cx.listener(Self::behind_screen(Self::on_split_right)))
             .on_action(cx.listener(Self::behind_screen(Self::on_tile_pane)))
@@ -1148,6 +1149,7 @@ impl Render for Workspace {
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
+                    Overlay::ProjectNotes(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
                     // It dims the rails too, but leaves the window's buttons.
                     Overlay::Onboarding(view) => {

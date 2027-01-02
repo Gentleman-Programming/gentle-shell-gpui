@@ -396,6 +396,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, cx: &App) -> Vec<Row> {
             PaletteAction::OpenFiles,
         ),
         row(
+            IconName::Folder,
+            t("palette.commands.projects"),
+            t("palette.commands.projects_why"),
+            PaletteAction::OpenProjects,
+        ),
+        row(
             IconName::GitBranch,
             t("palette.commands.git_changes"),
             t("palette.commands.git_changes_why"),

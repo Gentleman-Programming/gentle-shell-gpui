@@ -1323,7 +1323,7 @@ impl Drop for Scratch {
 }
 
 #[cfg(test)]
-pub(super) mod launcher_tests {
+pub(in crate::features::workspace) mod launcher_tests {
     use super::super::super::{Overlay, Space, TabLayout, render::tests::drawn_workspace};
     use super::{PaneKind, SavedMachine, Scratch, TerminalInfo, remote};
     use gentle_core::remote_machines::{SshAddress, TailnetAddress};
@@ -3575,7 +3575,7 @@ pub(super) mod launcher_tests {
         assert_eq!(opened, [], "(gone, own process) and what Enter opened");
     }
 
-    pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
+    pub(in crate::features::workspace) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (relay, _) = listener.accept().unwrap();

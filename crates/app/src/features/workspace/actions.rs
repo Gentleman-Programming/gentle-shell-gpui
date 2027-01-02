@@ -339,6 +339,24 @@ impl Workspace {
         cx.emit(WorkspaceEvent::FocusSidebar(SidebarFocus::Files));
     }
 
+    /// Project Tasks through its shortcut, as the rail and the palette
+    /// show it: the dock's tool, shown, with the keyboard on its tree.
+    pub(super) fn on_focus_projects(
+        &mut self,
+        _: &FocusProjects,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_right_tool(LayoutTool::Projects, window, cx);
+        let focus = self
+            .sidebar_projects
+            .as_ref()
+            .map(|(pane, ..)| pane.read(cx).focus_handle().clone());
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
+        }
+    }
+
     pub(super) fn on_focus_changes(
         &mut self,
         _: &FocusChanges,
@@ -708,6 +726,7 @@ impl Workspace {
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
+            && !self.projects_docked()
     }
 
     pub(super) fn on_open_providers(

@@ -15,7 +15,7 @@ mod bots;
 mod compact;
 mod keys;
 mod machine_spaces;
-mod machines;
+pub(in crate::features::workspace) mod machines;
 pub(super) mod parts;
 
 pub use keys::bind_keys;

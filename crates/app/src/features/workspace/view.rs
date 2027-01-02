@@ -1483,6 +1483,7 @@ pub(super) mod tests {
                     sidebar_agents: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
+                    sidebar_projects: None,
                     history_choices: Vec::new(),
                     layout_profiles: {
                         let mut profiles = crate::features::workspaces::LayoutProfiles::default();
@@ -4476,6 +4477,7 @@ done"#;
                         sidebar_agents: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
+                        sidebar_projects: None,
                         history_choices: Vec::new(),
                         sidebar_visible: true,
                         layout_profiles: crate::features::workspaces::LayoutProfiles::default(),

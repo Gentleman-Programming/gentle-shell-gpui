@@ -45,6 +45,8 @@ impl Workspace {
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
             Overlay::Profiles(view) => view.read(cx).focus_handle().focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
+            // The dialog's own: its text area takes it on the first draw.
+            Overlay::ProjectNotes(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
             // root tracks while an overlay is shown.
             _ => self.focus.focus(window, cx),
@@ -319,6 +321,7 @@ impl Workspace {
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::ToggleTabsSidebar => self.toggle_tabs_sidebar(window, cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
+            PaletteAction::OpenProjects => self.select_right_tool(LayoutTool::Projects, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
             PaletteAction::SetLayoutPreset(preset) => {
                 let mut profiles = self.presentation_snapshot(cx);

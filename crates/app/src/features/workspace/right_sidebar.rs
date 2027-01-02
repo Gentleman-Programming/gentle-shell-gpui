@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shared::language;
+use gpui_kit::component::button::ButtonVariants as _;
 
 pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 
@@ -9,6 +10,17 @@ pub(super) const ACTIVITY_BAR_WIDTH: f32 = 42.;
 struct ShortcutDrag(LayoutTool);
 
 impl Workspace {
+    /// Whether the Projects pane is the right tool on screen: the dock
+    /// says so and no pane that overrides the dock is on. Whether the pane
+    /// is built yet doesn't matter (it is built after the Files tree learns
+    /// whether it is visible).
+    pub(super) fn projects_docked(&self) -> bool {
+        !self.sidebar_memory_active
+            && !self.sidebar_history_active
+            && !self.sidebar_agents_active
+            && self.layout_profiles.current().dock == LayoutTool::Projects
+    }
+
     pub(super) fn active_right_tool(&self, cx: &App) -> LayoutTool {
         if self.sidebar_history_active {
             LayoutTool::History
@@ -16,6 +28,8 @@ impl Workspace {
             LayoutTool::Engram
         } else if self.sidebar_agents_active {
             LayoutTool::Agents
+        } else if self.projects_docked() {
+            LayoutTool::Projects
         } else if self
             .sidebar
             .as_ref()
@@ -37,14 +51,279 @@ impl Workspace {
         } else if self.sidebar_memory_active {
             self.sidebar_memory
                 .as_ref()
-                .map(|(view, _)| view.clone().into())
+                .map(|(view, ..)| view.clone().into())
         } else if self.sidebar_agents_active {
             self.sidebar_agents
                 .as_ref()
-                .map(|(view, _)| view.clone().into())
+                .map(|(view, ..)| view.clone().into())
+        } else if self.projects_docked() {
+            self.sidebar_projects
+                .as_ref()
+                .map(|(view, ..)| view.clone().into())
         } else {
             self.sidebar.clone().map(Into::into)
         }
+    }
+
+    /// Build the Projects pane for the shown workspace's root and dock it
+    /// ([`Self::mount_projects`]). Its list lives in that folder
+    /// (`.project-tasks/project-tasks.db`); a workspace whose tab works on
+    /// another machine gets the unavailable pane, since its files are there.
+    pub(super) fn ensure_sidebar_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_projects.is_some() {
+            return;
+        }
+        // Only the open workspace's root: with none (no workspace at all),
+        // `None` and the unavailable pane, never the folder the app was
+        // launched from.
+        let root = self
+            .focused_machine(cx)
+            .is_none()
+            .then(|| self.space().map(|space| space.root.clone()))
+            .flatten();
+        let view = cx.new(|cx| ProjectsView::new(root, cx));
+        self.mount_projects(view, window, cx);
+    }
+
+    /// Dock the Projects pane `view`, wired to the workspace as
+    /// [`Self::ensure_sidebar_projects`] mounts it: "Open folder" shows the
+    /// workspace of that folder ([`Self::show_folder`]), an image asked from
+    /// file a note asks for opens in a file pane ([`Self::notes_file_path`]) and a note's
+    /// dialog becomes the workspace's modal ([`Self::show_project_notes`]).
+    /// The pane keeps the files of the workspace on screen: it is re-rooted
+    /// on every root change (`WorkspaceEvent::RootChanged`).
+    pub(super) fn mount_projects(
+        &mut self,
+        view: Entity<ProjectsView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = view.clone();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &ProjectsEvent, window, cx| match event {
+                ProjectsEvent::OpenFolder(folder) => {
+                    this.show_folder(folder.clone(), window, cx);
+                }
+                // The image and file panes show files: the note's image or
+                // attached file becomes one.
+                ProjectsEvent::OpenImage(bytes) => this.open_note_file(
+                    "note.png".into(),
+                    bytes.clone(),
+                    "projects.notes.image_open_failed",
+                    window,
+                    cx,
+                ),
+                ProjectsEvent::OpenFile { name, bytes } => this.open_note_file(
+                    name.clone(),
+                    bytes.clone(),
+                    "projects.notes.file_open_failed",
+                    window,
+                    cx,
+                ),
+                // A database of another folder, recorded for this workspace: the user
+                // closes it or opens another; it stays until one of them.
+                ProjectsEvent::AnotherDatabase(path) => {
+                    let (close, open) = (
+                        language::text(cx, "projects.another_database.close_current"),
+                        language::text(cx, "projects.another_database.open_new"),
+                    );
+                    let message = language::text(cx, "projects.another_database.message")
+                        .replace("{path}", &path.display().to_string());
+                    let title = language::text(cx, "projects.another_database.title");
+                    let note = Notification::warning(message)
+                        .title(title)
+                        .autohide(false)
+                        .action({
+                            let pane = pane.clone();
+                            move |_, _, cx| {
+                                let pane = pane.clone();
+                                gpui_kit::component::button::Button::new("projects-close-database")
+                                    .label(close.clone())
+                                    .on_click(cx.listener(move |note, _, window, cx| {
+                                        pane.update(cx, |pane, cx| pane.close_database(cx));
+                                        note.dismiss(window, cx);
+                                    }))
+                            }
+                        })
+                        .action({
+                            let pane = pane.clone();
+                            move |_, _, cx| {
+                                let pane = pane.clone();
+                                gpui_kit::component::button::Button::new("projects-open-database")
+                                    .primary()
+                                    .label(open.clone())
+                                    .on_click(cx.listener(move |note, _, window, cx| {
+                                        pane.update(cx, |pane, cx| pane.open_db(window, cx));
+                                        note.dismiss(window, cx);
+                                    }))
+                            }
+                        });
+                    window.push_notification(note, cx);
+                }
+                ProjectsEvent::Notes { id, view } => {
+                    this.show_project_notes(*id, view.clone(), &pane, window, cx)
+                }
+            },
+        );
+        // Replaced (and so dropped) with the pane, so re-rooting doesn't
+        // pile up subscriptions.
+        let rooted = cx.subscribe_self(|this, event: &WorkspaceEvent, cx| {
+            if let WorkspaceEvent::RootChanged(root) = event {
+                this.reroot_projects(root, cx);
+            }
+        });
+        self.sidebar_projects = Some((view, subscription, rooted));
+    }
+
+    /// Point the docked Projects pane at the files of the workspace now
+    /// shown, rooted at `root`: nothing while its root is already that one,
+    /// and no workspace (`None`) for one whose tab works on another machine:
+    /// the unavailable pane, since its files are there.
+    fn reroot_projects(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let Some((pane, _, _)) = &self.sidebar_projects else {
+            return;
+        };
+        let root = self
+            .focused_machine(cx)
+            .is_none()
+            .then(|| root.to_path_buf());
+        if pane.read(cx).root() == root.as_deref() {
+            return;
+        }
+        pane.update(cx, |pane, cx| pane.reroot(root, cx));
+    }
+
+    /// The Notes dialog `view` of the node `id` of the Projects pane `pane`,
+    /// as a modal over the window (Esc and `Cancel` close it, `Save` stores the
+    /// note through the pane, then closes it).
+    fn show_project_notes(
+        &mut self,
+        id: i64,
+        view: Entity<NotesDialog>,
+        pane: &Entity<ProjectsView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = pane.clone();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &NotesDialogEvent, window, cx| match event {
+                // A failed save says why and keeps the dialog open.
+                NotesDialogEvent::Save {
+                    text,
+                    images,
+                    files,
+                } => {
+                    let saved = pane.update(cx, |pane, cx| {
+                        pane.save_notes(id, text.clone(), images.clone(), files.clone(), window, cx)
+                    });
+                    if saved {
+                        this.close_overlay(window, cx);
+                    }
+                }
+                NotesDialogEvent::Cancel => this.close_overlay(window, cx),
+                // As if the pane asked while it hosted the dialog itself.
+                NotesDialogEvent::OpenImage(bytes) => {
+                    pane.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenImage(bytes.clone())));
+                }
+                // The file pane opens it, as the Files panel opens a clicked name.
+                NotesDialogEvent::OpenFile { name, bytes } => pane.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFile {
+                        name: name.clone(),
+                        bytes: bytes.clone(),
+                    })
+                }),
+            },
+        );
+        self.show_overlay(Overlay::ProjectNotes(view), subscription, window, cx);
+    }
+
+    /// `bytes` from a note written as the file `name` and shown in a file
+    /// pane ([`Self::open_file`], the Files panel's path); `failed_key` is
+    /// the notice when the file can't be written.
+    fn open_note_file(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        failed_key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Self::notes_file_path(name, bytes) {
+            Ok(path) => self.open_file(path, window, cx),
+            Err(error) => {
+                let reason = language::text(cx, failed_key).replace("{}", &error.to_string());
+                window.push_notification(Notification::error(reason), cx);
+            }
+        }
+    }
+
+    /// `bytes` from a note as a file a pane can show: under the OS temp
+    /// directory, in a new folder per file (a pane keeps its file) so two
+    /// files never share a name, named after `name` (its file name only).
+    /// On Unix the folders and the file are this user's alone ([`Self::private_folder`]).
+    fn notes_file_path(name: String, bytes: Vec<u8>) -> std::io::Result<PathBuf> {
+        let dir =
+            std::env::temp_dir().join(format!("gentle-shell-note-files-{}", std::process::id()));
+        Self::private_folder(&dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        let name = std::path::Path::new(&name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "note.txt".to_string());
+        // The per-file folder is new too, not only `dir`.
+        let folder = dir.join(format!("{stamp}"));
+        Self::private_folder(&folder)?;
+        let path = folder.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        std::io::Write::write_all(&mut options.open(&path)?, &bytes)?;
+        Ok(path)
+    }
+
+    /// The folder `dir`, made if missing, for this user alone: on Unix mode
+    /// `0700`, and a folder already there is refused unless it is this
+    /// user's and no one else can write into it (its name is a guessable
+    /// one, so another account could have made it first).
+    fn private_folder(dir: &std::path::Path) -> std::io::Result<()> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let folder = std::fs::symlink_metadata(dir)?;
+            if !folder.is_dir()
+                || folder.uid() != unsafe { libc::getuid() }
+                || folder.mode() & 0o022 != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "it is not a folder only this user can write to",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_sidebar_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -297,6 +576,24 @@ impl Workspace {
                 }
             });
         }
+        // Projects keeps the files of the workspace on screen: a tab of
+        // another machine makes them unavailable and one of this computer's
+        // brings them back; a tab change alone emits no root change, so the
+        // machine the shown tab works on is what is watched.
+        let elsewhere = self.focused_machine(cx).is_some();
+        let changed = self.sidebar_projects.as_ref().is_some_and(|(pane, ..)| {
+            pane.update(cx, |pane, _| pane.on_another_machine(elsewhere))
+        });
+        if changed {
+            // The Notes dialog saves into the database the pane held when it
+            // opened; a tab of another machine takes that database away.
+            if matches!(self.overlay, Some((Overlay::ProjectNotes(_), _))) {
+                self.close_overlay(window, cx);
+            }
+            if let Some(space) = self.space() {
+                self.reroot_projects(&space.root.clone(), cx);
+            }
+        }
         let Some((shown, history)) = self.sidebar_history.clone() else {
             return;
         };
@@ -417,6 +714,8 @@ impl Workspace {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if tool == LayoutTool::Projects {
+            self.ensure_sidebar_projects(window, cx);
         } else if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
                 tree.select_sidebar_tool(tool == LayoutTool::Git, window, cx);
@@ -586,6 +885,8 @@ impl Workspace {
                 self.ensure_sidebar_memory(window, cx);
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
+            } else if p.dock == LayoutTool::Projects {
+                self.ensure_sidebar_projects(window, cx);
             } else if self.sidebar_history_active {
                 self.ensure_sidebar_history(self.history_folder(cx), window, cx);
             } else if let Some(tree) = self.sidebar.clone() {
@@ -1674,5 +1975,1043 @@ mod memory_follow_tests {
             reads(|ws, window, cx| ws.toggle_sidebar(window, cx)),
             "open again"
         );
+    }
+}
+
+#[cfg(test)]
+mod projects_dock_tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use gpui_kit::{Entity, Pixels, VisualTestContext, px};
+
+    use super::super::{
+        FocusFiles, FocusProjects, Invisible, LayoutTool, Overlay, Space, Workspace,
+        render::tests::drawn_workspaces, tab_panel::tests::space_with,
+    };
+    use crate::features::projects::notes_dialog::NotesDialog;
+    use crate::features::projects::{ProjectsEvent, ProjectsView, Store};
+    use crate::shared::pane::{PaneFactories, PaneKind};
+
+    /// Projects takes the right dock like the other docked tools, and its
+    /// "Open folder" shows the workspace of that folder, created when
+    /// there's none (`show_folder`).
+    #[gpui_kit::test]
+    fn projects_docks_and_opens_its_folder_as_a_workspace(cx: &mut TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("gentle-projects-dock-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                assert_eq!(ws.active_right_tool(cx), LayoutTool::Projects);
+                assert!(ws.right_sidebar_view().is_some());
+                assert!(!ws.files_sidebar_visible());
+                assert_ne!(ws.root(), folder, "shown before: another workspace");
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, ..)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFolder(folder.clone()))
+                });
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.root()),
+            crate::features::workspaces::root_key(folder.clone())
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces.len()),
+            2,
+            "the folder got its own workspace"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx)),
+            LayoutTool::Projects
+        );
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// A workspace root under the OS temp directory whose own database
+    /// holds one main task, `name`.
+    fn rooted(name: &str) -> PathBuf {
+        let root = scratch(&format!("docked-{name}"));
+        let local = root
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        Store::open(local).unwrap().add_project(name, None).unwrap();
+        root
+    }
+
+    /// The docked pane's main tasks.
+    fn list_at(pane: &Entity<ProjectsView>, cx: &mut VisualTestContext) -> Vec<String> {
+        pane.read_with(cx, |pane, _| pane.listed_projects())
+    }
+
+    /// The docked pane, once docked.
+    fn docked_pane(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<ProjectsView> {
+        workspace
+            .read_with(cx, |ws, _| {
+                ws.sidebar_projects.as_ref().map(|(view, ..)| view.clone())
+            })
+            .unwrap_or_else(|| panic!("the Projects pane is docked"))
+    }
+
+    /// The pane follows the shown workspace: after a switch, a re-root and
+    /// "Open folder", the dock shows the list of the root on screen (S1).
+    #[gpui_kit::test]
+    fn the_docked_pane_follows_the_shown_workspace(cx: &mut TestAppContext) {
+        let alpha = rooted("Alpha");
+        let beta = rooted("Beta");
+        let spaces = vec![
+            super::super::Space::new("a".into(), alpha.clone()),
+            super::super::Space::new("b".into(), beta.clone()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let pane = docked_pane(&workspace, &mut cx);
+        assert_eq!(list_at(&pane, &mut cx), ["Alpha"]);
+
+        // A switch to the other workspace.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(list_at(&pane, &mut cx), ["Beta"], "after a switch");
+
+        // The shown workspace points at another folder.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.set_root(alpha.clone(), window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(list_at(&pane, &mut cx), ["Alpha"], "after set_root");
+
+        // "Open folder" on a folder without a workspace shows it as a new one.
+        cx.update(|_, cx| {
+            pane.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenFolder(beta.clone())))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.root()),
+            crate::features::workspaces::root_key(beta.clone())
+        );
+        assert_eq!(list_at(&pane, &mut cx), ["Beta"], "after Open folder");
+        for dir in [alpha, beta] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// An image a note asks for opens as a file in the image pane: its bytes
+    /// written under the OS temp directory and shown by that path.
+    #[gpui_kit::test]
+    fn an_image_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // A stand-in file pane, as the pane tests install.
+                let factories = PaneFactories::get(cx);
+                cx.set_global(PaneFactories {
+                    file: Some(Rc::new(|_, _, cx| crate::shared::pane::PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "note.png".into()),
+                        unsaved: Some(Rc::new(|_| false)),
+                    })),
+                    ..factories
+                });
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, ..)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| cx.emit(ProjectsEvent::OpenImage(PNG.to_vec())));
+            })
+        });
+        cx.run_until_parked();
+        let shown = workspace.read_with(&cx, |ws, _| {
+            ws.panes
+                .values()
+                .filter(|pane| pane.item.kind == PaneKind::File)
+                .filter_map(|pane| pane.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown.len(), 1, "one file pane shows the image");
+        assert_eq!(
+            shown[0].extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), PNG);
+        std::fs::remove_file(&shown[0]).ok();
+    }
+
+    /// A file attached to a note opens as a file pane too, under its own
+    /// name, with its text.
+    #[gpui_kit::test]
+    fn a_file_from_a_note_opens_as_a_file_pane(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const TEXT: &[u8] = b"one\ntwo\n";
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let factories = PaneFactories::get(cx);
+                cx.set_global(PaneFactories {
+                    file: Some(Rc::new(|_, _, cx| crate::shared::pane::PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "steps.md".into()),
+                        unsaved: Some(Rc::new(|_| false)),
+                    })),
+                    ..factories
+                });
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                let view = ws
+                    .sidebar_projects
+                    .as_ref()
+                    .map(|(view, ..)| view.clone())
+                    .unwrap();
+                view.update(cx, |_, cx| {
+                    cx.emit(ProjectsEvent::OpenFile {
+                        name: "../notes/steps.md".to_string(),
+                        bytes: TEXT.to_vec(),
+                    })
+                });
+            })
+        });
+        cx.run_until_parked();
+        let shown = workspace.read_with(&cx, |ws, _| {
+            ws.panes
+                .values()
+                .filter(|pane| pane.item.kind == PaneKind::File)
+                .filter_map(|pane| pane.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown.len(), 1, "one file pane shows the file");
+        assert_eq!(
+            shown[0].file_name().and_then(|name| name.to_str()),
+            Some("steps.md"),
+            "under its own name, never the folder it was named with: {}",
+            shown[0].display()
+        );
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), TEXT);
+        std::fs::remove_file(&shown[0]).ok();
+    }
+
+    /// The file written for a pane exists at the path handed to it, under
+    /// the note file's own name; two files of one name never share a path.
+    #[test]
+    fn a_note_file_is_written_and_readable_under_its_own_name() {
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path =
+            Workspace::notes_file_path("notes/steps.md".to_string(), b"one".to_vec()).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("steps.md")
+        );
+        assert!(
+            path.is_file(),
+            "{} exists before any pane opens it",
+            path.display()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        std::fs::remove_file(&path).ok();
+        let again = Workspace::notes_file_path("steps.md".to_string(), b"two".to_vec()).unwrap();
+        assert_ne!(again, path, "a new file per call");
+        assert_eq!(std::fs::read(&again).unwrap(), b"two");
+        std::fs::remove_file(&again).ok();
+    }
+
+    // ── The Notes dialog, a modal over the window ──────────────────────────
+
+    /// `selector`'s bounds once the window is drawn.
+    fn drawn(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector)
+    }
+
+    /// Click what is drawn as `selector`.
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let Some(at) = drawn(cx, selector) else {
+            panic!("nothing is drawn as {selector}");
+        };
+        cx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// A fresh directory under the OS temp directory for a test's store.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gentle-notes-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A workspace 1280 px wide with the Projects tool docked over a store in
+    /// `dir`, `Alpha` expanded down to `API`; the store is opened again to
+    /// read what was saved.
+    struct NotesWorkspace {
+        store: Store,
+        workspace: Entity<Workspace>,
+        backend: i64,
+    }
+
+    fn notes_workspace(cx: &mut TestAppContext, dir: &Path) -> (NotesWorkspace, VisualTestContext) {
+        let db = dir.join("projects.db");
+        let store = Store::open(db.clone()).unwrap();
+        let alpha = store.add_project("Alpha", None).unwrap();
+        let backend = store.add_node(alpha, "Backend").unwrap();
+        store.add_node(backend, "API").unwrap();
+        store.add_project("Beta", None).unwrap();
+        let pane = cx.update(|cx| cx.new(|cx| ProjectsView::with_store(Some(store), cx)));
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.mount_projects(pane.clone(), window, cx);
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.toggle(alpha, cx);
+                pane.toggle(backend, cx);
+            })
+        });
+        let fixture = NotesWorkspace {
+            store: Store::open(db).unwrap(),
+            workspace,
+            backend,
+        };
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (fixture, cx)
+    }
+
+    /// Press the notes chip of the node `id`, once the dock has stopped
+    /// moving: the dialog opens over the window. The chip's bounds.
+    fn open_notes(id: i64, cx: &mut VisualTestContext) -> gpui_kit::Bounds<Pixels> {
+        let selector: &'static str =
+            Box::leak(format!("projects-notes-chip-{id}").into_boxed_str());
+        let chip = settled(cx, selector)
+            .unwrap_or_else(|last| panic!("the chip isn't drawn still: {last:?}"));
+        click(cx, selector);
+        chip
+    }
+
+    /// `selector`'s bounds once it has stopped moving: the dock slides in
+    /// when first shown, so the frame is redrawn as time passes until two
+    /// draws in a row place it at the same spot. `Err`: what was last drawn.
+    fn settled(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> Result<gpui_kit::Bounds<Pixels>, Option<gpui_kit::Bounds<Pixels>>> {
+        let mut last = None;
+        let mut still = 0;
+        for _ in 0..120 {
+            let bounds = drawn(cx, selector);
+            still = if bounds.is_some() && bounds == last {
+                still + 1
+            } else {
+                0
+            };
+            last = bounds;
+            if still >= 3 {
+                return Ok(last.unwrap());
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+        Err(last)
+    }
+
+    /// Whether the workspace shows the Notes dialog.
+    fn notes_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            matches!(ws.overlay, Some((Overlay::ProjectNotes(_), _)))
+        })
+    }
+
+    /// The dialog the workspace shows, and its pane.
+    fn open_dialog(
+        fixture: &NotesWorkspace,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<NotesDialog>, Entity<ProjectsView>) {
+        let (dialog, pane) = fixture.workspace.read_with(cx, |ws, _| {
+            let dialog = match &ws.overlay {
+                Some((Overlay::ProjectNotes(view), _)) => view.clone(),
+                _ => panic!("the Notes dialog is the overlay"),
+            };
+            let pane = ws.sidebar_projects.as_ref().map(|(view, ..)| view.clone());
+            (dialog, pane)
+        });
+        (dialog, pane.expect("the Projects pane is docked"))
+    }
+
+    /// The grip dragged by the mouse in the workspace's modal: the panel
+    /// grows by the drag, as the dialog does on its own.
+    #[gpui_kit::test]
+    fn dragging_the_dialog_s_resize_grip_in_the_workspace_resizes_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        open_notes(fixture.backend, &mut cx);
+        let before = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        let grip = drawn(&mut cx, "projects-notes-resize-bottom-right").expect("the grip is drawn");
+        let press = grip.center();
+        let moved = press + point(px(60.), px(40.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(4.), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let after = drawn(&mut cx, "projects-notes-panel").unwrap();
+        // Scaled window: the drag is rounded to the device pixel grid.
+        let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(2.);
+        assert!(
+            near(after.size.width - before.size.width, px(60.)),
+            "grows across: {:?}",
+            after.size.width - before.size.width
+        );
+        assert!(
+            near(after.size.height - before.size.height, px(40.)),
+            "grows down: {:?}",
+            after.size.height - before.size.height
+        );
+        // Its top-left corner stays: a corner grip grows away from it.
+        assert!(
+            near(after.origin.x, before.origin.x) && near(after.origin.y, before.origin.y),
+            "{} -> {before:?}",
+            after.origin
+        );
+    }
+
+    /// Opening again after a move and a resize shows the dialog at its
+    /// default size and place: nothing of a dialog is kept (S18).
+    #[gpui_kit::test]
+    fn a_reopened_dialog_opens_at_the_default_size_and_place(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        open_notes(fixture.backend, &mut cx);
+        let first = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        // Moved by its title bar.
+        let title = drawn(&mut cx, "projects-notes-title").unwrap();
+        let press = title.center();
+        let moved = press + point(px(50.), px(30.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(5.), px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(moved, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        // Then grown from its bottom-right corner.
+        let grip = drawn(&mut cx, "projects-notes-resize-bottom-right").unwrap();
+        let press = grip.center();
+        let grown = press + point(px(80.), px(60.));
+        cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            press + point(px(5.), px(5.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(grown, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(grown, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let changed = drawn(&mut cx, "projects-notes-panel").unwrap();
+        assert_ne!(changed.origin, first.origin, "it was moved");
+        assert!(changed.size.width > first.size.width, "it was resized");
+        // Closed, then opened again.
+        click(&mut cx, "projects-notes-cancel");
+        assert!(!notes_open(&fixture.workspace, &mut cx));
+        open_notes(fixture.backend, &mut cx);
+        let again = settled(&mut cx, "projects-notes-panel")
+            .unwrap_or_else(|last| panic!("the panel isn't drawn still: {last:?}"));
+        assert_eq!(again, first, "as it first opened, not as it was left");
+    }
+
+    /// Without an open workspace the pane has no root: it shows the
+    /// unavailable pane instead of keeping its list in the folder the app
+    /// was launched from.
+    #[gpui_kit::test]
+    fn without_a_workspace_the_pane_has_no_root(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, Vec::new(), 0, 1280., 1.);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                ws.ensure_sidebar_projects(window, cx);
+            })
+        });
+        let root = workspace.read_with(&cx, |ws, _| {
+            let pane = ws.sidebar_projects.as_ref().expect("the pane").0.clone();
+            pane.read_with(&cx, |pane, _| pane.root().map(|root| root.to_path_buf()))
+        });
+        assert_eq!(root, None);
+    }
+
+    /// The Projects shortcut with no workspace puts the keyboard on the
+    /// unavailable pane, a drawn element: the shortcut after it still runs.
+    #[gpui_kit::test]
+    fn the_projects_shortcut_without_a_workspace_keeps_the_shortcuts_running(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = drawn_workspaces(cx, Vec::new(), 0, 1280., 1.);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("cmd-shift-j", FocusProjects, None),
+                gpui::KeyBinding::new("cmd-shift-b", FocusFiles, None),
+            ]);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+                ws.ensure_sidebar_projects(window, cx);
+                ws.focus_active(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let tool =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, cx| ws.active_right_tool(cx));
+        cx.simulate_keystrokes("cmd-shift-j");
+        cx.run_until_parked();
+        assert_eq!(
+            tool(&mut cx),
+            LayoutTool::Projects,
+            "the Projects shortcut ran"
+        );
+        cx.simulate_keystrokes("cmd-shift-b");
+        cx.run_until_parked();
+        assert_eq!(
+            tool(&mut cx),
+            LayoutTool::Files,
+            "the Files shortcut ran after it"
+        );
+    }
+
+    /// The Files tree is hidden whenever the dock's tool is Projects, also
+    /// before the Projects pane is built (a restored dock at startup), so it
+    /// doesn't keep polling behind it.
+    #[gpui_kit::test]
+    fn files_are_hidden_while_the_dock_says_projects_even_unbuilt(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                ws.sidebar_projects = None;
+                ws.sidebar_visible = true;
+                ws.layout_profiles.current_mut().dock = LayoutTool::Projects;
+                assert!(
+                    !ws.files_sidebar_visible(),
+                    "the dock's tool hides Files, built or not"
+                );
+                ws.layout_profiles.current_mut().dock = LayoutTool::Files;
+                assert!(ws.files_sidebar_visible(), "Files shows again");
+            })
+        });
+    }
+
+    /// The Project Tasks action, dispatched on the workspace as its shortcut
+    /// does, shows the tool in the dock.
+    #[gpui_kit::test]
+    fn the_projects_action_shows_the_tool_in_the_dock(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(ws.root(), window, cx);
+                ws.select_right_tool(LayoutTool::Files, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(FocusProjects);
+        cx.run_until_parked();
+        let tool = workspace.read_with(&cx, |ws, cx| ws.active_right_tool(cx));
+        assert_eq!(tool, LayoutTool::Projects);
+        cx.update(|window, cx| {
+            let pane =
+                workspace.read_with(cx, |ws, _| ws.sidebar_projects.as_ref().unwrap().0.clone());
+            assert!(
+                pane.read(cx).focus_handle().is_focused(window),
+                "the tree has the keyboard"
+            );
+        });
+    }
+
+    /// The process folder the note-file tests share (named after this
+    /// process): one at a time, since one of them removes and changes it.
+    static NOTE_FOLDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A note's file is written for this user alone: its folders `0700`, the
+    /// file `0600`; a process folder another account made, or one others can
+    /// write into, is refused.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_notes_file_is_this_users_alone(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cx.update(|_| {
+            let dir = std::env::temp_dir()
+                .join(format!("gentle-shell-note-files-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            let path = Workspace::notes_file_path("note.txt".into(), b"hi".to_vec()).unwrap();
+            let mode = |path: &std::path::Path| {
+                std::fs::symlink_metadata(path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&dir), 0o700, "the process folder");
+            assert_eq!(mode(path.parent().unwrap()), 0o700, "the file's folder");
+            assert_eq!(mode(&path), 0o600, "the file");
+            assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+            // Another account's folder, or one others can write into: refused.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let refused = Workspace::notes_file_path("note.txt".into(), b"hi".to_vec());
+            assert!(matches!(
+                refused,
+                Err(refused) if refused.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// Switching workspaces closes the Notes dialog: its Save holds a node of
+    /// the list it was opened on, which the next workspace doesn't have.
+    #[gpui_kit::test]
+    fn switching_workspaces_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+        cx.update(|_, cx| {
+            fixture.workspace.update(cx, |ws, _| {
+                ws.spaces.push(Space::new(
+                    "two".into(),
+                    std::env::temp_dir().join("gentle-notes-switch-two"),
+                ))
+            })
+        });
+        cx.update(|window, cx| {
+            fixture
+                .workspace
+                .update(cx, |ws, cx| ws.switch_workspace(1, window, cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive its workspace"
+        );
+    }
+
+    /// Pointing the shown workspace at another folder closes the Notes dialog
+    /// too: node ids are local to each database, so a Save through the
+    /// re-rooted pane would replace another database's note under that id.
+    #[gpui_kit::test]
+    fn re_rooting_the_workspace_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        // Another folder with its own database, where the id of `backend`
+        // is another node's, with a note of its own.
+        let other = crate::TestDir::new();
+        let other_db = other
+            .0
+            .join(gentle_core::tasks_db_path::FOLDER)
+            .join(gentle_core::tasks_db_path::LOCAL_DB);
+        std::fs::create_dir_all(other_db.parent().unwrap()).unwrap();
+        let store = Store::open(other_db.clone()).unwrap();
+        let one = store.add_project("One", None).unwrap();
+        let node = store.add_node(one, "x").unwrap();
+        assert_eq!(node, fixture.backend, "the same id, another node");
+        store.save_note(node, "kept", &[], &[]).unwrap();
+        drop(store);
+
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+        cx.update(|window, cx| {
+            fixture
+                .workspace
+                .update(cx, |ws, cx| ws.set_root(other.0.clone(), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive the database it was opened on"
+        );
+        assert_eq!(
+            Store::open(other_db).unwrap().note(node).unwrap().text,
+            "kept",
+            "nothing is saved into the other database"
+        );
+    }
+
+    /// A workspace whose recorded database is another folder's is told so,
+    /// once, when its pane opens that database.
+    #[gpui_kit::test]
+    fn a_recorded_database_of_another_folder_is_told_to_the_user(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = crate::TestDir::new();
+        let (root, other) = (
+            dir.0.clone(),
+            dir.0.join("elsewhere").join("project-tasks.db"),
+        );
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(other.clone()).unwrap();
+            store.add_project("Other", None).unwrap();
+        }
+        std::fs::create_dir_all(root.join(gentle_core::tasks_db_path::FOLDER)).unwrap();
+        std::fs::write(
+            root.join(gentle_core::tasks_db_path::FOLDER)
+                .join(gentle_core::tasks_db_path::FILE),
+            gentle_core::tasks_db_path::to_text(&other),
+        )
+        .unwrap();
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        cx.run_until_parked();
+        let before = cx.update(|window, cx| window.notifications(cx).len());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].root = root.clone();
+                ws.select_right_tool(LayoutTool::Projects, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        // The tell goes out when the pane is drawn.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            before + 1,
+            "the user is told about the other folder's database"
+        );
+        let pane = docked_pane(&workspace, &mut cx);
+        cx.update(|_, cx| pane.update(cx, |pane, cx| pane.close_database(cx)));
+        cx.run_until_parked();
+        assert!(
+            drawn(&mut cx, "projects-no-database").is_some(),
+            "closed in the docked pane: no database, and a way to open one"
+        );
+    }
+
+    /// A shown tab of another machine leaves the pane no database, so the
+    /// Notes dialog of the last list doesn't stay open over it: its Save
+    /// would have nowhere to go.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_tab_of_another_machine_closes_the_notes_dialog(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        open_notes(fixture.backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx));
+
+        // A saved machine with a relay terminal shown as the focused tab.
+        let saved = crate::features::remote::SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio-notes".into(),
+        };
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (follower, _peer) =
+            crate::features::workspace::sidebars::machines::launcher_tests::relay_pair();
+        let (desktop, _shell) =
+            crate::features::workspace::sidebars::machines::launcher_tests::relay_pair();
+        let fingerprint = saved.fingerprint.clone();
+        cx.update(|window, cx| {
+            crate::features::remote::load(Some(dir.0.join("s")), Some(dir.0.join("r")), false, cx);
+            crate::features::remote::serve_machine(saved, follower, &hello, vec![], cx);
+            let terminal = crate::features::remote::RelayTerminal::for_test(desktop, "shell");
+            fixture.workspace.update(cx, |ws, cx| {
+                ws.show_relay_terminal(fingerprint, "studio".into(), terminal, None, window, cx);
+                ws.sync_docked(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fixture
+                .workspace
+                .read_with(&cx, |ws, cx| ws.focused_machine(cx)),
+            Some("SHA256:studio-notes".into()),
+            "the shown tab works on another machine"
+        );
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog doesn't outlive the database it was opened on"
+        );
+    }
+
+    /// Pressing a row's notes chip draws the dialog over the whole window,
+    /// centred in it, as the workspace's modal (S4).
+    #[gpui_kit::test]
+    fn the_notes_dialog_opens_centred_over_the_whole_window(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let (fixture, mut cx) = notes_workspace(cx, &dir.0);
+        let selector: &'static str =
+            Box::leak(format!("projects-notes-chip-{}", fixture.backend).into_boxed_str());
+        assert!(drawn(&mut cx, "projects-notes").is_none(), "closed before");
+        let chip = open_notes(fixture.backend, &mut cx);
+        assert!(
+            drawn(&mut cx, selector).is_some(),
+            "the chip that opened it is the pane's"
+        );
+        assert!(
+            notes_open(&fixture.workspace, &mut cx),
+            "it is the workspace's overlay"
+        );
+        let dialog = drawn(&mut cx, "projects-notes").expect("the dialog is drawn");
+        let panel = drawn(&mut cx, "projects-notes-panel").expect("its panel");
+        let window = cx.update(|window, _| window.viewport_size());
+        // Over the window, not over the pane: it spans the window's width,
+        // the chip's row aside, and covers the chip's row.
+        assert!(
+            dialog.left() >= px(0.) && dialog.right() <= window.width,
+            "the dialog {dialog:?} is across the window {window:?}"
+        );
+        assert!(
+            dialog.right() - dialog.left() > 2. * (chip.right() - chip.left()),
+            "the dialog {dialog:?} is wider than the pane's chip {chip:?}"
+        );
+        assert!(
+            dialog.left() < chip.left()
+                && dialog.right() > chip.right()
+                && dialog.top() < chip.top()
+                && dialog.bottom() > chip.bottom(),
+            "the dialog {dialog:?} covers the chip {chip:?}"
+        );
+        // Centred in it.
+        let middle = |a: Pixels, b: Pixels| (f32::from(a) + f32::from(b)) / 2.;
+        assert!(
+            (middle(panel.left(), panel.right()) - middle(dialog.left(), dialog.right())).abs()
+                < 1.,
+            "the panel {panel:?} is centred across the dialog {dialog:?}"
+        );
+        assert!(
+            (middle(panel.top(), panel.bottom()) - middle(dialog.top(), dialog.bottom())).abs()
+                < 1.,
+            "the panel {panel:?} is centred down the dialog {dialog:?}"
+        );
+        assert!(
+            panel.left() >= px(0.)
+                && panel.top() >= px(0.)
+                && panel.right() <= window.width
+                && panel.bottom() <= window.height,
+            "the panel {panel:?} sits inside the window {window:?}"
+        );
+    }
+
+    /// Save stores the note's text and closes the dialog; reopening shows
+    /// what was saved.
+    #[gpui_kit::test]
+    fn saving_through_the_dialog_stores_the_note_and_closes_it(cx: &mut TestAppContext) {
+        let dir = scratch("save");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let backend = fixture.backend;
+        open_notes(backend, &mut cx);
+        // The text area has the keyboard: typing goes into the note.
+        cx.simulate_keystrokes("shipit");
+        cx.run_until_parked();
+        click(&mut cx, "projects-notes-save");
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog closed"
+        );
+        assert!(
+            drawn(&mut cx, "projects-notes").is_none(),
+            "nothing is drawn"
+        );
+        let note = fixture.store.note(backend).unwrap();
+        assert_eq!(note.text, "shipit");
+        assert!(fixture.store.has_note(backend).unwrap());
+        // Reopening shows what was saved.
+        open_notes(backend, &mut cx);
+        let (dialog, _) = open_dialog(&fixture, &mut cx);
+        assert_eq!(
+            dialog.read_with(&cx, |dialog, cx| dialog.text(cx)),
+            "shipit"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file imported in the dialog is saved with the note; reopened, the
+    /// dialog lists it again and saving again keeps it.
+    #[gpui_kit::test]
+    fn saving_through_the_dialog_stores_the_files_and_reopening_shows_them(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = scratch("files");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let backend = fixture.backend;
+        open_notes(backend, &mut cx);
+        // The prompt isn't driven: the file arrives as an import would.
+        let (dialog, _) = open_dialog(&fixture, &mut cx);
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.import_files(
+                    vec![("steps.md".to_string(), b"one\ntwo\n".to_vec())],
+                    window,
+                    cx,
+                )
+            })
+        });
+        click(&mut cx, "projects-notes-save");
+        assert!(
+            !notes_open(&fixture.workspace, &mut cx),
+            "the dialog closed"
+        );
+        let files = fixture.store.note(backend).unwrap().files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "steps.md");
+        assert_eq!(files[0].data, b"one\ntwo\n");
+
+        open_notes(backend, &mut cx);
+        assert!(
+            drawn(&mut cx, "projects-notes-file-0").is_some(),
+            "the saved file is drawn as a chip"
+        );
+        click(&mut cx, "projects-notes-save");
+        let files = fixture.store.note(backend).unwrap().files;
+        assert_eq!(files.len(), 1, "saving again keeps what was loaded");
+        assert_eq!(files[0].data, b"one\ntwo\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Cancel and Escape close the dialog and store nothing of what was
+    /// typed.
+    #[gpui_kit::test]
+    fn cancelling_or_escaping_the_dialog_leaves_the_store_unchanged(cx: &mut TestAppContext) {
+        let dir = scratch("cancel");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        let backend = fixture.backend;
+        fixture.store.save_note(backend, "Kept", &[], &[]).unwrap();
+        open_notes(backend, &mut cx);
+        cx.simulate_keystrokes("andmore");
+        cx.run_until_parked();
+        click(&mut cx, "projects-notes-cancel");
+        assert!(!notes_open(&fixture.workspace, &mut cx), "Cancel closed it");
+        assert_eq!(fixture.store.note(backend).unwrap().text, "Kept");
+
+        open_notes(backend, &mut cx);
+        assert!(notes_open(&fixture.workspace, &mut cx), "open again");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!notes_open(&fixture.workspace, &mut cx), "Escape closed it");
+        assert!(drawn(&mut cx, "projects-notes").is_none());
+        assert_eq!(fixture.store.note(backend).unwrap().text, "Kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An image the open dialog asks for (a double-click) opens in the image
+    /// pane, as the pane's own event does.
+    #[gpui_kit::test]
+    fn an_image_asked_by_the_dialog_reaches_the_workspace(cx: &mut TestAppContext) {
+        // The note-file folder is shared: one test changes its permissions
+        // and removes it, so this one waits for its turn.
+        let _folder = NOTE_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A real PNG: the dialog decodes what it pastes, so a bare header
+        // would be skipped.
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([7; 4]))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("a small PNG encodes");
+        let encoded = cursor.into_inner();
+        let png: &[u8] = &encoded;
+        let dir = scratch("image");
+        let (fixture, mut cx) = notes_workspace(cx, &dir);
+        cx.update(|_, cx| {
+            // A stand-in file pane, as the pane tests install.
+            let factories = PaneFactories::get(cx);
+            cx.set_global(PaneFactories {
+                file: Some(Rc::new(|_, _, cx| crate::shared::pane::PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "note.png".into()),
+                    unsaved: Some(Rc::new(|_| false)),
+                })),
+                ..factories
+            });
+        });
+        open_notes(fixture.backend, &mut cx);
+        let (dialog, _) = open_dialog(&fixture, &mut cx);
+        // A pasted image, asked for as a double-click does.
+        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png.to_vec());
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image)));
+        click(&mut cx, "projects-notes-paste-image");
+        assert!(
+            drawn(&mut cx, "projects-notes-image-0").is_some(),
+            "the pasted image shows"
+        );
+        cx.update(|_, cx| dialog.update(cx, |dialog, cx| dialog.open_image(0, cx)));
+        cx.run_until_parked();
+        let shown = fixture.workspace.read_with(&cx, |ws, _| {
+            ws.panes
+                .values()
+                .filter(|pane| pane.item.kind == PaneKind::File)
+                .filter_map(|pane| pane.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown.len(), 1, "one file pane shows the image");
+        assert_eq!(std::fs::read(&shown[0]).unwrap(), png);
+        std::fs::remove_file(&shown[0]).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
