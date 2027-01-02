@@ -15425,6 +15425,68 @@ fn every_client_of_a_woken_session_shows_the_prompt_and_its_answer_once() {
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
+/// A wake says how long it took once its agent writes its first record, and
+/// the snapshot of an attach that waited for an agent that was not there yet
+/// says how long that took too; an agent that is awake answers at once and
+/// nothing is said (#2111).
+#[test]
+fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
+    let scratch = Scratch::new("wake-timing");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let log =
+        || std::fs::read_to_string(state_dir(&scratch).join("server.log")).unwrap_or_default();
+    // Awake: its snapshot is served at once, and neither wait is told.
+    attach_for_sweep(&client, &session);
+    let said = log();
+    assert!(!said.contains("snapshot in "), "{said}");
+    assert!(!said.contains("woken in "), "{said}");
+
+    // Asleep: another client's attach wakes it, and waits for it.
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    let phone = scratch.client();
+    attach_for_sweep(&phone, &session);
+    // The time each took, once the lines reach the log.
+    let took = |what: &str| -> Option<u128> {
+        let head = format!("session {session}: {what} in ");
+        log().lines().find_map(|line| {
+            line.strip_prefix(&head)?
+                .strip_suffix(" ms")?
+                .parse::<u128>()
+                .ok()
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (woken, snapshot) = loop {
+        if let (Some(woken), Some(snapshot)) = (took("woken"), took("snapshot")) {
+            break (woken, snapshot);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no timings: {}",
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The attach was asked for before the wake began, and its snapshot went
+    // out once the agent was up: it waited the longer.
+    assert!(
+        snapshot >= woken,
+        "woken in {woken} ms, snapshot in {snapshot} ms"
+    );
+    // Once per attach: nothing of the attach to the agent that was awake.
+    assert_eq!(
+        log()
+            .matches(&format!("session {session}: snapshot in "))
+            .count(),
+        1,
+        "{said}"
+    );
+}
+
 /// An agent slow to start still gives its snapshot: the wait for it counts
 /// from the agent's first record, not from the wake (#1173).
 #[test]
