@@ -2636,6 +2636,11 @@ test('a large image the server sent by reference is kept, to fetch when shown', 
 // A DOM with what the screens use beyond FakeElement: a tree with parents, classes, data attributes, queries.
 class Dom extends FakeElement {
   constructor(tag) { super(tag); this.dataset = {}; this.parent = null; this.value = ''; }
+  setAttribute(name, value) {
+    super.setAttribute(name, value);
+    // As a browser reads `data-key="…"` back as `dataset.key`.
+    if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(value);
+  }
   get isConnected() { let n = this; while (n) { if (n.isRoot) return true; n = n.parent; } return false; }
   get children() { return this.childNodes.filter((n) => n instanceof FakeElement); }
   get parentNode() { return this.parent; }
@@ -2669,6 +2674,7 @@ class Dom extends FakeElement {
       return all(this).filter((n) => n !== this && (['BUTTON', 'INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) || n.hasAttribute?.('href') || (n.hasAttribute?.('tabindex') && n.getAttribute('tabindex') !== '-1')));
     }
     if (sel.startsWith('[role=radio]')) return all(this).filter((n) => n.getAttribute?.('role') === 'radio');
+    if (sel === '[data-key]') return all(this).filter((n) => n !== this && n.hasAttribute?.('data-key'));
     const classes = sel.replace(':scope > ', '').split('.').filter(Boolean);
     const pool = sel.startsWith(':scope > ') ? this.children : all(this).filter((n) => n !== this);
     return pool.filter((n) => classes.every((c) => String(n.className || '').split(' ').includes(c)));
@@ -10593,6 +10599,82 @@ test('a subagent detail says when its thread can’t be read and still shows the
   assert.equal(ofClass(sheetBodyOf(env), 'thread').length, 0);
 });
 
+test('a refresh that reads the same subagents leaves the open list standing, and draws it again once they change', async (t) => {
+  let agents = [runningSubagent];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], { agents: () => agents }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  const rows = () => byTag(sheetBodyOf(env), 'LI');
+  const [first] = rows();
+  assert.ok(first, 'a subagent is listed');
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.equal(rows()[0], first, 'the same list is left as it was, with its focus and place');
+  agents = [runningSubagent, { id: 'a1', agent: 'other', status: 'completed' }];
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.deepEqual(rows().map((li) => textOf(li).match(/^(gentle-ai-worker|other)/)[0]), ['gentle-ai-worker', 'other'], 'the new ones are drawn');
+});
+
+test('a tool row of an open subagent keeps its key, stays open and keeps the focus when the detail is read again', async (t) => {
+  t.mock.method(Dom.prototype, 'closest', closestIn);
+  let version = 7;
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], {
+    summary: () => answer({ subagent: { ...subagentAbout, state: version === 7 ? 'running' : 'finished' } }),
+    thread: () => answer({ ok: true, success: true, data: { ...subagentThread, version } }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  const lineOf = () => byTag(ofClass(ofClass(sheetBodyOf(env), 'thread')[0], 'tool')[0], 'BUTTON')[0];
+  const line = lineOf();
+  line.focus();
+  await line.click();
+  assert.equal(line.getAttribute('aria-expanded'), 'true');
+  const key = line.getAttribute('data-key');
+  assert.ok(key, 'the row can be found again by its key');
+  version = 8;
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  const after = lineOf();
+  assert.notEqual(after, line, 'the detail was drawn again');
+  assert.equal(after.getAttribute('data-key'), key);
+  assert.equal(after.getAttribute('aria-expanded'), 'true', 'the call is still open');
+  assert.equal(document.activeElement, after, 'and keeps the focus');
+});
+
+test('a thread whose window slides keeps each row’s place, so what was opened stays opened', async (t) => {
+  const tool = (path) => ({ kind: 'tool', name: 'read', args: JSON.stringify({ path }), running: false, isError: false, output: 'one line' });
+  let version = 1;
+  let items = [tool('a.rs'), tool('b.rs'), tool('c.rs')];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', subagentRoutes([], {
+    thread: (params) => answer({ ok: true, success: true, data: { id: 'a0', version, dropped: 0, truncated: true,
+      items: params.sinceVersion === version ? [] : items } }),
+  }));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await openSubagents(env);
+  await openSubagent(env);
+  const lines = () => ofClass(ofClass(sheetBodyOf(env), 'thread')[0], 'tool').map((row) => byTag(row, 'BUTTON')[0]);
+  const said = (el) => textOf(el).match(/[a-d]\.rs/)[0];
+  const open = () => lines().map((el) => el.getAttribute('aria-expanded'));
+  await lines()[1].click();
+  assert.deepEqual(open(), ['false', 'true', 'false']);
+  const kept = lines()[1].getAttribute('data-key');
+  version = 2;
+  items = [tool('b.rs'), tool('c.rs'), tool('d.rs')];
+  env.stream.fire('record', { type: 'agent_settled' });
+  await settled();
+  assert.deepEqual(lines().map(said), ['b.rs', 'c.rs', 'd.rs'], 'the window slid');
+  assert.deepEqual(open(), ['true', 'false', 'false'], 'what was opened stays opened, and the new one arrives closed');
+  assert.equal(lines()[0].getAttribute('data-key'), kept, 'the row it opened keeps its key');
+});
+
 // `pi_rpc::extensions`: the widget of the agents of `run_agent`.
 const runAgentsSay = (...agents) => ({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'gentle-run-agents',
   ...(agents.length && { widgetLines: ['{}', JSON.stringify({ kind: 'event', event: 'agents_update', data: { agents: agents.map(([id, status]) => ({ id, agent: 'reviewer', status, lastStep: status })) } })] }) });
@@ -10634,6 +10716,40 @@ test('the agents of run_agent are listed beside a conversation’s own, and each
   env.stream.fire('record', runAgentsSay());
   await settled();
   assert.equal(count(), 'Subagents: 1');
+});
+
+test('the cards of run_agent agents have no detail to open, only Cancel, beside the session’s own', async (t) => {
+  const asked = [];
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) {
+      const subagent = new URL(path, 'https://phone.invalid/').searchParams.get('subagent');
+      return subagent ? answer({ subagent: subagentAbout }) : answer({ subagents: [] });
+    }
+    const body = JSON.parse(options.body);
+    if (body.method === 'capabilities') return gentleShellSays();
+    if (body.method === 'list_subagents') return answer({ ok: true, success: true, data: { agents: [runningSubagent] } });
+    if (body.method === 'get_subagent_thread') asked.push(['thread', body.params]);
+    if (body.command?.type === 'prompt') asked.push(['prompt', body.command]);
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  env.stream.fire('record', runAgentsSay(['agent-1', 'running'], ['agent-2', 'completed']));
+  await settled();
+  await openSubagents(env);
+  const rows = byTag(sheetBodyOf(env), 'LI');
+  assert.equal(rows.length, 3);
+  const reviewer = rows[1];
+  assert.match(textOf(reviewer), /^reviewerrunning/);
+  assert.deepEqual(byTag(reviewer, 'BUTTON').map(textOf), ['Cancel'], 'what it does isn’t a button to open');
+  assert.deepEqual(classed(reviewer, 'run-open').map((n) => n.tagName), ['DIV'], 'its card opens nothing');
+  assert.deepEqual(classed(rows[0], 'run-open').map((n) => n.tagName), ['BUTTON'], 'the session’s own opens its detail');
+  assert.deepEqual(byTag(rows[2], 'BUTTON'), [], 'one that ended has nothing to tap');
+  assert.deepEqual(asked, [], 'no detail was asked for');
+  await buttonNamed(reviewer, 'Cancel').click();
+  await settled();
+  assert.deepEqual(asked, [['prompt', { type: 'prompt', message: '/gentle-run-agents:stop agent-1' }]], 'Cancel still stops it');
 });
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {

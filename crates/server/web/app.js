@@ -3869,7 +3869,7 @@ function toolRow(item, expanded, reveal, fetchImage) {
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
   const button = h('button', {
-    class: 'tool-line', type: 'button', 'aria-expanded': 'false', 'aria-controls': `tool-${key}`,
+    class: 'tool-line', type: 'button', 'data-key': `tool-${key}`, 'aria-expanded': 'false', 'aria-controls': `tool-${key}`,
     onclick: () => {
       const open = !expanded.has(key);
       show(open);
@@ -5730,7 +5730,7 @@ export function conversation(machineId, sessionId) {
     }
     if (states(runAgents) === before) return;
     drawBar();
-    agentsChanged?.();
+    agentsChanged?.(true);
   }
 
   // What the session's extension tells by itself: its profile or its
@@ -5824,8 +5824,11 @@ export function conversation(machineId, sessionId) {
     const read = (method, params) => ask(method, params).catch(() => undefined);
     const agents = await read('list_subagents');
     if (agents !== undefined) {
+      const was = JSON.stringify(bar.agents ?? null);
       bar.agents = Array.isArray(agents?.agents) ? agents.agents : [];
-      agentsChanged?.();
+      // An open list keeps its focus and place unless there is something new
+      // to say.
+      agentsChanged?.(JSON.stringify(bar.agents) !== was);
     }
     const jobs = await read('list_jobs');
     if (jobs !== undefined) bar.jobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
@@ -6068,7 +6071,23 @@ export function conversation(machineId, sessionId) {
       }, openExpanded);
     };
 
-    const detail = ({ about, loaded, lost, thread, threadLost }) => {
+    // Where the window a thread sends starts in the whole thread. `dropped`
+    // counts what the store evicted, not what the bounded window leaves out
+    // when it is `truncated`: as items arrive that window slides, so its first
+    // item's place is the one both windows share, kept from the last read.
+    const windowStart = (prev, at, thread) => {
+      if (!prev) return thread.dropped || 0;
+      const old = prev.items || [];
+      const items = thread.items || [];
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      for (let from = 0; from < old.length; from += 1) {
+        if (old.length - from > items.length) break;
+        if (old.slice(from).every((item, n) => same(item, items[n]))) return at + from;
+      }
+      return at + old.length; // nothing of the former window is left
+    };
+
+    const detail = ({ about, loaded, lost, thread, first, threadLost }) => {
       if (!loaded) return [h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…')];
       const name = who();
       const summary = about ? subagentSummary(about, name, (_, text, node) => node) : [softLine(ui(lost ? 'center_subagent_unread' : 'center_subagent_unlisted', { name }))];
@@ -6076,7 +6095,7 @@ export function conversation(machineId, sessionId) {
         ? [
           thread.dropped > 0 && h('p', { class: 'line' }, ui(thread.dropped === 1 ? 'subagent_earlier_one' : 'subagent_earlier', { n: thread.dropped })),
           thread.items.length
-            ? h('div', { class: 'thread' }, thread.items.map((item, ix) => threadItem(item, ix, thread.dropped)))
+            ? h('div', { class: 'thread' }, thread.items.map((item, ix) => threadItem(item, ix, first)))
             : softLine(ui('center_subagent_did_nothing')),
         ]
         : !offers('get_subagent_thread') || threadLost
@@ -6102,7 +6121,10 @@ export function conversation(machineId, sessionId) {
       } else state.lost = true;
       if (thread) {
         state.threadLost = false;
-        if (!state.thread || thread.version !== state.thread.version) state.thread = thread;
+        if (!state.thread || thread.version !== state.thread.version) {
+          state.first = windowStart(state.thread, state.first, thread);
+          state.thread = thread;
+        }
       } else if (offers('get_subagent_thread')) state.threadLost = true;
       const says = JSON.stringify([state.about, state.lost, state.thread, state.threadLost]);
       if (says === state.says) return;
@@ -6111,7 +6133,7 @@ export function conversation(machineId, sessionId) {
     };
 
     const show = (agent) => {
-      const state = (open = { agent, about: null, loaded: false, lost: false, thread: null, threadLost: false, says: '', seq: 0 });
+      const state = (open = { agent, about: null, loaded: false, lost: false, thread: null, first: 0, threadLost: false, says: '', seq: 0 });
       sheet.turn(agent.agent || agent.id, h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'), {
         back: { label: ui('subagent_back'), go: () => {
           open = null;
@@ -6128,19 +6150,27 @@ export function conversation(machineId, sessionId) {
         // one doesn't say them.
         const details = request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`).catch(() => null);
         bar.agents = (await ask('list_subagents'))?.agents || [];
-        const agents = [...bar.agents, ...runAgents];
+        // The agents of `run_agent` come from their widget alone: Gentle Shell
+        // keeps no summary nor thread of them, so their cards say what they do
+        // and offer Cancel, and only the session's own open their detail.
+        const agents = [
+          ...bar.agents.map((a) => ({ a, opens: true })),
+          ...runAgents.map((a) => ({ a, opens: false })),
+        ];
         drawBar();
         const does = new Map(); // by id, the line under each one's task
-        refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
+        refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map(({ a, opens }) => {
           const live = isLiveAgent(a);
           does.set(a.id, h('span', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
+          const said = [
+            h('span', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+            does.get(a.id),
+            h('span', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
+              // 0 while it works is one not known yet, as in the app.
+              live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · ')),
+          ];
           return h('li', { class: live ? 'live' : '' },
-            h('button', { class: 'run-open', type: 'button', onclick: () => show(a) },
-              h('span', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
-              does.get(a.id),
-              h('span', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
-                // 0 while it works is one not known yet, as in the app.
-                live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · '))),
+            opens ? h('button', { class: 'run-open', type: 'button', onclick: () => show(a) }, ...said) : h('div', { class: 'run-open' }, ...said),
             live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
@@ -6161,7 +6191,10 @@ export function conversation(machineId, sessionId) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
     };
-    agentsChanged = () => (sheet.body.isConnected ? (open ? read(open) : draw()) : null);
+    agentsChanged = (listed) => {
+      if (!sheet.body.isConnected) return null;
+      return open ? read(open) : listed ? draw() : null;
+    };
     draw();
   }
 
