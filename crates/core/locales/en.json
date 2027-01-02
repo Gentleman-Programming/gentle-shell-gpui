@@ -2796,6 +2796,8 @@
   "phone.ui.file_unreadable": "Couldn’t read {name}.",
   "phone.ui.files_unsupported": "Update Gentle Shell’s server on {machine} to send files to it.",
   "phone.ui.sent_files": "Attached files",
+  "phone.ui.resend": "Resend",
+  "phone.ui.resend_image": "This turn's image couldn't be loaded, so it wasn't sent again.",
   "phone.ui.bar_label": "Session options, scrolls sideways",
   "phone.ui.question": "Question",
   "phone.ui.thinking": "Thinking…",
