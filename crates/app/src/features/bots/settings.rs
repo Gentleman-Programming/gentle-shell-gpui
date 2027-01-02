@@ -31,6 +31,8 @@ pub(crate) struct BotSheet {
     /// Each weekday toggle's, Monday first.
     pub(super) day_focus: Vec<FocusHandle>,
     pub(super) send_error: Option<&'static str>,
+    /// A scheduled-work change in flight, and its confirmation.
+    pub(super) daily_save: super::daily::DailySave,
     pub(super) save_focus: FocusHandle,
     pub(super) off_focus: FocusHandle,
     delete_focus: FocusHandle,
@@ -50,6 +52,7 @@ impl BotSheet {
             schedule: None,
             day_focus: (0..7).map(|_| cx.focus_handle()).collect(),
             send_error: None,
+            daily_save: Default::default(),
             save_focus: cx.focus_handle(),
             off_focus: cx.focus_handle(),
             delete_focus: cx.focus_handle(),
