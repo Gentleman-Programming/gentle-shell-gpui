@@ -15458,15 +15458,12 @@ fn a_wake_and_the_snapshot_that_waited_for_it_say_how_long_they_took() {
     let took = |what: &str| -> Option<u128> {
         let head = format!("session {session}: {what} in ");
         // The latest: the first attach may have said one already.
-        log()
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix(&head)?
-                    .strip_suffix(" ms")?
-                    .parse::<u128>()
-                    .ok()
-            })
-            .last()
+        log().lines().rev().find_map(|line| {
+            line.strip_prefix(&head)?
+                .strip_suffix(" ms")?
+                .parse::<u128>()
+                .ok()
+        })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let (woken, snapshot) = loop {
