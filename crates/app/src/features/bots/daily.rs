@@ -319,6 +319,7 @@ impl BotSheet {
             let now = language::text(cx, "bots.daily.clock")
                 .replace("{time}", &clock.time)
                 .replace("{offset}", &offset_text(clock.utc_offset_minutes));
+            let day_chip = ui::toggle_chips(window.rem_size(), "weekday");
             let days = WEEK.iter().zip(&self.day_focus).map(|(&day, focus)| {
                 let on = schedule.days[day as usize];
                 div()
@@ -333,12 +334,10 @@ impl BotSheet {
                     .border_color(transparent_black())
                     .focus_visible(|s| s.border_color(ui::petal()))
                     .cursor_pointer()
+                    .group("weekday")
                     .debug_selector(move || format!("bot-daily-day-{day}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx)))
-                    .child(ui::chip(
-                        language::text(cx, DAY_NAMES[day as usize]),
-                        if on { ui::accent() } else { ui::muted() },
-                    ))
+                    .child(day_chip(on).child(language::text(cx, DAY_NAMES[day as usize])))
                     .test_support()
             });
             section = section
