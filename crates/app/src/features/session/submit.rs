@@ -310,6 +310,9 @@ impl SessionView {
         self.prompt_history.record(&text);
         let pasted = std::mem::take(&mut self.pasted);
         self.list.scroll_to_end();
+        // A jump waiting for a page of history is spent: the view stays with
+        // what was sent, not where that page would have landed.
+        self.live.jump = None;
 
         if let Some(command) = text.strip_prefix('!').filter(|_| shell) {
             self.run_shell(command, cx);

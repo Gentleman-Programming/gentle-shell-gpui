@@ -152,20 +152,33 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Lists keymap file problems (one line each) among the notifications and
-    /// shows them in a pop-up.
-    pub fn report_keymap(
+    /// The startup load: keymap file problems (one line each) go to the
+    /// notification center only, since a pop-up over a window that has just
+    /// opened covers the user's work before they've done anything. A reload
+    /// (`reload_keymap`) shows the pop-up as well.
+    pub fn report_keymap(&mut self, messages: &[String], cx: &mut Context<Self>) {
+        self.keymap_store(gentle_core::transcript::NoticeLevel::Warning, messages, cx);
+    }
+
+    /// Keymap messages, one notification each, under the source "Keymap".
+    fn keymap_store(
         &mut self,
+        level: gentle_core::transcript::NoticeLevel,
         messages: &[String],
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.keymap_notice(
-            gentle_core::transcript::NoticeLevel::Warning,
-            messages,
-            window,
-            cx,
-        );
+        self.notices.update(cx, |store, cx| {
+            for message in messages {
+                store.push(
+                    level,
+                    message.clone(),
+                    language::text(cx, "workspace.keymap.title").into(),
+                    None,
+                    std::time::Instant::now(),
+                );
+            }
+            cx.notify();
+        });
     }
 
     /// Keymap messages go to the notification center and, all together, to
@@ -182,18 +195,7 @@ impl Workspace {
         if messages.is_empty() {
             return;
         }
-        self.notices.update(cx, |store, cx| {
-            for message in messages {
-                store.push(
-                    level,
-                    message.clone(),
-                    language::text(cx, "workspace.keymap.title").into(),
-                    None,
-                    std::time::Instant::now(),
-                );
-            }
-            cx.notify();
-        });
+        self.keymap_store(level, messages, cx);
         let text = messages.join("\n");
         let note = match level {
             NoticeLevel::Info => Notification::success(text),
@@ -272,8 +274,14 @@ impl Workspace {
 
     /// "Reload keymap": rebinds every shortcut from the file without a restart.
     fn reload_keymap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gentle_core::transcript::NoticeLevel;
         let messages = crate::app::bind_keys(cx);
+        self.keymap_loaded(&messages, window, cx);
+    }
+
+    /// What a loaded keymap reports: its problems as a warning, otherwise a
+    /// "reloaded" that hides by itself.
+    fn keymap_loaded(&mut self, messages: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        use gentle_core::transcript::NoticeLevel;
         if messages.is_empty() {
             self.keymap_notice(
                 NoticeLevel::Info,
@@ -282,7 +290,7 @@ impl Workspace {
                 cx,
             );
         } else {
-            self.keymap_notice(NoticeLevel::Warning, &messages, window, cx);
+            self.keymap_notice(NoticeLevel::Warning, messages, window, cx);
         }
     }
 
@@ -2128,6 +2136,53 @@ mod tests {
 
     use super::super::tab_panel::tests::with_workspace;
     use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
+
+    /// The keymap file's problems reach the notification center both at
+    /// startup and on a reload; only a reload also shows the pop-up over the
+    /// window.
+    #[gpui::test]
+    fn keymap_problems_pop_up_on_reload_but_not_at_startup(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let root = std::env::temp_dir().join(format!("gs-keymap-startup-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let messages = vec![
+            "keymap.json: first".to_string(),
+            "keymap.json: second".to_string(),
+        ];
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 0);
+            ws.report_keymap(&messages, cx);
+            assert_eq!(window.notifications(cx).len(), 0);
+            // The notification center lists the newest first; order isn't
+            // what this test is about.
+            let stored = |ws: &Workspace, cx: &mut Context<Workspace>| {
+                let mut messages: Vec<String> = ws
+                    .notices
+                    .read(cx)
+                    .iter()
+                    .map(|notice| notice.message.clone())
+                    .collect();
+                messages.sort();
+                messages
+            };
+            let mut expected = messages.clone();
+            expected.sort();
+            assert_eq!(stored(ws, cx), expected);
+
+            ws.keymap_loaded(&messages, window, cx);
+            assert_eq!(window.notifications(cx).len(), 1);
+            // The notification center folds a repeat into its entry.
+            let repeats: Vec<u32> = ws
+                .notices
+                .read(cx)
+                .iter()
+                .map(|notice| notice.repeats)
+                .collect();
+            assert_eq!(repeats, [1, 1]);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// S24: `/resume` picked in the palette (or routed from an agent's
     /// composer, which emits the same screen) opens the Sessions screen over

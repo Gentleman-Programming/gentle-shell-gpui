@@ -215,9 +215,7 @@ pub fn run(
                 // once this closure returns.
                 let key_messages = key_messages.clone();
                 workspace.update(cx, |_, cx| {
-                    cx.defer_in(window, move |w, window, cx| {
-                        w.report_keymap(&key_messages, window, cx)
-                    })
+                    cx.defer_in(window, move |w, _, cx| w.report_keymap(&key_messages, cx))
                 });
                 // Closing the window quits: ask first when work would stop.
                 let closing = workspace.downgrade();
@@ -531,10 +529,50 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     let mut bindings: Vec<KeyBinding> = Vec::new();
     for entry in &user.bindings {
         match user_binding(entry, cx) {
-            Ok(binding) => {
+            Ok(mut binding) => {
+                // A null written everywhere would unbind, in GPUI, every deeper
+                // chord on those keys too (ctrl-t folds the composer's thinking):
+                // it is scoped to everywhere but the composer, where a
+                // conversation chord keeps them.
+                if entry.action.is_none() && entry.context.is_none() {
+                    let kept: Vec<String> = active
+                        .iter()
+                        .filter(|d| {
+                            d.context.is_some()
+                                && keymap::same_keys(&d.keys, &entry.keys)
+                                && keymap::CONVERSATION_CHORDS.contains(&d.action.as_str())
+                        })
+                        .map(|d| format!("!({})", d.context.as_deref().unwrap_or_default()))
+                        .collect();
+                    if !kept.is_empty() {
+                        let predicate = kept.join(" && ");
+                        let scoped = KeyBindingContextPredicate::parse(&predicate)
+                            .map(Rc::new)
+                            .and_then(|context| {
+                                Ok(KeyBinding::load(
+                                    &entry.keys,
+                                    Box::new(NoAction),
+                                    Some(context),
+                                    false,
+                                    None,
+                                    cx,
+                                )?)
+                            });
+                        match scoped {
+                            Ok(scoped) => binding = scoped,
+                            Err(e) => {
+                                messages.push(format!("keymap.json bindings[{}]: {e}", entry.index))
+                            }
+                        }
+                    }
+                }
                 // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
+                // A null scoped above to keep a chord carries a context the
+                // user never wrote: it is not a contextual override.
                 let canonical;
-                let (entry, global) = if let Some(predicate) = binding.predicate() {
+                let (entry, global) = if let Some(predicate) =
+                    binding.predicate().filter(|_| entry.context.is_some())
+                {
                     canonical = keymap::Binding {
                         context: Some(predicate.to_string()),
                         ..entry.clone()
@@ -740,6 +778,15 @@ crate::app::shortcuts::define_shortcuts! {
     // leader: shift makes it another chord.
     ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some("GentleSession || GentleCommandCenter")),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
+    // Chords for the conversation, while the composer has the keyboard (the
+    // handlers keep the keys for any other focus). Ctrl+Home / Ctrl+End take
+    // the place of the text field's own caret moves; Ctrl+T, of a new tab.
+    ("Agents", "Scroll to the start of the conversation", "ctrl-home", session::ScrollToStart, Some(session::CONTEXT)),
+    ("Agents", "Scroll to the end of the conversation", "ctrl-end", session::ScrollToEnd, Some(session::CONTEXT)),
+    ("Agents", "Previous prompt", "ctrl-shift-up", session::PreviousPrompt, Some(session::CONTEXT)),
+    ("Agents", "Next prompt", "ctrl-shift-down", session::NextPrompt, Some(session::CONTEXT)),
+    ("Agents", "Expand or collapse thinking", "ctrl-t", session::ToggleThinking, Some(session::CONTEXT)),
+    ("Agents", "Edit the first queued message", "alt-up", session::EditQueued, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
     ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),
@@ -1869,7 +1916,20 @@ mod tests {
             ("ctrl-n", "ctrl-t")
         };
         assert_eq!(resolve(cx, new_session), [NewTab.name()]);
-        assert_eq!(resolve(cx, new_tab), [NewTab.name()]);
+        let mut tab = resolve(cx, new_tab);
+        if cfg!(target_os = "macos") {
+            assert_eq!(tab, [NewTab.name()]);
+        } else {
+            // Ctrl+T also folds thinking while the composer has the keyboard
+            // (`session::ToggleThinking`); for any other focus the tab opens.
+            let mut expected = vec![
+                NewTab.name().to_string(),
+                session::ToggleThinking.name().to_string(),
+            ];
+            expected.sort();
+            tab.sort();
+            assert_eq!(tab, expected);
+        }
     }
 
     #[cfg(target_os = "macos")]
