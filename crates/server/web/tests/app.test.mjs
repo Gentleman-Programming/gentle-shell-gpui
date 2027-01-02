@@ -4472,6 +4472,50 @@ test('a provisional snapshot keeps queued messages in its model', () => {
   assert.deepEqual(c.queue.map((q) => q.text), ['waiting behind the turn']);
 });
 
+test('a provisional snapshot with no streaming state keeps the work the session list knows', () => {
+  const { c, loadSnapshot } = transcriptModel({ session: () => ({ state: 'working', since: 1000 }) });
+  // The server knows the session works and leaves `isStreaming` out: no claim either way.
+  loadSnapshot({ messages: turn, state: { sessionFile: '/s.jsonl' }, questions: [], provisional: true });
+  assert.equal(c.working, true, 'the session list says it works');
+  assert.deepEqual(statuses(c), [['ok', 'done'], ['bad', 'failed'], ['open', 'running']]);
+  // What the server did say of it stands: the list doesn't overrule it.
+  loadSnapshot({ messages: turn, state: { sessionFile: '/s.jsonl', isStreaming: false }, questions: [], provisional: true });
+  assert.equal(c.working, false);
+  assert.deepEqual(statuses(c), [['ok', 'done'], ['bad', 'failed'], ['open', 'failed']]);
+  // A list that doesn't say it works leaves the unfinished calls as today.
+  const idle = transcriptModel();
+  idle.loadSnapshot({ messages: turn, state: { sessionFile: '/s.jsonl' }, questions: [], provisional: true });
+  assert.equal(idle.c.working, false);
+  assert.deepEqual(statuses(idle.c), [['ok', 'done'], ['bad', 'failed'], ['open', 'failed']]);
+});
+
+test('a provisional snapshot with no streaming state yet keeps Stop and the running call', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
+  stream.fire('snapshot', {
+    messages: [turn[0], turn[1]],
+    state: { sessionFile: '/s.jsonl' },
+    questions: [],
+    provisional: true,
+  });
+  await settle();
+  const act = classed(root, 'act')[0];
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+  const tools = classed(root, 'tool');
+  assert.ok(tools.length, 'the calls are drawn');
+  assert.ok(tools.every((n) => hasClass(n, 'running')), 'its unanswered calls are still running');
+  const field = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  field.value = 'one more thing';
+  await field.fire('input');
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
+  const commands = () => globalThis.fetch.mock.calls
+    .filter(({ arguments: [path] }) => path === 'api/command')
+    .map(({ arguments: [, request] }) => JSON.parse(request.body).command);
+  const before = commands().length;
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  assert.deepEqual(commands().slice(before), [{ type: 'steer', message: 'one more thing' }]);
+});
+
 test('standalone conversation Details still confirms a close and returns to the Command center', async (t) => {
   const writes = [];
   const { root, appEl, sources, go } = await phoneViews(t, 'en-AU-x-close-conversation', (path, options) => {
