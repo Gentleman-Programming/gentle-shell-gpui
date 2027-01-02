@@ -364,6 +364,7 @@
   "settings.keyboard.shortcuts.reset_tooltip": "Volver a las teclas predeterminadas",
   "settings.keyboard.shortcuts.unbind": "Desasignar",
   "settings.keyboard.shortcuts.unbind_tooltip": "Ninguna tecla lo ejecuta",
+  "settings.keyboard.shortcuts.remove": "Quitar este atajo",
   "settings.notifications.section": "Notificaciones",
   "settings.notifications.file": "Archivo",
   "settings.notifications.context_threshold": "Umbral de contexto",

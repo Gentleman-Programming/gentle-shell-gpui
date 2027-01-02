@@ -38,6 +38,9 @@ struct Capture {
     /// The leader key itself, not an action: one keystroke, written as the
     /// file's `leader`.
     leader: bool,
+    /// The action's shortcuts as they will be saved: the ones it had when the
+    /// change began, less the chips removed, plus each chord captured.
+    shortcuts: Vec<String>,
 }
 
 impl KeymapUi {
@@ -186,7 +189,20 @@ impl SettingsView {
                     &live.defaults,
                     &live.user,
                 );
-                capture.keys = Some(keys);
+                capture.keys = Some(keys.clone());
+                // A whole chord joins the list (once); the leader alone still
+                // waits for its key.
+                let lone_leader = leader.as_deref().is_some_and(|leader| {
+                    keys.split_whitespace().count() == 1 && core_keymap::same_keys(&keys, leader)
+                });
+                if !lone_leader
+                    && !capture
+                        .shortcuts
+                        .iter()
+                        .any(|listed| core_keymap::same_keys(listed, &keys))
+                {
+                    capture.shortcuts.push(keys);
+                }
             }
         }
         cx.notify();
@@ -202,6 +218,7 @@ impl SettingsView {
             keys: None,
             conflict: None,
             leader: false,
+            shortcuts: row.keys.iter().map(|key| key.keys.clone()).collect(),
         });
         cx.notify();
     }
@@ -216,6 +233,7 @@ impl SettingsView {
             keys: None,
             conflict: None,
             leader: true,
+            shortcuts: Vec::new(),
         });
         cx.notify();
     }
@@ -379,6 +397,7 @@ impl SettingsView {
         let keys = capture.keys.clone();
         let action = capture.action.clone();
         let capture_leader = capture.leader;
+        let shortcuts = capture.shortcuts.clone();
         v_flex()
             .debug_selector(|| "shortcut-capture".into())
             .mt_2()
@@ -401,6 +420,16 @@ impl SettingsView {
                         .into_any_element(),
                 }),
             )
+            .when(!capture_leader, |panel| {
+                let mut chips: Vec<AnyElement> = Vec::new();
+                for (index, keys) in shortcuts.iter().enumerate() {
+                    chips.push(
+                        self.shortcut_chip(&action, index, keys, cx)
+                            .into_any_element(),
+                    );
+                }
+                panel.child(h_flex().flex_wrap().gap_1().items_center().children(chips))
+            })
             .when_some(capture.conflict.clone(), |panel, conflict| {
                 panel.child(note(Tone::Warning, conflict))
             })
@@ -410,6 +439,7 @@ impl SettingsView {
                     .items_center()
                     .child(
                         ui::key_button("shortcut-capture-esc", "esc")
+                            .debug_selector(|| "shortcut-capture-cancel".into())
                             .aria_label(language::text(cx, "settings.keyboard.shortcuts.cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.keymap.capture = None;
@@ -430,17 +460,61 @@ impl SettingsView {
                             .primary()
                             .small()
                             .label(language::text(cx, "settings.keyboard.shortcuts.save"))
-                            .disabled(keys.is_none())
+                            .disabled(capture_leader && keys.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if capture_leader {
                                     if let Some(keys) = keys.clone() {
                                         this.save_leader(&keys, cx);
                                     }
-                                } else if let Some(keys) = keys.clone() {
-                                    this.save_keymap_edit(&action, Edit::Change(keys), cx);
+                                } else {
+                                    this.save_keymap_edit(
+                                        &action,
+                                        Edit::Set(shortcuts.clone()),
+                                        cx,
+                                    );
                                 }
                             })),
                     ),
+            )
+    }
+
+    /// One shortcut of the action while it is changed: its keys in a cap
+    /// with an x that takes it out of the list to save.
+    fn shortcut_chip(
+        &self,
+        action: &str,
+        index: usize,
+        keys: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let action = action.to_string();
+        let id = |what: &str| ElementId::Name(format!("shortcut-{what}-{action}-{index}").into());
+        h_flex()
+            .id(id("chip"))
+            .items_center()
+            .gap_0p5()
+            .pl_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(ui::border_strong())
+            .bg(ui::surface())
+            .font_family(ui::mono())
+            .text_size(ui::code_rems(10.5))
+            .text_color(ui::fg())
+            .child(display_keys(keys))
+            .child(
+                ActionButton::new(id("remove"))
+                    .debug_selector(move || format!("shortcut-remove-{action}-{index}"))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::X))
+                    .tooltip(language::text(cx, "settings.keyboard.shortcuts.remove"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(capture) = this.keymap.capture.as_mut() {
+                            capture.shortcuts.remove(index);
+                        }
+                        cx.notify();
+                    })),
             )
     }
 
@@ -699,6 +773,10 @@ impl SettingsView {
                     )
                     .child(
                         ActionButton::new(id("unbind"))
+                            .debug_selector({
+                                let action = row.action.clone();
+                                move || format!("shortcut-unbind-{action}")
+                            })
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Unlink))
@@ -942,5 +1020,276 @@ mod capture_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// Keyboard → Shortcuts → Change on the Focus files row, as its row's
+    /// click does; the search narrows the list to it first.
+    fn start_change(settings: &gpui_kit::Entity<super::SettingsView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                // Only that row is listed, so it and its box are in view.
+                this.keymap.query = "Focus files".into();
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::FocusFiles")
+                    .unwrap();
+                this.start_capture(&row, cx);
+            });
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// The chips of a shortcut being changed: each one has an x that takes
+    /// it out, a chord pressed joins them, nothing is written before Save,
+    /// and Save writes the whole list to keymap.json.
+    #[gpui::test]
+    fn shortcut_chips_remove_add_and_save_the_whole_list(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        const NAME: &str = "features::settings::keyboard::capture_tests::shortcut_chips_remove_add_and_save_the_whole_list";
+        if isolated_with_shell(NAME, false) {
+            return;
+        }
+        let path = crate::shared::keymap::path().unwrap();
+        assert!(!path.exists(), "an isolated copy starts without a keymap");
+        let (settings, mut cx) = settings_capture_window(cx);
+        let shown_keys = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let live = crate::app::live_keymap(cx);
+                core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::FocusFiles")
+                    .unwrap()
+                    .keys
+                    .into_iter()
+                    .map(|key| key.keys)
+                    .collect::<Vec<String>>()
+            })
+        };
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            })
+        };
+        let remove = |cx: &mut VisualTestContext, selector: &'static str| {
+            draw(cx);
+            cx.debug_bounds(selector)
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            draw(cx);
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let defaults = shown_keys(&mut cx);
+        assert_eq!(defaults.len(), 2, "Focus files has two default keys");
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| this.show_hotkeys(cx));
+            let _ = window.draw(cx);
+        });
+        start_change(&settings, &mut cx); // Keyboard → Shortcuts → the row's Change
+        assert!(
+            remove(&mut cx, "shortcut-remove-gentle::FocusFiles-0").is_some(),
+            "one chip per current shortcut"
+        );
+        assert!(remove(&mut cx, "shortcut-remove-gentle::FocusFiles-1").is_some());
+        assert!(remove(&mut cx, "shortcut-remove-gentle::FocusFiles-2").is_none());
+
+        // The x of a chip takes that shortcut out.
+        let second = remove(&mut cx, "shortcut-remove-gentle::FocusFiles-1")
+            .unwrap()
+            .center();
+        cx.simulate_click(second, Modifiers::none());
+        assert!(
+            remove(&mut cx, "shortcut-remove-gentle::FocusFiles-1").is_none(),
+            "the chip is gone"
+        );
+        assert!(remove(&mut cx, "shortcut-remove-gentle::FocusFiles-0").is_some());
+        assert!(!path.exists(), "nothing is written while editing");
+
+        // A chord pressed joins the list as a chip; the same chord again
+        // adds nothing.
+        cx.simulate_keystrokes("cmd-e");
+        assert!(
+            remove(&mut cx, "shortcut-remove-gentle::FocusFiles-1").is_some(),
+            "the new chord is a chip"
+        );
+        cx.simulate_keystrokes("cmd-e");
+        assert!(
+            remove(&mut cx, "shortcut-remove-gentle::FocusFiles-2").is_none(),
+            "not twice"
+        );
+        assert!(!path.exists(), "still nothing before Save");
+
+        click(&mut cx, "shortcut-capture-save");
+        let file = std::fs::read_to_string(&path).unwrap();
+        let parsed = core_keymap::parse(&file);
+        assert!(parsed.errors.is_empty(), "{file}");
+        let entries: Vec<_> = parsed
+            .bindings
+            .iter()
+            .map(|b| (b.keys.as_str(), b.action.as_deref()))
+            .collect();
+        let mut expected = vec![("cmd-e", Some("gentle::FocusFiles"))];
+        if let Some(removed) = defaults.get(1) {
+            expected.insert(0, (removed.as_str(), None));
+        }
+        assert_eq!(entries, expected, "{file}");
+        let mut saved = shown_keys(&mut cx);
+        let kept = defaults[0].clone();
+        assert!(saved.contains(&kept), "the default still listed: {saved:?}");
+        saved.retain(|k| *k != kept);
+        assert_eq!(saved, ["cmd-e"]);
+        assert!(
+            settings.read_with(&cx, |s, _| s.keymap.capture.is_none()),
+            "Save leaves the change"
+        );
+    }
+
+    /// Cancel (Esc and its control) discards the chips edited: nothing is
+    /// written and the action keeps its keys.
+    #[gpui::test]
+    fn cancelling_the_shortcut_chips_writes_nothing(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        const NAME: &str = "features::settings::keyboard::capture_tests::cancelling_the_shortcut_chips_writes_nothing";
+        if isolated_with_shell(NAME, false) {
+            return;
+        }
+        let path = crate::shared::keymap::path().unwrap();
+        assert!(!path.exists());
+        let (settings, mut cx) = settings_capture_window(cx);
+        let keys = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let live = crate::app::live_keymap(cx);
+                core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::FocusFiles")
+                    .unwrap()
+                    .keys
+                    .len()
+            })
+        };
+        let before = keys(&mut cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| this.show_hotkeys(cx));
+            let _ = window.draw(cx);
+        });
+        start_change(&settings, &mut cx);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                settings.read_with(cx, |s, _| s
+                    .keymap
+                    .capture
+                    .as_ref()
+                    .unwrap()
+                    .shortcuts
+                    .len()),
+                before
+            );
+        });
+        let x = cx
+            .debug_bounds("shortcut-remove-gentle::FocusFiles-0")
+            .unwrap()
+            .center();
+        cx.simulate_click(x, Modifiers::none());
+        cx.simulate_keystrokes("cmd-e");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                settings.read_with(cx, |s, _| s
+                    .keymap
+                    .capture
+                    .as_ref()
+                    .unwrap()
+                    .shortcuts
+                    .len()),
+                before,
+                "one removed, one added"
+            );
+        });
+
+        // The cancel control.
+        let esc = cx.debug_bounds("shortcut-capture-cancel").unwrap().center();
+        cx.simulate_click(esc, Modifiers::none());
+        assert!(
+            settings.read_with(&cx, |s, _| s.keymap.capture.is_none()),
+            "cancel leaves the change"
+        );
+        assert!(!path.exists(), "cancel writes nothing");
+        assert_eq!(keys(&mut cx), before, "the keys stay");
+
+        // Esc the same way.
+        start_change(&settings, &mut cx);
+        cx.simulate_keystrokes("escape");
+        assert!(settings.read_with(&cx, |s, _| s.keymap.capture.is_none()));
+        assert!(!path.exists());
+    }
+
+    /// Reset and Unbind keep working as before beside the chips: Reset
+    /// removes the action's entries after a save, Unbind nulls its defaults.
+    #[gpui::test]
+    fn reset_and_unbind_keep_working_beside_the_chips(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        const NAME: &str = "features::settings::keyboard::capture_tests::reset_and_unbind_keep_working_beside_the_chips";
+        if isolated_with_shell(NAME, false) {
+            return;
+        }
+        let path = crate::shared::keymap::path().unwrap();
+        let (settings, mut cx) = settings_capture_window(cx);
+        let entries = || {
+            std::fs::read_to_string(&path)
+                .map(|text| {
+                    core_keymap::parse(&text)
+                        .bindings
+                        .into_iter()
+                        .map(|b| (b.keys, b.action))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| this.show_hotkeys(cx));
+            let _ = window.draw(cx);
+        });
+        start_change(&settings, &mut cx);
+        assert!(
+            settings.read_with(&cx, |s, _| s.keymap.capture.is_some()),
+            "the row's change starts"
+        );
+        cx.simulate_keystrokes("cmd-e");
+        click(&mut cx, "shortcut-capture-save");
+        let saved = entries();
+        assert_eq!(
+            saved,
+            [("cmd-e".to_string(), Some("gentle::FocusFiles".to_string()))],
+            "both defaults are still listed: they stay, nothing is nulled"
+        );
+
+        click(&mut cx, "shortcut-reset-gentle::FocusFiles");
+        assert!(
+            entries()
+                .iter()
+                .all(|(_, action)| action.is_none()
+                    || action.as_deref() != Some("gentle::FocusFiles")),
+            "{}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        click(&mut cx, "shortcut-unbind-gentle::FocusFiles");
+        let unbound = entries();
+        assert!(
+            unbound
+                .iter()
+                .any(|(keys, action)| keys == "cmd-shift-b" && action.is_none()),
+            "{unbound:?}"
+        );
     }
 }

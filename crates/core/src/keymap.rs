@@ -880,6 +880,10 @@ pub fn capture_next(captured: Option<&str>, stroke: &str, leader: Option<&str>) 
 pub enum Edit {
     /// Run it on these keys instead of its current ones.
     Change(String),
+    /// Run it on exactly these keys: the defaults still listed stay, the
+    /// others are unbound, the new ones are added. No keys at all is the
+    /// same as [`Edit::Unbind`].
+    Set(Vec<String>),
     /// Back to its default keys: remove the user's entries for it.
     Reset,
     /// No keys at all: `"action": null` on each of its default keys.
@@ -913,19 +917,6 @@ pub fn edit(
         .map(|b| b.index)
         .collect();
     let context = change_context(action, defaults);
-    // A global default another action also binds in a context (ctrl-t: a new
-    // tab, and in the composer the thinking blocks) stays as it is: a global
-    // null would take the other action down with it, and GPUI already prefers
-    // the deeper binding there.
-    let shared = |d: &DefaultKey| {
-        d.context.is_none()
-            && defaults.iter().any(|other| {
-                other.context.is_some()
-                    && other.action != action
-                    && same_keys(&other.keys, &d.keys)
-                    && !parsed.bindings.iter().any(|entry| takes(entry, other))
-            })
-    };
     let mut add: Vec<String> = Vec::new();
     let unbind = |keys: &str, context: &Option<String>, add: &mut Vec<String>| {
         let line = entry_json(keys, None, context.as_deref(), parsed.leader.as_deref());
@@ -933,30 +924,39 @@ pub fn edit(
             add.push(line);
         }
     };
+    // Change and Set: a default of the action stays when its keys are in the
+    // list, whichever of its contexts binds it (ctrl-n opens a tab in an agent
+    // pane), the others are unbound, and each listed chord that is not such a
+    // default is written, once.
+    let set = |list: &[String], add: &mut Vec<String>| {
+        let kept = |d: &DefaultKey| list.iter().any(|keys| same_keys(&d.keys, keys));
+        for d in defaults.iter().filter(|d| d.action == action && !kept(d)) {
+            unbind(&d.keys, &d.context, add);
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for keys in list {
+            let default = |d: &DefaultKey| d.action == action && same_keys(&d.keys, keys);
+            if defaults.iter().any(default) || seen.iter().any(|s| same_keys(s, keys)) {
+                continue;
+            }
+            seen.push(keys);
+            add.push(entry_json(
+                keys,
+                Some(action),
+                context.as_deref(),
+                parsed.leader.as_deref(),
+            ));
+        }
+    };
     match edit {
         Edit::Reset => {}
         Edit::Unbind => {
-            for d in defaults.iter().filter(|d| d.action == action && !shared(d)) {
+            for d in defaults.iter().filter(|d| d.action == action) {
                 unbind(&d.keys, &d.context, &mut add);
             }
         }
-        Edit::Change(keys) => {
-            let kept = |d: &DefaultKey| same_keys(&d.keys, keys) && d.context == context;
-            for d in defaults
-                .iter()
-                .filter(|d| d.action == action && !kept(d) && !shared(d))
-            {
-                unbind(&d.keys, &d.context, &mut add);
-            }
-            if !defaults.iter().any(|d| d.action == action && kept(d)) {
-                add.push(entry_json(
-                    keys,
-                    Some(action),
-                    context.as_deref(),
-                    parsed.leader.as_deref(),
-                ));
-            }
-        }
+        Edit::Change(keys) => set(std::slice::from_ref(keys), &mut add),
+        Edit::Set(list) => set(list, &mut add),
     }
     if blank {
         return Ok(if add.is_empty() {
@@ -1495,7 +1495,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_rebinding_preserves_contextual_defaults_and_reset() {
+    fn shortcut_rebinding_nulls_a_shared_default_keeps_the_chord_and_resets() {
         let defaults = vec![
             DefaultKey {
                 keys: "ctrl-t".into(),
@@ -1537,8 +1537,11 @@ mod tests {
             "the new keys run the action"
         );
         assert!(
-            parsed.bindings.iter().all(|b| b.action.is_some()),
-            "a default another action shares in a context is not nulled: {file}"
+            parsed
+                .bindings
+                .iter()
+                .any(|b| b.action.is_none() && b.context.is_none()),
+            "a default another action shares in a context is nulled everywhere: {file}"
         );
         assert!(parse(&file).errors.is_empty(), "{file}");
         let reset = edit(&file, "gentle::NewTab", &Edit::Reset, &defaults).unwrap();
@@ -1563,9 +1566,10 @@ mod tests {
         );
         let unbound = edit(&file, "gentle::NewTab", &Edit::Unbind, &defaults).unwrap();
         let parsed = parse(&unbound);
-        assert!(
-            parsed.bindings.iter().all(|b| b.action.is_some()),
-            "unbinding too leaves a default another action shares in a context alone: {unbound}"
+        assert_eq!(
+            parsed.bindings,
+            vec![b(0, "ctrl-t", None, None)],
+            "unbinding too nulls a default another action shares in a context: {unbound}"
         );
         let shown = rows(&actions, &defaults, &parsed.bindings);
         assert!(
@@ -1574,9 +1578,8 @@ mod tests {
                 .find(|r| r.action == "gentle::NewTab")
                 .unwrap()
                 .keys
-                .iter()
-                .any(|k| k.keys == "ctrl-t"),
-            "its window-wide default stays, the file has no null for it"
+                .is_empty(),
+            "its window-wide default is gone"
         );
         let deliberate = parse(r#"{"bindings":[{"keys":"ctrl-t","action":null}]}"#);
         let shown = rows(&actions, &defaults, &deliberate.bindings);
@@ -2438,6 +2441,209 @@ mod tests {
                 e("ctrl-a f", None, None),
             ]
         );
+    }
+
+    /// Set: the action's old entries go, each of its default keys that is
+    /// not in the list is unbound, and every shortcut of the list is written,
+    /// in order; the action runs on all of them.
+    #[test]
+    fn set_writes_every_shortcut_of_the_list() {
+        let out = edit(
+            USER_FILE,
+            "gentle::FocusFiles",
+            &Edit::Set(vec!["cmd-e".into(), "cmd-j".into()]),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out)[1..],
+            [
+                e("cmd-shift-b", None, None),
+                e("ctrl-a f", None, None),
+                e("cmd-e", Some("gentle::FocusFiles"), None),
+                e("cmd-j", Some("gentle::FocusFiles"), None),
+            ]
+        );
+        let shown = rows(
+            &names(&["gentle::FocusFiles"]),
+            &file_defaults(),
+            &parse(&out).bindings,
+        );
+        assert_eq!(
+            shown[0]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>(),
+            ["cmd-e", "cmd-j"]
+        );
+    }
+
+    /// Set without one of two default keys nulls only that one.
+    #[test]
+    fn set_nulls_only_the_default_keys_left_out() {
+        let out = edit(
+            "",
+            "gentle::FocusFiles",
+            &Edit::Set(vec!["ctrl-a f".into()]),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(entries(&out), [e("cmd-shift-b", None, None)]);
+    }
+
+    /// Set with a default key of the action writes no null for it, and no
+    /// entry either: the default stays.
+    #[test]
+    fn set_keeps_a_default_key_that_is_still_listed() {
+        let out = edit(
+            USER_FILE,
+            "gentle::FocusFiles",
+            &Edit::Set(vec!["cmd-shift-b".into(), "cmd-e".into()]),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [
+                e("cmd-p", Some("gentle::OpenPalette"), None),
+                e("ctrl-a f", None, None),
+                e("cmd-e", Some("gentle::FocusFiles"), None),
+            ]
+        );
+        let shown = rows(
+            &names(&["gentle::FocusFiles"]),
+            &file_defaults(),
+            &parse(&out).bindings,
+        );
+        assert_eq!(
+            shown[0]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>(),
+            ["cmd-shift-b", "cmd-e"]
+        );
+    }
+
+    /// A listed chord that is the action's default in another context (ctrl-n
+    /// opens a tab in an agent pane) is kept as that default: no entry is
+    /// written for it, wherever the edit writes.
+    #[test]
+    fn set_keeps_a_default_key_bound_in_another_context() {
+        let defaults = vec![
+            DefaultKey {
+                keys: "ctrl-t".into(),
+                action: "gentle::NewTab".into(),
+                context: None,
+            },
+            DefaultKey {
+                keys: "ctrl-n".into(),
+                action: "gentle::NewTab".into(),
+                context: Some("GentleSession".into()),
+            },
+        ];
+        assert_eq!(
+            edit(
+                "",
+                "gentle::NewTab",
+                &Edit::Set(vec!["ctrl-t".into(), "ctrl-n".into()]),
+                &defaults,
+            )
+            .unwrap(),
+            "",
+            "both are defaults: nothing is written"
+        );
+        let out = edit(
+            "",
+            "gentle::NewTab",
+            &Edit::Set(vec!["ctrl-n".into()]),
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("ctrl-t", None, None)],
+            "only the default left out is nulled, once and without a context"
+        );
+    }
+
+    /// A global default another action also binds in a context (ctrl-t) is
+    /// nulled everywhere by Set when it is not listed; the other action keeps
+    /// it in its context.
+    #[test]
+    fn set_nulls_a_default_shared_in_a_context_and_leaves_the_chord() {
+        let defaults = vec![
+            key("ctrl-t", "gentle::NewTab", None),
+            key("ctrl-t", "session::ToggleThinking", Some("GentleSession")),
+        ];
+        let out = edit(
+            "",
+            "gentle::NewTab",
+            &Edit::Set(vec!["ctrl-l".into()]),
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [
+                e("ctrl-t", None, None),
+                e("ctrl-l", Some("gentle::NewTab"), None)
+            ],
+            "the shared key is nulled everywhere, without a context"
+        );
+        let shown = rows(
+            &names(&["gentle::NewTab", "session::ToggleThinking"]),
+            &defaults,
+            &parse(&out).bindings,
+        );
+        assert_eq!(
+            shown[0]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>(),
+            ["ctrl-l"]
+        );
+        assert_eq!(
+            shown[1]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>(),
+            ["ctrl-t"]
+        );
+    }
+
+    /// Set with no shortcut is Unbind: the same file.
+    #[test]
+    fn set_with_an_empty_list_is_unbind() {
+        for (text, defaults) in [("", file_defaults()), (USER_FILE, file_defaults())] {
+            assert_eq!(
+                edit(text, "gentle::FocusFiles", &Edit::Set(vec![]), &defaults),
+                edit(text, "gentle::FocusFiles", &Edit::Unbind, &defaults),
+                "{text}"
+            );
+        }
+    }
+
+    /// Set changes only the `bindings` array: everything outside it keeps
+    /// every byte, and the other entries too.
+    #[test]
+    fn set_keeps_every_byte_outside_bindings() {
+        let out = edit(
+            USER_FILE,
+            "gentle::FocusFiles",
+            &Edit::Set(vec!["cmd-e".into()]),
+            &file_defaults(),
+        )
+        .unwrap();
+        assert_eq!(outside_bindings(&out), outside_bindings(USER_FILE));
+        assert!(
+            out.contains("    { \"keys\": \"cmd-p\", \"action\": \"gentle::OpenPalette\" },\n"),
+            "{out}"
+        );
+        assert!(!out.contains("// files on j"), "{out}");
     }
 
     /// The file "Open keymap file" creates has an empty `bindings`: an edit
