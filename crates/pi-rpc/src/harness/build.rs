@@ -35,7 +35,8 @@ const DELEGATION: &str = "\
 `run_agent`, a tool of the MCP server `gentle`, runs a role with the provider and the model that \
 the user chose for it. Its description lists the roles, each with its model in parentheses. For \
 these three workers, when their role has a model there, use `run_agent` instead of the native \
-Agent/Task mechanism and the table of worker assignments above, which don't know that choice:
+Agent/Task mechanism and the table of worker assignments above, which don't know that choice. \
+Leave its `provider` and `model` out, which replace it, unless the user asks for that model:
 
 - `odd-explorer`: the role `gentle-ai-explore`.
 - `odd-worker`: the role `gentle-ai-worker`.
