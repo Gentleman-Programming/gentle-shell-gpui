@@ -4,5 +4,6 @@
 //! existing read-only probes or shell commands on the background executor.
 
 pub(super) mod changelog;
+pub(super) mod native_updates;
 pub(super) mod snapshot;
 pub(super) mod updates;

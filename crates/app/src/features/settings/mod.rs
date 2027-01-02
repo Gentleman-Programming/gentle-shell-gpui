@@ -36,6 +36,7 @@ mod maestro;
 mod miniatures;
 mod models;
 mod music;
+mod native_updates;
 mod navigation;
 mod notifications;
 mod packages;
@@ -157,6 +158,7 @@ pub struct SettingsView {
     _session_sub: Option<Subscription>,
     /// RPC status and its in-flight ticket; separate from upgrade UI state.
     shell_updates: upgrade::ShellUpdates,
+    native_updates: native_updates::NativeUpdates,
     /// Gentle Shell's settings stores (persona, banner, notifications) as
     /// the active agent tab's Shell reports them, when it serves them.
     shell_config: shell_config::ShellConfig,
@@ -353,6 +355,7 @@ impl SettingsView {
                 .map(|session| cx.observe(session, |this, _, cx| this.session_changed(cx))),
             session,
             shell_updates: upgrade::ShellUpdates::default(),
+            native_updates: native_updates::NativeUpdates::default(),
             shell_config: shell_config::ShellConfig::default(),
             shell_status: shell_status::ShellStatusRead::default(),
             sign_ins: sign_ins::SignIns::default(),
@@ -516,6 +519,9 @@ impl SettingsView {
         crate::features::setup::forget_engram_version();
         if self.page == SettingsPage::DevicesDictation {
             self.ask_dictation(cx);
+        }
+        if self.page == SettingsPage::UpdatesTools {
+            self.check_native_updates(cx);
         }
         self.reload_with(true, cx);
     }

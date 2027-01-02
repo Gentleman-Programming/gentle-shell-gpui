@@ -85,9 +85,11 @@ impl SettingsView {
             SettingsPage::Extensions => snapshot.map(|s| page_.child(self.packages_section(s, cx))),
             SettingsPage::UpdatesNews => Some(page_.child(self.changelog_section(cx))),
             SettingsPage::UpdatesApp => Some(page_.child(super::app::app_section(cx))),
-            SettingsPage::UpdatesTools => {
-                snapshot.map(|s| page_.child(updates::backend_updates_section(self, s, cx)))
-            }
+            SettingsPage::UpdatesTools => snapshot.map(|s| {
+                page_
+                    .child(updates::backend_updates_section(self, s, cx))
+                    .children(self.native_updates_section(cx))
+            }),
             SettingsPage::AboutApp => Some(
                 page_
                     .child(about::about_section(cx))

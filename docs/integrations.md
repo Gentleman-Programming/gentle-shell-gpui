@@ -893,6 +893,12 @@ Same as the launcher's startup check (`lib/gentle-shell-startup-update.ts`): `re
 
 Engram (`engram.rs`): the installed version from `engram version`, the latest from `Gentleman-Programming/engram`'s latest GitHub release; a "newer" answer holds 6 h, "nothing newer" 1 h; skip in `engram-update.json`. **Update now** (`setup::upgrade_engram`) runs `brew upgrade gentleman-programming/tap/engram` when the running `engram` resolves into a Homebrew `Cellar`, otherwise installs the release binary into `toolchain/bin` (first on the app's PATH). A running Engram server keeps its version until it restarts.
 
+### Local CLI updates (`settings/services/native_updates.rs`)
+
+Opening or refreshing **Updates → Tools and agents** checks Claude Code and Antigravity separately on this computer, regardless of the active tab. Only a signed-in installation with a newer release appears. Claude Code requires a `claude.ai` sign-in and a native install matching `claude --version`; it uses the release channel reported by `claude doctor`. Antigravity checks the local CLI with `agy --no-server models` and automatic updates disabled, then reads the manifest for this OS and architecture. This does not prepare the session harness or install Engram. If a check is inconclusive, there is no offer.
+
+**Update** rechecks the installation, sign-in and versions before running the same executable with `update`. Success requires that executable to report the offered version afterwards. Refreshing while it runs checks the other CLI without interrupting the update.
+
 ### App update (`features/app_update/`)
 
 `network.rs` queries `https://api.github.com/repos/Gentleman-Programming/gentle-shell-gpui/releases/latest`; `release.rs` (pure) accepts only published `vX.Y.Z` tags, picks the asset with `asset_name` (`gentle-shell-gpui-<v>-macos-<arch>.zip`, `-windows-x86_64.zip`, `-linux-x86_64.tar.gz`) and verifies it against `SHA256SUMS`. `archive.rs` extracts, `install.rs` replaces the binary per OS and `relaunch.rs` reopens the app on exit. 6 h cache and skipped version in `app-update.json`. Dev versions (`is_dev`) are not checked automatically.
