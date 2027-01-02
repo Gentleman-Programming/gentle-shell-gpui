@@ -99,7 +99,7 @@ When an agent writes to another one, a light goes between them and a note says w
 
 **Your other machines.** The machines you added in **Configuration → Remote access** have their own box in the map, and you can start a session on them, in the folder you choose. A machine that can't be reached keeps its sessions on the map and says so. In that same page, under each machine, **Let its agents and this computer’s write to each other** is off at first. A message from another machine never counts as your permission. [How it works](remote.md#agents-of-two-machines-writing-to-each-other-intercom).
 
-**The phone.** It opens on the same Command center: who needs you, what failed, and the sessions of each machine. Tap a session to see its card, with what it was asked, what it did and said, its to-do and its subagents. [Set up your phone](remote.md#quick-start-your-phone-in-five-minutes), or [read all it does](remote.md#the-command-center-on-the-phone).
+**The phone.** It opens on the same Command center: who needs you, what failed, and the sessions of each machine. Tap a session to see its card, with what it was asked, what it did and said, its to-do and its subagents. **Settings → Minimal view** on the phone leaves each session with only its name, project, time and state, as the map's. [Set up your phone](remote.md#quick-start-your-phone-in-five-minutes), or [read all it does](remote.md#the-command-center-on-the-phone).
 
 <table>
   <tr>

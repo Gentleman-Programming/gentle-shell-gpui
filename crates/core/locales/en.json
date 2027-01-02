@@ -2801,6 +2801,8 @@
   "phone.ui.question": "Question",
   "phone.ui.thinking": "Thinking…",
   "phone.ui.thought": "Thought",
+  "phone.ui.minimal": "Minimal view",
+  "phone.ui.minimal_note": "Each session is only its name, its project and its state, so more of them fit. Tap one to see the rest.",
   "phone.ui.thoughts": "Thinking in the chat",
   "phone.ui.thoughts_note": "What the agent thinks as it works. Some models also send here what they say between steps.",
   "phone.ui.conversation": "Conversation",
