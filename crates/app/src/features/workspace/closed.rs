@@ -472,6 +472,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                agent: None,
             }),
             pinned: false,
             focused: 0,
@@ -542,6 +543,10 @@ mod tests {
                     tab_panel_bounds: None,
                     workspace_cycle: None,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -599,6 +604,7 @@ mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: vec![closed],
@@ -729,6 +735,7 @@ mod tests {
                 session: None,
                 served: None,
                 title: None,
+                agent: None,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -856,6 +863,7 @@ mod tests {
             served: None,
             session: None,
             title: None,
+            agent: None,
         }
     }
 

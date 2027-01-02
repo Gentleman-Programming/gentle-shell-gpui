@@ -4,7 +4,7 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 
-use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView};
+use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView, Renaming, WorkspaceId};
 
 /// The keys that forget the selected recent folder: ⌘⇧⌫ on macOS,
 /// Ctrl+Shift+Backspace elsewhere. Shift keeps them clear of the search
@@ -97,45 +97,42 @@ impl PaletteView {
 
     pub(crate) fn start_rename(
         &mut self,
-        index: usize,
+        id: WorkspaceId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.workspaces.iter().find(|w| w.index == index) else {
+        let Some(row) = self.workspaces.iter().find(|w| w.id == id) else {
             return;
         };
-        let (id, name) = (workspace.id, workspace.name.clone());
-        let state = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        state.update(cx, |state, cx| {
+        let from = row.name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(from.clone()));
+        input.update(cx, |state, cx| {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.renaming = Some((id, state));
+        self.renaming = Some(Renaming { id, from, input });
         cx.notify();
     }
 
     fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, state)) = self.renaming.take() else {
+        let Some(Renaming { id, from, input }) = self.renaming.take() else {
             return;
         };
-        let name = state.read(cx).value().trim().to_string();
-        // Enter commits to the workspace's live index, resolved from the
-        // id the edit is keyed by: a deletion behind the switcher may
-        // have compacted the indices since the pencil clicked, and the
-        // edit still names the workspace it clicked — a workspace that
-        // is gone cancels the edit instead. The workspace makes the name
-        // unique itself and tells the switcher the committed one
+        let typed = input.read(cx).value();
+        let name = typed.trim();
+        // The workspace is named by its id, so a deletion behind the switcher
+        // never hands the name to another one; it makes the name unique
+        // itself and tells the switcher the committed one
         // ([`PaletteView::workspace_renamed`]).
-        let index = self.workspaces.iter().find(|w| w.id == id).map(|w| w.index);
-        if commit
-            && !name.is_empty()
-            && let Some(index) = index
-        {
+        // An untouched field renames nothing: the workspace may have got
+        // another name since it opened.
+        if commit && !name.is_empty() && typed != from {
             cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
-                index,
-                name,
+                id,
+                name: name.to_string(),
             }));
         }
+        cx.emit(PaletteEvent::RenameClosed);
         self.refocus(window, cx);
     }
 

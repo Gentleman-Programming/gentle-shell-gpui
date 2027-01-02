@@ -69,21 +69,21 @@ impl PaletteView {
         let pending = row.pending;
         let selected = i == self.selected && !pending;
         let action = row.action.clone();
-        let renaming = self.renaming.as_ref().and_then(|(id, state)| {
-            row.workspace
-                .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
-                .filter(|w| w.id == *id)
-                .map(|_| state.clone())
-        });
-        let activity = row
+        let renaming = self
+            .renaming
+            .as_ref()
+            .filter(|renaming| Some(renaming.id) == row.workspace)
+            .map(|renaming| renaming.input.clone());
+        let workspace = row
             .workspace
-            .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
-            .and_then(|w| {
-                let badge = activity_badge(w.activity, cx)?;
-                Some(badge.debug_selector(|| format!("palette-activity-{}", w.index)))
-            });
+            .and_then(|id| self.workspaces.iter().find(|w| w.id == id));
+        let activity = workspace.and_then(|w| {
+            let badge = activity_badge(w.activity, cx)?;
+            Some(badge.debug_selector(|| format!("palette-activity-{}", w.index)))
+        });
         h_flex()
             .id(("palette-row", i))
+            .debug_selector(move || format!("palette-row-{i}"))
             .role(Role::ListBoxOption)
             .aria_label(row.title.clone())
             .aria_selected(selected)
@@ -146,6 +146,7 @@ impl PaletteView {
                         .child(
                             ui::key_button("palette-rename-enter", "↵")
                                 .aria_label(language::text(cx, "palette.row.rename"))
+                                .debug_selector(|| "palette-rename-enter".into())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.press_enter(window, cx);
@@ -203,7 +204,8 @@ impl PaletteView {
                         ),
                 ),
             })
-            .when_some(row.workspace, |d, index| {
+            .when_some(workspace, |d, workspace| {
+                let (id, index) = (workspace.id, workspace.index);
                 let deletable = self.workspaces.len() > 1;
                 d.child(
                     h_flex()
@@ -217,10 +219,11 @@ impl PaletteView {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Pencil))
+                                .debug_selector(move || format!("palette-rename-{i}"))
                                 .tooltip(language::text(cx, "palette.row.rename"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.start_rename(index, window, cx);
+                                    this.start_rename(id, window, cx);
                                 })),
                         )
                         .when(deletable, |d| {
@@ -341,10 +344,12 @@ fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
 
 impl Render for PaletteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A change behind the switcher cancelled an inline rename and the
-        // field that held the keyboard, with no Window at hand to take it
-        // back: the next render — this one — gives it to the search field.
-        if self.refocus_pending {
+        // A change behind the switcher cancelled an inline rename, with no
+        // Window at hand to take the keyboard back from its field: the next
+        // render — this one — gives it to the search field, unless it has
+        // moved elsewhere since.
+        let gone = self.refocus_pending.take();
+        if gone.is_some_and(|field| field.is_focused(window)) {
             self.refocus(window, cx);
         }
         let empty = self.rows.is_empty();
