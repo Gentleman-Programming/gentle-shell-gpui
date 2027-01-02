@@ -65,6 +65,8 @@ mod layout;
 mod leader;
 mod menu;
 #[cfg(test)]
+mod menu_pin_tests;
+#[cfg(test)]
 mod other_agents_tests;
 mod overlays;
 mod panes;
@@ -76,6 +78,7 @@ pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
+mod session_menu;
 mod shell_watch;
 mod side_panels;
 mod sidebar_motion;
