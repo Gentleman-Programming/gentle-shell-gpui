@@ -545,6 +545,8 @@ pub struct Seen {
     pub named: bool,
     /// Whether its last turn failed, while the session it leaves is `idle`.
     pub failed: bool,
+    /// Whether it runs on this host: only its folders have its saved names.
+    pub host: bool,
 }
 
 pub fn states(machines: &Value) -> States {
@@ -556,6 +558,7 @@ pub fn states(machines: &Value) -> States {
             machine["id"].as_str().unwrap_or_default(),
             machine["name"].as_str().unwrap_or_default(),
         );
+        let host = machine["host"] == true;
         // A machine out of reach says nothing new of its sessions.
         if machine["status"] != "connected" {
             continue;
@@ -590,6 +593,7 @@ pub fn states(machines: &Value) -> States {
                     named: session["named"] == true,
                     cwd,
                     failed,
+                    host,
                 },
             );
         }
@@ -661,9 +665,20 @@ pub fn workspace_label(saved: &[(String, String)], cwd: &str) -> String {
     let key = gentle_core::paths::absolute_folder(cwd).unwrap_or_else(|| cwd.to_string());
     let name = saved.iter().find_map(|(root, name)| {
         let root = gentle_core::paths::absolute_folder(root).unwrap_or_else(|| root.clone());
-        (root == key).then(|| name.clone())
+        same_folder(&root, &key).then(|| name.clone())
     });
     name.unwrap_or_else(|| gentle_core::paths::folder_name(&key).to_string())
+}
+
+/// Whether two folders, each spelled as [`gentle_core::paths::absolute_folder`]
+/// spells them, are the same one: spelled alike, or one what the other
+/// points at (a session reports the folder a link leads to).
+fn same_folder(one: &str, other: &str) -> bool {
+    one == other
+        || matches!(
+            (dunce::canonicalize(one), dunce::canonicalize(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
 }
 
 /// `message` for a phone that opted into the workspace, task and reference title.
@@ -674,12 +689,13 @@ pub fn detailed(
     change: &Change,
 ) -> Value {
     let part = |text: &str| one_line(text, DETAIL_PART_CHARS);
+    // Another machine's folders are its own, whatever they are called here.
+    let saved = if seen.host { saved } else { &[] };
     let workspace = part(&workspace_label(saved, &seen.cwd));
-    let reference = part(
-        &reference(&seen.title)
-            .or_else(|| seen.reference.clone())
-            .unwrap_or_default(),
-    );
+    // The bot assignment's reference, which goes with the task it names: the
+    // session's title is its name, from its first prompt, so a reference in
+    // it is not what a later task is about.
+    let reference = part(seen.reference.as_deref().unwrap_or_default());
     let task = seen.task.as_deref().map(part).unwrap_or_default();
     let name = if seen.named {
         part(&seen.title)
@@ -1347,6 +1363,7 @@ mod tests {
             reference: reference.map(str::to_string),
             named,
             failed: false,
+            host: true,
         }
     }
 
@@ -1402,7 +1419,8 @@ mod tests {
         let base = || message(&key, ("Review PR #42", "mac"), &Change::Finished, None);
         let first = seen_of(false, "Review PR #42", Some("Review checkout"), None);
         let out = detailed(base(), &first, &[], &Change::Finished);
-        assert_eq!(out["title"], "Example App · PR #42 · Review checkout");
+        // Its title says PR #42, but that is its name, not what its task is.
+        assert_eq!(out["title"], "Example App · Review checkout");
         assert_eq!(out["body"], "Turn finished · Example host");
         assert_eq!(out["state"], "idle");
         let second = Seen {
@@ -1428,6 +1446,7 @@ mod tests {
             reference: None,
             named: false,
             failed: false,
+            host: true,
         };
         let out = detailed(base(), &seen, &[], &Change::Failed);
         let title = out["title"].as_str().unwrap();
@@ -1437,6 +1456,66 @@ mod tests {
         for leak in ["/Users/me", "SECRET"] {
             assert!(!text.contains(leak), "{text}");
         }
+    }
+
+    #[test]
+    fn the_hosts_workspace_labels_stay_on_its_own_sessions() {
+        let list = |host: bool| {
+            json!([{"id": "mac", "name": "mac", "host": host, "status": "connected",
+                "sessions": [{"id": "s1", "title": "Fix the build", "cwd": "/work/Example App",
+                    "state": "working"}]}])
+        };
+        let saved = [("/work/Example App".to_string(), "Payments".to_string())];
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = || message(&key, ("Fix the build", "mac"), &Change::NeedsYou, None);
+        // The host's own workspace, saved here under that name.
+        let here = states(&list(true));
+        let out = detailed(base(), &here[&key], &saved, &Change::NeedsYou);
+        assert_eq!(out["title"], "Payments · Fix the build");
+        // Another machine's folder of the same name is not this host's.
+        let away = states(&list(false));
+        let out = detailed(base(), &away[&key], &saved, &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · Fix the build");
+    }
+
+    #[test]
+    fn an_old_automatic_title_does_not_lend_its_reference_to_a_new_task() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let base = || message(&key, ("Fix the build", "mac"), &Change::NeedsYou, None);
+        // The automatic title came from the first prompt; the to-do moved on.
+        let moved = seen_of(false, "Review PR #42", Some("Fix issue #7"), None);
+        let out = detailed(base(), &moved, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · Fix issue #7");
+        // The bot assignment's own reference stays with its task.
+        let assigned = seen_of(
+            false,
+            "Review PR #42",
+            Some("Review checkout"),
+            Some("PR #42"),
+        );
+        let out = detailed(base(), &assigned, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · PR #42 · Review checkout");
+        // A name its owner wrote stays as it is, reference and all.
+        let named = seen_of(true, "PR #42 review", None, None);
+        let out = detailed(base(), &named, &[], &Change::NeedsYou);
+        assert_eq!(out["title"], "Example App · PR #42 review");
+    }
+
+    #[test]
+    fn a_workspace_label_matches_the_saved_folder_through_its_canonical_path() {
+        let dir = std::env::temp_dir().join(format!("gss-push-label-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let work = dir.join("work");
+        // Saved through a path that is not the canonical one, as a link is.
+        let saved = [(
+            format!("{}", dir.join("folder").join("..").join("work").display()),
+            "Payments".to_string(),
+        )];
+        let cwd = work.display().to_string();
+        assert_eq!(workspace_label(&saved, &cwd), "Payments");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
