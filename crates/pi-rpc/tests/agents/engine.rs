@@ -405,6 +405,9 @@ fn a_call_given_up_on_is_not_answered_and_its_agent_goes_on() {
         "params": {"requestId": "c"}}),
     );
     call(&mut pi, "w", "wait_agent", json!({"id": running["id"]}));
+    // Both are there once this one, sent after them, has its answer.
+    ask(&mut pi, "p", "ping", json!({}));
+    reply(&mut pi, "p");
     std::fs::write(child.dir.join("go"), "").unwrap();
     assert!(result(&mut pi, "w").0.ends_with("finished.\n\nHere it is"));
     assert!(pi.seen.iter().all(|line| line["id"] != "c"));
