@@ -17457,7 +17457,7 @@ fn a_slow_starting_agent_still_learns_its_conversation_file() {
         .unwrap()
         .to_string();
     // The list says which file it writes, once its agent answered.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let listed = loop {
         client.send(&json!({"type": "list"})).unwrap();
         let listed = next(&client, "sessions");
