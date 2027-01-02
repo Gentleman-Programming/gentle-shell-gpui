@@ -453,6 +453,7 @@ pub struct SessionView {
     _banner_anim: Task<()>,
     /// The conversation's virtualized list and its per-item display caches.
     list: view::TranscriptList,
+    browse: Option<view::Browse>,
     /// Where the live indicators of the conversation and the composer sit,
     /// and the layer that draws them moving (see [`crate::shared::overlay`]).
     live_slots: crate::shared::overlay::LiveSlots,
@@ -582,6 +583,7 @@ impl SessionView {
                     InputEvent::Focus | InputEvent::Blur => {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
+                            this.browse = None;
                             this.start_composer_pulse(cx);
                         } else {
                             // Their release may never arrive here.
@@ -641,6 +643,7 @@ impl SessionView {
                         let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
                         edited
                             || interrupted
+                            || this.browse_key(&event.keystroke, window, cx)
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -783,6 +786,7 @@ impl SessionView {
             banner_reveal: 0.0,
             _banner_anim: Task::ready(()),
             list: view::TranscriptList::new(),
+            browse: None,
             live_slots,
             live_layer,
             chrome: None,
@@ -1273,6 +1277,7 @@ impl SessionView {
                 self.dialog_input.read(cx).focus_handle(cx)
             }
             Some(_) => self.focus_handle.clone(),
+            None if self.browse.is_some() => self.focus_handle.clone(),
             None => self.composer.read(cx).focus_handle(cx),
         }
     }
@@ -1729,6 +1734,9 @@ impl SessionView {
                 return;
             }
             self.answer_dialog(UiAnswer::Cancelled, window, cx);
+            true
+        } else if self.browse.is_some() && self.focus_handle.is_focused(window) {
+            self.leave_browse(window, cx);
             true
         } else if self.voice_escape(cx) {
             // A live recording closes before Esc would stop a turn.

@@ -1217,6 +1217,7 @@
   "session.view.try_again": "Try again",
   "session.view.unknown": "unknown",
   "session.view.working": "Working…",
+  "session.view.browse_mode": "Browse · Esc to exit",
   "session.view.balance_hint": "This key has no balance or plan on that endpoint. If you signed in with a coding plan, check that you picked the right endpoint: Z.AI has a China one and an international one.",
   "session.dialogs.cancel": "Cancel",
   "session.dialogs.choose": "Choose",

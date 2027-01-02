@@ -2,6 +2,7 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+mod browse;
 pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;

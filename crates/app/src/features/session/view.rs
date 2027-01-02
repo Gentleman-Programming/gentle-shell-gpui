@@ -31,6 +31,7 @@ use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, a
 
 mod activity;
 pub(crate) mod attach;
+mod browse;
 mod cards;
 mod composer;
 mod dialogs;
@@ -57,6 +58,7 @@ mod voice;
 pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
+pub(super) use browse::Browse;
 pub(super) use cards::{custom_markdown, markdown_custom};
 pub(crate) use dialogs::{checkbox_box, checkbox_option, select_labels};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
@@ -2961,6 +2963,9 @@ impl Render for SessionView {
         // An expanded generative UI surface takes the conversation's place;
         // the composer stays, to talk about it. A web view there hides while
         // the `/` menu, which opens over it, is up, or the tab isn't shown.
+        if !self.extension.dialogs.is_empty() {
+            self.browse = None;
+        }
         let expanded = self.genui.expanded();
         let surface_open = expanded.is_some();
         if expanded.is_some() {
@@ -3158,6 +3163,7 @@ impl Render for SessionView {
                             )
                         })
                         .children(self.render_jump_down(cx))
+                        .children(self.render_browse(cx))
                         .children(self.render_close_hint(cx))
                         // The corner widget: dropped anywhere on the
                         // conversation, it goes to the nearest corner.
