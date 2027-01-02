@@ -215,9 +215,7 @@ pub fn run(
                 // once this closure returns.
                 let key_messages = key_messages.clone();
                 workspace.update(cx, |_, cx| {
-                    cx.defer_in(window, move |w, window, cx| {
-                        w.report_keymap(&key_messages, window, cx)
-                    })
+                    cx.defer_in(window, move |w, _, cx| w.report_keymap(&key_messages, cx))
                 });
                 // Closing the window quits: ask first when work would stop.
                 let closing = workspace.downgrade();

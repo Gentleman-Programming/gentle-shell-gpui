@@ -600,11 +600,12 @@ pub fn replaced_warning(entry: &Binding, bound: &[DefaultKey]) -> Option<Issue> 
     })
 }
 
-/// Applies one user binding to `bound`: drops every entry whose keys it takes
-/// over (including an unbind, `"action": null`), and records the new binding
-/// when it runs an action.
+/// Applies one user binding to `bound`: an unbind (`"action": null`) drops
+/// every default it takes over, and a binding that runs an action is added
+/// after them (it never hides another action's entry on the same keys: the
+/// rows keep both, and the later one runs).
 pub fn apply_binding(bound: &mut Vec<DefaultKey>, entry: &Binding) {
-    bound.retain(|b| !takes(entry, b));
+    bound.retain(|b| !replaces(entry, b));
     if let Some(action) = &entry.action {
         bound.push(DefaultKey {
             keys: entry.keys.clone(),
@@ -767,12 +768,23 @@ fn takes(entry: &Binding, bound: &DefaultKey) -> bool {
             && CONVERSATION_CHORDS.contains(&bound.action.as_str()))
 }
 
-/// The keys bound now: `defaults` no user entry took, then the entries
-/// that run an action.
+/// Whether a user entry replaces `bound` in the list of what runs now: it
+/// unbinds it, or it runs the same action on the keys it took (the user's
+/// word for that action). An entry that runs another action there hides
+/// nothing: both stay listed, the chip is edged as shared, and the later
+/// binding runs.
+fn replaces(entry: &Binding, bound: &DefaultKey) -> bool {
+    takes(entry, bound)
+        && (entry.action.is_none() || entry.action.as_deref() == Some(bound.action.as_str()))
+}
+
+/// The keys bound now: `defaults` no null unbound, then the entries that run
+/// an action. An entry that runs an action on the keys of a default keeps
+/// that default listed (both rows show the chord; the entry runs).
 fn effective(defaults: &[DefaultKey], user: &[Binding]) -> Vec<(DefaultKey, Source)> {
     let mut keys: Vec<(DefaultKey, Source)> = defaults
         .iter()
-        .filter(|d| !user.iter().any(|u| takes(u, d)))
+        .filter(|d| !user.iter().any(|u| replaces(u, d)))
         .map(|d| (d.clone(), Source::Default))
         .collect();
     keys.extend(user.iter().filter_map(|u| {
@@ -797,7 +809,9 @@ fn change_context(action: &str, defaults: &[DefaultKey]) -> Option<String> {
 }
 
 /// The user's entries Reset removes for `action`: its own, and the nulls on
-/// its default keys.
+/// its default keys (a null written everywhere or in the default's own
+/// context, even on a conversation chord, which it never unbinds: it is
+/// still the user's word against that default, and Reset takes it back).
 fn own_entries<'a>(
     action: &'a str,
     defaults: &'a [DefaultKey],
@@ -805,8 +819,29 @@ fn own_entries<'a>(
 ) -> impl Iterator<Item = &'a Binding> + 'a {
     user.iter().filter(move |u| match &u.action {
         Some(a) => a == action,
-        None => defaults.iter().any(|d| d.action == action && takes(u, d)),
+        None => defaults.iter().any(|d| {
+            d.action == action
+                && same_keys(&u.keys, &d.keys)
+                && (u.context.is_none() || u.context == d.context)
+        }),
     })
+}
+
+/// Whether Reset has something to remove for `action`: an entry of its own,
+/// or another action's entry on one of its default keys (the way back when
+/// the user gave those keys to something else).
+pub fn reset_removes(action: &str, defaults: &[DefaultKey], user: &[Binding]) -> bool {
+    own_entries(action, defaults, user).next().is_some()
+        || user.iter().any(|u| foreign_on_default(action, defaults, u))
+}
+
+/// Whether `entry` runs another action on the keys of one of `action`'s
+/// defaults, where that default applies.
+fn foreign_on_default(action: &str, defaults: &[DefaultKey], entry: &Binding) -> bool {
+    entry.action.as_deref().is_some_and(|a| a != action)
+        && defaults
+            .iter()
+            .any(|d| d.action == action && takes(entry, d))
 }
 
 /// The Keyboard page's rows: every app action among `actions`, with what
@@ -869,6 +904,47 @@ pub fn holders(
         .collect()
 }
 
+/// Whether an action is the text field's own (gpui-kit's `input::…`): its
+/// bindings run only inside a field, so the Keyboard page never counts them
+/// as holding a key ([`page_holders`], [`displaced_defaults`]).
+fn text_field(action: &str) -> bool {
+    action.starts_with("input::")
+}
+
+/// The in-use check of the Keyboard page: [`holders`] without the text
+/// field's own bindings, which run only inside a field. `context` is the
+/// change's, as for [`holders`]; a row, which shows bindings already in
+/// effect, passes `None` to see the holders in every context.
+pub fn page_holders(
+    keys: &str,
+    context: Option<&str>,
+    action: &str,
+    defaults: &[DefaultKey],
+    user: &[Binding],
+) -> Vec<(DefaultKey, Source)> {
+    let entry = probe(keys, context, action);
+    effective(defaults, user)
+        .into_iter()
+        .filter(|(k, _)| k.action != action && !text_field(&k.action) && takes(&entry, k))
+        .collect()
+}
+
+/// The defaults an entry giving `keys` to `action` in `context` takes from
+/// other actions ([`takes`]), whatever their context and never the text
+/// field's: a user's key that took them over is in use all the same.
+pub fn displaced_defaults(
+    keys: &str,
+    context: Option<&str>,
+    action: &str,
+    defaults: &[DefaultKey],
+) -> Vec<DefaultKey> {
+    let entry = probe(keys, context, action);
+    defaults
+        .iter()
+        .filter(|d| d.action != action && !text_field(&d.action) && takes(&entry, d))
+        .cloned()
+        .collect()
+}
 /// What giving `keys` to `action` (in `context`) would take over, as the
 /// reload reports it (`"cmd-k" now runs … instead of …`); `None` when
 /// nothing else runs on those keys there now.
@@ -938,7 +1014,7 @@ pub fn edit(
         }
     }
     let parsed = parse(text);
-    let remove: Vec<usize> = own_entries(action, defaults, &parsed.bindings)
+    let mut remove: Vec<usize> = own_entries(action, defaults, &parsed.bindings)
         .map(|b| b.index)
         .collect();
     let context = change_context(action, defaults);
@@ -953,6 +1029,27 @@ pub fn edit(
     // list, whichever of its contexts binds it (ctrl-n opens a tab in an agent
     // pane), the others are unbound, and each listed chord that is not such a
     // default is written, once.
+    // The other users' entries: what also runs a default of the action.
+    let others: Vec<Binding> = parsed
+        .bindings
+        .iter()
+        .filter(|b| !remove.contains(&b.index))
+        .cloned()
+        .collect();
+    // Reset is also the way back from another action's entry on one of the
+    // action's default keys: that entry goes, so the default runs there again.
+    // (An entry of the action's own never counts as foreign, so nothing is
+    // removed twice.)
+    if matches!(edit, Edit::Reset) {
+        remove.extend(
+            parsed
+                .bindings
+                .iter()
+                .filter(|b| foreign_on_default(action, defaults, b))
+                .map(|b| b.index),
+        );
+        remove.sort_unstable();
+    }
     let set = |list: &[String], add: &mut Vec<String>| {
         let kept = |d: &DefaultKey| list.iter().any(|keys| same_keys(&d.keys, keys));
         for d in defaults.iter().filter(|d| d.action == action && !kept(d)) {
@@ -960,8 +1057,14 @@ pub fn edit(
         }
         let mut seen: Vec<&str> = Vec::new();
         for keys in list {
-            let default = |d: &DefaultKey| d.action == action && same_keys(&d.keys, keys);
-            if defaults.iter().any(default) || seen.iter().any(|s| same_keys(s, keys)) {
+            let own = |d: &DefaultKey| d.action == action && same_keys(&d.keys, keys);
+            let shared = others
+                .iter()
+                .any(|u| defaults.iter().any(|d| own(d) && takes(u, d)));
+            // A default of the action stays as the default, unless another of
+            // the user's entries also runs its keys there: then it is written
+            // too, after that entry, so it is the one that runs.
+            if (defaults.iter().any(own) && !shared) || seen.iter().any(|s| same_keys(s, keys)) {
                 continue;
             }
             seen.push(keys);
@@ -2238,9 +2341,12 @@ mod tests {
         );
         assert!(rows[0].customized);
         assert_eq!(rows[0].context, None);
-        // cmd-k now runs NewTab: the palette row loses it, but the user's
-        // file has no entry for the palette itself.
-        assert!(rows[1].keys.is_empty());
+        // cmd-k also runs NewTab now: the palette row keeps its default (edged
+        // as shared), and the user's file has no entry for the palette itself.
+        assert_eq!(
+            rows[1].keys.iter().map(shown).collect::<Vec<_>>(),
+            [("cmd-k", rows[1].keys[0].context.as_deref(), Source::Default)]
+        );
         assert!(!rows[1].customized);
         assert_eq!(rows[2].label, "New session");
         assert_eq!(rows[2].context.as_deref(), Some("GentleSession"));
@@ -2365,6 +2471,305 @@ mod tests {
         assert_eq!(held(Some("GentleSession")), none);
         assert_eq!(held(Some("Terminal")), ["terminal::Next"]);
         assert_eq!(held(None), ["terminal::Next"]);
+    }
+
+    /// The in-use check of the page never counts the text field's own
+    /// bindings, wherever they are bound; every other holder counts in any
+    /// context, and a user's entry holds like a default.
+    #[test]
+    fn page_holders_skip_the_text_field_and_keep_every_other_holder() {
+        let defaults = vec![
+            key("cmd-]", "gentle::FocusNextPane", None),
+            key("cmd-]", "input::Indent", Some("Input")),
+            key("cmd-d", "gentle::TilePane", None),
+            key("cmd-d", "canvas::Duplicate", Some("GentleCanvas")),
+            key("f6", "gentle::FocusNextPane", None),
+            key("f6", "gentle::Other", None),
+        ];
+        let user = vec![b(0, "ctrl-y", Some("gentle::UserAction"), None)];
+        let held = |keys: &str, context: Option<&str>, action: &str| {
+            page_holders(keys, context, action, &defaults, &user)
+                .into_iter()
+                .map(|(k, _)| (k.action, k.context))
+                .collect::<Vec<_>>()
+        };
+        // A key only the text field also binds: free, in either direction.
+        assert_eq!(
+            held("cmd-]", None, "gentle::FocusNextPane"),
+            Vec::<_>::new()
+        );
+        assert_eq!(
+            held("cmd-]", Some("Input"), "gentle::FocusNextPane"),
+            Vec::<_>::new()
+        );
+        // A window-wide key meets a contextual holder.
+        assert_eq!(
+            held("cmd-d", None, "gentle::TilePane"),
+            [("canvas::Duplicate".into(), Some("GentleCanvas".into()))]
+        );
+        // A row (no context) sees the window-wide holder of a contextual key.
+        assert_eq!(
+            held("cmd-d", None, "canvas::Duplicate"),
+            [("gentle::TilePane".into(), None)]
+        );
+        // A change in a context sees that context's holders only.
+        assert_eq!(
+            held("cmd-d", Some("GentleCanvas"), "canvas::Duplicate"),
+            Vec::<_>::new()
+        );
+        // Window-wide against window-wide.
+        assert_eq!(
+            held("f6", None, "gentle::FocusNextPane"),
+            [("gentle::Other".into(), None)]
+        );
+        // A user's entry holds the same way.
+        assert_eq!(
+            held("ctrl-y", None, "gentle::Other"),
+            [("gentle::UserAction".into(), None)]
+        );
+        // The shown action's own entry never holds its keys.
+        assert_eq!(held("ctrl-y", None, "gentle::UserAction"), Vec::<_>::new());
+    }
+
+    /// A user's key that took over another action's default is in use all
+    /// the same, whatever the default's context; its own action's default,
+    /// a default it doesn't take and the text field's are not named.
+    #[test]
+    fn displaced_defaults_name_what_an_entry_takes_from_other_actions() {
+        let defaults = vec![
+            key("ctrl-t", "session::ToggleThinking", Some("GentleSession")),
+            key("cmd-t", "gentle::NewTab", None),
+            key("ctrl-n", "gentle::ClosePane", Some("Terminal")),
+            key("cmd-]", "input::Indent", Some("Input")),
+        ];
+        let displaced = |keys: &str, context: Option<&str>, action: &str| {
+            displaced_defaults(keys, context, action, &defaults)
+                .into_iter()
+                .map(|d| d.action)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            displaced("ctrl-t", None, "gentle::NewTab"),
+            ["session::ToggleThinking"]
+        );
+        assert_eq!(
+            displaced("cmd-t", None, "gentle::NewTab"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            displaced("ctrl-n", Some("Terminal"), "gentle::NewTab"),
+            ["gentle::ClosePane"]
+        );
+        assert_eq!(
+            displaced("ctrl-t", Some("Terminal"), "gentle::NewTab"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            displaced("cmd-]", None, "gentle::NewTab"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A listed chord that is the action's default but a user entry for
+    /// another action also runs is saved: that entry stays, the action's is
+    /// written after it (so it wins where both apply), and both rows keep
+    /// the chord. Nothing is refused.
+    #[test]
+    fn set_saves_a_listed_default_a_user_entry_also_runs() {
+        let defaults = vec![
+            key("ctrl-t", "session::ToggleThinking", Some("GentleSession")),
+            key("cmd-shift-b", "gentle::FocusFiles", None),
+        ];
+        let file =
+            r#"{"bindings": [{"keys": "ctrl-t", "action": "gentle::NewTab"}], "leader": null}"#;
+        let out = edit(
+            file,
+            "session::ToggleThinking",
+            &Edit::Set(vec!["ctrl-t".into()]),
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [
+                e("ctrl-t", Some("gentle::NewTab"), None),
+                e(
+                    "ctrl-t",
+                    Some("session::ToggleThinking"),
+                    Some("GentleSession")
+                )
+            ],
+            "{out}"
+        );
+        let user = parse(&out).bindings;
+        for (action, source) in [
+            ("gentle::NewTab", Source::User),
+            ("session::ToggleThinking", Source::User),
+        ] {
+            let shown = rows(&names(&[action]), &defaults, &user);
+            assert_eq!(
+                (
+                    shown[0].keys.first().map(|k| k.keys.as_str()),
+                    shown[0].keys.first().map(|k| k.source)
+                ),
+                (Some("ctrl-t"), Some(source)),
+                "{action}"
+            );
+        }
+        // Reset takes it all back: the saved entry and the other action's on
+        // the toggle's default chord go, and ctrl-t is its default again.
+        let out = edit(&out, "session::ToggleThinking", &Edit::Reset, &defaults).unwrap();
+        assert_eq!(entries(&out), [], "{out}");
+        let shown = rows(
+            &names(&["session::ToggleThinking"]),
+            &defaults,
+            &parse(&out).bindings,
+        );
+        assert_eq!(
+            (
+                shown[0].keys.first().map(|k| k.keys.as_str()),
+                shown[0].keys.first().map(|k| k.source),
+                shown[0].customized
+            ),
+            (Some("ctrl-t"), Some(Source::Default), false),
+            "{:?}",
+            shown[0].keys
+        );
+        // A null on the chord is the action's own entry: nothing is refused,
+        // and the null goes as such.
+        let out = edit(
+            r#"{"keys": "ctrl-t", "action": null}"#,
+            "session::ToggleThinking",
+            &Edit::Change("ctrl-t".into()),
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(entries(&out), [], "{out}");
+        let out = edit(
+            file,
+            "gentle::FocusFiles",
+            &Edit::Set(vec!["cmd-shift-b".into()]),
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("ctrl-t", Some("gentle::NewTab"), None)],
+            "{out}"
+        );
+    }
+
+    /// Reset is also the way back when another action's entry sits on the
+    /// action's default keys: that entry goes (the defaults run again), the
+    /// rest of the user's file stays.
+    #[test]
+    fn reset_removes_the_other_actions_entries_on_its_default_keys() {
+        let defaults = vec![
+            key("ctrl-t", "session::ToggleThinking", Some("GentleSession")),
+            key("cmd-shift-b", "gentle::FocusFiles", None),
+        ];
+        let file = r#"{"bindings": [
+            {"keys": "cmd-shift-b", "action": "gentle::OpenPalette"},
+            {"keys": "ctrl-t", "action": "gentle::NewTab"},
+            {"keys": "ctrl-t", "action": null}
+        ]}"#;
+        let out = edit(file, "session::ToggleThinking", &Edit::Reset, &defaults).unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("cmd-shift-b", Some("gentle::OpenPalette"), None)],
+            "{out}"
+        );
+        let shown = rows(
+            &names(&["session::ToggleThinking"]),
+            &defaults,
+            &parse(&out).bindings,
+        );
+        assert_eq!(
+            shown[0]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>(),
+            ["ctrl-t"]
+        );
+        assert!(!shown[0].customized, "nothing of the user's is left");
+        // An entry elsewhere, or on keys that are not a default of the
+        // action, is not the action's to remove.
+        let out = edit(
+            r#"{"bindings": [{"keys": "cmd-j", "action": "gentle::NewTab"}]}"#,
+            "session::ToggleThinking",
+            &Edit::Reset,
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(
+            entries(&out),
+            [e("cmd-j", Some("gentle::NewTab"), None)],
+            "{out}"
+        );
+    }
+
+    /// A null the user (or an older build, or another action's Unbind) left
+    /// on one of an action's default chords belongs to that action: it never
+    /// unbinds a conversation chord (the rows keep showing the chord as the
+    /// default), and Set, Change and Reset all remove it, written everywhere
+    /// or in the default's context alike. Another action's null elsewhere
+    /// stays.
+    #[test]
+    fn a_null_on_a_default_is_the_actions_to_remove() {
+        let defaults = vec![
+            key("ctrl-t", "session::ToggleThinking", Some("GentleSession")),
+            key("cmd-shift-b", "gentle::FocusFiles", None),
+        ];
+        for nulled in [
+            r#"{"keys": "ctrl-t", "action": null}"#,
+            r#"{"keys": "ctrl-t", "action": null, "context": "GentleSession"}"#,
+        ] {
+            let file =
+                format!(r#"{{"bindings": [{nulled}, {{"keys": "cmd-shift-b", "action": null}}]}}"#);
+            for change in [
+                Edit::Set(vec!["ctrl-t".into()]),
+                Edit::Change("ctrl-t".into()),
+                Edit::Reset,
+            ] {
+                let out = edit(&file, "session::ToggleThinking", &change, &defaults).unwrap();
+                assert_eq!(entries(&out), [e("cmd-shift-b", None, None)], "{out}");
+                let shown = rows(
+                    &names(&["session::ToggleThinking"]),
+                    &defaults,
+                    &parse(&out).bindings,
+                );
+                assert_eq!(
+                    shown[0]
+                        .keys
+                        .iter()
+                        .map(|k| k.keys.as_str())
+                        .collect::<Vec<_>>(),
+                    ["ctrl-t"]
+                );
+                assert!(!shown[0].customized, "nothing of the user's is left");
+            }
+            // Before: the null is the action's own to reset. Written
+            // everywhere it takes nothing from a conversation chord (the row
+            // keeps the chord); in the default's context it unbinds it.
+            let shown = rows(
+                &names(&["session::ToggleThinking"]),
+                &defaults,
+                &parse(&file).bindings,
+            );
+            let keys = shown[0]
+                .keys
+                .iter()
+                .map(|k| k.keys.as_str())
+                .collect::<Vec<_>>();
+            let expected: Vec<&str> = if nulled.contains("context") {
+                vec![]
+            } else {
+                vec!["ctrl-t"]
+            };
+            assert_eq!(keys, expected);
+            assert!(shown[0].customized, "Reset is the way back");
+        }
     }
 
     /// The text outside the `bindings` array: what an edit must keep.
