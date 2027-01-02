@@ -546,18 +546,25 @@ impl WebSurface {
         let (paint, paints) = async_channel::unbounded();
         let answers = paint.clone();
         self._painting = Some(cx.spawn(async move |this, cx| {
+            // An answer that a page gave late isn't for the next one.
+            let mut page = 0;
             while let Ok(step) = paints.recv().await {
                 let answers = answers.clone();
+                if matches!(step, super::Paint::Started) {
+                    page += 1;
+                }
                 let painted = this.update(cx, |surface, _| {
                     let Some(view) = &surface.view else { return };
                     match step {
+                        super::Paint::Started => view.set_background(page_background()),
                         super::Paint::Loaded => {
                             view.evaluate_with(super::SCHEME_SCRIPT, move |scheme| {
-                                let _ = answers.try_send(super::Paint::Scheme(scheme));
-                            })
+                                let _ = answers.try_send(super::Paint::Scheme(page, scheme));
+                            });
                         }
-                        super::Paint::Scheme(scheme) => view
+                        super::Paint::Scheme(of, scheme) if of == page => view
                             .set_background(super::loaded_background(&scheme, page_background())),
+                        super::Paint::Scheme(..) => {}
                     }
                 });
                 if painted.is_err() {

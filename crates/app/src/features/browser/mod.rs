@@ -127,17 +127,18 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
-    /// Where a page's finished loads go; see [`SCHEME_SCRIPT`].
+    /// Where a page's loads go; see [`Paint`].
     #[cfg(not(target_os = "macos"))]
     paint: Option<async_channel::Sender<Paint>>,
 }
 
-/// What a page that loaded tells its surface, to paint behind it.
+/// What a page tells its surface, to paint behind it.
 #[cfg(not(target_os = "macos"))]
 enum Paint {
+    Started,
     Loaded,
-    /// What [`SCHEME_SCRIPT`] gave, as JSON.
-    Scheme(String),
+    /// What [`SCHEME_SCRIPT`] gave, as JSON, in the page of that count.
+    Scheme(u64, String),
 }
 
 /// Host input only. Never exposed to `relay`, `isolate` or page automation.
@@ -222,9 +223,13 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
     #[cfg(not(target_os = "macos"))]
     let builder = match relays.paint {
         Some(paint) => builder.with_on_page_load_handler(move |event, url| {
-            if matches!(event, wry::PageLoadEvent::Finished) && url != "about:blank" {
-                let _ = paint.try_send(Paint::Loaded);
-            }
+            let _ = match event {
+                wry::PageLoadEvent::Started => paint.try_send(Paint::Started),
+                wry::PageLoadEvent::Finished if url != "about:blank" => {
+                    paint.try_send(Paint::Loaded)
+                }
+                wry::PageLoadEvent::Finished => return,
+            };
         }),
         None => builder,
     };
