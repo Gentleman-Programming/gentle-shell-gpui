@@ -13,7 +13,12 @@ pub fn available(current: &str, latest: &str) -> bool {
 pub fn agy_has_models(output: &str) -> bool {
     output.lines().any(|line| {
         line.split_once('\t').is_some_and(|(id, name)| {
-            !id.is_empty() && !id.contains(char::is_whitespace) && !name.trim().is_empty()
+            let name = name.trim();
+            !id.is_empty()
+                && !id.contains(char::is_whitespace)
+                && !id.ends_with(':')
+                && !name.is_empty()
+                && !(id == "ID" && name == "Name")
         })
     })
 }
@@ -80,6 +85,17 @@ mod tests {
         ] {
             assert!(!agy_has_models(output));
         }
+    }
+
+    #[test]
+    fn agy_header_alone_is_not_a_model() {
+        assert!(!agy_has_models("ID\tName\r\n"));
+        assert!(agy_has_models("ID\tName\r\ncustom\tCustom model\r\n"));
+    }
+
+    #[test]
+    fn agy_tabbed_diagnostic_is_not_a_model() {
+        assert!(!agy_has_models("Error:\tsign in first"));
     }
 
     #[test]

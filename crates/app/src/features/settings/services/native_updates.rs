@@ -18,13 +18,23 @@ pub(in crate::features::settings) struct Offer {
 }
 
 pub(in crate::features::settings) fn check(agent: Agent) -> Option<Offer> {
-    let (program, current) = installed(agent)?;
+    check_with(agent, &mut pi_rpc::find_program, &mut execute, fetch)
+}
+
+fn check_with(
+    agent: Agent,
+    find: &mut impl FnMut(&str) -> Option<PathBuf>,
+    execute: &mut impl FnMut(&mut Command, Duration) -> Option<(bool, String)>,
+    fetch: impl FnOnce(&str) -> Option<String>,
+) -> Option<Offer> {
+    let (program, current) = installed(agent, find, execute)?;
     let latest = match agent {
         Agent::Claude => {
-            if !claude_connected(&run(agent, &program, &["auth", "status", "--json"])?) {
+            let status = run(agent, &program, &["auth", "status", "--json"], execute)?;
+            if !claude_connected(&status) {
                 return None;
             }
-            let report = run(agent, &program, &["doctor"])?;
+            let report = run(agent, &program, &["doctor"], execute)?;
             let channel = claude_channel(&report, &current)?;
             fetch(&format!(
                 "https://downloads.claude.ai/claude-code-releases/{channel}"
@@ -76,14 +86,18 @@ fn fetch(url: &str) -> Option<String> {
         .ok()
 }
 
-fn installed(agent: Agent) -> Option<(PathBuf, String)> {
-    let program = pi_rpc::find_program(agent.program())?;
+fn installed(
+    agent: Agent,
+    find: &mut impl FnMut(&str) -> Option<PathBuf>,
+    execute: &mut impl FnMut(&mut Command, Duration) -> Option<(bool, String)>,
+) -> Option<(PathBuf, String)> {
+    let program = find(agent.program())?;
     if !program.is_absolute()
         || (cfg!(windows) && !program.extension()?.eq_ignore_ascii_case("exe"))
     {
         return None;
     }
-    let output = run(agent, &program, &["--version"])?;
+    let output = run(agent, &program, &["--version"], execute)?;
     let version = match agent {
         Agent::Claude => output.trim().strip_suffix(" (Claude Code)")?,
         Agent::Antigravity => output.trim(),
@@ -129,7 +143,12 @@ fn execute(command: &mut Command, timeout: Duration) -> Option<(bool, String)> {
     pi_rpc::output_within(command, timeout)
 }
 
-fn run(agent: Agent, program: &Path, args: &[&str]) -> Option<String> {
+fn run(
+    agent: Agent,
+    program: &Path,
+    args: &[&str],
+    execute: &mut impl FnMut(&mut Command, Duration) -> Option<(bool, String)>,
+) -> Option<String> {
     let timeout = if args == ["update"] { 300 } else { 15 };
     let mut command = command(agent, program, args);
     let (success, stdout) = execute(&mut command, Duration::from_secs(timeout))?;
@@ -138,22 +157,18 @@ fn run(agent: Agent, program: &Path, args: &[&str]) -> Option<String> {
 
 impl Offer {
     pub(in crate::features::settings) fn update(&self) -> bool {
-        self.apply(
-            check(self.agent),
-            |program| run(self.agent, program, &["update"]).is_some(),
-            || installed(self.agent),
-        )
+        self.update_with(&mut pi_rpc::find_program, &mut execute, fetch)
     }
 
-    fn apply(
+    fn update_with(
         &self,
-        fresh: Option<Self>,
-        update: impl FnOnce(&Path) -> bool,
-        verify: impl FnOnce() -> Option<(PathBuf, String)>,
+        find: &mut impl FnMut(&str) -> Option<PathBuf>,
+        execute: &mut impl FnMut(&mut Command, Duration) -> Option<(bool, String)>,
+        fetch: impl FnOnce(&str) -> Option<String>,
     ) -> bool {
-        fresh.as_ref() == Some(self)
-            && update(&self.program)
-            && verify()
+        check_with(self.agent, find, execute, fetch).as_ref() == Some(self)
+            && run(self.agent, &self.program, &["update"], execute).is_some()
+            && installed(self.agent, find, execute)
                 .is_some_and(|(path, version)| path == self.program && version == self.latest)
     }
 }
@@ -192,43 +207,116 @@ mod tests {
     }
 
     #[test]
-    fn update_requires_the_same_confirmed_offer_and_a_verified_install() {
-        let bin = std::env::temp_dir();
-        let offer = Offer {
-            agent: Agent::Antigravity,
-            program: bin.join("agy"),
-            current: "1.6.7".into(),
-            latest: "1.6.10".into(),
-        };
-        let moved = Offer {
-            program: bin.join("other/agy"),
-            ..offer.clone()
-        };
-        let changed = Offer {
-            latest: "1.6.11".into(),
-            ..offer.clone()
-        };
-        for fresh in [None, Some(moved.clone()), Some(changed)] {
-            assert!(!offer.apply(fresh, |_| panic!("must not run"), || panic!()));
+    fn update_rechecks_the_offer_runs_the_cli_and_verifies_the_install() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Updated,
+            Unchanged,
+            Failed,
+            Missing,
+            Moved,
+            Stale,
+            MissingAfter,
+            MovedAfter,
         }
-        for (installed, expected) in [
-            (None, false),
-            (Some((moved.program, offer.latest.clone())), false),
-            (Some((offer.program.clone(), offer.current.clone())), false),
-            (Some((offer.program.clone(), offer.latest.clone())), true),
+        use Case::*;
+
+        for (agent, name, before, after) in [
+            (
+                Agent::Claude,
+                "claude",
+                "1.6.7 (Claude Code)",
+                "1.6.10 (Claude Code)",
+            ),
+            (Agent::Antigravity, "agy", "1.6.7", "1.6.10"),
         ] {
-            assert_eq!(
-                offer.apply(
-                    Some(offer.clone()),
-                    |program| {
-                        assert_eq!(program, offer.program);
-                        true
+            let bin = std::env::temp_dir();
+            let program = bin.join(format!("{name}.exe"));
+            let moved = bin.join("other").join(format!("{name}.exe"));
+            let offer = Offer {
+                agent,
+                program: program.clone(),
+                current: "1.6.7".into(),
+                latest: "1.6.10".into(),
+            };
+            for case in [
+                Updated,
+                Unchanged,
+                Failed,
+                Missing,
+                Moved,
+                Stale,
+                MissingAfter,
+                MovedAfter,
+            ] {
+                let initial = if case == Moved { &moved } else { &program };
+                let final_path = if case == MovedAfter { &moved } else { &program };
+                let mut paths = [
+                    (case != Missing).then_some(initial),
+                    (case != MissingAfter).then_some(final_path),
+                ]
+                .into_iter();
+                let mut steps = Vec::new();
+                if case != Missing {
+                    steps.push((initial, vec!["--version"], true, before));
+                    match agent {
+                        Agent::Claude => {
+                            steps.push((
+                                initial,
+                                vec!["auth", "status", "--json"],
+                                true,
+                                r#"{"loggedIn":true,"authMethod":"claude.ai"}"#,
+                            ));
+                            steps.push((
+                                initial,
+                                vec!["doctor"],
+                                true,
+                                "Running: native (1.6.7)\nConfig install method: native\nAuto-update channel: stable",
+                            ));
+                        }
+                        Agent::Antigravity => {
+                            steps.push((
+                                initial,
+                                vec!["--no-server", "models"],
+                                true,
+                                "custom\tModel",
+                            ));
+                        }
+                    }
+                }
+                if !matches!(case, Missing | Moved | Stale) {
+                    steps.push((&program, vec!["update"], case != Failed, ""));
+                    if !matches!(case, Failed | MissingAfter) {
+                        let version = if case == Unchanged { before } else { after };
+                        steps.push((final_path, vec!["--version"], true, version));
+                    }
+                }
+                let mut expected = steps.into_iter();
+                let updated = offer.update_with(
+                    &mut |requested| {
+                        assert_eq!(requested, name);
+                        paths.next().unwrap().cloned()
                     },
-                    || installed,
-                ),
-                expected
-            );
+                    &mut |command, _| {
+                        let (path, args, success, stdout) = expected.next().unwrap();
+                        assert_eq!(command.get_program(), path.as_os_str());
+                        assert!(
+                            command.get_args().eq(args),
+                            "{agent:?} {case:?}: {command:?}"
+                        );
+                        Some((success, stdout.into()))
+                    },
+                    |_| {
+                        let latest = if case == Stale { "1.6.11" } else { "1.6.10" };
+                        Some(match agent {
+                            Agent::Claude => latest.into(),
+                            Agent::Antigravity => format!(r#"{{"version":"{latest}"}}"#),
+                        })
+                    },
+                );
+                assert_eq!(updated, case == Updated, "{agent:?} {case:?}");
+                assert_eq!(expected.len(), 0, "{agent:?} {case:?}");
+            }
         }
-        assert!(!offer.apply(Some(offer.clone()), |_| false, || panic!()));
     }
 }
