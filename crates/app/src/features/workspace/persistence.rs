@@ -342,6 +342,7 @@ impl Workspace {
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
                     project_group: space.project_group.clone(),
+                    history_scope: saved_history_scope(&space.history_scope),
                 }
             })
             .collect();
@@ -407,6 +408,7 @@ impl Workspace {
     }
 
     pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
+        self.capture_history_scope(cx);
         let state = self.snapshot(cx);
         let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
         if let Some(view) = view {

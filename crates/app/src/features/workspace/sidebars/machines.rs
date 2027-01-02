@@ -6127,7 +6127,7 @@ mod tests {
                     tree.git_worktrees(cx),
                     ws.sidebar_history
                         .as_ref()
-                        .map(|(folder, _)| folder.clone()),
+                        .map(|(folder, ..)| folder.clone()),
                     memory.unavailable().map(str::to_string),
                 )
             })
