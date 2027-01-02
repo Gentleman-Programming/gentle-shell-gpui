@@ -303,6 +303,9 @@ pub struct TerminalView {
     /// went down on: released on the same link, opening the same thing,
     /// without leaving that cell, it opens (S15 of PR #1310).
     pressed_link: Option<(usize, links::Target, Pos, Side)>,
+    /// A left press on a web link the pane kept from a program that takes
+    /// the mouse, until its release: none of its drag is reported.
+    kept_press: bool,
     /// Where the pointer is, while it is over the pane: the hover follows
     /// a path that moves under it.
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
@@ -817,6 +820,7 @@ impl TerminalView {
             hovered_link: Rc::new(Cell::new(None)),
             link_menu: None,
             pressed_link: None,
+            kept_press: false,
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
@@ -1673,19 +1677,30 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
         let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
-        if selecting {
-            let (point, side) = self.grid_point(event.position);
-            // A plain press on a link may open it: released on the same
-            // link, without leaving the cell it went down on.
-            self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
+        // A plain press on a link may open it: released on the same link,
+        // without leaving the cell it went down on.
+        let link =
+            (event.button == MouseButton::Left && event.click_count == 1 && !event.modifiers.shift)
                 .then(|| hovered_path(&self.link_bounds.borrow(), event.position))
                 .flatten()
                 .and_then(|(link, _)| {
+                    let (point, side) = self.grid_point(event.position);
                     self.links
                         .borrow()
                         .span(link)
                         .map(|span| (link, span.target(), point, side))
                 });
+        // A web link's is the pane's even from a program that takes the
+        // mouse, which hears nothing of it.
+        let kept = reports
+            && !event.modifiers.modified()
+            && matches!(&link, Some((_, links::Target::Web(url), ..)) if links::opens_in_browser(url));
+        if event.button == MouseButton::Left {
+            self.kept_press = kept;
+            self.pressed_link = link.filter(|_| selecting || kept);
+        }
+        if selecting {
+            let (point, side) = self.grid_point(event.position);
             let mut term = self.term.lock();
             match term.selection.as_mut() {
                 Some(selection) if event.modifiers.shift => selection.update(point, side),
@@ -1698,6 +1713,11 @@ impl TerminalView {
                     term.selection = Some(Selection::new(ty, point, side));
                 }
             }
+        } else if kept {
+            // A left release the program never got is owed no more.
+            self.reported_buttons
+                .retain(|(button, ..)| *button != MouseButton::Left);
+            self.reported_move = None;
         } else if reports && !event.modifiers.shift {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             // One button's release is not another's: a new gesture reports
@@ -1748,6 +1768,20 @@ impl TerminalView {
             }
             self.show_link_menu(hovered_link, window, cx);
             let mode = self.modes();
+            if self.kept_press {
+                match event.pressed_button {
+                    Some(MouseButton::Left) => {
+                        // Off its cell it is no click; either half is
+                        // the same cell.
+                        let (point, _) = self.grid_point(event.position);
+                        self.pressed_link.take_if(|(_, _, at, _)| *at != point);
+                        return;
+                    }
+                    // Released where the pane never heard it.
+                    None => self.kept_press = false,
+                    Some(_) => {}
+                }
+            }
             // Only a button the program saw pressed drags: in all-motion
             // mode (1003) the engine sets no drag flag.
             let held = event.pressed_button.filter(|button| {
@@ -1834,6 +1868,7 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
+        self.kept_press = false;
         let link = self.pressed_link.take().filter(|(link, target, ..)| {
             // The link in the pressed cell is the pressed one only while it
             // opens what the pressed one opened.
@@ -8098,6 +8133,135 @@ bind '"\C-v": "handed\n"'
         assert!(events.borrow().is_empty(), "the host was told nothing");
         assert!(reports(&rx).is_empty(), "the click was not the program's");
         assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pane with `url` alone on row 1, from column 4.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn web_pane(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+        url: &str,
+    ) -> (
+        Entity<super::TerminalView>,
+        VisualTestContext,
+        rio_vt::corcovado::channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        let (view, mut cx, rx, _events) = linked_pane(cx, dir);
+        program_wrote(&view, &mut cx, format!("\r\nsee {url} now").as_bytes());
+        in_folder(&view, &mut cx, dir);
+        (view, cx, rx)
+    }
+
+    /// With mouse reporting on, a plain click on a web link opens it and the
+    /// program hears nothing of it; a press released elsewhere opens nothing
+    /// and leaves no button down.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_plain_click_on_a_web_link_opens_it_while_the_program_takes_the_mouse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        for (modes, url) in [
+            ("\x1b[?1000h\x1b[?1006h", "https://e.com/a"),
+            ("\x1b[?1000h\x1b[?1002h\x1b[?1006h", "https://e.com/b"),
+            ("\x1b[?1003h\x1b[?1006h", "https://e.com/c"),
+        ] {
+            let (view, mut cx, rx) = web_pane(cx, &dir, url);
+            program_wrote(&view, &mut cx, modes.as_bytes());
+            in_folder(&view, &mut cx, &dir);
+            let before = cx.opened_url();
+            let at = cell_point(&view, &cx, 1, 10);
+            let off = cell_point(&view, &cx, 5, 40);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            reports(&rx);
+
+            // Dragged off and released elsewhere.
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(off, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(off, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url(), before, "{modes:?}: nothing opened");
+            assert!(reports(&rx).is_empty(), "{modes:?}: the drag was kept");
+            assert_eq!(selection(&view, &cx), (None, false));
+
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            reports(&rx);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url().as_deref(), Some(url), "{modes:?}");
+            assert!(reports(&rx).is_empty(), "{modes:?}: the click was kept");
+            assert_eq!(selection(&view, &cx), (None, false));
+
+            // No button is left down: the next click elsewhere is whole.
+            cx.simulate_mouse_down(off, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(off, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            let heard = reports(&rx);
+            assert!(
+                heard.contains(&"\x1b[<0;41;6M".to_string())
+                    && heard.contains(&"\x1b[<0;41;6m".to_string()),
+                "{modes:?}: {heard:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click that drifts across the middle of its cell is still a click:
+    /// it has not left the cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_kept_click_that_stays_in_its_cell_opens_the_link(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx) = web_pane(cx, &dir, "https://e.com/a");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let middle = cell_point(&view, &cx, 1, 10);
+        let width = view.read_with(&cx, |view, _| view.geometry.borrow().cell.width);
+        let at = middle - gpui_kit::point(width * 0.1, px(0.));
+        let across = middle + gpui_kit::point(width * 0.1, px(0.));
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        reports(&rx);
+
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(across, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(across, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://e.com/a"));
+        assert!(reports(&rx).is_empty(), "the click was kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click with a modifier or another button on a web link stays the
+    /// program's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_modified_or_right_click_on_a_web_link_stays_the_programs(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx) = web_pane(cx, &dir, "https://e.com/a");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let at = cell_point(&view, &cx, 1, 10);
+        for (button, modifiers, code) in [
+            (MouseButton::Left, Modifiers::control(), 16),
+            (MouseButton::Left, Modifiers::alt(), 8),
+            (MouseButton::Left, Modifiers::command(), 0),
+            (MouseButton::Right, Modifiers::none(), 2),
+        ] {
+            cx.simulate_mouse_down(at, button, modifiers);
+            cx.simulate_mouse_up(at, button, modifiers);
+            cx.run_until_parked();
+            assert_eq!(
+                reports(&rx),
+                [format!("\x1b[<{code};11;2M"), format!("\x1b[<{code};11;2m")]
+            );
+        }
+        assert_eq!(cx.opened_url(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
